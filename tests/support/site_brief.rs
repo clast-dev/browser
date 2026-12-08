@@ -9,6 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub const COOKIE: &str = "fixture-shop-cookie";
 pub const BEARER: &str = "fixture-shop-bearer";
 pub const SECRET: &str = "workflow/secret word";
+pub const FOREIGN: &str = "foreign-fixture-token";
 
 pub struct Shop {
     address: SocketAddr,
@@ -173,6 +174,22 @@ fn answer(
         "/api/item/7/downloads" => json(json!({"count": 42})),
         "/api/external" => json(json!({"availability": true})),
         "/api/refresh" => json(json!({"refreshed": true})),
+        "/redaction-fixture" => (
+            "200 OK", "text/html", String::new(),
+            r#"<input id="private-input" aria-label="Private input"><input id="password" type="password" aria-label="Password">"#.into(),
+        ),
+        "/redirect-to-shop" => (
+            "302 Found", "text/plain", format!("location: http://{peer}/\r\n"), String::new(),
+        ),
+        "/auth-then-shop" => (
+            "200 OK", "text/html", String::new(),
+            format!("<title>Auth fixture</title><script>fetch('/api/refresh',{{headers:{{authorization:'Bearer {FOREIGN}'}}}}).then(r=>r.text()).then(()=>{{location='http://{peer}/item/7/feed/{FOREIGN}'}})</script>"),
+        ),
+        "/body-budget" => (
+            "200 OK", "text/html", String::new(),
+            "<title>Body budget</title><script>(async()=>{await Promise.all(Array.from({length:20},(_,i)=>fetch('/api/large?id='+i).then(r=>r.text())));await fetch('/api/large?latest=1',{method:'POST',body:JSON.stringify({note:'x'.repeat(70000)})}).then(r=>r.text());document.title='Budget ready';})()</script>".into(),
+        ),
+        "/api/large" => json(json!({"payload": "x".repeat(250 << 10)})),
         "/api/foreigncanary" => json(json!({"foreigncanary": true})),
         "/assets/dot" => (
             "200 OK",

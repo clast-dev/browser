@@ -23,7 +23,7 @@ const MAX_TEXT: usize = 8 << 10;
 /// Largest request body Chromium reports; it leaves out a larger one whole.
 pub const MAX_SENT_BODY: usize = 1 << 20;
 /// How much of a request body is kept.
-const KEPT_SENT_BODY: usize = 256 << 10;
+const KEPT_SENT_BODY: usize = 64 << 10;
 /// Headers kept per message.
 const MAX_HEADERS: usize = 100;
 /// Request details kept per tab, in bytes; the oldest go first.
@@ -1063,6 +1063,30 @@ mod tests {
             }
             let response_ms = log.details("1").unwrap().response_ms.unwrap();
             assert!((response_ms - expected).abs() < 0.01, "{response_ms}");
+        }
+    }
+
+    #[test]
+    fn site_brief_preserves_details_for_forty_large_posts() {
+        let mut log = Log::default();
+        let bytes = base64::engine::general_purpose::STANDARD.encode("x".repeat(300 << 10));
+        for i in 0..40 {
+            log.record(
+                "Network.requestWillBeSent",
+                &json!({"requestId": i.to_string(), "request": {"url": "http://a/",
+                    "hasPostData": true, "postDataEntries": [{"bytes": bytes}]}}),
+            );
+        }
+        for i in 0..40 {
+            let body = log
+                .details(&i.to_string())
+                .unwrap()
+                .steps
+                .remove(0)
+                .body
+                .unwrap();
+            assert_eq!(body.bytes.unwrap().len(), 64 << 10);
+            assert!(body.truncated);
         }
     }
 

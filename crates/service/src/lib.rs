@@ -3036,13 +3036,6 @@ impl<E: Engine> Service<E> {
             let action = dispatched.action.as_deref().filter(|_| tracks_brief);
             let kind = tracks_brief.then(|| site_brief::action_kind(&op)).flatten();
             let agent = matches!(access, Access::Agent | Access::Resumed | Access::Paired(_));
-            let open_origin = match &op {
-                Op::OpenTab { url } if tracks_brief => url
-                    .as_deref()
-                    .and_then(site_brief::parse_url)
-                    .map(|url| url.origin()),
-                _ => None,
-            };
             if let Some(kind) = kind
                 && let Some(raw) = tab_of(&mut op)
             {
@@ -3071,9 +3064,9 @@ impl<E: Engine> Service<E> {
             // All the traffic of a tab came after the action that opened it.
             if tracks_brief && let Ok(Reply::Tab { tab }) = &result {
                 let tab_id = client_tab(tab.clone(), epoch);
-                lock(&ws.events.brief).opened(access, tab_id.clone(), open_origin);
+                let tab = TabId(tab.clone());
                 let now = if agent || action.is_some() {
-                    context.traffic_point(&TabId(tab.clone())).await.ok()
+                    context.traffic_point(&tab).await.ok()
                 } else {
                     None
                 };
@@ -3086,7 +3079,12 @@ impl<E: Engine> Service<E> {
                     ws.receipts.starts(action, tab_id.clone(), start);
                 }
                 if agent {
-                    lock(&ws.events.brief).action(&tab_id, "open", action, start);
+                    let origin = site_brief::committed_origin(&*context, &tab).await;
+                    let mut brief = lock(&ws.events.brief);
+                    brief.opened(access, tab_id.clone(), origin);
+                    brief.action(&tab_id, "open", action, start);
+                } else {
+                    lock(&ws.events.brief).opened(access, tab_id, None);
                 }
             }
             result

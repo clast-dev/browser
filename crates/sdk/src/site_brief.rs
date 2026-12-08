@@ -89,7 +89,7 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
     }
     text.push_str(&actions_and_selectors);
     if shortened {
-        text.push_str("Text limit reached. See the JSON for the remaining evidence.\n");
+        text.push_str("Text limit reached. Save the full brief with clast-browser site-brief TAB --json brief.json.\n");
     }
     if !brief.gaps.is_empty() {
         text.push_str("Gaps:");

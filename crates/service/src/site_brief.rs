@@ -1,6 +1,7 @@
 //! A projection of existing recordings. Keep raw traffic and script text
 //! inside the service, and send only bounded structural evidence.
 
+mod graphql;
 mod shape;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -35,9 +36,11 @@ const MAX_SELECTOR_BYTES: usize = 80;
 const MAX_ENDPOINTS: usize = 48;
 const MAX_SCRIPT_PATHS: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 256 << 10;
+const MAX_BODY_BYTES: usize = 3 << 20;
 const MAX_URL: usize = 8 << 10;
 const MAX_SCHEMA_BYTES: usize = 64 << 10;
 const READ_TIME: Duration = Duration::from_secs(5);
+const FINISH_TIME: Duration = Duration::from_millis(300);
 const SHORT_READ: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
@@ -343,10 +346,9 @@ impl<E: Engine> Service<E> {
         let client = canonical_tab(client);
         let (tabs, scope, omitted) = {
             let observed = lock(&entry.events.brief);
-            let mut agent_tabs = observed.tabs.iter().rev().filter(|t| t.belongs_to(access));
             let mut tabs = Vec::new();
             let mut omitted = observed.dropped;
-            for tab in &mut agent_tabs {
+            for tab in observed.tabs.iter().rev().filter(|t| t.belongs_to(access)) {
                 if tab.mixed {
                     if tab.client == client {
                         return Err(forbidden(
@@ -356,19 +358,14 @@ impl<E: Engine> Service<E> {
                     omitted += 1;
                 } else if tab.client == client {
                     tabs.insert(0, tab.clone());
-                } else if tabs.len() < MAX_TABS {
-                    tabs.push(tab.clone());
                 } else {
-                    omitted += 1;
+                    tabs.push(tab.clone());
                 }
             }
             if tabs.first().is_none_or(|t| t.client != client) {
                 return Err(forbidden("choose a tab opened by this session"));
             }
-            if tabs.len() > MAX_TABS {
-                tabs.pop();
-                omitted += 1;
-            }
+            omitted += tabs.len().saturating_sub(MAX_TABS) as u64;
             (tabs, observed.scope_changed, omitted)
         };
         let mut read = Read::new(caps);
@@ -395,18 +392,46 @@ impl<E: Engine> Service<E> {
         let origin = anchor_url.origin();
         read.site = Some(origin.clone());
         let epoch = entry.binding.lock().await.epoch;
-        let mut candidates = Vec::new();
-        let mut live_tabs = Vec::new();
-        for observed in tabs {
-            let Some(id) = engine_tab(&observed.client, epoch) else {
-                read.gap(Gap::TabUnavailable, 1);
+        let open = lock(&entry.tabs).open().to_vec();
+        for client in open {
+            let Some(id) = engine_tab(&client, epoch) else {
                 continue;
             };
-            if Instant::now() >= read.until {
-                read.gap(Gap::TabsOmitted, 1);
+            if let Some(passwords) = read.get(ws.typed_passwords(&TabId(id)), SHORT_READ).await {
+                read.known.extend(Redactor::passwords(&passwords));
+            } else if lock(&entry.tabs).is_open(&client) {
+                read.redaction_unavailable();
+            }
+            if read.values.redaction_incomplete && Instant::now() >= read.until - FINISH_TIME {
+                break;
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut live_tabs = Vec::new();
+        for (index, observed) in tabs.into_iter().enumerate() {
+            let Some(id) = engine_tab(&observed.client, epoch) else {
+                if index < MAX_TABS {
+                    read.gap(Gap::TabUnavailable, 1);
+                }
+                continue;
+            };
+            let tab = TabId(id);
+            let Some(mut traffic) = read
+                .get(ws.brief_traffic(&tab, crate::redact::is_secret), SHORT_READ)
+                .await
+            else {
+                if index < MAX_TABS {
+                    read.gap(Gap::TabUnavailable, 1);
+                }
+                if lock(&entry.tabs).is_open(&observed.client) {
+                    read.redaction_unavailable();
+                }
+                continue;
+            };
+            read.traffic_credentials(&mut traffic);
+            if index >= MAX_TABS {
                 continue;
             }
-            let tab = TabId(id);
             let current = if tab == anchor {
                 Some(anchor_url.clone())
             } else {
@@ -415,28 +440,30 @@ impl<E: Engine> Service<E> {
                     .and_then(|info| parse_url(&info.url))
             };
             let current_here = current.as_ref().is_some_and(|url| url.origin() == origin);
-            if let Some(traffic) = read.tab(&*ws, entry, &tab, &observed).await {
-                read.gap(Gap::PagesOmitted, observed.pages_omitted);
-                for url in observed
-                    .pages
-                    .iter()
-                    .cloned()
-                    .chain(current)
-                    .filter(|url| url.origin() == origin)
-                {
-                    read.page(url);
-                }
-                let i = live_tabs.len();
-                read.candidates(traffic, &observed, i, &anchor_url, &mut candidates);
-                candidates.sort_by_key(|r| (r.priority, r.tab, Reverse(r.number)));
-                read.gap(
-                    Gap::RequestsOmitted,
-                    candidates.len().saturating_sub(MAX_REQUESTS) as u64,
-                );
-                candidates.truncate(MAX_REQUESTS);
-                let guard = read.get(ws.hold_live_tab(&tab), SHORT_READ).await.flatten();
-                live_tabs.push((tab, guard, observed, current_here));
+            read.gap(Gap::PagesOmitted, observed.pages_omitted);
+            for url in observed
+                .pages
+                .iter()
+                .cloned()
+                .chain(current)
+                .filter(|url| url.origin() == origin)
+            {
+                read.page(url);
             }
+            read.candidates(
+                traffic,
+                &observed,
+                live_tabs.len(),
+                &anchor_url,
+                &mut candidates,
+            );
+            candidates.sort_by_key(|r| (r.priority, r.tab, Reverse(r.number)));
+            read.gap(
+                Gap::RequestsOmitted,
+                candidates.len().saturating_sub(MAX_REQUESTS) as u64,
+            );
+            candidates.truncate(MAX_REQUESTS);
+            live_tabs.push((tab, observed, current_here));
         }
         for candidate in &candidates {
             read.values.watch_path(&candidate.url);
@@ -448,16 +475,17 @@ impl<E: Engine> Service<E> {
             read.values.url(&candidate.url);
         }
         for candidate in candidates {
-            let (tab, guard, _, _) = &live_tabs[candidate.tab];
-            read.exchange(&*ws, tab, candidate, guard.is_some()).await;
+            let (tab, _, _) = &live_tabs[candidate.tab];
+            read.exchange(&*ws, tab, candidate).await;
         }
-        for (tab, guard, observed, current_here) in live_tabs {
+        for (tab, observed, current_here) in live_tabs {
             if current_here {
-                read.current(&*ws, &tab, &observed, &origin, guard.is_some())
-                    .await;
+                read.current(&*ws, &tab, &observed, &origin).await;
             }
-            read.known
-                .extend(entry.events.tab_secrets.typed(&observed.client));
+        }
+        let open = lock(&entry.tabs).open().to_vec();
+        for client in open {
+            read.known.extend(entry.events.tab_secrets.typed(&client));
         }
         let brief = read.finish(self.nonce.clone());
         if lock(&entry.events.brief).scope_changed != scope {
@@ -491,6 +519,7 @@ struct Candidate {
 struct Read<'a> {
     caps: &'a [Capability],
     until: Instant,
+    body_bytes: usize,
     gaps: BTreeMap<Gap, u64>,
     pages: Vec<Url>,
     exchanges: Vec<Exchange>,
@@ -507,6 +536,7 @@ impl<'a> Read<'a> {
         let mut read = Self {
             caps,
             until: Instant::now() + READ_TIME,
+            body_bytes: MAX_BODY_BYTES,
             gaps: BTreeMap::new(),
             pages: Vec::new(),
             exchanges: Vec::new(),
@@ -540,10 +570,11 @@ impl<'a> Read<'a> {
         take: Duration,
     ) -> Option<T> {
         let now = Instant::now();
-        if now >= self.until {
+        let read_until = self.until - FINISH_TIME;
+        if now >= read_until {
             return None;
         }
-        let deadline = self.until.min(now + take);
+        let deadline = read_until.min(now + take);
         tokio::time::timeout_at(deadline.into(), future)
             .await
             .ok()?
@@ -562,41 +593,42 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn tab<C: Context>(
-        &mut self,
-        ws: &C,
-        entry: &WorkspaceEntry<C>,
-        tab: &TabId,
-        observed: &ObservedTab,
-    ) -> Option<clast_browser_engine::BriefTraffic> {
-        self.known
-            .extend(entry.events.tab_secrets.typed(&observed.client));
-        let Some(traffic) = self
-            .get(ws.brief_traffic(tab, crate::redact::is_secret), SHORT_READ)
-            .await
-        else {
-            self.gap(Gap::TabUnavailable, 1);
-            return None;
-        };
-        let Some(passwords) = self.get(ws.typed_passwords(tab), SHORT_READ).await else {
-            self.gap(Gap::TabUnavailable, 1);
-            return None;
-        };
-        self.known
-            .extend(entry.events.tab_secrets.known(&observed.client, &passwords));
-        self.gap(Gap::RequestsDropped, traffic.dropped);
-        self.gap(Gap::TrafficMissed, u64::from(traffic.missed_events));
-        Some(traffic)
+    fn redaction_unavailable(&mut self) {
+        self.values.redaction_incomplete = true;
+        self.gap(Gap::RedactionEvidenceUnavailable, 1);
+    }
+
+    fn traffic_credentials(&mut self, traffic: &mut clast_browser_engine::BriefTraffic) {
+        for (name, value) in traffic
+            .credential_headers
+            .drain()
+            .flat_map(|(_, headers)| headers)
+        {
+            self.values.header(&name, &value);
+        }
+        for entry in &traffic.entries {
+            for raw in
+                std::iter::once(entry.request.url.as_str()).chain(entry.document_url.as_deref())
+            {
+                if raw.contains(['@', '?'])
+                    && let Some(url) = parse_endpoint_url(raw)
+                {
+                    self.values.url_credentials(&url);
+                }
+            }
+        }
     }
 
     fn candidates(
         &mut self,
-        mut traffic: clast_browser_engine::BriefTraffic,
+        traffic: clast_browser_engine::BriefTraffic,
         observed: &ObservedTab,
         tab: usize,
         anchor: &Url,
         out: &mut Vec<Candidate>,
     ) {
+        self.gap(Gap::RequestsDropped, traffic.dropped);
+        self.gap(Gap::TrafficMissed, u64::from(traffic.missed_events));
         let first = self.actions.len();
         self.actions.extend(
             observed
@@ -637,14 +669,6 @@ impl<'a> Read<'a> {
             if !here {
                 continue;
             }
-            if let Some(headers) = traffic.credential_headers.remove(&r.id) {
-                for (name, value) in headers {
-                    self.values.header(&name, &value);
-                }
-            }
-            if let Some(url) = &destination {
-                self.values.url_credentials(url);
-            }
             if let Some(gap) = excluded {
                 self.gap(gap, 1);
                 continue;
@@ -679,13 +703,7 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn exchange<C: Context>(
-        &mut self,
-        ws: &C,
-        tab: &TabId,
-        candidate: Candidate,
-        live: bool,
-    ) {
+    async fn exchange<C: Context>(&mut self, ws: &C, tab: &TabId, candidate: Candidate) {
         let Candidate {
             request: r,
             url,
@@ -710,14 +728,20 @@ impl<'a> Read<'a> {
                     .find(|s| s.url == r.url && s.method == r.method && s.status == r.status);
                 if let Some(step) = matching {
                     if let Some(body) = step.body {
-                        exchange.request = Payload::sent(
-                            crate::traffic::body(body, &step.request_headers),
-                            &mut self.values,
-                        );
-                        self.gap(
-                            Gap::RequestBodyUnavailable,
-                            u64::from(exchange.request.is_none()),
-                        );
+                        match body.bytes.as_ref().filter(|_| !body.truncated) {
+                            Some(bytes) if self.allow_body(bytes.len()) => {
+                                exchange.request = Payload::sent(
+                                    crate::traffic::body(body, &step.request_headers),
+                                    &mut self.values,
+                                );
+                                self.gap(
+                                    Gap::RequestBodyUnavailable,
+                                    u64::from(exchange.request.is_none()),
+                                );
+                            }
+                            None => self.gap(Gap::RequestBodyUnavailable, 1),
+                            Some(_) => {}
+                        }
                     }
                 } else {
                     self.gap(Gap::RequestDetailsUnavailable, 1);
@@ -730,27 +754,61 @@ impl<'a> Read<'a> {
             let kind = kind.split(';').next().unwrap_or_default();
             kind.eq_ignore_ascii_case("application/json") || kind.ends_with("+json")
         });
-        if json_response && live && self.caps.contains(&Capability::Network) {
-            let body = self
-                .get(ws.response_body(tab, &r.id, MAX_BODY), SHORT_READ)
-                .await;
-            exchange.response = body
-                .filter(|b| !b.truncated && b.url == r.url)
-                .and_then(|b| {
-                    let bytes = match &b.content {
-                        BodyContent::Text(text) => text.as_bytes(),
-                        BodyContent::Binary(bytes) => bytes,
-                    };
-                    Payload::json(bytes, &mut self.values)
-                });
-            self.gap(
-                Gap::ResponseBodyUnavailable,
-                u64::from(exchange.response.is_none()),
-            );
+        if json_response && self.caps.contains(&Capability::Network) {
+            exchange.response = self.response(ws, tab, &r).await;
         } else if json_response || matches!(r.resource_type.as_str(), "XHR" | "Fetch") {
             self.gap(Gap::ResponseBodyUnavailable, 1);
         }
         self.exchanges.push(exchange);
+    }
+
+    fn allow_body(&mut self, bytes: usize) -> bool {
+        if take_bytes(&mut self.body_bytes, bytes) {
+            return true;
+        }
+        self.gap(Gap::BodyBudgetExceeded, 1);
+        false
+    }
+
+    async fn response<C: Context>(
+        &mut self,
+        ws: &C,
+        tab: &TabId,
+        request: &NetworkRequest,
+    ) -> Option<Payload> {
+        if self.body_bytes == 0 {
+            self.gap(Gap::BodyBudgetExceeded, 1);
+            return None;
+        }
+        let max = MAX_BODY.min(self.body_bytes);
+        let guard = self.get(ws.hold_live_tab(tab), SHORT_READ).await.flatten();
+        let body = if guard.is_some() {
+            self.get(ws.response_body(tab, &request.id, max), SHORT_READ)
+                .await
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some(body) = body.filter(|b| b.url == request.url) {
+            if body.truncated && max < MAX_BODY {
+                self.gap(Gap::BodyBudgetExceeded, 1);
+                return None;
+            }
+            if !body.truncated {
+                let bytes = match &body.content {
+                    BodyContent::Text(text) => text.as_bytes(),
+                    BodyContent::Binary(bytes) => bytes,
+                };
+                if !self.allow_body(bytes.len()) {
+                    return None;
+                }
+                if let Some(payload) = Payload::json(bytes, &mut self.values, true) {
+                    return Some(payload);
+                }
+            }
+        }
+        self.gap(Gap::ResponseBodyUnavailable, 1);
+        None
     }
 
     async fn current<C: Context>(
@@ -759,8 +817,8 @@ impl<'a> Read<'a> {
         tab: &TabId,
         observed: &ObservedTab,
         origin: &Origin,
-        live: bool,
     ) {
+        let guard = self.get(ws.hold_live_tab(tab), SHORT_READ).await.flatten();
         if self.caps.contains(&Capability::Inspect) {
             self.gap(Gap::SelectorsOmitted, observed.selectors_omitted);
             for (_, selector) in observed
@@ -768,7 +826,7 @@ impl<'a> Read<'a> {
                 .iter()
                 .filter(|(site, _)| site == &origin.ascii_serialization())
             {
-                if !live {
+                if guard.is_none() {
                     self.gap(Gap::SelectorsUnavailable, 1);
                     continue;
                 }
@@ -796,7 +854,7 @@ impl<'a> Read<'a> {
         if !self.caps.contains(&Capability::Scripts) {
             return;
         }
-        if !live {
+        if guard.is_none() {
             self.gap(Gap::ScriptSourcesOmitted, 1);
             return;
         }
@@ -806,7 +864,9 @@ impl<'a> Read<'a> {
         };
         let time = Duration::from_secs(2);
         let until = self.until.min(Instant::now() + time);
-        let Some(found) = self.get(ws.scripts(tab, &query, until), time).await else {
+        let found = self.get(ws.scripts(tab, &query, until), time).await;
+        drop(guard);
+        let Some(found) = found else {
             self.gap(Gap::ScriptSourcesOmitted, 1);
             return;
         };
@@ -843,7 +903,16 @@ impl<'a> Read<'a> {
 
     fn finish(mut self, nonce: String) -> SiteBrief {
         let credentials = self.values.redactor();
-        let known = Redactor::combined(self.known.iter().chain(&credentials).map(Arc::as_ref));
+        let known = Redactor::for_brief(self.known.iter().chain(&credentials).map(Arc::as_ref))
+            .unwrap_or_else(|()| {
+                self.values.credentials_overflow = true;
+                None
+            });
+        let host_known = known.as_ref().and_then(|known| known.for_host());
+        self.gap(
+            Gap::TimeLimitReached,
+            u64::from(Instant::now() >= self.until - FINISH_TIME),
+        );
         let mut out = SiteBrief {
             untrusted: true,
             nonce,
@@ -859,7 +928,7 @@ impl<'a> Read<'a> {
         };
         let paths: BTreeSet<_> = self.pages.iter().map(|url| names.path(url, 0)).collect();
         out.pages.extend(paths);
-        let inferred = inferred_segments(&self.exchanges, &names);
+        let inferred = inferred_segments(&self.exchanges, &names, self.until);
         let mut grouped = Vec::<Endpoint>::new();
         let mut indexes = HashMap::new();
         let mut action_requests = vec![Vec::new(); self.actions.len()];
@@ -868,15 +937,21 @@ impl<'a> Read<'a> {
         let mut endpoints_omitted = 0;
         let mut unattributed = 0;
         let mut operation_count = 0;
-        for (exchange, inferred) in self.exchanges.into_iter().zip(inferred) {
+        let exchanges = self.exchanges.len();
+        for (index, (exchange, inferred)) in self.exchanges.into_iter().zip(inferred).enumerate() {
+            if Instant::now() >= self.until {
+                *out.gaps.entry(Gap::RequestsOmitted).or_default() += (exchanges - index) as u64;
+                break;
+            }
             withheld += u64::from(exchange.method.is_none());
             let path = names.path(&exchange.url, inferred);
             let origin = exchange.url.origin();
-            let operation = exchange
-                .request
-                .as_ref()
-                .and_then(Payload::operation)
-                .or_else(|| query_operation(&exchange.url));
+            let body_operation = exchange.request.as_ref().and_then(Payload::operation);
+            let query_operation = body_operation
+                .is_none()
+                .then(|| graphql::from_url(&exchange.url))
+                .flatten();
+            let operation = body_operation.or(query_operation.as_ref());
             let key = (
                 origin,
                 exchange.method,
@@ -895,22 +970,29 @@ impl<'a> Read<'a> {
                         Endpoint::new(key.1.clone(), key.2.clone(), BriefSource::Traffic);
                     if self.site.as_ref().is_some_and(|site| site != &key.0) {
                         let origin = key.0.ascii_serialization();
-                        let show = names.visible(&origin)
+                        let show = exchange
+                            .url
+                            .host_str()
+                            .is_some_and(|host| names.safe_with(host, host_known.as_deref()))
                             && exchange
                                 .url
-                                .host_str()
-                                .is_some_and(|host| names.visible(host));
+                                .port()
+                                .is_none_or(|port| names.safe(&port.to_string()));
                         withheld += u64::from(!show);
                         endpoint.origin = Some(if show { origin } else { "[redacted]".into() });
                     }
                     if let Some(operation) = operation {
                         operation_count += 1;
                         endpoint.operation = Some(operation_count);
-                        endpoint.operation_name = operation.name.filter(|name| {
-                            let keep = names.safe(name);
-                            withheld += u64::from(!keep);
-                            keep
-                        });
+                        endpoint.operation_name = operation
+                            .name
+                            .as_ref()
+                            .filter(|name| {
+                                let keep = names.safe(name);
+                                withheld += u64::from(!keep);
+                                keep
+                            })
+                            .cloned();
                     }
                     grouped.push(endpoint);
                     indexes.insert(key, index);
@@ -921,10 +1003,14 @@ impl<'a> Read<'a> {
             endpoint.statuses.extend(exchange.status);
             names.parameters(&exchange.url, &mut endpoint.parameters, &mut withheld);
             if let Some(request) = exchange.request {
-                endpoint.request.add(&request, &names, &mut withheld);
+                endpoint
+                    .request
+                    .add_before(&request, &names, &mut withheld, self.until);
             }
             if let Some(response) = exchange.response {
-                endpoint.response.add(&response, &names, &mut withheld);
+                endpoint
+                    .response
+                    .add_before(&response, &names, &mut withheld, self.until);
             }
             if let Some(action) = exchange.action {
                 action_requests[action].push(index as u32);
@@ -999,6 +1085,9 @@ impl<'a> Read<'a> {
             keep
         });
         out.elements = self.elements;
+        if Instant::now() >= self.until {
+            out.gaps.insert(Gap::TimeLimitReached, 1);
+        }
         for (gap, n) in [
             (Gap::FieldsOmitted, fields_omitted),
             (Gap::EndpointsOmitted, endpoints_omitted),
@@ -1020,20 +1109,12 @@ impl<'a> Read<'a> {
     }
 }
 
-fn query_operation(url: &Url) -> Option<shape::Operation> {
-    let pairs: Vec<_> = url.query_pairs().collect();
-    let field = |key| {
-        pairs
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, v)| v.as_ref())
-    };
-    shape::operation(field("query")?, field("operationName"))
-}
-
-fn inferred_segments(exchanges: &[Exchange], names: &Names) -> Vec<u8> {
+fn inferred_segments(exchanges: &[Exchange], names: &Names, until: Instant) -> Vec<u8> {
     let mut groups = HashMap::<_, Vec<(usize, &str)>>::new();
     for (index, exchange) in exchanges.iter().enumerate() {
+        if Instant::now() >= until {
+            break;
+        }
         let Some(method) = exchange.method.as_deref() else {
             continue;
         };
@@ -1157,9 +1238,17 @@ impl Endpoint {
     }
 }
 
-pub(super) fn parse_url(raw: &str) -> Option<Url> {
+fn parse_url(raw: &str) -> Option<Url> {
     let url = parse_endpoint_url(raw)?;
     matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+pub(super) async fn committed_origin(ws: &impl Context, tab: &TabId) -> Option<Origin> {
+    let info = tokio::time::timeout(SHORT_READ, ws.tab_info(tab))
+        .await
+        .ok()?
+        .ok()?;
+    parse_url(&info.url).map(|url| url.origin())
 }
 
 fn parse_endpoint_url(raw: &str) -> Option<Url> {
@@ -1238,12 +1327,291 @@ mod tests {
     use clast_browser_sdk::describe_site_brief;
     use serde_json::{Value, json};
 
+    fn push(
+        read: &mut Read,
+        method: &str,
+        url: &str,
+        request: Option<Value>,
+        response: Option<Value>,
+    ) {
+        let url = Url::parse(url).unwrap();
+        read.values.url(&url);
+        let request =
+            request.and_then(|v| Payload::json(v.to_string().as_bytes(), &mut read.values, false));
+        let response =
+            response.and_then(|v| Payload::json(v.to_string().as_bytes(), &mut read.values, true));
+        read.exchanges.push(Exchange {
+            url,
+            method: Some(method.into()),
+            status: Some(200),
+            action: None,
+            request,
+            response,
+        });
+    }
+
+    #[test]
+    fn site_brief_keeps_preference_words_and_never_uses_credential_prefixes() {
+        let mut read = Read::new(&[]);
+        read.values
+            .header("Cookie", "lang=en; seen=1; mode=dark; uid=user_8f3a");
+        read.values
+            .header("Access-Control-Allow-Credentials", "true");
+        let body = json!({"content": "x", "open": true, "address1": "y", "user": {}, "dark": true, "true": 1});
+        for path in [
+            "/api/events",
+            "/api/agents",
+            "/api/v1/user",
+            "/en/dark/true",
+            "/api/pre-user_8f3a-end",
+        ] {
+            push(
+                &mut read,
+                "GET",
+                &format!("https://shop.test{path}?currency=USD"),
+                None,
+                Some(body.clone()),
+            );
+        }
+        let brief = read.finish("fixture".into());
+        let paths: Vec<_> = brief.endpoints.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/api/events",
+                "/api/agents",
+                "/api/v1/user",
+                "/en/dark/true",
+                "/api/{id}"
+            ]
+        );
+        let endpoint = &brief.endpoints[0];
+        assert_eq!(endpoint.parameters, ["currency"]);
+        assert_eq!(
+            endpoint
+                .response
+                .iter()
+                .map(|f| f.field.as_str())
+                .collect::<Vec<_>>(),
+            ["address1", "content", "dark", "open", "true", "user"]
+        );
+    }
+
+    #[test]
+    fn site_brief_learns_authorization_schemes_and_decoded_basic() {
+        for (header, expected) in [
+            ("Bearer quietcanary", vec!["quietcanary"]),
+            ("Token quietcanary", vec!["quietcanary"]),
+            ("ApiKey quietcanary", vec!["quietcanary"]),
+            ("DPoP quietcanary", vec!["quietcanary"]),
+            ("Basic YWRhOnF1aWV0Y2FuYXJ5", vec!["ada", "quietcanary"]),
+            (
+                r#"Digest username="quietuser", realm="shop, inc", response="quietcanary""#,
+                vec!["quietuser", "quietcanary"],
+            ),
+        ] {
+            let mut read = Read::new(&[]);
+            read.values.header("authorization", header);
+            for &value in &expected {
+                push(
+                    &mut read,
+                    "GET",
+                    &format!("https://shop.test/feed/{value}?{value}=1"),
+                    None,
+                    Some(json!({value: 1})),
+                );
+            }
+            let brief = read.finish("fixture".into());
+            let json = serde_json::to_string(&brief).unwrap();
+            let text = describe_site_brief(&brief);
+            for value in expected {
+                assert!(
+                    !json.contains(value) && !text.contains(value),
+                    "{header}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn site_brief_distinguishes_search_text_from_graphql() {
+        let mut read = Read::new(&[]);
+        push(
+            &mut read,
+            "POST",
+            "https://shop.test/find",
+            Some(json!({"query": "subscription cancellation"})),
+            None,
+        );
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/search?query=query+smith",
+            None,
+            None,
+        );
+        for invalid in [
+            r#"query Smith($term: String = "{ a }")"#,
+            "query 9Smith { name }",
+            "fragment Details on Item { name }",
+        ] {
+            assert!(
+                graphql::operation(invalid, Some("Details")).is_none(),
+                "{invalid}"
+            );
+        }
+        let brief = read.finish("fixture".into());
+        assert!(
+            brief.endpoints.iter().all(|e| e.operation.is_none()),
+            "{brief:?}"
+        );
+    }
+
+    #[test]
+    fn site_brief_distinguishes_persisted_and_batched_graphql_operations() {
+        for kind in ["GET", "batch", "hash"] {
+            let mut read = Read::new(&[]);
+            for (name, hash) in [("Prices", "first-test-hash"), ("Stock", "second-test-hash")] {
+                let mut url = Url::parse("https://shop.test/graphql").unwrap();
+                let extensions = json!({"persistedQuery": {"version": 1, "sha256Hash": hash}});
+                let request = match kind {
+                    "GET" => {
+                        url.query_pairs_mut()
+                            .append_pair("operationName", name)
+                            .append_pair("extensions", &extensions.to_string());
+                        None
+                    }
+                    "batch" => Some(
+                        json!([{"query": "{ common }"}, {"operationName": name, "query": format!("query {name} {{ result }}")} ]),
+                    ),
+                    _ => Some(json!({"extensions": extensions})),
+                };
+                push(
+                    &mut read,
+                    if kind == "GET" { "GET" } else { "POST" },
+                    url.as_str(),
+                    request,
+                    None,
+                );
+            }
+            if kind != "batch" {
+                push(
+                    &mut read,
+                    "GET",
+                    "https://shop.test/echo/first-test-hash",
+                    None,
+                    None,
+                );
+            }
+            let brief = read.finish("fixture".into());
+            let operations: Vec<_> = brief
+                .endpoints
+                .iter()
+                .filter(|e| e.path == "/graphql")
+                .collect();
+            assert_eq!(
+                operations.iter().map(|e| e.operation).collect::<Vec<_>>(),
+                [Some(1), Some(2)],
+                "{kind}"
+            );
+            if kind == "GET" {
+                assert_eq!(
+                    operations
+                        .iter()
+                        .map(|e| e.operation_name.as_deref())
+                        .collect::<Vec<_>>(),
+                    [Some("Prices"), Some("Stock")]
+                );
+            }
+            let json = serde_json::to_string(&brief).unwrap();
+            assert!(
+                !json.contains("test-hash") && !describe_site_brief(&brief).contains("test-hash")
+            );
+        }
+    }
+
+    #[test]
+    fn site_brief_masks_value_keyed_objects_but_keeps_projected_record_fields() {
+        let mut read = Read::new(&[]);
+        push(
+            &mut read,
+            "POST",
+            "https://shop.test/team/blueboat?sort=price&fields=name,price&one=name&two=price",
+            Some(json!({"fields": ["name", "price"]})),
+            Some(json!({
+                "members": ["blueboat", "redkite"],
+                "balances": {"blueboat": 5, "redkite": 7},
+                "roles": {"blueboat": {"admin": true}},
+                "item": {"name": "Desk lamp", "price": 32},
+            })),
+        );
+        let brief = read.finish("fixture".into());
+        let json = serde_json::to_string(&brief).unwrap();
+        assert!(
+            !json.contains("blueboat") && !json.contains("redkite"),
+            "{json}"
+        );
+        for field in [
+            "balances.{key}",
+            "roles.{key}.admin",
+            "item.name",
+            "item.price",
+        ] {
+            assert!(json.contains(field), "{field}: {json}");
+        }
+    }
+
+    #[test]
+    fn site_brief_hides_hosts_containing_credentials_ignoring_dns_case() {
+        let mut read = Read::new(&[]);
+        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        read.values.header("cookie", "sid=QuietCanary");
+        read.known
+            .push(Redactor::from_values(["TypedCanary"].into_iter()).unwrap());
+        for host in ["quietcanary.shop.test", "cdn-typedcanary.shop.test"] {
+            push(
+                &mut read,
+                "GET",
+                &format!("https://{host}/items"),
+                None,
+                None,
+            );
+        }
+        let brief = read.finish("fixture".into());
+        assert!(
+            brief
+                .endpoints
+                .iter()
+                .all(|e| e.origin.as_deref() == Some("[redacted]")),
+            "{brief:?}"
+        );
+    }
+
+    #[test]
+    fn site_brief_keeps_cross_origin_host_also_seen_as_a_value() {
+        let mut read = Read::new(&[]);
+        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        push(
+            &mut read,
+            "GET",
+            "https://static.shop.test/items",
+            None,
+            Some(json!({"cdn": "static.shop.test"})),
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(
+            brief.endpoints[0].origin.as_deref(),
+            Some("https://static.shop.test")
+        );
+    }
+
     #[test]
     fn site_brief_keeps_record_names_that_match_values() {
         let url = Url::parse("https://example.test/items?sort=price&order=sort").unwrap();
         let mut values = Values::default();
         values.url(&url);
-        let payload = Payload::json(br#"{"price":"sale","currency":"USD"}"#, &mut values).unwrap();
+        let payload =
+            Payload::json(br#"{"price":"sale","currency":"USD"}"#, &mut values, true).unwrap();
         let names = Names {
             values: &values,
             known: None,
@@ -1252,7 +1620,7 @@ mod tests {
         let mut query = BTreeSet::new();
         names.parameters(&url, &mut query, &mut withheld);
         let mut fields = Fields::default();
-        fields.add(&payload, &names, &mut withheld);
+        fields.add_before(&payload, &names, &mut withheld, Instant::now() + READ_TIME);
         assert!(fields.finish().iter().any(|field| field.field == "price"));
         assert_eq!(query, BTreeSet::from(["order".into(), "sort".into()]));
         assert_eq!(withheld, 0);
@@ -1283,7 +1651,12 @@ mod tests {
         };
         assert!(names.visible("field1"));
         let mut fields = Fields::default();
-        fields.add(&payload.expect("body under 256 KiB"), &names, &mut 0);
+        fields.add_before(
+            &payload.expect("body under 256 KiB"),
+            &names,
+            &mut 0,
+            Instant::now() + READ_TIME,
+        );
         assert_eq!(fields.finish().len(), 64);
     }
 
@@ -1293,6 +1666,7 @@ mod tests {
         let payload = Payload::json(
             br#"{"address1":"street","oauth2":true,"utf8":1}"#,
             &mut values,
+            true,
         )
         .unwrap();
         let names = Names {
@@ -1300,7 +1674,7 @@ mod tests {
             known: None,
         };
         let mut fields = Fields::default();
-        fields.add(&payload, &names, &mut 0);
+        fields.add_before(&payload, &names, &mut 0, Instant::now() + READ_TIME);
         let fields: Vec<_> = fields
             .finish()
             .into_iter()
@@ -1314,7 +1688,7 @@ mod tests {
         let mut read = Read::new(&[Capability::Traffic]);
         let body =
             br#"{"operationName":"ItemDetails","query":"query ItemDetails { item { id } }"}"#;
-        let request = Payload::json(body, &mut read.values);
+        let request = Payload::json(body, &mut read.values, false);
         read.exchanges.push(Exchange {
             url: Url::parse("https://example.test/graphql").unwrap(),
             method: Some("POST".into()),
@@ -1328,12 +1702,20 @@ mod tests {
         let query =
             "# Public item details\nquery # operation name follows\n ItemDetails { item { id } }";
         assert_eq!(
-            shape::operation(query, None).unwrap().name.as_deref(),
+            graphql::operation(query, None).unwrap().name.as_deref(),
+            Some("ItemDetails")
+        );
+        let fragment_first = "fragment Info on Item { id } query ItemDetails { item { ...Info } }";
+        assert_eq!(
+            graphql::operation(fragment_first, None)
+                .unwrap()
+                .name
+                .as_deref(),
             Some("ItemDetails")
         );
         let persisted = br#"{"operationName":"ItemDetails","extensions":{"persistedQuery":{"sha256Hash":"body-value"}}}"#;
         assert_eq!(
-            Payload::json(persisted, &mut Values::default())
+            Payload::json(persisted, &mut Values::default(), false)
                 .unwrap()
                 .operation()
                 .unwrap()
@@ -1377,7 +1759,11 @@ mod tests {
                 status: Some(200),
                 action: None,
                 request: None,
-                response: Some(Payload::Json(Value::Object(body))),
+                response: Payload::json(
+                    Value::Object(body).to_string().as_bytes(),
+                    &mut read.values,
+                    true,
+                ),
             });
         }
         let brief = read.finish("fixture".into());
@@ -1394,7 +1780,8 @@ mod tests {
         assert!(json.len() < 128 << 10);
         assert!(text.len() < 9 << 10);
         assert!(
-            text.contains("Text limit reached") && text.contains("fields_omitted="),
+            text.contains("clast-browser site-brief TAB --json brief.json")
+                && text.contains("fields_omitted="),
             "{text}"
         );
         assert!(!text.contains("body-value") && !json.contains("body-value"));
@@ -1423,7 +1810,7 @@ mod tests {
                 status: Some(200),
                 action: None,
                 request: None,
-                response: Some(Payload::Json(body)),
+                response: Payload::json(body.to_string().as_bytes(), &mut read.values, true),
             });
         }
         read.values.add("serde");
@@ -1568,7 +1955,7 @@ mod tests {
         )
         .unwrap();
         read.values.url(&url);
-        let response = Payload::json(body.to_string().as_bytes(), &mut read.values);
+        let response = Payload::json(body.to_string().as_bytes(), &mut read.values, true);
         read.exchanges.push(Exchange {
             url,
             method: Some("GET".into()),
@@ -1593,13 +1980,14 @@ mod tests {
             assert!(!json.contains(hidden), "{json}");
         }
         let literal_one =
-            shape::operation(r#"{ list(id: 1, name: "secret", note: "") { id } }"#, None).unwrap();
-        let literal_two = shape::operation(
+            graphql::operation(r#"{ list(id: 1, name: "secret", note: "") { id } }"#, None)
+                .unwrap();
+        let literal_two = graphql::operation(
             r#"{ list(id: 222, name: "a different value", note: "") { id } }"#,
             None,
         )
         .unwrap();
-        let different = shape::operation("{ distinct { id } }", None).unwrap();
+        let different = graphql::operation("{ distinct { id } }", None).unwrap();
         assert_eq!(literal_one, literal_two);
         assert_ne!(literal_one, different);
     }

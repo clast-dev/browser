@@ -1,0 +1,223 @@
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use url::Url;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Operation {
+    pub(super) key: [u8; 32],
+    pub(super) name: Option<String>,
+}
+
+pub(super) fn from_url(url: &Url) -> Option<Operation> {
+    let pairs: Vec<_> = url.query_pairs().collect();
+    let field = |key| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, v)| v.as_ref())
+    };
+    let extensions: Option<Value> = field("extensions").and_then(|v| serde_json::from_str(v).ok());
+    envelope(
+        field("query"),
+        field("operationName"),
+        extensions.as_ref().and_then(persisted_hash),
+    )
+}
+
+pub(super) fn from_json(value: &Value) -> Option<Operation> {
+    let single = |value: &Value| {
+        envelope(
+            value.get("query").and_then(Value::as_str),
+            value.get("operationName").and_then(Value::as_str),
+            value.get("extensions").and_then(persisted_hash),
+        )
+    };
+    let Some(batch) = value.as_array() else {
+        return single(value);
+    };
+    if batch.is_empty() {
+        return None;
+    }
+    let mut digest = Sha256::new_with_prefix(b"batch\0");
+    for item in batch {
+        digest.update(single(item)?.key);
+    }
+    Some(Operation {
+        key: digest.finalize().into(),
+        name: None,
+    })
+}
+
+pub(super) fn persisted_hash(extensions: &Value) -> Option<&str> {
+    extensions
+        .pointer("/persistedQuery/sha256Hash")?
+        .as_str()
+        .filter(|v| !v.is_empty())
+}
+
+pub(super) fn operation(source: &str, named: Option<&str>) -> Option<Operation> {
+    envelope(Some(source), named, None)
+}
+
+fn envelope(query: Option<&str>, named: Option<&str>, hash: Option<&str>) -> Option<Operation> {
+    let document = query.and_then(document);
+    if document.is_none() && hash.is_none() {
+        return None;
+    }
+    if let Some(name) = named
+        .filter(|v| name_end(v) == v.len() && !v.is_empty())
+        .or_else(|| document.as_ref().and_then(|(_, name)| *name))
+    {
+        return Some(keyed(
+            b"name\0",
+            name,
+            (name.len() <= 40).then(|| name.to_owned()),
+        ));
+    }
+    if let Some(hash) = hash {
+        return Some(keyed(b"persisted\0", hash, None));
+    }
+    document.map(|(key, _)| Operation { key, name: None })
+}
+
+fn keyed(prefix: &[u8], value: &str, name: Option<String>) -> Operation {
+    let mut digest = Sha256::new_with_prefix(prefix);
+    digest.update(value);
+    Operation {
+        key: digest.finalize().into(),
+        name,
+    }
+}
+
+fn name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn name_part(c: char) -> bool {
+    name_start(c) || c.is_ascii_digit()
+}
+
+fn name_end(source: &str) -> usize {
+    if source.starts_with(name_start) {
+        source.find(|c| !name_part(c)).unwrap_or(source.len())
+    } else {
+        0
+    }
+}
+
+fn significant(mut source: &str) -> &str {
+    loop {
+        source =
+            source.trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == '\u{feff}');
+        if !source.starts_with('#') {
+            return source;
+        }
+        source = source.find(['\n', '\r']).map_or("", |end| &source[end..]);
+    }
+}
+
+enum Definition<'a> {
+    Operation(Option<&'a str>),
+    Fragment,
+}
+
+fn definition(source: &str) -> Option<Definition<'_>> {
+    if source.starts_with('{') {
+        return Some(Definition::Operation(None));
+    }
+    let keyword = name_end(source);
+    let tail = significant(&source[keyword..]);
+    let end = name_end(tail);
+    let rest = significant(&tail[end..]);
+    match &source[..keyword] {
+        "query" | "mutation" | "subscription" if rest.starts_with(['(', '@', '{']) => {
+            Some(Definition::Operation((end != 0).then_some(&tail[..end])))
+        }
+        "fragment" if end != 0 && rest.get(..name_end(rest)) == Some("on") => {
+            let type_name = significant(&rest[2..]);
+            let end = name_end(type_name);
+            (end != 0 && significant(&type_name[end..]).starts_with(['@', '{']))
+                .then_some(Definition::Fragment)
+        }
+        _ => None,
+    }
+}
+
+/// Check for balanced selections and hash the tokens with literals removed.
+fn document(source: &str) -> Option<([u8; 32], Option<&str>)> {
+    let mut digest = Sha256::new_with_prefix(b"document\0");
+    let mut chars = source.char_indices().peekable();
+    let mut delimiters = Vec::new();
+    let mut head = None;
+    let mut first_operation = None;
+    let mut field = false;
+    while let Some((at, c)) = chars.next() {
+        if head.is_none() && !c.is_whitespace() && !matches!(c, '#' | ',' | '\u{feff}') {
+            head = Some(definition(&source[at..])?);
+        }
+        match c {
+            '#' => while chars.next_if(|(_, c)| !matches!(c, '\n' | '\r')).is_some() {},
+            '"' => {
+                let block = chars.next_if(|(_, c)| *c == '"').is_some();
+                if !block || chars.next_if(|(_, c)| *c == '"').is_some() {
+                    let mut quotes = 0;
+                    loop {
+                        match chars.next()?.1 {
+                            '\\' => {
+                                chars.next()?;
+                                quotes = 0;
+                            }
+                            '"' if !block || quotes == 2 => break,
+                            '"' => quotes += 1,
+                            _ => quotes = 0,
+                        }
+                    }
+                }
+                digest.update(b"\"");
+            }
+            ',' | '\u{feff}' => {}
+            c if c.is_whitespace() => {}
+            c if c.is_ascii_digit() || c == '-' => {
+                while chars
+                    .next_if(|(_, c)| c.is_ascii_digit() || ".eE+-".contains(*c))
+                    .is_some()
+                {}
+                digest.update(b"0");
+            }
+            c => {
+                match c {
+                    '{' => delimiters.push('}'),
+                    '(' => delimiters.push(')'),
+                    '[' => delimiters.push(']'),
+                    '}' | ')' | ']' => {
+                        if delimiters.pop() != Some(c) {
+                            return None;
+                        }
+                        if c == '}' && delimiters.is_empty() {
+                            if !field {
+                                return None;
+                            }
+                            if let Some(Definition::Operation(name)) = head.take() {
+                                first_operation.get_or_insert(name);
+                            }
+                            field = false;
+                        }
+                    }
+                    _ => {}
+                }
+                digest.update(c.encode_utf8(&mut [0; 4]));
+                if name_start(c) {
+                    field |= delimiters.as_slice() == ['}'];
+                    while let Some((_, c)) = chars.next_if(|(_, c)| name_part(*c)) {
+                        digest.update([c as u8]);
+                    }
+                    digest.update(b" ");
+                }
+            }
+        }
+    }
+    if head.is_some() || !delimiters.is_empty() {
+        return None;
+    }
+    first_operation.map(|name| (digest.finalize().into(), name))
+}

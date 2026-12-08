@@ -27,6 +27,10 @@ const MIN_CUT: usize = 4;
 /// it would take letters off ordinary text: see [`Redactor::whole`].
 const MIN_PASSWORD: usize = 4;
 
+// Short credentials can be ordinary words. Only look for them as whole
+// tokens. Eight bytes is also the minimum for learning unnamed cookies.
+pub(crate) const MIN_CREDENTIAL_BYTES: usize = 8;
+
 /// The values one workflow's results must not show. Each value is also
 /// matched as snapshots render it: with whitespace runs collapsed and
 /// trimmed, and JSON-escaped, as they quote names and values; as a form
@@ -54,8 +58,14 @@ pub(crate) struct Redactor {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Value {
     text: String,
-    /// A password field's, which the page may have sent on every key.
-    password: bool,
+    matching: Matching,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Matching {
+    Workflow,
+    Password,
+    Credential,
 }
 
 const HEAD: usize = 4;
@@ -73,19 +83,25 @@ impl Redactor {
     }
 
     pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> Option<Arc<Self>> {
-        let password = false;
-        Self::of(
-            values
-                .flat_map(written)
-                .map(|text| Value { text, password }),
-        )
+        Self::of(values.flat_map(written).map(|text| Value {
+            text,
+            matching: Matching::Workflow,
+        }))
+    }
+
+    pub(crate) fn credentials(values: impl Iterator<Item = String>) -> Option<Arc<Self>> {
+        Self::of(values.map(|text| Value {
+            text,
+            matching: Matching::Credential,
+        }))
     }
 
     /// For what password fields held.
-    fn passwords(values: &[String]) -> Option<Arc<Self>> {
-        let password = true;
-        let values = values.iter().flat_map(|v| written(v));
-        Self::of(values.map(|text| Value { text, password }))
+    pub(crate) fn passwords(values: &[String]) -> Option<Arc<Self>> {
+        Self::of(values.iter().flat_map(|v| written(v)).map(|text| Value {
+            text,
+            matching: Matching::Password,
+        }))
     }
 
     /// One redactor for the values of several, so their matches are found
@@ -95,6 +111,28 @@ impl Redactor {
         Self::of(redactors.into_iter().flat_map(|r| r.values.iter().cloned()))
     }
 
+    pub(crate) fn for_brief<'a>(
+        redactors: impl Iterator<Item = &'a Self>,
+    ) -> Result<Option<Arc<Self>>, ()> {
+        let mut bytes: usize = 2 << 20;
+        let mut values = Vec::new();
+        for value in redactors.flat_map(|r| &r.values) {
+            bytes = bytes.checked_sub(value.text.len()).ok_or(())?;
+            if values.len() >= 16_384 {
+                return Err(());
+            }
+            values.push(value.clone());
+        }
+        Ok(Self::of(values.into_iter()))
+    }
+
+    pub(crate) fn for_host(&self) -> Option<Arc<Self>> {
+        Self::of(self.values.iter().map(|value| Value {
+            text: value.text.to_ascii_lowercase(),
+            matching: value.matching,
+        }))
+    }
+
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
         let mut values: Vec<_> = values.filter(|v| !v.text.is_empty()).collect();
         values.sort();
@@ -102,8 +140,8 @@ impl Redactor {
         let mut heads: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
         let mut filter = vec![0; (1 << 16) / 64];
         let mut whole = HashSet::new();
-        for (i, Value { text, password }) in values.iter().enumerate() {
-            if *password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
+        for (i, Value { text, matching }) in values.iter().enumerate() {
+            if *matching == Matching::Password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
                 whole.insert(text.clone());
                 continue;
             }
@@ -194,18 +232,24 @@ impl Redactor {
             let lengths = lengths.chain(self.short.iter().copied());
             for length in lengths.filter(|n| at + n <= b.len()) {
                 for &i in self.heads.get(&b[at..at + length]).into_iter().flatten() {
-                    let Value { text, password } = &self.values[i];
+                    let Value { text, matching } = &self.values[i];
                     let same = text.bytes().zip(&b[at..]).take_while(|(v, t)| v == *t);
                     let mut end = at + same.count();
                     if !work.spend(LOOKUP + end - at) {
                         return found;
                     }
-                    if end - at < text.len() {
+                    if *matching == Matching::Credential {
+                        if end - at != text.len()
+                            || (text.len() < MIN_CREDENTIAL_BYTES && !whole_token(b, at, end))
+                        {
+                            continue;
+                        }
+                    } else if end - at < text.len() {
                         while !s.is_char_boundary(end) {
                             end -= 1;
                         }
                         let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
-                        if !long || !is_cut(&s[end..], *password) {
+                        if !long || !is_cut(&s[end..], *matching == Matching::Password) {
                             continue;
                         }
                     }
@@ -318,6 +362,14 @@ impl Redactor {
             _ => {}
         }
     }
+}
+
+fn whole_token(bytes: &[u8], at: usize, end: usize) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    !at.checked_sub(1)
+        .and_then(|i| bytes.get(i))
+        .is_some_and(word)
+        && !bytes.get(end).is_some_and(word)
 }
 
 /// Where `needle` starts in `s`, overlapping occurrences included.

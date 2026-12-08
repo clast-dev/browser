@@ -120,14 +120,19 @@ pub(crate) fn header(name: &str, value: &mut String) {
 }
 
 /// Values a credential header can expose if the page copies them somewhere
-/// without the header name. Reuse the header-name policy for those copies.
-pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<&'a str> {
-    if !is_secret(name) {
+/// without the header name. The flag identifies values with a credential name,
+/// including cookies whose own name suggests a credential.
+pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<(Cow<'a, str>, bool)> {
+    let value = value.trim();
+    if !is_secret(name) || !hides(value) {
         return Vec::new();
     }
     let cookie = |pair: &'a str| {
-        let (_, value) = pair.trim().split_once('=')?;
-        Some(value.trim().trim_matches('"'))
+        let (key, value) = pair.trim().split_once('=')?;
+        Some((
+            Cow::Borrowed(value.trim().trim_matches('"')),
+            is_secret(key.trim()),
+        ))
     };
     if name.eq_ignore_ascii_case("cookie") {
         return value.split([';', '\n']).filter_map(cookie).collect();
@@ -138,14 +143,47 @@ pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<&'a str> {
             .filter_map(|line| cookie(line.split(';').next()?))
             .collect();
     }
-    match value.split_once(' ') {
-        Some((scheme, credential))
-            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic") =>
-        {
-            vec![credential.trim()]
+    let mut values = vec![Cow::Borrowed(value)];
+    if let Some((scheme, credential)) = value.split_once(char::is_whitespace)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        let credential = credential.trim();
+        values.push(Cow::Borrowed(credential));
+        if scheme.eq_ignore_ascii_case("basic") {
+            use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+            if let Ok(decoded) = STANDARD
+                .decode(credential)
+                .or_else(|_| STANDARD_NO_PAD.decode(credential))
+                && let Some(colon) = decoded.iter().position(|&b| b == b':')
+            {
+                values.extend(
+                    [&decoded[..colon], &decoded[colon + 1..]]
+                        .into_iter()
+                        .map(|bytes| Cow::Owned(String::from_utf8_lossy(bytes).into_owned())),
+                );
+            }
+        } else {
+            values.extend(auth_parameters(credential).map(Cow::Borrowed));
         }
-        _ => vec![value.trim()],
     }
+    values.into_iter().map(|value| (value, true)).collect()
+}
+
+fn auth_parameters(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        let key = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))?;
+        let param = rest[key..].trim_start().strip_prefix('=')?.trim_start();
+        let (value, tail) = if let Some((at, end)) = string(param, 0) {
+            (&param[at], &param[end..])
+        } else {
+            param.split_at(param.find(',').unwrap_or(param.len()))
+        };
+        rest = tail.trim_start().strip_prefix(',').unwrap_or_default();
+        Some(value.trim())
+    })
 }
 
 /// The same for the decoded query parameter or form field `name`. `oauth`:
@@ -193,7 +231,7 @@ pub(crate) fn spans(s: &str) -> Vec<Span> {
 
 /// Whether a value has anything to hide: a flag or an empty value has not,
 /// and a mark already there stays the one it is.
-fn hides(value: &str) -> bool {
+pub(crate) fn hides(value: &str) -> bool {
     !matches!(
         value,
         "" | "true" | "false" | "null" | "undefined" | REDACTED | SECRET_MARK

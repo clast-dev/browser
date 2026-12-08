@@ -2285,6 +2285,204 @@ async fn site_brief_reports_unloaded_selectors_without_loading_the_tab() {
     assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
 }
 
+async fn brief_clients(browser: &Browser) -> (Client, Client) {
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    (
+        Client::connect(&socket, &grant.token).await.unwrap(),
+        Client::connect(&socket, &grant.token).await.unwrap(),
+    )
+}
+
+async fn wait_for_brief_tab(sdk: &mut Client, tab: &clast_browser_sdk::Tab, ready: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sdk.tab_info(tab).await.unwrap().url.contains(ready) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture did not navigate");
+}
+
+#[tokio::test]
+async fn site_brief_learns_credentials_before_filtering_the_requesting_site() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.peer_url("/auth-then-shop")))
+        .await
+        .unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, shop::FOREIGN).await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}"),
+        "{brief:?}"
+    );
+    assert!(
+        brief.endpoints.iter().all(|e| e.path != "/api/refresh"),
+        "{brief:?}"
+    );
+    assert!(
+        !serde_json::to_string(&brief)
+            .unwrap()
+            .contains(shop::FOREIGN)
+    );
+    assert!(!clast_browser_sdk::describe_site_brief(&brief).contains(shop::FOREIGN));
+}
+
+#[tokio::test]
+async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_close() {
+    let browser = browser_with(Some(2)).await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let secret = "quietsecret";
+    let password = "quietpass";
+    let oldest = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    let report = sdk
+        .workflow_with_secrets(
+            &oldest,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"},
+                {"step":"fill","selector":"#password","text":password},
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":secret})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    for _ in 0..7 {
+        sdk.open_tab(Some(&shop.peer_url("/otherprivate")))
+            .await
+            .unwrap();
+    }
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url(&format!("/item/7/feed/{secret}/{password}")),
+        ))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}/{id}"),
+        "{brief:?}"
+    );
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for value in [secret, password] {
+        assert!(!json.contains(value) && !text.contains(value));
+    }
+    sdk.close_tab(&oldest).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page.ends_with(&format!("/{secret}/{password}"))),
+        "{brief:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.peer_url("/redirect-to-shop")))
+        .await
+        .unwrap();
+    let report = sdk
+        .workflow_with_secrets(
+            &tab,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(
+                json!([{"step":"click","selector":"#hide"}]),
+            )
+            .unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .actions
+            .iter()
+            .any(|a| a.kind == "workflow" && a.requests.is_empty()),
+        "{brief:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sdk.tab_info(&tab).await.unwrap().title.text != "Budget ready" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture did not finish its requests");
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let json = serde_json::to_value(&brief).unwrap();
+    assert!(
+        json["gaps"]["body_budget_exceeded"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{brief:?}"
+    );
+    let post = brief
+        .endpoints
+        .iter()
+        .find(|e| e.method.as_deref() == Some("POST") && e.path == "/api/large")
+        .unwrap();
+    assert!(post.request.is_empty(), "{post:?}");
+    assert!(
+        post.response.iter().any(|f| f.field == "payload"),
+        "{post:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_leaves_a_tab_available_for_concurrent_eviction() {
+    let browser = browser_with(Some(2)).await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, mut second) = brief_clients(&browser).await;
+    let a = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    let b = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    for tab in [&a, &b] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sdk.tab_info(tab).await.unwrap().title.text != "Budget ready" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fixture did not finish its requests");
+    }
+    let (brief, opened) = tokio::join!(sdk.site_brief(&b), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        second.open_tab(Some(&shop.url("/item/7"))).await
+    },);
+    assert!(!brief.unwrap().endpoints.is_empty());
+    assert!(opened.is_ok(), "{opened:?}");
+}
+
 #[tokio::test]
 async fn site_brief_reports_unsupported_when_the_engine_has_no_traffic_record() {
     let mut fixture = PairingFixture::start().await;
