@@ -505,7 +505,8 @@ pub enum HostOp {
     Mouse {
         event: MouseEvent,
     },
-    /// Releases a held left button at the host's last pointer position.
+    /// Releases a held left button at the host's last pointer position, for
+    /// a gesture that stopped: an HTML drag ends there without a drop.
     /// Safe to repeat, including before a tab exists on a replacement host.
     /// Hosts that declare `pointer_hold`.
     ReleasePointer,

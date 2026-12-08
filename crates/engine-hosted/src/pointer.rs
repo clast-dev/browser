@@ -44,15 +44,15 @@ impl Drop for Release<'_> {
     fn drop(&mut self) {
         let op = match self.cleanup.take() {
             Some(Cleanup::Gesture(pressed)) => {
-                let written = self
-                    .ctx
-                    .shared
-                    .lock()
-                    .tab(self.tab)
-                    .ok()
-                    .and_then(|t| t.pointer_at);
-                let [x, y] = written.unwrap_or(pressed);
-                mouse(MouseEvent::Up { x, y })
+                let mut st = self.ctx.shared.lock();
+                if st.host.as_ref().is_some_and(|host| host.pointer_hold) {
+                    // Also ends an HTML drag, which an `Up` would drop.
+                    wire::HostOp::ReleasePointer
+                } else {
+                    let written = st.tab(self.tab).ok().and_then(|t| t.pointer_at);
+                    let [x, y] = written.unwrap_or(pressed);
+                    mouse(MouseEvent::Up { x, y })
+                }
             }
             Some(Cleanup::Hold) => wire::HostOp::ReleasePointer,
             None => return,
@@ -402,18 +402,13 @@ mod tests {
     /// A context whose host declares `pointer`, with one open tab and the
     /// scoped ref of element `e1` in it.
     async fn with_tab() -> (Arc<HostedContext>, HostSession, TabId, String) {
+        with_tab_on(&["open", "pointer", "pointer_hold", "screenshot"]).await
+    }
+
+    async fn with_tab_on(declared: &[&str]) -> (Arc<HostedContext>, HostSession, TabId, String) {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
-        let mut session = ctx
-            .attach(
-                "webkit",
-                &[
-                    "open".into(),
-                    "pointer".into(),
-                    "pointer_hold".into(),
-                    "screenshot".into(),
-                ],
-            )
-            .unwrap();
+        let declared: Vec<_> = declared.iter().map(|&c| c.into()).collect();
+        let mut session = ctx.attach("webkit", &declared).unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -619,9 +614,22 @@ mod tests {
         drag
     }
 
+    /// The host knows where its pointer is, and ends an HTML drag there
+    /// without the drop an `Up` would be.
     #[tokio::test]
-    async fn a_drag_dropped_part_way_releases_where_the_pointer_was() {
+    async fn a_drag_dropped_part_way_is_let_go_by_the_host() {
         let (ctx, mut session, tab, r) = with_tab().await;
+        let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
+        answer(&mut session, done()).await; // first step's move
+        drag.abort();
+        let _ = drag.await;
+        let release = answer(&mut session, done()).await;
+        assert_eq!(release, wire::HostOp::ReleasePointer);
+    }
+
+    #[tokio::test]
+    async fn without_pointer_hold_a_drag_dropped_part_way_releases_where_the_pointer_was() {
+        let (ctx, mut session, tab, r) = with_tab_on(&["open", "pointer"]).await;
         let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
         // The first step's move is in flight: the caller stops the drag.
         let step = session.next_call().await.unwrap();
@@ -647,8 +655,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_drag_dropped_before_its_move_left_releases_where_it_pressed() {
-        let (ctx, mut session, tab, r) = with_tab().await;
+    async fn without_pointer_hold_a_drag_dropped_before_its_move_left_releases_where_it_pressed() {
+        let (ctx, mut session, tab, r) = with_tab_on(&["open", "pointer"]).await;
         let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
         // The first step's move is queued, not yet written: it is taken back.
         let step = session.next_call().await.unwrap();
@@ -677,12 +685,7 @@ mod tests {
         )
         .await;
         let release = answer(&mut session, done()).await;
-        assert!(matches!(
-            release,
-            wire::HostOp::Mouse {
-                event: MouseEvent::Up { .. }
-            }
-        ));
+        assert_eq!(release, wire::HostOp::ReleasePointer);
         match drag.await.unwrap() {
             Err(EngineError::PointRefused(_, Refusal::GeometryChanged, m)) => {
                 assert!(m.contains("button was released"), "{m}");
@@ -701,12 +704,7 @@ mod tests {
         )
         .await;
         let release = answer(&mut session, done()).await;
-        assert!(matches!(
-            release,
-            wire::HostOp::Mouse {
-                event: MouseEvent::Up { .. }
-            }
-        ));
+        assert_eq!(release, wire::HostOp::ReleasePointer);
         match drag.await.unwrap() {
             Err(EngineError::Interrupted(m)) => assert!(m.contains("input: native"), "{m}"),
             other => panic!("{other:?}"),
@@ -732,12 +730,7 @@ mod tests {
         click.abort();
         let _ = click.await;
         let release = answer(&mut session, done()).await;
-        assert_eq!(
-            release,
-            wire::HostOp::Mouse {
-                event: MouseEvent::Up { x: 11.0, y: 11.0 }
-            }
-        );
+        assert_eq!(release, wire::HostOp::ReleasePointer);
     }
 
     #[tokio::test]

@@ -1,0 +1,57 @@
+<!doctype html>
+<title>Drag</title>
+<style>
+	body {
+		margin: 0;
+		height: 400px;
+	}
+	#a,
+	#b,
+	#c {
+		position: absolute;
+		top: 40px;
+		width: 150px;
+		height: 150px;
+		background: #ccc;
+	}
+	#a {
+		left: 20px;
+	}
+	#b {
+		left: 240px;
+	}
+	/* Takes no drop. */
+	#c {
+		left: 440px;
+	}
+	#log {
+		position: absolute;
+		top: 220px;
+	}
+</style>
+<body>
+	<div id="a" draggable="true">A</div>
+	<div id="b">B</div>
+	<div id="c">C</div>
+	<p id="log"></p>
+	<script>
+		const log = document.getElementById('log');
+		const types = ['mousedown', 'dragstart', 'dragenter', 'dragleave', 'drop', 'dragend', 'mouseup'];
+		for (const type of [...types, 'click']) {
+			document.addEventListener(type, (e) => {
+				let line = `${type}:${e.target.id || 'x'}`;
+				if (type === 'drop') line += `=${e.dataTransfer.getData('text/plain')}`;
+				if (type === 'dragend') line += `=${e.dataTransfer.dropEffect}`;
+				if (!e.isTrusted) line += ' untrusted';
+				log.textContent += ` ${line}`;
+			});
+		}
+		document.addEventListener('dragstart', (e) => {
+			e.dataTransfer.setData('text/plain', 'card');
+			e.dataTransfer.effectAllowed = 'move';
+		});
+		const b = document.getElementById('b');
+		b.addEventListener('dragover', (e) => e.preventDefault());
+		b.addEventListener('drop', (e) => e.preventDefault());
+	</script>
+</body>

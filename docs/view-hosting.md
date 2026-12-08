@@ -326,9 +326,20 @@ checks wheel scrolling over both an inner scroller and page content.
 After placement scrolls, it gives WebKit a rendering update to refresh
 wheel hit regions before it maps and checks the final points. WebKit reads
 `buttons` from the hardware through `+[NSEvent pressedMouseButtons]`, so
-the engine reports the left button there while it holds one. It sends a
+for its own events the engine answers there with the button it holds. It sends a
 hover as a left-button move with no button held, since WebKit passes a
 buttonless move in a page whose window is not key only to its scrollbars.
+
+A page's HTML drag makes WebKit ask its view for an AppKit dragging session,
+which follows the window server's cursor. For a drag that began with the
+engine's press, the view starts none: `engine-webkit/src/drag.rs` makes the
+dragging destination and source calls itself, at the points of the next
+pointer events. While the engine holds the button, the drag pasteboard's name
+finds a private pasteboard in this process. After such a drag WebKit ignores
+left-button moves until the next press, so hovers go as right-button moves
+with no button held. The native drag fixture checks drops, refused drops,
+takeovers, detaching, a drag out of a frame and the errors for lost events on
+`drag.html`.
 
 Pointer coverage uses page zoom 1 and the left button. After a live host
 reattaches, the fixture checks that pointer calls with the old screenshot's

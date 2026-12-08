@@ -292,6 +292,14 @@ pub(super) fn run() {
         shot_window.backingScaleFactor()
     );
     shot_window.close();
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("drag.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(&runtime, sdk_html_drag_drops_or_stops(&mut clients, &tab));
+    println!("sdk_html_drag_drops_or_stops passed");
     let tab = drive(&runtime, clients.app.open_tab(Some(&pointer_page()))).unwrap();
     host.mount(&tab, &parent, FRAME).unwrap();
     drive(
@@ -986,6 +994,47 @@ async fn stale_screenshot_refuses_pointer(
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::GeometryChanged), "{error}");
     assert!(error.to_string().contains("no event was sent"), "{error}");
+    clients.app.close_tab(tab).await.unwrap();
+}
+
+/// An HTML drag drops its data in one `drag`; a takeover in mid-drag ends
+/// it over the same target without a drop.
+async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
+    let drag = |path: Vec<[f64; 2]>| -> Vec<Step> {
+        serde_json::from_value(serde_json::json!([
+            { "step": "pointer", "selector": "body", "gesture": { "kind": "drag", "path": path } },
+        ]))
+        .unwrap()
+    };
+    let over_b = [315.0, 115.0];
+    let steps = drag(vec![[95.0, 115.0], over_b]);
+    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(page.contains("drop:b=card dragend:a=move"), "{page}");
+
+    clients
+        .app
+        .navigate(tab, &fixture_page("drag.html"))
+        .await
+        .unwrap();
+    // About 15 s over B, at some 15 ms a step: the takeover comes after the
+    // drag got there and before its end.
+    let mut path = vec![[95.0, 115.0], over_b];
+    path.extend([[285.0, 115.0], over_b].repeat(120));
+    let (agent, app) = (&mut clients.agent, &mut clients.app);
+    let (report, taken) = tokio::join!(agent.workflow(tab, drag(path)), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        app.take_over(tab).await
+    });
+    taken.unwrap();
+    let failed = report.unwrap().failed.expect("the takeover stops the drag");
+    assert_eq!(failed.error.code, ErrorCode::Interrupted, "{failed:?}");
+    let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+    assert!(page.contains("dragenter:b"), "{page}");
+    assert!(page.contains("dragleave:b dragend:a=none"), "{page}");
+    assert!(!page.contains("drop:"), "{page}");
+    clients.app.hand_back(tab).await.unwrap();
     clients.app.close_tab(tab).await.unwrap();
 }
 
