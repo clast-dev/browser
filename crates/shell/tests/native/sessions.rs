@@ -352,7 +352,8 @@ async fn show_a_backstage_tab(
     let token = grant.token.clone();
     let page = "data:text/html,<title>backstage</title><p id=p></p><script>\
                 const id=Math.random().toString(36).slice(2);let n=0;\
-                setInterval(()=>{p.textContent='load '+id+' tick '+(++n)},50)</script>";
+                const tick=()=>{p.textContent='load '+id+' tick '+(++n)};\
+                tick();setInterval(tick,50)</script>";
     let (agent, tab) = env
         .runtime
         .spawn(async move {
