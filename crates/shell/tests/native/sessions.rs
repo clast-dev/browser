@@ -1241,25 +1241,33 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
     };
     let yours = marks(cx);
     assert!(!yours.is_empty() && yours.iter().all(|(_, agent)| agent.is_none()));
-    let socket = env.endpoint.socket.clone();
-    let mut agents = env
-        .runtime
-        .spawn(async move {
-            let mut agents = Vec::new();
-            for _ in 0..2 {
-                let mut pairing = Client::pair(&socket).await.unwrap();
-                let window = pairing.list_joinable().await.unwrap().workspaces.remove(0);
-                let join = pairing.request_join(&window.workspace, "Claude Code").await;
-                let join = join.unwrap();
-                let mut agent = Client::connect(&socket, &join.token).await.unwrap();
-                let page = "data:text/html,<title>Checkout flow</title>";
-                let tab = agent.open_tab(Some(page)).await.unwrap();
-                agents.push((agent, join.grant, tab));
-            }
-            agents
+    let mut agents = Vec::new();
+    for _ in 0..2 {
+        let socket = env.endpoint.socket.clone();
+        let joining = env.runtime.spawn(async move {
+            let mut pairing = Client::pair(&socket).await.unwrap();
+            let window = pairing.list_joinable().await.unwrap().workspaces.remove(0);
+            let join = pairing.request_join(&window.workspace, "Claude Code").await;
+            let join = join.unwrap();
+            let mut agent = Client::connect(&socket, &join.token).await.unwrap();
+            let page = "data:text/html,%3Ctitle%3ECheckout%20flow%3C/title%3E";
+            let tab = agent.open_tab(Some(page)).await.unwrap();
+            (agent, join.grant, tab)
+        });
+        // The window is on the person's profile, which always asks.
+        wait_for(cx, "the join request", |cx| {
+            cx.read_entity(&env.shell, |shell, _| shell.join_request())
         })
-        .await
-        .unwrap();
+        .await;
+        env.act(cx, |shell, cx| shell.answer_join(true, cx));
+        agents.push(joining.await.unwrap());
+        wait_for(cx, "the join request to go", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                shell.join_request().is_none().then_some(())
+            })
+        })
+        .await;
+    }
     let shown = wait_for(cx, "each agent's mark on its tab", |cx| {
         let marks = marks(cx);
         let of = |(_, grant, tab): &(Client, String, Tab)| {
