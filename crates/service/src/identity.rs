@@ -151,13 +151,18 @@ fn base_glyph(source: &str) -> String {
 }
 
 /// A joined agent's mark, given those of the workspace's other grants: the
-/// least used color, and a glyph from its `name` that no other has.
+/// least used color, and a glyph from its `name` that no other has. The
+/// sidebar shows sessions too, and those take the lowest free color: agents
+/// start from the other end, with grey last, so few of either share one.
 pub(crate) fn mark<'a>(live: impl Iterator<Item = &'a AgentMark> + Clone, name: &str) -> AgentMark {
     let used = |c: u8| live.clone().filter(|m| m.color == c).count();
+    let grey = SESSION_COLORS.len() as u8 - 1;
     AgentMark {
-        color: (0..SESSION_COLORS.len() as u8)
+        color: (0..grey)
+            .rev()
+            .chain([grey])
             .min_by_key(|&c| used(c))
-            .unwrap_or(0),
+            .unwrap_or(grey),
         glyph: glyph(live.clone().map(|m| m.glyph.as_str()), Some(name)),
     }
 }
@@ -263,7 +268,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Recent, assign, base_glyph, glyph};
+    use super::{Recent, assign, base_glyph, glyph, mark};
 
     #[test]
     fn glyphs_come_from_words_and_clash_into_digits() {
@@ -273,6 +278,18 @@ mod tests {
         assert_eq!(base_glyph("x"), "XG");
         assert_eq!(glyph(["BD"].into_iter(), Some("board-drag")), "B2");
         assert_eq!(glyph(["BD", "B2"].into_iter(), Some("big-deal")), "B3");
+    }
+
+    #[test]
+    fn agents_with_one_name_differ_and_leave_the_first_sessions_their_colors() {
+        let mut marks = Vec::new();
+        for _ in 0..9 {
+            marks.push(mark(marks.iter(), "Claude Code"));
+        }
+        let colors: Vec<_> = marks.iter().map(|m| m.color).collect();
+        assert_eq!(colors, [6, 5, 4, 3, 2, 1, 0, 7, 6]);
+        let glyphs: std::collections::HashSet<_> = marks.iter().map(|m| &m.glyph).collect();
+        assert_eq!(glyphs.len(), 9);
     }
 
     #[test]

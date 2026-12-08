@@ -1283,9 +1283,18 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
     let now = marks(cx);
     assert!(yours.iter().all(|tab| now.contains(tab)));
     if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
-        let toggle_sidebar = || {
-            let held = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
-            send_chord(native, "s", 1, held);
+        // Clicks the toolbar's sidebar button, `x` points from the left: a
+        // shortcut does not reach a window that is not key.
+        let click_toolbar = |x: f64| {
+            let height = native.contentView().unwrap().bounds().size.height;
+            let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind, NSPoint::new(x, height - 22.), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, 1, 1, 1.,
+                )
+                .unwrap();
+                app.sendEvent(&event);
+            }
         };
         let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_secs(6));
         // The notice that an agent joined goes first.
@@ -1294,10 +1303,16 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         env.act(cx, |shell, cx| shell.open_approved_agents(cx));
         pause(cx).await;
         capture(native, "tab-agents-approved");
-        toggle_sidebar();
+        click_toolbar(224.);
+        wait_for(cx, "the sidebar to collapse", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                shell.sidebar_is_collapsed().then_some(())
+            })
+        })
+        .await;
         pause(cx).await;
         capture(native, "tab-agents-rail");
-        toggle_sidebar();
+        click_toolbar(100.);
     }
     env.runtime
         .spawn(async move {
