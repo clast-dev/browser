@@ -1585,7 +1585,7 @@ pub enum Op {
         key: String,
     },
     /// Asks the host app to show the tab in its window (hosted workspaces,
-    /// #813), so input to it stops answering [`ErrorCode::ViewNotMounted`].
+    /// #813). Input to a tab does not need it.
     /// The app is never activated and the person's frontmost app keeps
     /// focus. Answers [`Reply::Done`] once the tab's view is mounted.
     /// Refused with [`ErrorCode::UnderHumanControl`] while the person holds
@@ -4735,11 +4735,10 @@ pub enum ErrorCode {
     /// The element picker is armed in the tab, so agent input is refused
     /// until it ends. Nothing ran; reads still work.
     PickerActive,
-    /// Input to a hosted tab needs its page view on screen, and the view is
-    /// detached: another tab is shown, or the tab sleeps. No click, key or
-    /// text reached the page; when the view left the window mid-call, the
-    /// target may already have been focused or selected. Show the tab with
-    /// [`Op::SelectTab`], then retry.
+    /// Input to a hosted tab that sleeps, which input does not wake: no
+    /// click, key or text reached the page. Take a snapshot, which wakes it,
+    /// then retry with its refs. Also a [`Op::SelectTab`] the app did not
+    /// follow, and input to a host that takes it only on screen.
     ViewNotMounted,
     /// A pointer's point lies outside the element's box, or outside the
     /// viewport once the element is scrolled into view. No pointer event

@@ -47,6 +47,7 @@ struct NativeContext {
     store: Retained<WKWebsiteDataStore>,
     next_tab: Cell<u64>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    page_size: Cell<NSSize>,
     events: broadcast::Sender<TabEvent>,
     metadata: broadcast::Sender<(TabId, TabMetadata)>,
     logins: broadcast::Sender<(TabId, LoginEvent)>,
@@ -170,7 +171,7 @@ define_class!(
 
 impl Tab {
     fn new(mtm: MainThreadMarker, id: TabId, context: &NativeContext) -> Self {
-        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(1280.0, 720.0));
+        let frame = NSRect::new(NSPoint::ZERO, context.page_size.get());
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
         let (view, delegate, console, passwords) = unsafe {
@@ -317,6 +318,11 @@ pub(super) fn on_view(id: u64, tab: &TabId, work: impl FnOnce(&WKWebView) + Send
 
 pub(super) fn tab_view(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Result<Retained<WKWebView>> {
     Ok(context(id, mtm)?.tab(tab, false)?.view.clone())
+}
+
+pub(super) fn set_page_size(id: u64, mtm: MainThreadMarker, size: NSSize) -> Result<()> {
+    context(id, mtm)?.page_size.set(size);
+    Ok(())
 }
 
 async fn with_context<T: Send + 'static>(
@@ -467,6 +473,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
+            page_size: Cell::new(NSSize::new(1280.0, 720.0)),
             events: events.clone(),
             metadata: metadata.clone(),
             logins: logins.clone(),
@@ -708,7 +715,7 @@ pub(super) async fn close_idle_tab(
                     // SAFETY: WebKit delivers this completion on the main thread.
                     if capturing
                         || native.dialogs.current().is_some()
-                        || view.window().is_some()
+                        || !crate::backstage::off_screen(view)
                         || unsafe { view.isLoading() }
                         || revision != metadata.info.revision
                         || !eligible(&metadata.info.url)

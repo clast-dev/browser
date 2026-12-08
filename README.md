@@ -934,12 +934,21 @@ second deadline and is released with the keys.
 
 ### Showing a tab
 
-The visible shell shows one tab at a time; the others' views are detached,
-and sleeping tabs have none. Input to a hosted tab that is not on screen
-(`click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`) answers `view_not_mounted`: no click,
-key or text reaches the page (a view that leaves mid-call may already have
-focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
-`Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell
+The visible shell shows one tab at a time, but agents can act in all of
+them: several agents can click, type and drag in different tabs of one window
+at once. Input to a tab that is not on screen does not show it, and the
+person's tab, window and focus stay as they are. From its first input on,
+such a tab runs at full speed out of sight until it is shown, sleeps or
+closes. An agent's action restarts the tab's idle clock.
+
+A sleeping tab is not woken for input (`click`, `type`, `press`, `fill`,
+`select_option`, `paste`, `upload`, `pointer`), which answers `view_not_mounted`: take a
+snapshot, which wakes it and gives fresh refs, then retry. When the person
+switches to or away from a tab in the middle of an agent's drag, the button is
+released and the drag answers `interrupted`.
+
+`select_tab` (SDK: `Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`)
+only decides what the person sees. It asks the shell
 to show the tab, waking it first if it sleeps, and returns once its view is
 in the window. The app is never activated and keyboard focus stays where
 the person left it. The service refuses it with `under_human_control` while

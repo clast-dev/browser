@@ -176,7 +176,7 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     let engine = WebKitEngine::new(mtm);
     let (context, tab) = run_on_worker(runtime, run_loop, async move {
         let context = engine.create_context().await.unwrap();
-        context.require_window_for_input();
+        context.park_for_input();
         let tab = context
             .open_tab(Some(&fixture_url("drag.html")))
             .await

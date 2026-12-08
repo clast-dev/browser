@@ -389,6 +389,17 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     }
     assert_eq!(media_state(&page).await, WKMediaPlaybackState::Playing);
     drop(page);
+    // An agent's input parks the background tab (#189); it still sleeps.
+    let target = first.clone();
+    let mut client = app
+        .runtime
+        .spawn(async move {
+            client.press(&target, None, "Escape").await.unwrap();
+            client
+        })
+        .await
+        .unwrap();
+    assert!(!app.asleep(cx, &first));
     click(&chrome, 70., tab_row(1));
     wait_for(cx, "idle tab to sleep", Duration::from_secs(10), |cx| {
         app.asleep(cx, &first).then_some(())

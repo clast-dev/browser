@@ -3,7 +3,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_sdk::{Client, Endpoint, Tab};
@@ -65,6 +65,7 @@ impl Sweep {
         token: &str,
         host: &Arc<AppKitHost>,
         candidates: Vec<Tab>,
+        found_idle: Instant,
     ) -> Option<Self> {
         let host = host.clone();
         let candidates: Vec<_> = candidates
@@ -94,7 +95,7 @@ impl Sweep {
                 if !has_open_note(&notes, &tab) {
                     let stopped = stopped.clone();
                     let _ = host
-                        .sleep_if_idle(&tab, move |url| {
+                        .sleep_if_idle(&tab, found_idle, move |url| {
                             !local(url) && !stopped.load(Ordering::Relaxed)
                         })
                         .await;

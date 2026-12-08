@@ -136,8 +136,8 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     let engine = WebKitEngine::new(mtm);
     let (context, tab, other) = run_on_worker(runtime, run_loop, async move {
         let context = engine.create_context().await.unwrap();
-        // As the shell's host does: input needs the view in a window.
-        context.require_window_for_input();
+        // As the shell's host does.
+        context.park_for_input();
         let tab = context
             .open_tab(Some(&fixture_url("editing.html")))
             .await
@@ -272,42 +272,30 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     // The person switches to another tab and back: the view leaves the
     // window and returns.
     let away = context.view(mtm, &other).unwrap();
-    let typed =
-        "`${who.value}|${keys.textContent}|${document.querySelector('[type=checkbox]').checked}`";
-    let page_before = eval(run_loop, &view, typed);
     view.removeFromSuperview();
     away.setFrame(frame);
     parent.addSubview(&away);
     let shared = context.clone();
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {
-        // Reads work on a detached view; input changes nothing (#813).
+        // Reads leave the view detached; input parks it out of sight, and
+        // the app still does not have it on screen (#189).
         let refs = refs(&shared, &tab_id).await;
         assert!(!shared.in_window(&tab_id).await.unwrap());
-        let detached = |result: Result<(), EngineError>| {
-            assert!(
-                matches!(result, Err(EngineError::ViewNotMounted(_))),
-                "{result:?}"
-            );
-        };
-        detached(shared.press(&tab_id, None, &chord("x")).await);
-        detached(shared.press(&tab_id, Some(&refs.name), &chord("x")).await);
-        detached(shared.fill(&tab_id, &refs.name, "nope").await.map(drop));
-        detached(shared.paste(&tab_id, Some(&refs.name), "nope").await);
-        detached(shared.paste(&tab_id, None, "nope").await);
-        detached(
-            shared
-                .select_option(&tab_id, &refs.name, "nope")
-                .await
-                .map(drop),
-        );
-        detached(shared.type_text(&tab_id, &refs.name, "nope").await);
-        detached(shared.click(&tab_id, &refs.agree).await);
+        let filled = shared.fill(&tab_id, &refs.name, "Parke").await.unwrap();
+        assert_eq!(filled, "Parke");
+        shared.press(&tab_id, None, &chord("d")).await.unwrap();
+        assert!(!shared.in_window(&tab_id).await.unwrap());
     });
+    let parked = view.window().expect("input parks the view");
+    assert_ne!(&*parked, &*window);
+    assert!(!parked.isKeyWindow() && parked.alphaValue() == 0.0);
+    assert_eq!(view.frame().size, frame.size, "the page keeps its viewport");
+    assert_eq!(away.window().as_deref(), Some(&*window));
     away.removeFromSuperview();
     parent.addSubview(&view);
     assert_eq!(view.window().as_deref(), Some(&*window));
-    assert_eq!(eval(run_loop, &view, typed), page_before);
+    assert_eq!(eval(run_loop, &view, "who.value"), "Parked");
 
     let shared = context.clone();
     let tab_id = tab.clone();

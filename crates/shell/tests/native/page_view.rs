@@ -2715,8 +2715,8 @@ async fn closing_window_releases_leases(
     println!("ok closing_the_shell_releases_its_leases");
 }
 
-/// #813: input to a tab the shell does not show is refused, and the agent's
-/// `select_tab` mounts it without moving the person's focus.
+/// #813: an agent's `select_tab` mounts its tab without moving the
+/// person's focus. Input alone (#189) never does.
 async fn agent_selects_tabs(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -2733,16 +2733,16 @@ async fn agent_selects_tabs(
     let native = shown.window().unwrap();
     let focus = native.firstResponder();
     let target = second.clone();
-    let (refused, agent) = runtime
+    let agent = runtime
         .spawn(async move {
             let mut agent = agent;
-            let refused = agent.press(&target, None, "x").await.unwrap_err();
-            (refused, agent)
+            agent.press(&target, None, "x").await.unwrap();
+            agent
         })
         .await
         .unwrap();
-    assert_eq!(refused.code(), Some(ErrorCode::ViewNotMounted), "{refused}");
     assert_eq!(mounted(cx, window).as_deref(), Some(shown));
+    assert_ne!(hidden.window().as_deref(), Some(&*native));
 
     let target = second.clone();
     let agent = runtime
@@ -2772,8 +2772,128 @@ async fn agent_selects_tabs(
         .await
         .unwrap();
     assert_eq!(mounted(cx, window).as_deref(), Some(shown));
-    println!("ok select_tab_mounts_a_tab_and_input_needs_it_on_screen");
+    println!("ok select_tab_mounts_a_tab_and_input_does_not");
     agent
+}
+
+/// A page that counts the clicks and trusted drags that reach it, from zero
+/// after a reload.
+const WORKBENCH: &str = "data:text/html,<title>Bench</title><input aria-label=Name>\
+    <button>Add</button><div role=button aria-label=Board style='width:200px;height:100px'></div>\
+    <p id=log></p><script>\
+    const n={clicks:0,drags:0};let down=false;\
+    const draw=()=>{log.textContent=`clicks ${n.clicks} drags ${n.drags}`};\
+    const board=document.querySelector('[role=button]');\
+    document.querySelector('button').onclick=()=>{n.clicks++;draw()};\
+    board.onmousedown=e=>{down=e.isTrusted};\
+    board.onmousemove=e=>{if(down&&e.buttons==1)board.moved=true};\
+    board.onmouseup=()=>{if(down&&board.moved)n.drags++;down=board.moved=false;draw()};\
+    </script>";
+
+/// #189: two agents click, type and drag in two background tabs of one
+/// window at once, with no `select_tab`. The person's tab, key window and
+/// focus stay, and a tab shown afterwards is the same live page.
+async fn agents_work_in_background_tabs_at_once(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    socket: PathBuf,
+    shown: &WKWebView,
+    runtime: &tokio::runtime::Runtime,
+) {
+    const ROUNDS: usize = 8;
+    let (token, first) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let native = shown.window().unwrap();
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let (focus, key) = (native.firstResponder(), app.keyWindow());
+    let work = |name: &'static str| {
+        let (socket, token) = (socket.clone(), token.clone());
+        runtime.spawn(async move {
+            let mut agent = Client::connect(&socket, &token).await.unwrap();
+            let tab = agent.open_tab(Some(WORKBENCH)).await.unwrap();
+            let snapshot = agent.snapshot(&tab).await.unwrap();
+            let field = snapshot_ref(&snapshot, "textbox \"Name\"").to_owned();
+            let add = snapshot_ref(&snapshot, "button \"Add\"").to_owned();
+            let board = snapshot_ref(&snapshot, "button \"Board\"").to_owned();
+            for _ in 0..ROUNDS {
+                agent.click(&tab, &add).await.unwrap();
+                agent.type_text(&tab, &field, name).await.unwrap();
+                let path = vec![[20., 20.], [120., 60.]];
+                agent
+                    .pointer(
+                        &tab,
+                        &board,
+                        Gesture::Drag { path },
+                        Origin::Border,
+                        Unit::Px,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let text = agent.snapshot(&tab).await.unwrap().content.text;
+            assert!(
+                text.contains(&format!("clicks {ROUNDS} drags {ROUNDS}")),
+                "{text}"
+            );
+            assert!(text.contains(&name.repeat(ROUNDS)), "{text}");
+            (agent, tab)
+        })
+    };
+    let (ada, bo) = (work("ada"), work("bo"));
+    while !(ada.is_finished() && bo.is_finished()) {
+        assert_eq!(mounted(cx, window).as_deref(), Some(shown));
+        assert_eq!(native.firstResponder(), focus);
+        assert_eq!(app.keyWindow(), key);
+        cx.read_entity(shell, |shell, _| {
+            assert_eq!(shell.frame().active().unwrap().tab, first);
+            assert_eq!(shell.agent_cursor(), None, "no cursor over another tab");
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(5))
+            .await;
+    }
+    let (mut agent, ada) = ada.await.unwrap();
+    let (_, bo) = bo.await.unwrap();
+
+    let target = ada.clone();
+    let mut agent = runtime
+        .spawn(async move {
+            agent.select_tab(&target).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    let page = mounted(cx, window).expect("the agent's tab is shown");
+    assert_ne!(&*page, shown);
+    assert_eq!(
+        page.frame().size,
+        shown.frame().size,
+        "the page area's size"
+    );
+    assert_eq!(
+        javascript(&page, "log.textContent").await,
+        format!("clicks {ROUNDS} drags {ROUNDS}"),
+        "the live page, not a reload"
+    );
+    runtime
+        .spawn(async move {
+            agent.select_tab(&first).await.unwrap();
+            agent.close_tab(&ada).await.unwrap();
+            agent.close_tab(&bo).await.unwrap();
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the person's tab to come back alone", |cx| {
+        let tabs = cx.read_entity(shell, |shell, _| shell.frame().tabs().len());
+        (tabs == 2 && mounted(cx, window).as_deref() == Some(shown)).then_some(())
+    })
+    .await;
+    println!("ok agents_work_in_background_tabs_at_once");
 }
 
 async fn check_shell_page(
@@ -3097,6 +3217,8 @@ async fn check_shell_page(
     );
     println!("ok switching_tabs_preserves_the_live_document");
     let mut agent = agent_selects_tabs(cx, window, &shell, agent, &page, &second, runtime).await;
+    agents_work_in_background_tabs_at_once(cx, window, &shell, socket.clone(), &page, runtime)
+        .await;
 
     key(
         &native_window,
