@@ -13,6 +13,7 @@ use objc2_app_kit::{NSColor, NSPDFImageRep, NSRectFill};
 use objc2_foundation::{NSData, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::page::{Image, bitmap, capture, encode, engine, evaluate, parse};
 
@@ -20,8 +21,11 @@ use crate::page::{Image, bitmap, capture, encode, engine, evaluate, parse};
 /// PDF pages.
 const MAX_SIDE: f64 = 14_400.0;
 const MAX_AREA: f64 = 33_554_432.0;
-/// Base64 and its envelope stay below the 64 MiB a host's message may hold.
-const MAX_PNG: usize = 44 << 20;
+
+/// Held while a page turns into pixels: a bitmap at the limit takes 128 MiB,
+/// so the app makes one at a time. A page WebKit still draws holds nothing,
+/// so one that hangs stops no other tab.
+static RASTERIZING: Semaphore = Semaphore::const_new(1);
 
 #[derive(Deserialize)]
 struct Document {
@@ -95,9 +99,20 @@ fn draw(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 'static) {
     unsafe { view.createPDFWithConfiguration_completionHandler(None, &callback) };
 }
 
-/// The PNG of a document WebKit drew, one pixel per point. Slow for a long
-/// page: call it off the AppKit thread.
-pub(crate) fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
+/// The PNG of a document WebKit drew, one pixel per point. A long page takes
+/// a while, so it runs off the AppKit thread.
+pub(crate) async fn png(pdf: Vec<u8>) -> Result<Vec<u8>> {
+    let permit = RASTERIZING.acquire().await.expect("never closed");
+    let work = tokio::task::spawn_blocking(move || {
+        // The work goes on when its caller stops waiting.
+        let _permit = permit;
+        rasterize(&pdf)
+    });
+    work.await
+        .map_err(|e| engine(format!("draw the page: {e}")))?
+}
+
+fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
     autoreleasepool(|_| {
         let page = NSPDFImageRep::imageRepWithData(&NSData::with_bytes(pdf))
             .ok_or_else(|| engine("invalid WebKit page drawing"))?;
@@ -116,14 +131,7 @@ pub(crate) fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
                 size,
             ));
         })?;
-        let png = encode(&bitmap)?;
-        if png.len() > MAX_PNG {
-            return Err(EngineError::CannotCapture(format!(
-                "the page's image is larger than {} MiB; take element or viewport screenshots",
-                MAX_PNG >> 20
-            )));
-        }
-        Ok(png)
+        encode(&bitmap)
     })
 }
 

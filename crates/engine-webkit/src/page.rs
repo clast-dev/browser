@@ -161,7 +161,7 @@ pub struct CapturedShot {
 /// A capture as it leaves the AppKit thread.
 pub(crate) enum Image {
     Png(Vec<u8>),
-    /// A full page still to be drawn ([`full_page::rasterize`]).
+    /// A full page still to be drawn ([`full_page::png`]).
     Pdf(Vec<u8>),
 }
 

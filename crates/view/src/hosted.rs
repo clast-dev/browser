@@ -1513,10 +1513,12 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
         _ => ErrorCode::Engine,
     };
-    ErrorBody {
-        code,
-        message: error.to_string(),
-    }
+    let message = match error {
+        // The service adds the prefix again.
+        EngineError::Engine(message) => message,
+        error => error.to_string(),
+    };
+    ErrorBody { code, message }
 }
 
 /// The engine's dialog as the host reports it, with the URL of the frame

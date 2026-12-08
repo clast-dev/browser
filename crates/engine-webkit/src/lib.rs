@@ -232,6 +232,10 @@ impl Bindings {
     }
 }
 
+/// The largest screenshot: in base64, it fits in the 64 MiB a host's message
+/// may hold. A longer message would end the host's connection.
+const MAX_PNG: usize = 44 << 20;
+
 /// Bytes of a file sent to the page per call, before base64.
 const UPLOAD_CHUNK: usize = 1 << 20;
 
@@ -287,10 +291,14 @@ impl WebKitContext {
             .await?;
         let png = match shot.image {
             Image::Png(png) => png,
-            Image::Pdf(pdf) => tokio::task::spawn_blocking(move || full_page::rasterize(&pdf))
-                .await
-                .map_err(|e| EngineError::Engine(format!("draw the page: {e}")))??,
+            Image::Pdf(pdf) => full_page::png(pdf).await?,
         };
+        if png.len() > MAX_PNG {
+            return Err(EngineError::CannotCapture(format!(
+                "its image is larger than {} MiB; capture a smaller area",
+                MAX_PNG >> 20
+            )));
+        }
         Ok(CapturedShot {
             png,
             revision: shot.revision,
