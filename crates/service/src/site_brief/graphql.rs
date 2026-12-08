@@ -2,6 +2,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+const ENVELOPE_FIELDS: [&str; 5] = ["query", "variables", "extensions", "documentId", "id"];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Operation {
     pub(super) key: [u8; 32],
@@ -21,6 +23,7 @@ pub(super) fn from_url(url: &Url) -> Option<Operation> {
         field("query"),
         field("operationName"),
         extensions.as_ref().and_then(persisted_hash),
+        ENVELOPE_FIELDS.iter().any(|key| field(key).is_some()),
     )
 }
 
@@ -30,6 +33,7 @@ pub(super) fn from_json(value: &Value) -> Option<Operation> {
             value.get("query").and_then(Value::as_str),
             value.get("operationName").and_then(Value::as_str),
             value.get("extensions").and_then(persisted_hash),
+            ENVELOPE_FIELDS.iter().any(|key| value.get(key).is_some()),
         )
     };
     let Some(batch) = value.as_array() else {
@@ -56,16 +60,33 @@ pub(super) fn persisted_hash(extensions: &Value) -> Option<&str> {
 }
 
 pub(super) fn operation(source: &str, named: Option<&str>) -> Option<Operation> {
-    envelope(Some(source), named, None)
+    envelope(Some(source), named, None, false)
 }
 
-fn envelope(query: Option<&str>, named: Option<&str>, hash: Option<&str>) -> Option<Operation> {
+pub(super) fn hash_like(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    bytes.len() >= 32
+        && (bytes.iter().all(u8::is_ascii_hexdigit)
+            || (bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                && bytes.iter().any(u8::is_ascii_uppercase)
+                && bytes.iter().any(u8::is_ascii_lowercase)
+                && bytes.iter().any(u8::is_ascii_digit)))
+}
+
+fn envelope(
+    query: Option<&str>,
+    named: Option<&str>,
+    hash: Option<&str>,
+    has_companion: bool,
+) -> Option<Operation> {
+    let hash = hash.or_else(|| query.filter(|query| has_companion && hash_like(query)));
     let document = query.and_then(document);
-    if document.is_none() && hash.is_none() {
-        return None;
-    }
     if let Some(name) = named
-        .filter(|v| name_end(v) == v.len() && !v.is_empty())
+        .filter(|v| {
+            (has_companion || document.is_some()) && !v.is_empty() && name_end(v) == v.len()
+        })
         .or_else(|| document.as_ref().and_then(|(_, name)| *name))
     {
         return Some(keyed(

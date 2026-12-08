@@ -2396,6 +2396,64 @@ async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_cl
 }
 
 #[tokio::test]
+async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url("/item/7/feed/fixtureperson/fixturebefore/fixtureafter"),
+        ))
+        .await
+        .unwrap();
+    let private = host
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    let shared = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    for (person, tab, value) in [
+        (true, &private, "fixtureperson"),
+        (false, &shared, "fixturebefore"),
+        (true, &shared, "fixtureafter"),
+    ] {
+        let client = if person { &mut host } else { &mut sdk };
+        let report = client
+            .workflow(
+                tab,
+                serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                    {"step":"fill","selector":"#password","text":value}
+                ]))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(report.failed.is_none(), "{report:?}");
+    }
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    let json = serde_json::to_string(&brief).unwrap();
+    assert!(
+        text.contains("/item/{id}/feed/fixtureperson/{id}/fixtureafter"),
+        "{text}"
+    );
+    assert!(
+        json.contains("/item/{id}/feed/fixtureperson/{id}/fixtureafter"),
+        "{json}"
+    );
+    assert!(!text.contains("fixturebefore") && !json.contains("fixturebefore"));
+}
+
+#[tokio::test]
 async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
     let browser = browser().await;
     let shop = shop::Shop::start().await;

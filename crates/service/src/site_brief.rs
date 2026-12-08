@@ -24,7 +24,7 @@ use crate::secrets::Redactor;
 use crate::{
     Access, Ctx, Service, WorkspaceEntry, canonical_tab, engine_tab, err, forbidden, lock,
 };
-use shape::{Fields, MAX_BODY, MAX_FIELDS, Names, Payload, Values};
+use shape::{Fields, MAX_BODY, MAX_CREDENTIAL_TEXT, MAX_FIELDS, Names, Payload, Values};
 
 const TABS_HELD: usize = 64;
 const MAX_TABS: usize = 8;
@@ -46,6 +46,7 @@ const SHORT_READ: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub(crate) struct Observations {
     tabs: VecDeque<ObservedTab>,
+    scopes: HashMap<String, TabScope>,
     /// An input reached a registered tab before any open call named its
     /// owner. That tab's first traffic may already mix callers.
     unconfirmed: HashSet<String>,
@@ -57,8 +58,6 @@ pub(crate) struct Observations {
 #[derive(Clone)]
 struct ObservedTab {
     client: String,
-    actor: Option<String>,
-    mixed: bool,
     pages: VecDeque<Url>,
     current_origin: Option<Origin>,
     pages_omitted: u64,
@@ -66,6 +65,12 @@ struct ObservedTab {
     actions_omitted: u64,
     selectors: Vec<(String, String)>,
     selectors_omitted: u64,
+}
+
+struct TabScope {
+    actor: Option<String>,
+    /// Once mixed, only evidence captured before the transition may be used.
+    before_mix: Option<Result<Vec<Arc<Redactor>>, ()>>,
 }
 
 #[derive(Clone)]
@@ -109,7 +114,7 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
     })
 }
 
-impl ObservedTab {
+impl TabScope {
     fn belongs_to(&self, access: &Access) -> bool {
         match access {
             Access::Agent | Access::Resumed => self.actor.is_none(),
@@ -127,6 +132,13 @@ impl Observations {
             Access::Paired(grant) => Some(grant.clone()),
             Access::Host | Access::Owner => return,
         };
+        self.scopes.insert(
+            client.clone(),
+            TabScope {
+                actor,
+                before_mix: mixed.then(|| Ok(Vec::new())),
+            },
+        );
         if self.tabs.len() == TABS_HELD {
             self.tabs.pop_front();
             self.dropped += 1;
@@ -134,8 +146,6 @@ impl Observations {
         }
         self.tabs.push_back(ObservedTab {
             client,
-            actor,
-            mixed,
             pages: VecDeque::new(),
             current_origin: origin,
             pages_omitted: 0,
@@ -153,11 +163,7 @@ impl Observations {
         id: Option<&str>,
         point: Option<TrafficPoint>,
     ) {
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.client == client && !t.mixed)
-        else {
+        let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
         let Some(point) = point else {
@@ -176,18 +182,33 @@ impl Observations {
         });
     }
 
-    pub(crate) fn changed(&mut self, access: &Access, client: &str, registered: bool) {
-        if !registered {
-            return;
-        }
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.client == client) {
-            if !tab.mixed && !tab.belongs_to(access) {
-                tab.mixed = true;
+    fn handover(&self, access: &Access, client: &str) -> bool {
+        self.scopes
+            .get(client)
+            .is_some_and(|scope| scope.before_mix.is_none() && !scope.belongs_to(access))
+    }
+
+    fn changed(
+        &mut self,
+        access: &Access,
+        client: &str,
+        before_mix: Result<Vec<Arc<Redactor>>, ()>,
+    ) {
+        if let Some(scope) = self.scopes.get_mut(client) {
+            if scope.before_mix.is_none() && !scope.belongs_to(access) {
+                scope.before_mix = Some(before_mix);
                 self.scope_changed += 1;
             }
         } else {
             self.unconfirmed.insert(client.to_owned());
         }
+    }
+
+    fn unmixed_tab(&mut self, client: &str) -> Option<&mut ObservedTab> {
+        if self.scopes.get(client)?.before_mix.is_some() {
+            return None;
+        }
+        self.tabs.iter_mut().find(|tab| tab.client == client)
     }
 
     pub(crate) fn event(&mut self, event: &Event, person: bool) {
@@ -200,14 +221,10 @@ impl Observations {
             _ => return,
         };
         if person {
-            self.changed(&Access::Host, client, true);
+            self.changed(&Access::Host, client, Err(()));
             return;
         }
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.client == *client && !t.mixed)
-        else {
+        let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
         let url = parse_url(url);
@@ -228,16 +245,19 @@ impl Observations {
     pub(crate) fn browser_ended(&mut self) {
         self.dropped += self.tabs.len() as u64;
         self.tabs.clear();
+        self.scopes.clear();
         self.unconfirmed.clear();
         self.scope_changed += 1;
     }
 
     pub(crate) fn closed(&mut self, client: &str) {
         self.unconfirmed.remove(client);
+        if self.scopes.remove(client).is_some() {
+            self.scope_changed += 1;
+        }
         if let Some(at) = self.tabs.iter().position(|tab| tab.client == client) {
             self.tabs.remove(at);
             self.dropped += 1;
-            self.scope_changed += 1;
         }
     }
 
@@ -247,11 +267,7 @@ impl Observations {
         report: &WorkflowReport,
         selectors: Vec<(u32, String)>,
     ) {
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.client == client && !t.mixed)
-        else {
+        let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
         let Some(url) = report.url.as_deref().and_then(parse_url) else {
@@ -272,11 +288,14 @@ impl Observations {
     }
 
     pub(crate) fn inspected(&mut self, access: &Access, client: &str, found: &Inspected) {
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.client == client && !t.mixed && t.belongs_to(access))
-        else {
+        if !self
+            .scopes
+            .get(client)
+            .is_some_and(|scope| scope.belongs_to(access))
+        {
+            return;
+        }
+        let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
         if found.place != ElementPlace::Document {
@@ -294,6 +313,40 @@ impl Observations {
             tab.selector(&found.origin, css);
         }
     }
+}
+
+pub(super) async fn before_action(
+    ws: &impl Context,
+    events: &crate::Stream,
+    access: &Access,
+    client: &str,
+    tab: &TabId,
+) {
+    {
+        let mut observed = lock(&events.brief);
+        if !observed.handover(access, client) {
+            observed.changed(access, client, Err(()));
+            return;
+        }
+    }
+    // Both the snapshot and the scope change precede the first foreign
+    // action. Another foreign action must wait until the snapshot is done.
+    let _transition = events.brief_transition.lock().await;
+    if !lock(&events.brief).handover(access, client) {
+        return;
+    }
+    let known = tokio::time::timeout(SHORT_READ, ws.typed_passwords(tab))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(())
+        .map(|passwords| {
+            Redactor::passwords(&passwords)
+                .into_iter()
+                .chain(events.tab_secrets.typed(client))
+                .collect()
+        });
+    lock(&events.brief).changed(access, client, known);
 }
 
 impl ObservedTab {
@@ -344,12 +397,22 @@ impl<E: Engine> Service<E> {
     ) -> Result<Reply, ErrorBody> {
         let _active = crate::Active::enter(&self.activity);
         let client = canonical_tab(client);
-        let (tabs, scope, omitted) = {
+        let open = lock(&entry.tabs).open().to_vec();
+        let (tabs, password_tabs, scope, omitted) = {
             let observed = lock(&entry.events.brief);
             let mut tabs = Vec::new();
             let mut omitted = observed.dropped;
-            for tab in observed.tabs.iter().rev().filter(|t| t.belongs_to(access)) {
-                if tab.mixed {
+            let own_scope = |tab: &str| {
+                observed
+                    .scopes
+                    .get(tab)
+                    .filter(|scope| scope.belongs_to(access))
+            };
+            for tab in observed.tabs.iter().rev() {
+                let Some(scope) = own_scope(&tab.client) else {
+                    continue;
+                };
+                if scope.before_mix.is_some() {
                     if tab.client == client {
                         return Err(forbidden(
                             "the selected tab has activity from another caller",
@@ -366,7 +429,11 @@ impl<E: Engine> Service<E> {
                 return Err(forbidden("choose a tab opened by this session"));
             }
             omitted += tabs.len().saturating_sub(MAX_TABS) as u64;
-            (tabs, observed.scope_changed, omitted)
+            let password_tabs = open
+                .iter()
+                .filter_map(|tab| Some((tab.clone(), own_scope(tab)?.before_mix.clone())))
+                .collect::<Vec<_>>();
+            (tabs, password_tabs, observed.scope_changed, omitted)
         };
         let mut read = Read::new(caps);
         read.gap(Gap::TabsOmitted, omitted);
@@ -392,14 +459,20 @@ impl<E: Engine> Service<E> {
         let origin = anchor_url.origin();
         read.site = Some(origin.clone());
         let epoch = entry.binding.lock().await.epoch;
-        let open = lock(&entry.tabs).open().to_vec();
-        for client in open {
-            let Some(id) = engine_tab(&client, epoch) else {
+        for (client, before_mix) in &password_tabs {
+            if let Some(known) = before_mix {
+                match known {
+                    Ok(known) => read.known.extend(known.iter().cloned()),
+                    Err(()) => read.redaction_unavailable(),
+                }
+                continue;
+            }
+            let Some(id) = engine_tab(client, epoch) else {
                 continue;
             };
             if let Some(passwords) = read.get(ws.typed_passwords(&TabId(id)), SHORT_READ).await {
                 read.known.extend(Redactor::passwords(&passwords));
-            } else if lock(&entry.tabs).is_open(&client) {
+            } else if lock(&entry.tabs).is_open(client) {
                 read.redaction_unavailable();
             }
             if read.values.redaction_incomplete && Instant::now() >= read.until - FINISH_TIME {
@@ -428,7 +501,7 @@ impl<E: Engine> Service<E> {
                 }
                 continue;
             };
-            read.traffic_credentials(&mut traffic);
+            read.traffic_credentials(&mut traffic).await;
             if index >= MAX_TABS {
                 continue;
             }
@@ -483,16 +556,24 @@ impl<E: Engine> Service<E> {
                 read.current(&*ws, &tab, &observed, &origin).await;
             }
         }
-        let open = lock(&entry.tabs).open().to_vec();
-        for client in open {
-            read.known.extend(entry.events.tab_secrets.typed(&client));
+        for (client, before_mix) in password_tabs {
+            if before_mix.is_none() {
+                read.known.extend(entry.events.tab_secrets.typed(&client));
+            }
         }
-        let brief = read.finish(self.nonce.clone());
-        if lock(&entry.events.brief).scope_changed != scope {
-            return Err(err(
+        let scope_changed = || lock(&entry.events.brief).scope_changed != scope;
+        let retry = || {
+            err(
                 ErrorCode::Busy,
                 "tab ownership changed during the brief; retry",
-            ));
+            )
+        };
+        if scope_changed() {
+            return Err(retry());
+        }
+        let brief = read.finish(self.nonce.clone());
+        if scope_changed() {
+            return Err(retry());
         }
         Ok(Reply::SiteBrief(Box::new(brief)))
     }
@@ -598,15 +679,23 @@ impl<'a> Read<'a> {
         self.gap(Gap::RedactionEvidenceUnavailable, 1);
     }
 
-    fn traffic_credentials(&mut self, traffic: &mut clast_browser_engine::BriefTraffic) {
-        for (name, value) in traffic
-            .credential_headers
-            .drain()
-            .flat_map(|(_, headers)| headers)
-        {
-            self.values.header(&name, &value);
+    async fn traffic_credentials(&mut self, traffic: &mut clast_browser_engine::BriefTraffic) {
+        let deadline = self.until - FINISH_TIME;
+        for (_, headers) in traffic.credential_headers.drain() {
+            if Instant::now() >= deadline {
+                self.redaction_unavailable();
+                return;
+            }
+            for (name, value) in headers {
+                self.values.header(&name, &value);
+            }
+            tokio::task::consume_budget().await;
         }
         for entry in &traffic.entries {
+            if Instant::now() >= deadline {
+                self.redaction_unavailable();
+                return;
+            }
             for raw in
                 std::iter::once(entry.request.url.as_str()).chain(entry.document_url.as_deref())
             {
@@ -616,6 +705,7 @@ impl<'a> Read<'a> {
                     self.values.url_credentials(&url);
                 }
             }
+            tokio::task::consume_budget().await;
         }
     }
 
@@ -970,14 +1060,13 @@ impl<'a> Read<'a> {
                         Endpoint::new(key.1.clone(), key.2.clone(), BriefSource::Traffic);
                     if self.site.as_ref().is_some_and(|site| site != &key.0) {
                         let origin = key.0.ascii_serialization();
-                        let show = exchange
+                        let show = exchange.url.host_str().is_some_and(|host| {
+                            host.len() <= MAX_CREDENTIAL_TEXT
+                                && names.safe_with(host, host_known.as_deref())
+                        }) && exchange
                             .url
-                            .host_str()
-                            .is_some_and(|host| names.safe_with(host, host_known.as_deref()))
-                            && exchange
-                                .url
-                                .port()
-                                .is_none_or(|port| names.safe(&port.to_string()));
+                            .port()
+                            .is_none_or(|port| names.safe(&port.to_string()));
                         withheld += u64::from(!show);
                         endpoint.origin = Some(if show { origin } else { "[redacted]".into() });
                     }
@@ -1404,10 +1493,10 @@ mod tests {
             ("Token quietcanary", vec!["quietcanary"]),
             ("ApiKey quietcanary", vec!["quietcanary"]),
             ("DPoP quietcanary", vec!["quietcanary"]),
-            ("Basic YWRhOnF1aWV0Y2FuYXJ5", vec!["ada", "quietcanary"]),
+            ("Basic YWRhOnF1aWV0Y2FuYXJ5", vec!["quietcanary"]),
             (
                 r#"Digest username="quietuser", realm="shop, inc", response="quietcanary""#,
-                vec!["quietuser", "quietcanary"],
+                vec!["quietcanary"],
             ),
         ] {
             let mut read = Read::new(&[]);
@@ -1431,6 +1520,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn site_brief_digest_preserves_routes_and_hides_secrets() {
+        let mut read = Read::new(&[]);
+        for path in ["/api/users", "/api/streams"] {
+            read.values.header(
+                "authorization",
+                &format!(r#"Digest username="displayname", realm="test, shop", uri="{path}", response="digestcanary", nonce="noncecanary", cnonce="clientcanary", opaque="opaquecanary", qop=auth, nc=00000001, algorithm=SHA-256"#),
+            );
+            push(
+                &mut read,
+                "GET",
+                &format!("https://shop.test{path}"),
+                None,
+                Some(json!({
+                    "displayname": 1, "digestcanary": 2, "noncecanary": 3,
+                    "clientcanary": 4, "opaquecanary": 5,
+                })),
+            );
+        }
+        let brief = read.finish("fixture".into());
+        assert_eq!(
+            brief
+                .endpoints
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/api/users", "/api/streams"]
+        );
+        let json = serde_json::to_string(&brief).unwrap();
+        let text = describe_site_brief(&brief);
+        assert!(json.contains("displayname") && text.contains("displayname"));
+        for secret in [
+            "digestcanary",
+            "noncecanary",
+            "clientcanary",
+            "opaquecanary",
+        ] {
+            assert!(!json.contains(secret) && !text.contains(secret));
+        }
+    }
+
+    #[test]
+    fn site_brief_keeps_ordinary_credential_named_values() {
+        let mut read = Read::new(&[]);
+        read.values.header(
+            "Cookie",
+            "last_section=products; returnTo=/api/items; session=quietcanary; pref=AbX9_y7m",
+        );
+        read.values
+            .header("Authorization", "Basic YWRtaW46cXVpZXRwYXNzd29yZA==");
+        push(
+            &mut read,
+            "POST",
+            "https://shop.test/api/items?key=name",
+            Some(
+                json!({"authMethod": "email", "sessionStatus": "active", "sessionToken": "https://shop.test/api/items"}),
+            ),
+            Some(json!({
+                "email": 1, "name": 2, "active": 3, "products": 4, "admin": 5,
+                "quietcanary": 6, "quietpassword": 7, "AbX9_y7m": 8,
+            })),
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/api/items");
+        let json = serde_json::to_string(&brief).unwrap();
+        let text = describe_site_brief(&brief);
+        for word in ["email", "name", "active", "products", "admin"] {
+            assert!(
+                json.contains(&format!(r#""field":"{word}""#)) && text.contains(word),
+                "{word}: {text}"
+            );
+        }
+        for secret in ["quietcanary", "quietpassword", "AbX9_y7m"] {
+            assert!(
+                !json.contains(secret) && !text.contains(secret),
+                "{secret}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn site_brief_rotating_long_cookies_keep_the_credential_budget() {
+        let mut read = Read::new(&[]);
+        for i in 0..400 {
+            let value = format!("fixture-{i}-{}", "x".repeat(1500));
+            read.values
+                .header("Set-Cookie", &format!("session={value}; HttpOnly"));
+        }
+        read.values.header("Cookie", "session=quietcanary");
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/items/quietcanary",
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/api/items/{id}");
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
+    #[tokio::test]
+    async fn site_brief_credential_scan_stops_at_deadline() {
+        let mut read = Read::new(&[]);
+        read.until = Instant::now();
+        let mut traffic = clast_browser_engine::BriefTraffic {
+            entries: Vec::new(),
+            credential_headers: HashMap::from([(
+                "one".into(),
+                vec![("Cookie".into(), "session=quietcanary".into())],
+            )]),
+            now: TrafficPoint {
+                log: 0,
+                requests: 0,
+                messages: 0,
+                documents: 0,
+            },
+            dropped: 0,
+            missed_events: false,
+        };
+        read.traffic_credentials(&mut traffic).await;
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.gaps.get(&Gap::RedactionEvidenceUnavailable), Some(&1));
+        assert_eq!(brief.gaps.get(&Gap::TimeLimitReached), Some(&1));
     }
 
     #[test]
@@ -1558,6 +1773,126 @@ mod tests {
             "item.price",
         ] {
             assert!(json.contains(field), "{field}: {json}");
+        }
+    }
+
+    #[test]
+    fn site_brief_masks_maps_past_projection_limit_and_sparse_matches() {
+        let mut read = Read::new(&[]);
+        let members: Vec<_> = (0..120).map(|i| format!("fixtureperson-{i}")).collect();
+        let roles = members
+            .iter()
+            .map(|member| {
+                (
+                    member.clone(),
+                    json!({"admin": false, "name": "desk", "age": 20, "team": "blue"}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/roles",
+            None,
+            Some(json!({
+                "members": members,
+                "roles": roles,
+            })),
+        );
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/balances",
+            None,
+            Some(json!({
+                "me": "blueboat",
+                "balances": {"blueboat": 5, "redkite": 7},
+                "item": {"name": "name", "price": "sale"},
+                "record": {"name": "label", "quantity": 3},
+            })),
+        );
+        let brief = read.finish("fixture".into());
+        let json = serde_json::to_string(&brief).unwrap();
+        let text = describe_site_brief(&brief);
+        for value in ["fixtureperson", "blueboat", "redkite"] {
+            assert!(
+                !json.contains(value) && !text.contains(value),
+                "{value}: {text}"
+            );
+        }
+        for field in [
+            "roles.{key}.admin",
+            "balances.{key}",
+            "item.name",
+            "item.price",
+        ] {
+            assert!(
+                json.contains(field) && text.contains(field),
+                "{field}: {text}"
+            );
+        }
+        assert!(brief.gaps[&Gap::FieldsOmitted] > 0);
+    }
+
+    #[test]
+    fn site_brief_separates_graphql_document_ids_and_query_hashes() {
+        for kind in ["documentId", "id", "query"] {
+            for in_url in [false, true] {
+                let mut read = Read::new(&[]);
+                read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+                let hashes = ["a".repeat(64), "b".repeat(64)];
+                for (name, hash) in ["Prices", "Stock"].into_iter().zip(&hashes) {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert(kind.into(), json!(hash));
+                    if kind != "query" {
+                        fields.insert("operationName".into(), json!(name));
+                    }
+                    let mut url = Url::parse("https://shop.test/graphql").unwrap();
+                    if in_url {
+                        url.query_pairs_mut().extend_pairs(
+                            fields
+                                .iter()
+                                .map(|(key, value)| (key, value.as_str().unwrap())),
+                        );
+                    }
+                    push(
+                        &mut read,
+                        "GET",
+                        url.as_str(),
+                        (!in_url).then_some(Value::Object(fields)),
+                        Some(json!({hash: 2})),
+                    );
+                }
+                if kind == "query" {
+                    push(
+                        &mut read,
+                        "GET",
+                        &format!("https://{}.shop.test/echo", hashes[0]),
+                        None,
+                        None,
+                    );
+                }
+                let brief = read.finish("fixture".into());
+                let operations = brief.endpoints.iter().filter(|e| e.path == "/graphql");
+                assert_eq!(
+                    operations.clone().map(|e| e.operation).collect::<Vec<_>>(),
+                    [Some(1), Some(2)],
+                    "{kind}, in query string: {in_url}"
+                );
+                if kind != "query" {
+                    assert_eq!(
+                        operations
+                            .map(|e| e.operation_name.as_deref())
+                            .collect::<Vec<_>>(),
+                        [Some("Prices"), Some("Stock")]
+                    );
+                }
+                let json = serde_json::to_string(&brief).unwrap();
+                let text = describe_site_brief(&brief);
+                for hash in &hashes {
+                    assert!(!json.contains(hash) && !text.contains(hash));
+                }
+            }
         }
     }
 
@@ -1728,9 +2063,9 @@ mod tests {
     #[test]
     fn site_brief_excludes_activity_that_precedes_confirmed_tab_ownership() {
         let mut observed = Observations::default();
-        observed.changed(&Access::Host, "t1", true);
+        observed.changed(&Access::Host, "t1", Err(()));
         observed.opened(&Access::Agent, "t1".into(), None);
-        assert!(observed.tabs[0].mixed);
+        assert!(matches!(&observed.scopes["t1"].before_mix, Some(Ok(known)) if known.is_empty()));
         observed.closed("t1");
         assert!(observed.tabs.is_empty());
         assert_eq!(observed.dropped, 1);
@@ -1780,8 +2115,11 @@ mod tests {
         assert!(json.len() < 128 << 10);
         assert!(text.len() < 9 << 10);
         assert!(
-            text.contains("clast-browser site-brief TAB --json brief.json")
-                && text.contains("fields_omitted="),
+            text.contains("Text limit reached. Omitted")
+                && text.contains(" endpoints")
+                && text.contains("fields_omitted=")
+                && !text.contains("clast-browser")
+                && !text.contains("--json"),
             "{text}"
         );
         assert!(!text.contains("body-value") && !json.contains("body-value"));

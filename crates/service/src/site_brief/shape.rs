@@ -17,6 +17,8 @@ pub(super) const MAX_BODY: usize = 256 << 10;
 pub(super) const MAX_FIELDS: usize = 64;
 const MAX_NAME: usize = 40;
 pub(super) const MAX_SEGMENTS: usize = 7;
+// The longest single string a credential could be copied into is a route.
+pub(super) const MAX_CREDENTIAL_TEXT: usize = MAX_SEGMENTS * (MAX_NAME + 1);
 const MAX_FIELD_PATH: usize = 80;
 const MAX_DEPTH: usize = 5;
 const MAX_ARRAY: usize = 16;
@@ -26,11 +28,15 @@ const MAX_CREDENTIAL_BYTES: usize = 512 << 10;
 
 #[derive(Default)]
 pub(super) struct Values {
-    /// True for a body value, which can be evidence for a value-keyed object.
-    plain: HashMap<String, bool>,
+    plain: HashSet<String>,
+    response_strings: HashSet<String>,
+    /// True once a key appeared in more than one object in the parsed bodies.
+    field_names: HashMap<String, bool>,
     path_values: HashSet<String>,
     credentials: HashSet<String>,
     credential_bytes: usize,
+    seen_credentials: [HashSet<String>; 2],
+    seen_credential_bytes: usize,
     pub(super) plain_omitted: bool,
     pub(super) credentials_overflow: bool,
     pub(super) redaction_incomplete: bool,
@@ -41,28 +47,31 @@ impl Values {
         self.add_value(value, false);
     }
 
-    fn add_value(&mut self, value: &str, body_value: bool) {
+    fn add_value(&mut self, value: &str, response_string: bool) {
         if value.is_empty() || value.len() > MAX_NAME * 8 {
             return;
         }
-        if let Some(from_body) = self.plain.get_mut(value)
-            && (!body_value || *from_body)
-        {
+        let seen = if response_string {
+            &self.response_strings
+        } else {
+            &self.plain
+        };
+        if seen.contains(value) {
             return;
         }
         for view in View::all(value)
             .into_iter()
             .filter(|v| v.text.len() <= MAX_NAME)
         {
-            if let Some(probe) = self.path_values.take(&view.text) {
+            if response_string {
+                self.response_strings.insert(view.text);
+            } else if let Some(probe) = self.path_values.take(&view.text) {
                 // Reserve space for known route candidates even after the
                 // general value sample fills.
-                *self.plain.entry(probe).or_default() |= body_value;
-            } else if let Some(from_body) = self.plain.get_mut(&view.text) {
-                *from_body |= body_value;
+                self.plain.insert(probe);
             } else if self.plain.len() < MAX_VALUES {
-                self.plain.insert(view.text, body_value);
-            } else {
+                self.plain.insert(view.text);
+            } else if !self.plain.contains(&view.text) {
                 self.plain_omitted = true;
             }
         }
@@ -70,39 +79,50 @@ impl Values {
 
     pub(super) fn header(&mut self, name: &str, value: &str) {
         for (value, explicitly_named) in redact::header_values(name, value) {
-            self.learn(
-                &value,
-                if explicitly_named {
-                    0
-                } else {
-                    MIN_CREDENTIAL_BYTES
-                },
-            );
+            self.learn(&value, explicitly_named);
         }
     }
 
-    fn learn(&mut self, value: &str, min_bytes: usize) {
-        if self.credentials_overflow || value.len() < min_bytes || !redact::hides(value) {
+    fn learn(&mut self, value: &str, named: bool) {
+        if self.credentials_overflow || !redact::hides(value) {
             return;
         }
-        if value.len() > MAX_CREDENTIAL_BYTES {
-            self.credentials_overflow = true;
+        if !may_decode(value) {
+            if !self.credentials.contains(value) && credential_candidate(value, named) {
+                self.keep_credential(value.into());
+            }
             return;
+        }
+        let seen = &mut self.seen_credentials[usize::from(named)];
+        if seen.contains(value) {
+            return;
+        }
+        // Memoization is optional. Only distinct usable forms count toward
+        // the fail-closed redaction limit.
+        if seen.len() < MAX_VALUES
+            && self.seen_credential_bytes + value.len() <= MAX_CREDENTIAL_BYTES
+        {
+            seen.insert(value.into());
+            self.seen_credential_bytes += value.len();
         }
         for view in View::all(value) {
             let value = view.text;
-            if value.len() < min_bytes
-                || !redact::hides(&value)
-                || self.credentials.contains(&value)
-            {
+            if !credential_candidate(&value, named) || self.credentials.contains(&value) {
                 continue;
             }
-            if self.credentials.len() >= MAX_VALUES
-                || self.credential_bytes + value.len() > MAX_CREDENTIAL_BYTES
-            {
-                self.credentials_overflow = true;
+            self.keep_credential(value);
+            if self.credentials_overflow {
                 break;
             }
+        }
+    }
+
+    fn keep_credential(&mut self, value: String) {
+        if self.credentials.len() >= MAX_VALUES
+            || self.credential_bytes + value.len() > MAX_CREDENTIAL_BYTES
+        {
+            self.credentials_overflow = true;
+        } else {
             self.credential_bytes += value.len();
             self.credentials.insert(value);
         }
@@ -137,7 +157,7 @@ impl Values {
 
     pub(super) fn url_credentials(&mut self, url: &Url) {
         for value in std::iter::once(url.username()).chain(url.password()) {
-            self.learn(value, 0);
+            self.learn(value, true);
         }
         let pairs: Vec<_> = url.query_pairs().collect();
         let oauth = redact::is_oauth(pairs.iter().map(|(name, _)| name.as_ref()));
@@ -147,35 +167,45 @@ impl Values {
                 && let Ok(extension) = serde_json::from_str(&value)
                 && let Some(hash) = graphql::persisted_hash(&extension)
             {
-                self.learn(hash, 0);
+                self.learn(hash, true);
+            }
+            if name == "query" && graphql::hash_like(&value) {
+                self.learn(&value, true);
             }
         }
     }
 
     fn parameter_credential(&mut self, name: &str, value: &str, oauth: bool) {
-        if redact::is_secret_parameter(name, oauth) {
-            self.learn(value, 0);
-        }
+        self.learn(value, redact::is_secret_parameter(name, oauth));
     }
 
     fn json(&mut self, value: &Value, response: bool) {
         match value {
             Value::String(value) => self.add_value(value, response),
-            Value::Number(value) => self.add_value(&value.to_string(), response),
+            Value::Number(value) => self.add(&value.to_string()),
             Value::Array(values) => values.iter().for_each(|v| self.json(v, response)),
             Value::Object(values) => {
                 let oauth =
                     values.contains_key("grant_type") || values.contains_key("code_verifier");
                 for (key, value) in values {
-                    if let Some(value) = value.as_str()
-                        && (redact::is_secret(key) || (oauth && key == "code"))
-                    {
-                        self.learn(value, 0);
+                    if identifier(key) {
+                        self.field_names
+                            .entry(key.clone())
+                            .and_modify(|repeated| *repeated = true)
+                            .or_insert(false);
+                    }
+                    if let Some(value) = value.as_str() {
+                        self.learn(
+                            value,
+                            redact::is_secret(key)
+                                || (oauth && key == "code")
+                                || (key == "query" && graphql::hash_like(value)),
+                        );
                     }
                     if key == "extensions"
                         && let Some(hash) = graphql::persisted_hash(value)
                     {
-                        self.learn(hash, 0);
+                        self.learn(hash, true);
                     }
                     self.json(value, response);
                 }
@@ -183,6 +213,36 @@ impl Values {
             _ => {}
         }
     }
+}
+
+fn credential_candidate(value: &str, named: bool) -> bool {
+    if value.len() > MAX_CREDENTIAL_TEXT
+        || !redact::hides(value)
+        || value.starts_with(['/', '\\'])
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.contains("://")
+    {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if named {
+        return bytes.len() >= MIN_CREDENTIAL_BYTES || !bytes.iter().all(u8::is_ascii_lowercase);
+    }
+    if bytes.len() < MIN_CREDENTIAL_BYTES {
+        return false;
+    }
+    let lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let upper = bytes.iter().any(u8::is_ascii_uppercase);
+    ((lower || upper) && bytes.iter().any(u8::is_ascii_digit))
+        || (lower
+            && upper
+            && bytes.iter().any(u8::is_ascii_punctuation)
+            && bytes.iter().collect::<HashSet<_>>().len() >= MIN_CREDENTIAL_BYTES)
+}
+
+fn may_decode(value: &str) -> bool {
+    value.contains(['%', '\\', '&'])
 }
 
 pub(super) struct Names<'a> {
@@ -211,17 +271,18 @@ impl Names<'_> {
     }
 
     fn value(&self, text: &str) -> bool {
-        self.values.plain.contains_key(text)
-            || View::all(text)
-                .iter()
-                .any(|view| self.values.plain.contains_key(&view.text))
+        let seen = |text: &str| {
+            self.values.plain.contains(text) || self.values.response_strings.contains(text)
+        };
+        seen(text) || (may_decode(text) && View::all(text).iter().any(|view| seen(&view.text)))
     }
 
     fn body_value(&self, text: &str) -> bool {
-        self.values.plain.get(text) == Some(&true)
-            || View::all(text)
-                .iter()
-                .any(|view| self.values.plain.get(&view.text) == Some(&true))
+        self.values.response_strings.contains(text)
+            || (may_decode(text)
+                && View::all(text)
+                    .iter()
+                    .any(|view| self.values.response_strings.contains(&view.text)))
     }
 
     pub(super) fn path(&self, url: &Url, inferred: u8) -> String {
@@ -417,7 +478,8 @@ enum Node {
     Array(Vec<Node>),
     Object {
         fields: Vec<(String, Node)>,
-        complete: bool,
+        extra_keys: Vec<String>,
+        homogeneous: bool,
         id_map: bool,
     },
 }
@@ -443,20 +505,24 @@ impl Node {
                 Self::Array(items)
             }
             Value::Object(values) => {
-                let id_map = id_key_map(&values);
-                let len = values.len();
+                let first = values.values().next().map(std::mem::discriminant);
+                let homogeneous = values
+                    .values()
+                    .all(|v| first == Some(std::mem::discriminant(v)));
+                let id_map = id_key_map(&values, homogeneous);
                 let mut fields = Vec::new();
-                for (key, value) in values {
-                    if depth == MAX_DEPTH || *remaining == 0 {
-                        break;
-                    }
+                let mut values = values.into_iter();
+                while depth < MAX_DEPTH
+                    && *remaining != 0
+                    && let Some((key, value)) = values.next()
+                {
                     fields.push((key, Self::project(value, depth + 1, remaining, omitted)));
                 }
-                let complete = len == fields.len();
-                *omitted += (len - fields.len()) as u64;
+                *omitted += values.len() as u64;
                 Self::Object {
                     fields,
-                    complete,
+                    extra_keys: values.map(|(key, _)| key).collect(),
+                    homogeneous,
                     id_map,
                 }
             }
@@ -588,10 +654,11 @@ impl Fields {
         match node {
             Node::Object {
                 fields,
-                complete,
+                extra_keys,
+                homogeneous,
                 id_map,
             } => {
-                let map = *id_map || (*complete && dynamic_map(fields, names));
+                let map = *id_map || dynamic_map(fields, extra_keys, *homogeneous, names);
                 for (index, (key, value)) in fields.iter().enumerate() {
                     if Instant::now() >= until {
                         self.omitted += (fields.len() - index) as u64;
@@ -653,18 +720,29 @@ impl Fields {
     }
 }
 
-fn id_key_map(fields: &serde_json::Map<String, Value>) -> bool {
+fn id_key_map(fields: &serde_json::Map<String, Value>, homogeneous: bool) -> bool {
     let value_key = |key: &str| id_shape(key) || key.contains('@');
-    let first = fields.values().next().map(std::mem::discriminant);
     fields.keys().any(|key| value_key(key))
-        && (fields.keys().all(|key| value_key(key))
-            || fields
-                .values()
-                .all(|v| first == Some(std::mem::discriminant(v))))
+        && (homogeneous || fields.keys().all(|key| value_key(key)))
 }
 
-fn dynamic_map(fields: &[(String, Node)], names: &Names) -> bool {
-    if !fields.is_empty() && fields.iter().all(|(key, _)| names.body_value(key)) {
+fn dynamic_map(
+    fields: &[(String, Node)],
+    extra_keys: &[String],
+    homogeneous: bool,
+    names: &Names,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let all_keys = fields.iter().map(|(key, _)| key).chain(extra_keys);
+    if all_keys.clone().all(|key| names.body_value(key))
+        || (homogeneous
+            && all_keys.clone().any(|key| {
+                names.values.field_names.get(key) == Some(&false) && names.body_value(key)
+            }))
+        || (!extra_keys.is_empty() && fields.iter().all(|(key, _)| names.body_value(key)))
+    {
         return true;
     }
     let mut matching = fields
@@ -672,10 +750,8 @@ fn dynamic_map(fields: &[(String, Node)], names: &Names) -> bool {
         .filter(|(key, _)| names.body_value(key))
         .filter_map(|(_, node)| match node {
             Node::Object {
-                fields,
-                complete: true,
-                ..
-            } => Some(fields),
+                fields, extra_keys, ..
+            } if extra_keys.is_empty() => Some(fields),
             _ => None,
         });
     let Some(first) = matching.next().filter(|fields| !fields.is_empty()) else {

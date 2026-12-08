@@ -158,11 +158,9 @@ pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<(Cow<'a, str>
                 .or_else(|_| STANDARD_NO_PAD.decode(credential))
                 && let Some(colon) = decoded.iter().position(|&b| b == b':')
             {
-                values.extend(
-                    [&decoded[..colon], &decoded[colon + 1..]]
-                        .into_iter()
-                        .map(|bytes| Cow::Owned(String::from_utf8_lossy(bytes).into_owned())),
-                );
+                values.push(Cow::Owned(
+                    String::from_utf8_lossy(&decoded[colon + 1..]).into_owned(),
+                ));
             }
         } else {
             values.extend(auth_parameters(credential).map(Cow::Borrowed));
@@ -181,8 +179,14 @@ fn auth_parameters(mut rest: &str) -> impl Iterator<Item = &str> {
         } else {
             param.split_at(param.find(',').unwrap_or(param.len()))
         };
+        let name = &rest[..key];
         rest = tail.trim_start().strip_prefix(',').unwrap_or_default();
-        Some(value.trim())
+        Some((name, value.trim()))
+    })
+    .filter_map(|(name, value)| {
+        let name = name.to_ascii_lowercase();
+        (matches!(name.as_str(), "response" | "nonce" | "cnonce" | "opaque") || is_secret(&name))
+            .then_some(value)
     })
 }
 

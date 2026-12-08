@@ -9,22 +9,20 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
     const PAGE_LIMIT: usize = 1 << 10;
 
     let mut text = String::new();
-    let mut shortened = false;
-    if !brief.pages.is_empty() {
-        let mut pages = brief.pages.join(", ");
-        if pages.len() > PAGE_LIMIT {
-            let end = pages
-                .match_indices(", ")
-                .map(|(i, _)| i)
-                .take_while(|&i| i <= PAGE_LIMIT)
-                .last()
-                .unwrap_or(0);
-            pages.truncate(end);
-            pages.push_str(", …");
-            shortened = true;
+    let mut page_count = 0;
+    for page in &brief.pages {
+        let prefix = if page_count == 0 { "Pages: " } else { ", " };
+        if text.len() + prefix.len() + page.len() > PAGE_LIMIT {
+            break;
         }
-        let _ = writeln!(text, "Pages: {pages}");
+        let _ = write!(text, "{prefix}{page}");
+        page_count += 1;
     }
+    if page_count != 0 {
+        text.push('\n');
+    }
+    let pages_end = text.len();
+    let mut endpoint_ends = Vec::new();
     for (index, endpoint) in brief.endpoints.iter().enumerate() {
         let source = match endpoint.source {
             BriefSource::Traffic => "observed in traffic",
@@ -55,6 +53,7 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
                 let _ = writeln!(text, "  {label}: {}", describe_fields(fields));
             }
         }
+        endpoint_ends.push(text.len());
     }
     let mut actions_and_selectors = String::new();
     for action in &brief.actions {
@@ -77,19 +76,21 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
         );
     }
     let room = LIMIT.saturating_sub(actions_and_selectors.len());
-    if text.len() > room {
-        let line = text
-            .match_indices('\n')
-            .map(|(at, _)| at + 1)
-            .take_while(|&end| end <= room)
+    let endpoint_count = endpoint_ends.partition_point(|&end| end <= room);
+    text.truncate(
+        endpoint_ends[..endpoint_count]
             .last()
-            .unwrap_or(0);
-        text.truncate(line);
-        shortened = true;
-    }
+            .copied()
+            .unwrap_or(pages_end),
+    );
     text.push_str(&actions_and_selectors);
-    if shortened {
-        text.push_str("Text limit reached. Save the full brief with clast-browser site-brief TAB --json brief.json.\n");
+    let missing_pages = brief.pages.len() - page_count;
+    let missing_endpoints = brief.endpoints.len() - endpoint_count;
+    if missing_pages != 0 || missing_endpoints != 0 {
+        let _ = writeln!(
+            text,
+            "Text limit reached. Omitted {missing_pages} pages and {missing_endpoints} endpoints."
+        );
     }
     if !brief.gaps.is_empty() {
         text.push_str("Gaps:");

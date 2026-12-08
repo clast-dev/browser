@@ -613,6 +613,7 @@ struct Stream {
     tab_secrets: secrets::Tabs,
     journal: journal::Session,
     brief: std::sync::Mutex<site_brief::Observations>,
+    brief_transition: tokio::sync::Mutex<()>,
     /// Who each of its commits belongs to, for the history (#97).
     history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
@@ -633,6 +634,7 @@ impl Stream {
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
             brief: std::sync::Mutex::default(),
+            brief_transition: tokio::sync::Mutex::default(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
         })
@@ -3041,7 +3043,16 @@ impl<E: Engine> Service<E> {
             {
                 let tab = client_tab(raw.clone(), epoch);
                 let registered = lock(&ws.tabs).is_open(&tab);
-                lock(&ws.events.brief).changed(access, &tab, registered);
+                if registered {
+                    site_brief::before_action(
+                        &*context,
+                        &ws.events,
+                        access,
+                        &tab,
+                        &TabId(raw.clone()),
+                    )
+                    .await;
+                }
                 if agent || action.is_some() {
                     let point = context.traffic_point(&TabId(raw.clone())).await.ok();
                     if let (Some(action), Some(point)) = (action, point) {
