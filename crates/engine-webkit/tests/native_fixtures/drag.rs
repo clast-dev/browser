@@ -147,7 +147,10 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     // The same across calls, resting on the target.
     page.press_and_move([210.0, 115.0]);
     page.send(vec![moved(B), moved(B)]).unwrap();
+    let up = std::time::Instant::now();
     page.send(vec![Mouse::Up(B)]).unwrap();
+    // Without WebKit's word that the drop ran, the engine waits a second.
+    assert!(up.elapsed().as_millis() < 900, "{:?}", up.elapsed());
     page.logged(dropped);
 
     // Let go over an element that takes no drop.
@@ -234,13 +237,29 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     assert!(log.contains(want) && !log.contains("dragend:none"), "{log}");
     page.eval("f.remove(); ''");
 
-    // A lost event of a press the page saw fails; so does a drag WebKit
-    // started without handing it over.
-    page.clear();
-    page.send(vec![Mouse::Down(C)]).unwrap();
-    let lost = without(sel!(mouseDragged:), || page.send(vec![moved(B)]));
-    assert!(matches!(lost, Err(EngineError::Interrupted(_))), "{lost:?}");
-    page.send(vec![Mouse::Up(C)]).unwrap();
+    // A drag ends with its document: the next one gets no drop. Between the
+    // agent's moves, the drag pasteboard is the person's.
+    page.press_and_move(B);
+    // SAFETY: AppKit initializes this immutable constant.
+    let name = unsafe { NSPasteboardNameDrag };
+    assert_eq!(&*NSPasteboard::pasteboardWithName(name).name(), name);
+    let (shared, id) = (context.clone(), tab.clone());
+    run_on_worker(runtime, run_loop, async move {
+        shared
+            .navigate(&id, &fixture_url("drag.html"))
+            .await
+            .unwrap();
+    });
+    let stopped = page.send(vec![moved(B)]);
+    assert!(
+        matches!(stopped, Err(EngineError::Interrupted(_))),
+        "{stopped:?}"
+    );
+    page.send(vec![Mouse::Up(B)]).unwrap();
+    page.logged("");
+
+    // A drag WebKit started without handing it over fails, and leaves the
+    // button up.
     page.send(vec![Mouse::Down(A)]).unwrap();
     let lost = without(sel!(beginDraggingSessionWithItems:event:source:), || {
         page.send(vec![moved([A[0] + 30.0, A[1]]), moved(B)])
@@ -249,6 +268,8 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
         matches!(&lost, Err(EngineError::Interrupted(m)) if m.contains("HTML drag")),
         "{lost:?}"
     );
+    let held = page.send(vec![moved(B)]);
+    assert!(matches!(held, Err(EngineError::Interrupted(_))), "{held:?}");
 
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");

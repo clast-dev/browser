@@ -125,6 +125,14 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let shared = context.clone();
     let tab_id = tab.clone();
     PERSON_BUTTONS.store(1, Ordering::SeqCst);
+    // With an editable focused, WebKit asks the input method about each
+    // event first.
+    eval(
+        run_loop,
+        &view,
+        "const i = document.createElement('input'); i.id = 'field'; document.body.append(i); \
+         i.focus({ preventScroll: true }); ''",
+    );
     run_on_worker(runtime, run_loop, async move {
         let text = shared.snapshot(&tab_id).await.unwrap().text;
         let board = line_ref(&text, "canvas \"Board\"");

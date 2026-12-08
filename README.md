@@ -912,8 +912,8 @@ points inside an element, named in the element's own frame:
   is not key, and the page sees `buttons` 0 for it and 1 during a press,
   whatever the person's own mouse does. An HTML drag (`draggable`) runs in
   the page view alone, from `dragstart` to `drop` and `dragend`, with its data
-  off the person's drag pasteboard. A drag or release the page never gets
-  fails with `interrupted`.
+  off the person's drag pasteboard. A new document ends it. A drag that
+  cannot go on fails with `interrupted`, with the button released.
   A host also declares `pointer_hold` to support `down` across calls.
   Hosted WebKit needs unit page zoom for pointer input and element
   screenshots. Its screenshots can capture elements that fit inside the

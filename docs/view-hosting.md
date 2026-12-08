@@ -334,12 +334,13 @@ A page's HTML drag makes WebKit ask its view for an AppKit dragging session,
 which follows the window server's cursor. For a drag that began with the
 engine's press, the view starts none: `engine-webkit/src/drag.rs` makes the
 dragging destination and source calls itself, at the points of the next
-pointer events. While the engine holds the button, the drag pasteboard's name
-finds a private pasteboard in this process. After such a drag WebKit ignores
-left-button moves until the next press, so hovers go as right-button moves
-with no button held. The native drag fixture checks drops, refused drops,
-takeovers, detaching, a drag out of a frame and the errors for lost events on
-`drag.html`.
+pointer events. While a held move is on its way to a page, which may start a
+drag with it, the drag pasteboard's name finds a private pasteboard in this
+process: WebKit looks it up without saying for which view. After such a drag
+WebKit ignores left-button moves until the next press, so hovers go as
+right-button moves with no button held. The native drag fixture checks drops,
+refused drops, takeovers, detaching, navigation, a drag out of a frame and the
+error for a drag WebKit does not hand over on `drag.html`.
 
 Pointer coverage uses page zoom 1 and the left button. After a live host
 reattaches, the fixture checks that pointer calls with the old screenshot's

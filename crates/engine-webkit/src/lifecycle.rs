@@ -89,7 +89,7 @@ define_class!(
             image: &NSImage,
             at: NSPoint,
             offset: NSSize,
-            event: &NSEvent,
+            event: Option<&NSEvent>,
             pasteboard: &NSPasteboard,
             source: &AnyObject,
             slide_back: bool,
@@ -110,7 +110,7 @@ define_class!(
         fn begin_dragging(
             &self,
             items: &AnyObject,
-            event: &NSEvent,
+            event: Option<&NSEvent>,
             source: &AnyObject,
         ) -> *mut AnyObject {
             if crate::pointer::begin_drag(self, event) {
@@ -121,6 +121,13 @@ define_class!(
                 msg_send![super(self), beginDraggingSessionWithItems: items, event: event,
                     source: source]
             }
+        }
+
+        #[unsafe(method(_web_didPerformDragOperation:))]
+        fn did_perform_drag(&self, handled: bool) {
+            crate::drag::performed(self);
+            // SAFETY: forward WebKit's own callback, which it just called.
+            unsafe { msg_send![super(self), _web_didPerformDragOperation: handled] }
         }
     }
 );

@@ -7,48 +7,57 @@
 //! it here, and the next pointer events reach the view as the dragging
 //! destination and source calls AppKit would make.
 //!
-//! The person's drag pasteboard stays theirs: while this engine holds the
-//! button, WebKit's writes to it land on a pasteboard of the drag's own.
+//! The person's drag pasteboard stays theirs: while a move of this engine's
+//! may start a drag, WebKit's writes to it land on one of the drag's own.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use clast_browser_engine::{EngineError, Result};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    ClassType as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _,
-    define_class, msg_send, sel,
+    ClassType as _, DefinedClass as _, MainThreadOnly, Message as _, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingInfo,
-    NSDraggingItem, NSDraggingItemEnumerationOptions, NSImage, NSPasteboard, NSPasteboardNameDrag,
+    NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingInfo, NSDraggingItem,
+    NSDraggingItemEnumerationOptions, NSImage, NSPasteboard, NSPasteboardNameDrag,
     NSPasteboardReadingOptionKey, NSSpringLoadingHighlight, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSInteger, NSPoint, NSString, NSURL};
 use objc2_web_kit::WKWebView;
 
 use crate::page::evaluate_script;
-use crate::pointer::{SETTLE, address, any_held, in_window, person_presses};
+use crate::pointer::{DELIVERY, SETTLE, address, in_window};
+
+/// A pasteboard only this module names.
+struct Private(Retained<NSPasteboard>);
+
+impl Private {
+    fn new() -> Self {
+        Self(NSPasteboard::pasteboardWithUniqueName())
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        // The pasteboard server keeps a named pasteboard past its last user.
+        // SAFETY: no one else uses this one.
+        unsafe { msg_send![&*self.0, releaseGlobally] }
+    }
+}
 
 struct InfoState {
     view: Retained<WKWebView>,
-    pasteboard: Retained<NSPasteboard>,
+    pasteboard: Private,
     /// Where the pointer is, in the window's coordinates.
     at: Cell<NSPoint>,
     /// The view has had `draggingEntered:`.
     entered: Cell<bool>,
     sequence: NSInteger,
     valid_items: Cell<NSInteger>,
-}
-
-impl Drop for InfoState {
-    fn drop(&mut self) {
-        // The pasteboard server keeps a named pasteboard past its last user.
-        // SAFETY: this one is the drag's own.
-        unsafe { msg_send![&*self.pasteboard, releaseGlobally] }
-    }
 }
 
 define_class!(
@@ -99,7 +108,7 @@ define_class!(
 
         #[unsafe(method_id(draggingPasteboard))]
         fn draggingPasteboard(&self) -> Retained<NSPasteboard> {
-            self.ivars().pasteboard.clone()
+            self.ivars().pasteboard.0.clone()
         }
 
         #[unsafe(method_id(draggingSource))]
@@ -220,11 +229,41 @@ impl DragInfo {
 thread_local! {
     /// The drag in progress in each view (its address).
     static DRAGS: RefCell<HashMap<usize, Retained<DragInfo>>> = RefCell::default();
-    /// Takes the next drag's data in place of the person's drag pasteboard.
-    static STAGED: RefCell<Option<Retained<NSPasteboard>>> = const { RefCell::new(None) };
+    /// How many [`Starting`] there are.
+    static STARTING: Cell<usize> = const { Cell::new(0) };
+    /// Takes the data of the drag a move starts, in place of the person's
+    /// drag pasteboard.
+    static STAGED: RefCell<Option<Private>> = const { RefCell::new(None) };
     static SEQUENCE: Cell<NSInteger> = const { Cell::new(0) };
+    /// The views (their addresses) with a drop the page has yet to run.
+    static DROPPING: RefCell<HashSet<usize>> = RefCell::default();
     /// The views (their addresses) whose last press ended as a drag.
     static ENDED: RefCell<HashSet<usize>> = RefCell::default();
+}
+
+/// A held move on its way to a page, which may start a drag with it.
+pub(crate) struct Starting(());
+
+impl Starting {
+    pub(crate) fn new() -> Self {
+        STARTING.set(STARTING.get() + 1);
+        Self(())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let last = STARTING.try_with(|s| s.replace(s.get() - 1) == 1);
+        if last == Ok(true) {
+            // Data of a drag the page gave up before it began.
+            let _ = STAGED.try_with(RefCell::take);
+        }
+    }
+}
+
+/// WebKit ran the drop in `view`'s page, whichever process its frame is in.
+pub(crate) fn performed(view: &WKWebView) {
+    DROPPING.with_borrow_mut(|d| d.remove(&address(view)));
 }
 
 /// Whether a drag ended in `view` with no press since.
@@ -256,8 +295,8 @@ pub(crate) fn active(view: &WKWebView) -> bool {
 
 /// WebKit starts a drag that this engine's press began. `held_at` is where
 /// the button is down. With it up again, or the drag's data not staged here,
-/// the drag ends at once.
-pub(crate) fn begin(view: &WKWebView, held_at: Option<[f64; 2]>) {
+/// the drag ends at once: `false`.
+pub(crate) fn begin(view: &WKWebView, held_at: Option<[f64; 2]>) -> bool {
     let staged = STAGED.take();
     let at = held_at.and_then(|at| in_window(view, at).ok());
     let keep = staged.is_some() && at.is_some();
@@ -265,7 +304,7 @@ pub(crate) fn begin(view: &WKWebView, held_at: Option<[f64; 2]>) {
     SEQUENCE.set(sequence);
     let info = DragInfo::alloc(view.mtm()).set_ivars(InfoState {
         view: view.retain(),
-        pasteboard: staged.unwrap_or_else(NSPasteboard::pasteboardWithUniqueName),
+        pasteboard: staged.unwrap_or_else(Private::new),
         at: Cell::new(at.unwrap_or(NSPoint::ZERO)),
         entered: Cell::new(false),
         sequence,
@@ -278,6 +317,7 @@ pub(crate) fn begin(view: &WKWebView, held_at: Option<[f64; 2]>) {
     } else {
         info.end(NSDragOperation::None);
     }
+    keep
 }
 
 fn stopped() -> EngineError {
@@ -334,6 +374,9 @@ pub(crate) fn release(
         // The answer to the updates before this one.
         let operation = info.enter_or_update();
         let sender: &ProtocolObject<dyn NSDraggingInfo> = ProtocolObject::from_ref(&*info);
+        if operation != NSDragOperation::None {
+            DROPPING.with_borrow_mut(|d| d.insert(address(&view)));
+        }
         // SAFETY: AppKit's own calls to a dragging destination.
         let dropped = operation != NSDragOperation::None
             && unsafe {
@@ -341,19 +384,38 @@ pub(crate) fn release(
                     && msg_send![&*view, performDragOperation: sender]
             };
         if !dropped {
+            performed(&view);
             info.exit();
         }
-        evaluate_script(&view.clone(), SETTLE, move |settled| {
+        let deadline = Instant::now() + DELIVERY;
+        after_drop(view.clone(), deadline, move |settled| {
             info.end(if dropped {
                 operation
             } else {
                 NSDragOperation::None
             });
             match settled {
-                Ok(_) => evaluate_script(&view, SETTLE, move |r| done(r.map(drop))),
+                Ok(()) => evaluate_script(&view, SETTLE, move |r| done(r.map(drop))),
                 Err(e) => done(Err(e)),
             }
         });
+    });
+}
+
+/// Answers once the page ran the drop, or at `deadline` for a WebKit that
+/// does not say so ([`performed`]).
+fn after_drop(
+    view: Retained<WKWebView>,
+    deadline: Instant,
+    done: impl FnOnce(Result<()>) + 'static,
+) {
+    evaluate_script(&view.clone(), SETTLE, move |settled| {
+        let waiting = DROPPING.with_borrow(|d| d.contains(&address(&view)));
+        if settled.is_ok() && waiting && Instant::now() < deadline {
+            return after_drop(view, deadline, done);
+        }
+        performed(&view);
+        done(settled.map(drop));
     });
 }
 
@@ -373,10 +435,10 @@ pub(crate) fn cancel(view: &WKWebView) -> bool {
 static NAMED: OnceLock<Imp> = OnceLock::new();
 
 /// WebKit looks the drag pasteboard up by name in this process to write a
-/// drag's data, before it asks for the session. From the first press on,
-/// that name finds a pasteboard of the drag's own while this engine holds
-/// the button, as in WebKit's own test harness. A press of the person's in
-/// this app keeps the real one.
+/// drag's data, before it asks for the session, and does not say for which
+/// view. From the first press on, that name finds a pasteboard of the drag's
+/// own while a held move is on its way ([`Starting`], some milliseconds), as
+/// in WebKit's own test harness; at any other time it is the person's.
 pub(crate) fn keep_pasteboard() {
     type Named = unsafe extern "C-unwind" fn(&AnyClass, Sel, &NSString) -> *mut NSPasteboard;
     unsafe extern "C-unwind" fn named(
@@ -386,15 +448,9 @@ pub(crate) fn keep_pasteboard() {
     ) -> *mut NSPasteboard {
         // SAFETY: AppKit initializes this immutable constant.
         let drag = unsafe { NSPasteboardNameDrag };
-        if let Some(mtm) = MainThreadMarker::new()
-            && name == drag
-            && any_held()
-            && !(person_presses() && NSApplication::sharedApplication(mtm).isActive())
-        {
-            let staged = STAGED.with_borrow_mut(|s| {
-                s.get_or_insert_with(NSPasteboard::pasteboardWithUniqueName)
-                    .clone()
-            });
+        // Other threads have no moves, so they always get the original.
+        if name == drag && STARTING.try_with(Cell::get).is_ok_and(|n| n > 0) {
+            let staged = STAGED.with_borrow_mut(|s| s.get_or_insert_with(Private::new).0.clone());
             return Retained::autorelease_return(staged);
         }
         let original = NAMED.get().expect("installed before use");
