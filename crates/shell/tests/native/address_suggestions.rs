@@ -16,8 +16,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityListRole, NSAppearance,
     NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField,
-    NSTrackingAreaOptions, NSView, NSWindow,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSScrollView,
+    NSTextField, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSString};
 use objc2_web_kit::WKWebView;
@@ -576,6 +576,10 @@ pub(crate) fn run() {
                 })
                 .unwrap();
             let native = chrome.window().unwrap();
+            // An occluded GPUI window does not draw. The active app can raise its
+            // windows at any time, so stay above normal ones.
+            native.setLevel(NSFloatingWindowLevel);
+            native.orderFrontRegardless();
             let env = Env {
                 window,
                 shell,

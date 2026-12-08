@@ -16,7 +16,7 @@ use clast_browser_shell::{EndpointSource, Shell, ShellAssets, run_app};
 use gpui::{AppContext as _, AsyncApp, Entity};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
-use objc2_app_kit::{NSApplication, NSView, NSWindow};
+use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSView, NSWindow};
 use objc2_foundation::NSString;
 use objc2_web_kit::WKWebView;
 
@@ -181,6 +181,9 @@ async fn check(
         app.windows().iter().find(|w| w.title() == title)
     })
     .await;
+    // An occluded GPUI window does not draw. The active app can raise its
+    // windows at any time, so stay above normal ones.
+    native.setLevel(NSFloatingWindowLevel);
     native.orderFrontRegardless();
     let env = Env {
         shell,
