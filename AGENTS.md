@@ -19,21 +19,41 @@ Issue numbers from #600 to #999 that already appear in code comments and
 
 ## Gates
 
-Run before a PR; CI (`.github/workflows/ci.yml`) runs the same:
+The change decides the checks. Before a PR, run:
 
-- `cargo fmt --all --check`
-- `cargo clippy --all-targets --locked -- -D warnings`
-- `cargo test --locked` (downloads the pinned Chromium on first run, see
-  `docs/chromium.md`)
-- `scripts/licenses.sh check` for any dependency change. New dependencies:
-  latest stable, pinned exactly (`=x.y.z`), permissive licence (`deny.toml`).
+```sh
+cargo run -q --manifest-path scripts/check/Cargo.toml   # -- --print only lists them
+```
 
-`crates/shell`, `crates/engine-webkit` and `crates/view` are macOS code behind
-`cfg(target_os = "macos")`. CI runs on Linux, so run their native tests on a
-Mac before a PR that changes them. Each native test waits for the desktop
-itself (`tests/support/window_lock.rs`), so checkouts can run plain
-`cargo test` at the same time. Never wrap a build or the whole suite in
-`lockf`: everyone else's native tests wait for it.
+It reads the diff against `origin/main`, uncommitted files included, and runs
+what this host can:
+
+- Every change: format, lint and the tests that need no window (plain
+  `cargo test --locked`, which downloads the pinned Chromium on first run, see
+  `docs/chromium.md`).
+- A risky native area (logins and passwords, session and space separation,
+  parallel input, WebKit hosting): also that area's window tests. Add programs
+  when you know a risk the paths miss.
+- A visible or behaviour change (the `manual` line): run the real app or
+  service on its OS and try the change. The PR names the OS, commit, steps and
+  result, with a capture for anything visible and the command output
+  otherwise. A passing test is not this evidence.
+- An `elsewhere` check is still required: run it on the host it names, or the
+  PR says it is open and does not merge.
+
+New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
+(`deny.toml`).
+
+Window tests open real windows on a Mac. Run all of them with `-- window`, one
+with `-- window page_view`. `test = false` in the crate's `Cargo.toml` keeps
+them out of plain `cargo test`, and the lint check still compiles them
+(`cargo clippy --locked --test '*'`). All of them belong to a daily run on
+`main` and to releases (#277, not built yet). Until it exists, a maintainer's
+Mac runs `-- window` once a day and before each release.
+
+Each window test waits for the desktop itself (`tests/support/window_lock.rs`),
+so checkouts can run tests at the same time. Never wrap a build or the whole
+suite in `lockf`: everyone else's native tests wait for it.
 
 ## Scheduled queue
 
@@ -48,14 +68,13 @@ rules. Beyond those defaults:
 - Skip `status:deferred`, `needs:decision` and `spec` issues. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
   only a blocker closed as completed counts as done.
-- macOS work needs native tests on a Mac (see Gates): Linux CI never compiles
+- macOS work needs a Mac: Linux CI never compiles
   `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
-  That covers `crates/shell`, `crates/engine-webkit`, `crates/view`, the
-  launchd paths (`crates/service/src/activation.rs`, `crates/sdk/src/start.rs`,
-  `crates/sdk/src/unit.rs`) and any other macOS-gated item. Label such issues
-  `area:macos`; only a session on a Mac takes them. A Linux session skips
-  `area:macos` issues, and if a fix turns out to need macOS-gated code, it
-  adds the label, releases its claim and takes other work.
+  That is every change for which the check command (see Gates) lists `macos`
+  or `window` on Linux. Label such issues `area:macos`; only a session on a
+  Mac takes them. A Linux session skips `area:macos` issues, and if its diff
+  turns out to list either, it adds the label, releases its claim and takes
+  other work.
 - Mirror progress with `status:in-progress` and `status:in-review`, and
   remove them when the issue closes; these labels are display state, not
   ownership locks. A closed issue needs no label.

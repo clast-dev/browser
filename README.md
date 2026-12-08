@@ -2284,10 +2284,15 @@ tab and reloads its URL.
 ## Test
 
 ```sh
-cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo run -q --manifest-path scripts/check/Cargo.toml   # the checks your change needs
+cargo test --locked                                     # every test that needs no window
+cargo run -q --manifest-path scripts/check/Cargo.toml -- window             # all window tests (macOS)
+cargo run -q --manifest-path scripts/check/Cargo.toml -- window page_view   # one of them
 ```
+
+The window tests open real windows, so plain `cargo test` leaves them out;
+[AGENTS.md](AGENTS.md#gates) says when a change needs them. `--help` after
+`--` lists the command's options.
 
 Run the suite as one `cargo test` from the repository root. The fake engine is a
 dev-dependency feature of `service`, `cli` and `mcp`, so a separate
@@ -2300,8 +2305,8 @@ the in-memory fake engine; `crates/service/tests/hosted.rs` does the same for
 hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
 service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
-`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). CI runs these checks
-on every pull request.
+`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). CI runs format, lint
+and these tests on Linux for every pull request.
 
 ## Licences and advisories
 

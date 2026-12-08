@@ -1,0 +1,439 @@
+//! Prints and runs the checks a change needs (AGENTS.md, "Gates"). The path
+//! rules are in `rules.rs`; this file reads git and runs commands.
+
+mod rules;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use rules::{Change, Check, Host, Program};
+
+const HELP: &str = "\
+Prints the checks the current change needs and runs the ones this host can.
+The change is every file that differs from the merge base with --base,
+including uncommitted and untracked files.
+
+Usage:
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- [options]
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- window [program...] [--print]
+
+Options:
+  --base <ref>  Compare with this branch or commit (default: origin/main)
+  --print       Print the checks and run nothing
+  --help        Show this help
+
+window runs the native window tests, all of them or the named programs. They
+need a Mac and take the desktop in turns. A test of another crate with the
+same name as a program runs too.
+
+Exit status:
+  0  every automated check passed (or --print)
+  1  a check failed
+  2  wrong arguments, or git could not read the change
+  3  nothing failed, but a required check could not run on this host
+
+A \"manual\" line is yours to do. This command never marks it as passed.
+
+Examples:
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- --print
+  cargo run -q --manifest-path scripts/check/Cargo.toml
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- --base HEAD~1
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- window
+  cargo run -q --manifest-path scripts/check/Cargo.toml -- window page_view
+";
+
+/// The checkout this command was built from.
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The test programs that take the desktop lock: each includes
+/// `support/window_lock.rs`.
+fn programs(repo: &Path) -> std::io::Result<Vec<Program>> {
+    let mut programs = Vec::new();
+    for krate in std::fs::read_dir(repo.join("crates"))? {
+        let krate = krate?;
+        let Ok(tests) = std::fs::read_dir(krate.path().join("tests")) else {
+            continue;
+        };
+        for test in tests {
+            let path = test?.path();
+            if path.extension().is_some_and(|e| e == "rs")
+                && std::fs::read_to_string(&path)?.contains("support/window_lock.rs")
+            {
+                programs.push(Program {
+                    krate: krate.file_name().to_string_lossy().into_owned(),
+                    name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    programs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(programs)
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Every path that differs between the merge base with `base` and the working
+/// tree, plus untracked files. Without rename detection, a rename is a
+/// deleted and an added path, so both ends count.
+fn changes(repo: &Path, base: &str) -> Result<Vec<Change>, String> {
+    let from = git(repo, &["merge-base", base, "HEAD"]).map_err(|e| {
+        format!(
+            "no merge base with `{base}`: {e}\nFetch it, or name another base:\n  \
+             cargo run -q --manifest-path scripts/check/Cargo.toml -- --base HEAD~1"
+        )
+    })?;
+    let from = from.trim();
+    let diff = git(repo, &["diff", "--no-renames", "--name-only", "-z", from])?;
+    let untracked = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let paths: BTreeSet<&str> = diff
+        .split('\0')
+        .chain(untracked.split('\0'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let gated = |text: String| text.contains("target_os = \"macos\"");
+    Ok(paths
+        .into_iter()
+        .map(|path| Change {
+            path: path.to_owned(),
+            mac_gated: path.ends_with(".rs")
+                && !path.starts_with("scripts/")
+                && (std::fs::read_to_string(repo.join(path)).is_ok_and(gated)
+                    || git(repo, &["show", &format!("{from}:{path}")]).is_ok_and(gated)),
+        })
+        .collect())
+}
+
+fn shown(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|a| {
+            if a == "*" {
+                "'*'".to_owned()
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print(checks: &[Check]) {
+    for check in checks {
+        for command in &check.commands {
+            match check.elsewhere {
+                None => println!("  run        {:<9} {}", check.id, shown(command)),
+                Some(place) => println!(
+                    "  elsewhere  {:<9} {}  (run on {place})",
+                    check.id,
+                    shown(command)
+                ),
+            }
+        }
+    }
+}
+
+/// Runs one command in the repository. `Err` means it could not start.
+fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
+    eprintln!("==> {}", shown(command));
+    let mut child = if command[0].ends_with(".sh") {
+        Command::new(repo.join(&command[0]))
+    } else {
+        Command::new(&command[0])
+    };
+    child.args(&command[1..]).current_dir(repo);
+    // `cargo run` describes this package in the environment; a build started
+    // from here would see it and rebuild what reads it.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+            child.env_remove(name);
+        }
+    }
+    Ok(child.status()?.success())
+}
+
+/// Runs what this host can and reports the rest.
+fn execute(repo: &Path, checks: &[Check]) -> ExitCode {
+    let (mut passed, mut failed, mut not_run) = (Vec::new(), Vec::new(), Vec::new());
+    for check in checks {
+        if let Some(place) = check.elsewhere {
+            not_run.push(format!("{} (run on {place})", check.id));
+            continue;
+        }
+        // Every command runs, so one report names every failure.
+        let results: Vec<_> = check.commands.iter().map(|c| run(repo, c)).collect();
+        if results.iter().any(|r| matches!(r, Ok(false))) {
+            failed.push(check.id.to_owned());
+        } else if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
+            not_run.push(format!("{} (could not start: {e})", check.id));
+        } else {
+            passed.push(check.id.to_owned());
+        }
+    }
+    println!();
+    for (label, ids) in [
+        ("passed", &passed),
+        ("FAILED", &failed),
+        ("NOT RUN, still required", &not_run),
+    ] {
+        if !ids.is_empty() {
+            println!("{label}: {}", ids.join(", "));
+        }
+    }
+    if !failed.is_empty() {
+        ExitCode::from(1)
+    } else if !not_run.is_empty() {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+struct Args {
+    window: Option<Vec<String>>,
+    base: String,
+    print: bool,
+}
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
+    let mut parsed = Args {
+        window: None,
+        base: "origin/main".to_owned(),
+        print: false,
+    };
+    let mut args = args.peekable();
+    if args.next_if(|a| a == "window").is_some() {
+        parsed.window = Some(Vec::new());
+    }
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), &mut parsed.window) {
+            ("--help" | "-h", _) => return Ok(None),
+            ("--print", _) => parsed.print = true,
+            ("--base", None) => {
+                parsed.base = args
+                    .next()
+                    .ok_or("--base needs a ref, e.g. --base HEAD~1")?;
+            }
+            (name, Some(names)) if !name.starts_with('-') => names.push(arg),
+            _ => return Err(format!("unknown argument `{arg}`; see --help")),
+        }
+    }
+    Ok(Some(parsed))
+}
+
+fn check_change(args: Args) -> Result<ExitCode, String> {
+    let repo = repo();
+    let programs = programs(&repo).map_err(|e| format!("cannot read the tests: {e}"))?;
+    let host = Host {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+    };
+    let (checks, app) = if let Some(mut names) = args.window {
+        let known: Vec<&String> = programs.iter().map(|p| &p.name).collect();
+        if let Some(wrong) = names.iter().find(|n| !known.contains(n)) {
+            let known: Vec<&str> = known.iter().map(|n| n.as_str()).collect();
+            return Err(format!(
+                "no window program `{wrong}`. Programs: {}",
+                known.join(", ")
+            ));
+        }
+        if names.is_empty() {
+            names = known.into_iter().cloned().collect();
+        }
+        (vec![rules::window_tests(&names, host)], None)
+    } else {
+        let plan = rules::plan(&changes(&repo, &args.base)?, &programs);
+        if plan.files.is_empty() {
+            println!("No change against {}: nothing to check.", args.base);
+            return Ok(ExitCode::SUCCESS);
+        }
+        println!("Changed against {}:", args.base);
+        for (path, why) in &plan.files {
+            println!("  {path}  [{why}]");
+        }
+        let app = plan.app.then_some(if plan.mac {
+            "on macOS"
+        } else {
+            "on the OS the change affects"
+        });
+        (rules::checks(&plan, host), app)
+    };
+    println!("Required on this host ({}):", host.os);
+    print(&checks);
+    if let Some(place) = app {
+        println!(
+            "  manual     run the real app or service {place}, try the change, \
+             and attach captures or output to the PR"
+        );
+    }
+    Ok(if args.print {
+        ExitCode::SUCCESS
+    } else {
+        execute(&repo, &checks)
+    })
+}
+
+fn main() -> ExitCode {
+    let result = parse(std::env::args().skip(1)).and_then(|args| match args {
+        Some(args) => check_change(args),
+        None => {
+            print!("{HELP}");
+            Ok(ExitCode::SUCCESS)
+        }
+    });
+    result.unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        ExitCode::from(2)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `[[test]]` targets of `manifest` with `test = false`.
+    fn untested(manifest: &str) -> Vec<String> {
+        manifest
+            .split("\n[")
+            .filter(|section| section.starts_with("[test]]"))
+            .filter(|section| section.lines().any(|l| l.trim() == "test = false"))
+            .filter_map(|section| {
+                let name = section
+                    .lines()
+                    .find_map(|l| l.strip_prefix("name = \""))?
+                    .strip_suffix('"')?;
+                Some(name.to_owned())
+            })
+            .collect()
+    }
+
+    /// Plain `cargo test` must never take the desktop lock.
+    #[test]
+    fn exactly_the_window_programs_are_left_out_of_cargo_test() {
+        let programs = programs(&repo()).unwrap();
+        assert!(!programs.is_empty());
+        for krate in std::fs::read_dir(repo().join("crates")).unwrap() {
+            let krate = krate.unwrap();
+            let name = krate.file_name().to_string_lossy().into_owned();
+            let manifest = std::fs::read_to_string(krate.path().join("Cargo.toml")).unwrap();
+            let mut left_out = untested(&manifest.replace("\r\n", "\n"));
+            left_out.sort();
+            let window: Vec<_> = programs
+                .iter()
+                .filter(|p| p.krate == name)
+                .map(|p| p.name.clone())
+                .collect();
+            assert_eq!(left_out, window, "crates/{name}/Cargo.toml: `test = false`");
+        }
+    }
+
+    /// The lock reaches a test only through a program the rules find.
+    #[test]
+    fn only_window_programs_include_the_desktop_lock() {
+        let mut dirs = vec![repo().join("crates"), repo().join("bench")];
+        let mut including = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("support/window_lock.rs")
+                {
+                    including += 1;
+                }
+            }
+        }
+        assert_eq!(including, programs(&repo()).unwrap().len());
+    }
+
+    #[test]
+    fn changes_include_both_ends_of_a_rename_deletions_and_untracked_files() {
+        let dir = std::env::temp_dir().join(format!("clast-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Plumbing, so the person's hooks and signing settings stay out.
+        let plumb = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "check")
+                .env("GIT_AUTHOR_EMAIL", "check@example.invalid")
+                .env("GIT_COMMITTER_NAME", "check")
+                .env("GIT_COMMITTER_EMAIL", "check@example.invalid")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        plumb(&["init", "-q"]);
+        write("gone.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n");
+        write("old.rs", "fn old() {}\n");
+        write("edited.rs", "fn a() {}\n");
+        write("same.rs", "fn same() {}\n");
+        plumb(&["add", "-A"]);
+        let tree = plumb(&["write-tree"]);
+        let commit = plumb(&["commit-tree", &tree, "-m", "base"]);
+        plumb(&["update-ref", "HEAD", &commit]);
+
+        std::fs::remove_file(dir.join("gone.rs")).unwrap();
+        plumb(&["mv", "old.rs", "new.rs"]);
+        write("edited.rs", "fn b() {}\n");
+        write("untracked.rs", "fn u() {}\n");
+
+        let found = changes(&dir, "HEAD").unwrap();
+        let paths: Vec<_> = found.iter().map(|c| (&*c.path, c.mac_gated)).collect();
+        assert_eq!(
+            paths,
+            [
+                ("edited.rs", false),
+                ("gone.rs", true),
+                ("new.rs", false),
+                ("old.rs", false),
+                ("untracked.rs", false),
+            ]
+        );
+        assert!(changes(&dir, "no-such-ref").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn arguments() {
+        let parse = |args: &[&str]| super::parse(args.iter().map(|a| (*a).to_owned()));
+        let args = parse(&["window", "page_view", "--print"]).unwrap().unwrap();
+        assert_eq!(args.window.unwrap(), ["page_view"]);
+        assert!(args.print);
+        assert_eq!(parse(&["--base", "x"]).unwrap().unwrap().base, "x");
+        assert!(parse(&["--help"]).unwrap().is_none());
+        for wrong in [
+            &["--base"][..],
+            &["--bse", "x"],
+            &["window", "--base", "x"],
+            &["page_view"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
+}

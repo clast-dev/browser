@@ -53,10 +53,19 @@ jobs:
             .browser-cache
           key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
 
+      # `--all-targets` skips the `test = false` window programs.
       - name: Format and lint
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --locked --test '*' -- -D warnings
+
+      # scripts/check is its own workspace: nothing above reaches it.
+      - name: Check rules
+        run: |
+          cargo fmt --manifest-path scripts/check/Cargo.toml --check
+          cargo clippy --manifest-path scripts/check/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path scripts/check/Cargo.toml --locked
 
       # The service downloads its pinned chrome-headless-shell; install the
       # shared libraries it lists only when the runner lacks some of them.
