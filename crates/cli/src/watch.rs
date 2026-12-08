@@ -68,7 +68,11 @@ impl Options {
                 json!({ "event": "notes_missed", "reason": reason }).to_string()
             }
         };
-        println!("{text}");
+        if self.json {
+            std::println!("{text}");
+        } else {
+            println!("{text}");
+        }
         self.once
     }
 
