@@ -39,9 +39,10 @@ const SOURCE: (u64, u64) = (16 << 10, 1 << 20);
 /// Source that credentials are looked for in together: as much as a response
 /// body shows. A search looks at the clock once per block.
 const BLOCK: usize = 1 << 20;
-/// Source around a block that belongs to what is at its edges: the name
-/// before a value, the rest of a token.
-const MARGIN: usize = 64 << 10;
+/// Source before a block that can decide what is hidden in it, such as the
+/// name of a long list, and after it, such as the rest of a token.
+const BEFORE: usize = BLOCK;
+const AFTER: usize = 64 << 10;
 
 /// What was asked, or why it makes no sense.
 pub(crate) fn check(q: &ScriptsQuery) -> Result<engine::ScriptQuery, String> {
@@ -282,11 +283,13 @@ impl<'a> Marks<'a> {
     }
 }
 
-/// Adds `spans`, sorted here, to the ordered `to`; overlapping ones become
-/// one, with the mark of the one that starts first.
-fn merge(to: &mut Vec<Span>, mut spans: Vec<Span>) {
-    spans.sort_by_key(|s| (s.at.start, std::cmp::Reverse(s.at.end)));
-    for span in spans {
+/// Adds `spans` to `to`, in order; overlapping ones become one, with the mark
+/// of the one that starts first.
+fn merge(to: &mut Vec<Span>, spans: Vec<Span>) {
+    let mut all = std::mem::take(to);
+    all.extend(spans);
+    all.sort_by_key(|s| (s.at.start, std::cmp::Reverse(s.at.end)));
+    for span in all {
         match to.last_mut() {
             Some(last) if span.at.start < last.at.end => {
                 last.at.end = last.at.end.max(span.at.end);
@@ -300,8 +303,8 @@ fn merge(to: &mut Vec<Span>, mut spans: Vec<Span>) {
 /// tab's traffic, known values are replaced first and the rules look at the
 /// result.
 fn hidden(source: &str, block: Range<usize>, known: Option<&Redactor>) -> Vec<Span> {
-    let start = floor(source, block.start.saturating_sub(MARGIN));
-    let text = &source[start..ceil(source, block.end + MARGIN)];
+    let start = floor(source, block.start.saturating_sub(BEFORE));
+    let text = &source[start..ceil(source, block.end + AFTER)];
     let mut secret = Vec::new();
     if let Some(known) = known {
         // Too many near matches to tell them apart: none of it shows.
@@ -589,6 +592,28 @@ mod tests {
             let excerpt = found.matches[0].excerpt.trim_start();
             assert_eq!(excerpt, "t='[redacted]';go()", "{before}");
         }
+    }
+
+    #[test]
+    fn a_list_that_starts_in_the_block_before_is_hidden() {
+        let list = "'fixture-item',".repeat(20_000);
+        let source = format!(
+            "{}x={{auth:[{list}]}};end()",
+            " ".repeat(BLOCK - (128 << 10))
+        );
+        assert!(source.len() > BLOCK + (100 << 10));
+        assert!(find("fixture-item", &source).matches.is_empty());
+    }
+
+    #[test]
+    fn a_later_span_that_starts_earlier_hides_all_of_both() {
+        let span = |at| Span {
+            at,
+            with: "*".into(),
+        };
+        let mut spans = vec![span(0..2), span(6..9)];
+        merge(&mut spans, vec![span(4..12)]);
+        assert_eq!(show("abcdefghijklmn", 0..14, &spans), "*cd*mn");
     }
 
     /// Whatever a hidden value is, the same visible text is found.

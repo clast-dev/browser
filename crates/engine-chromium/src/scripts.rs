@@ -217,8 +217,9 @@ pub(crate) async fn read(
                 (None, Some(source)) => Some(source),
                 (None, None) if script.inline => None,
                 (None, None) => match loaded(shared, tab, known.tag_src(), until).await? {
-                    Loaded::Source(source) => Some(source),
-                    Loaded::Gone | Loaded::Late | Loaded::Failed => None,
+                    // Not a later response of the same URL.
+                    Loaded::Source(source) if hash_of(&source) == known.hash => Some(source),
+                    _ => None,
                 },
             };
         }

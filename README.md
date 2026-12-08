@@ -1308,7 +1308,8 @@ or 100, and `omitted` counts the rest. A read ends after about 8 seconds or 64 M
 characters of source; `unread` then counts the scripts not read to their end.
 
 Reading neither pauses the page nor sends a request: a `debugger` statement is
-skipped, and a source map is named, not loaded. Chromium only; other engines
+skipped, and a source map is named, not loaded. A tab frozen while idle wakes, as
+for every read that needs the page. Chromium only; other engines
 answer `unsupported`. The list leaves out:
 
 - scripts of workers and out-of-process iframes;
