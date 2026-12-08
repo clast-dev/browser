@@ -338,6 +338,8 @@ struct Tab {
     picked: PickedRefs,
     /// The dialog the host reported open ([`wire::HostEvent::DialogOpened`]).
     dialog: Option<Dialog>,
+    /// The latest dialog to open, answered or not.
+    latest_dialog: Option<Dialog>,
     /// How many dialogs the host has reported open: a call that finds it
     /// higher on a `dialog_open` answer opened one.
     dialogs_opened: u64,
@@ -349,6 +351,9 @@ struct Tab {
     pointer_at: Option<[f64; 2]>,
     /// A successful pointer down whose hold continues across calls.
     pointer_held: bool,
+    /// A gesture stopped at a dialog it opened: the button is released once
+    /// the dialog is gone, when the page can see it.
+    release_owed: bool,
     /// A press that may have reached the native view, until a later release
     /// is confirmed. Preserved across host loss.
     pointer_press: Option<u64>,
@@ -371,10 +376,12 @@ impl Tab {
             picking: false,
             picked: PickedRefs::default(),
             dialog: None,
+            latest_dialog: None,
             dialogs_opened: 0,
             gesture_document: None,
             pointer_at: None,
             pointer_held: false,
+            release_owed: false,
             pointer_press: None,
         }
     }
@@ -657,6 +664,8 @@ impl HostedContext {
             // A dialog of the host before has no page here.
             tab.dialog = None;
             tab.pointer_held &= pointer_hold;
+            // `pointer_press` has it released below.
+            tab.release_owed = false;
             reopen.push((id.clone(), tab.url.clone(), tab.pointer_press.is_some()));
         }
         let reopened = !reopen.is_empty();
@@ -750,7 +759,31 @@ impl HostedContext {
 
     /// Queues `op` for the host, under the caller's lock so that nothing
     /// (a reattach, say) comes between what the caller decided and the call.
-    fn enqueue(&self, st: &mut State, tab: &TabId, mut op: wire::HostOp) -> Result<Queued> {
+    fn enqueue(&self, st: &mut State, tab: &TabId, op: wire::HostOp) -> Result<Queued> {
+        self.shared.enqueue(st, tab, op)
+    }
+}
+
+impl Shared {
+    /// `tab`'s dialog is gone: sends the release a gesture still owes the
+    /// page, ahead of any later input.
+    fn dialog_gone(self: &Arc<Self>, st: &mut State, tab: &TabId) {
+        if st
+            .tab(tab)
+            .is_ok_and(|t| std::mem::take(&mut t.release_owed))
+        {
+            // Its answer goes nowhere; the host's reply clears the call.
+            let _ = self.enqueue(st, tab, wire::HostOp::ReleasePointer);
+        }
+    }
+
+    /// [`HostedContext::enqueue`].
+    fn enqueue(
+        self: &Arc<Self>,
+        st: &mut State,
+        tab: &TabId,
+        mut op: wire::HostOp,
+    ) -> Result<Queued> {
         let mutates = op.mutates();
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
@@ -868,9 +901,9 @@ impl HostedContext {
             tab: tab.0.clone(),
             revision,
             call: op,
-            expires: Instant::now() + self.shared.timing.deadline,
+            expires: Instant::now() + self.timing.deadline,
             claim: claim.clone(),
-            shared: self.shared.clone(),
+            shared: self.clone(),
             generation,
         };
         let (tx, answer) = oneshot::channel();
@@ -905,7 +938,9 @@ impl HostedContext {
             capability,
         })
     }
+}
 
+impl HostedContext {
     /// Waits for the answer to a queued call. A change that left for the host
     /// and got no answer is [`EngineError::OutcomeUnknown`]; anything that
     /// never left, and any read, is [`EngineError::HostUnavailable`].
@@ -1108,9 +1143,19 @@ impl HostedContext {
 
     /// Queues cleanup after a failed or cancelled call, ahead of later
     /// input. On host loss, reattachment queues its own pointer release.
+    /// A page blocked by a dialog would not see the button go up, so that
+    /// release waits for the dialog to go ([`Shared::dialog_gone`]).
     fn release_soon(&self, tab: &TabId, up: wire::HostOp) {
+        let mut st = self.shared.lock();
+        if matches!(up, wire::HostOp::ReleasePointer)
+            && let Ok(t) = st.tab(tab)
+            && t.dialog.is_some()
+        {
+            t.release_owed = true;
+            return;
+        }
         // Its answer goes nowhere; the host's reply clears the call.
-        let _ = self.enqueue(&mut self.shared.lock(), tab, up);
+        let _ = self.enqueue(&mut st, tab, up);
     }
 }
 
@@ -1454,12 +1499,12 @@ impl HostSession {
         let dialog = match &outcome {
             wire::HostOutcome::Error(e) if e.code == wire::ErrorCode::DialogOpen => {
                 st.tab(&tab).ok().and_then(|t| {
-                    let dialog = t.dialog.clone()?;
-                    Some(if t.dialogs_opened > p.dialogs_opened {
-                        EngineError::DialogOpened(dialog)
+                    if t.dialogs_opened > p.dialogs_opened {
+                        // Also one the person closed before this answer.
+                        t.latest_dialog.clone().map(EngineError::DialogOpened)
                     } else {
-                        EngineError::DialogOpen(dialog)
-                    })
+                        t.dialog.clone().map(EngineError::DialogOpen)
+                    }
                 })
             }
             _ => None,
@@ -1474,6 +1519,7 @@ impl HostSession {
         {
             // Sent under the lock, so events keep the order the state changed in.
             self.shared.emit(&tab, TabEventKind::DialogClosed);
+            self.shared.dialog_gone(&mut st, &tab);
         }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
@@ -1590,6 +1636,7 @@ impl HostSession {
             H::DialogOpened { dialog } => {
                 let dialog = dialog_of(dialog, &t.url);
                 t.dialog = Some(dialog.clone());
+                t.latest_dialog = Some(dialog.clone());
                 t.dialogs_opened += 1;
                 Some(TabEventKind::DialogOpened(dialog))
             }
@@ -1609,6 +1656,9 @@ impl HostSession {
         // Sent under the lock, so events keep the order the state changed in.
         if let Some(kind) = kind {
             self.shared.emit(&id, kind);
+        }
+        if st.tab(&id).is_ok_and(|t| t.dialog.is_none()) {
+            self.shared.dialog_gone(&mut st, &id);
         }
     }
 }
@@ -1942,7 +1992,12 @@ impl Context for HostedContext {
         pointer: &Pointer,
         frame: PointFrame,
     ) -> Result<()> {
-        self.point(tab, r, pointer, frame).await
+        let pointed = self.point(tab, r, pointer, frame).await;
+        if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
+        {
+            self.finish_up(tab);
+        }
+        pointed
     }
 
     async fn release_keys(&self, tab: &TabId) -> Result<()> {
