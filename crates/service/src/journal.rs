@@ -970,6 +970,13 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
     target(&mut event.target);
     field(&mut event.key, false);
     input_field(&mut event.name, false);
+    // The agent chose its name, so it can hold a secret. Typed values stay:
+    // they would garble a name they happen to be part of.
+    if let Some(agent) = &mut event.agent {
+        let mut name = Some(std::mem::take(&mut agent.name));
+        field(&mut name, false);
+        agent.name = name.unwrap_or_default();
+    }
     for step in event.steps.iter_mut().flatten() {
         input_field(&mut step.url, false);
         target(&mut step.target);

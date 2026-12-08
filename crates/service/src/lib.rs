@@ -1940,7 +1940,8 @@ impl<E: Engine> Service<E> {
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         lock(&self.peers).insert(conn, peer);
-        let requests = self.requests(&grant, conn, reader, ahead, write);
+        let agent = held.as_ref().map(|held| held.agent.clone());
+        let requests = self.requests(&grant, conn, agent, reader, ahead, write);
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
@@ -2115,6 +2116,7 @@ impl<E: Engine> Service<E> {
         &self,
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
+        agent: Option<JournalAgent>,
         mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
         mut ahead: Vec<u8>,
         mut write: tokio::net::unix::OwnedWriteHalf,
@@ -2308,7 +2310,7 @@ impl<E: Engine> Service<E> {
                         action,
                         retained,
                     )
-                    .map(|pending| pending.by(joined(w, access)))
+                    .map(|pending| pending.by(agent.clone()))
                 }
                 Grant::Workspace(w, Access::Host)
                     if self.journal.recording() && receipt.is_ok() =>
@@ -2983,14 +2985,17 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
+        let open = |tab: &str| lock(&ws.tabs).is_open(tab);
+        let publish = |e| ws.events.send(e);
         // Before the call runs: the window shows who acts while it acts.
-        if let Access::Paired(grant) = access
-            && receipts::takes_action(&op)
-            && !closes
-            && let Some(tab) = tab_of(&mut op)
-        {
-            mark_tab(ws, &client_tab(tab.clone(), epoch), grant);
-        }
+        let acting = match (access, receipts::takes_action(&op) && !closes) {
+            (Access::Paired(grant), true) => tab_of(&mut op).and_then(|tab| {
+                let tab = client_tab(tab.clone(), epoch);
+                let marks = &ws.events.marks;
+                marks.act(&tab, grant, &ws.pairing, open, publish)
+            }),
+            _ => None,
+        };
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
@@ -3011,6 +3016,12 @@ impl<E: Engine> Service<E> {
             self.executing(ws, &context, epoch, conn, grant, op).await
         })
         .await;
+        if let Some(acting) = acting
+            && result.is_err()
+            && receipts::outcome(&result).0 == clast_browser_protocol::ReceiptState::Failed
+        {
+            ws.events.marks.undo(acting, &ws.pairing, publish);
+        }
         let crashed = match &result {
             Err(e) => Some(e),
             Ok(Reply::Workflow(report)) => report.failed.as_ref().map(|f| &f.error),
@@ -3034,7 +3045,8 @@ impl<E: Engine> Service<E> {
                 grant: grant.clone(),
                 name,
             });
-            mark_tab(ws, tab, grant);
+            let marks = &ws.events.marks;
+            marks.opened(tab, grant, &ws.pairing, open, publish);
         }
         let reloaded = page
             .zip(reload)
@@ -5396,21 +5408,19 @@ impl<E: Engine> Service<E> {
         *lock(&self.this_time) = (idle, max);
     }
 
-    /// Makes join grants' tokens stop working; their pairing entries are
-    /// already gone.
-    async fn forget_grants(&self, digests: &[[u8; 32]]) {
+    /// Makes the tokens of join grants to `ws` stop working; their pairing
+    /// entries are already gone.
+    async fn forget_grants(&self, ws: &WorkspaceEntry<Ctx<E::Context>>, digests: &[[u8; 32]]) {
         if digests.is_empty() {
             return;
         }
+        // Before the first wait: a caller that hangs up there ends this call.
+        drop_ended_marks(ws);
         let mut grants = self.grants.write().await;
         for d in digests {
             grants.remove(d);
         }
-        let all = workspaces(&*grants);
         drop(grants);
-        for w in all {
-            w.events.marks.drop_ended(&w.pairing, |e| w.events.send(e));
-        }
         self.end_fill_approvals().await;
     }
 
@@ -5449,7 +5459,7 @@ impl<E: Engine> Service<E> {
                     // Rechecked under the pairing lock: a reconnect since
                     // the read above moved the end.
                     if let Some(ended) = ws.pairing.end_if_due(&grant, idle, max) {
-                        service.forget_grants(&[ended]).await;
+                        service.forget_grants(&ws, &[ended]).await;
                         return;
                     }
                     continue;
@@ -5973,7 +5983,7 @@ impl<E: Engine> Service<E> {
                         Grant::Workspace(w.clone(), Access::Paired(grant.clone())),
                     );
                     drop(grants);
-                    self.forget_grants(&replaced).await;
+                    self.forget_grants(&w, &replaced).await;
                     return Ok(Reply::Joined {
                         workspace,
                         grant,
@@ -6047,7 +6057,7 @@ impl<E: Engine> Service<E> {
                 let ended = ws
                     .pairing
                     .set_advert(conn, title.clone(), *profile, &announce);
-                self.forget_grants(&ended).await;
+                self.forget_grants(ws, &ended).await;
                 Ok(Reply::Done)
             }
             Op::Focused => {
@@ -6112,7 +6122,7 @@ impl<E: Engine> Service<E> {
                 }
                 match revoked {
                     Ok(ended) => {
-                        self.forget_grants(&ended).await;
+                        self.forget_grants(ws, &ended).await;
                         Ok(Reply::Done)
                     }
                     Err(e) => Err(e),
@@ -7233,21 +7243,10 @@ fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply
     reply
 }
 
-fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str) {
-    let open = || lock(&ws.tabs).is_open(tab);
+/// Takes the marks of `ws`'s ended grants off its tabs.
+fn drop_ended_marks<C>(ws: &WorkspaceEntry<C>) {
     let publish = |e| ws.events.send(e);
-    ws.events.marks.set(tab, grant, &ws.pairing, open, publish);
-}
-
-/// The joined agent `access` is, as the journal names it.
-fn joined<C>(ws: &WorkspaceEntry<C>, access: &Access) -> Option<JournalAgent> {
-    let Access::Paired(grant) = access else {
-        return None;
-    };
-    Some(JournalAgent {
-        grant: grant.clone(),
-        name: ws.pairing.name(grant)?,
-    })
+    ws.events.marks.drop_ended(&ws.pairing, publish);
 }
 
 /// Longest page-controlled URL kept in a buffered event, as the engine

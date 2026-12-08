@@ -8,7 +8,7 @@ use std::time::Duration;
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Step, Subscription, Tab, WorkspaceGrant,
 };
 use clast_browser_service::Service;
 
@@ -305,6 +305,11 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
     // gets none.
     let unknown = second.reload(&Tab("t999".into())).await;
     assert_eq!(code(unknown), ErrorCode::UnknownTab);
+    // A call that is refused gives the tab back.
+    let refused = second.workflow(&a, Vec::<Step>::new()).await;
+    assert_eq!(code(refused), ErrorCode::BadRequest);
+    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(1)));
+    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(0)));
     second.reload(&a).await.unwrap();
     assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(1)));
     first.reload(&yours).await.unwrap();

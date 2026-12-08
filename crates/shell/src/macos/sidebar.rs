@@ -227,22 +227,7 @@ impl Shell {
             let selector = format!("tab-agent-{}", tab.tab.0);
             agent_chip(&agent.mark).debug_selector(|| selector)
         });
-        let states = [
-            tab.agent
-                .as_ref()
-                .map(|agent| format!("used by {}", agent.name)),
-            asleep.then(|| "sleeping".to_owned()),
-            held.then(|| "held by you".to_owned()),
-            claimant
-                .as_ref()
-                .map(|holder| format!("notes go to {holder}")),
-        ];
-        let states: Vec<_> = states.into_iter().flatten().collect();
-        let tooltip: SharedString = if states.is_empty() {
-            label.clone()
-        } else {
-            format!("{label} ({})", states.join(", ")).into()
-        };
+        let tooltip = tab_tooltip(tab, &label, asleep);
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
             .group("tab-row")
@@ -454,6 +439,24 @@ fn tab_label(tab: &FrameTab) -> SharedString {
         tab.url.clone()
     }
     .into()
+}
+
+/// The tab's label, then what its markers mean.
+pub(super) fn tab_tooltip(tab: &FrameTab, label: &SharedString, asleep: bool) -> SharedString {
+    let agent = tab.agent.as_ref();
+    let holder = tab.notes_holder.as_ref();
+    let states = [
+        agent.map(|agent| format!("used by {}", agent.name)),
+        asleep.then(|| "sleeping".to_owned()),
+        tab.held_by_you.then(|| "held by you".to_owned()),
+        holder.map(|holder| format!("notes go to {holder}")),
+    ];
+    let states: Vec<_> = states.into_iter().flatten().collect();
+    if states.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} ({})", states.join(", ")).into()
+    }
 }
 
 /// The service reports no favicons, so each row shows its host's initial.

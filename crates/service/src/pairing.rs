@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
-    AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope, TabAgent,
+    AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope, JournalAgent, TabAgent,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -192,14 +192,15 @@ impl Drop for Waiting<'_> {
 /// A connection holding a grant; dropping it lets go.
 pub(crate) struct Held<'a> {
     pairing: &'a Pairing,
-    grant: String,
+    /// Who the journal says acts on the connection, also as its grant ends.
+    pub(crate) agent: JournalAgent,
     pub(crate) revoked: watch::Receiver<bool>,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut st = self.pairing.state();
-        if let Some(issued) = st.grants.get_mut(&self.grant) {
+        if let Some(issued) = st.grants.get_mut(&self.agent.grant) {
             issued.held -= 1;
             if issued.held == 0 {
                 issued.idle_since = Some(SystemTime::now());
@@ -511,7 +512,10 @@ impl Pairing {
         issued.changed.send_replace(());
         Some(Held {
             pairing: self,
-            grant: id.to_owned(),
+            agent: JournalAgent {
+                grant: id.to_owned(),
+                name: issued.who.name.clone(),
+            },
             revoked: issued.revoked.subscribe(),
         })
     }

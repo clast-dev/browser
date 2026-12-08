@@ -115,6 +115,38 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
     assert!(events.iter().all(|e| e.agent.is_none()));
 }
 
+/// An agent chooses its name, which can be a secret it passes later.
+#[tokio::test]
+async fn a_secret_in_an_agents_name_is_not_stored() {
+    const SECRET: &str = "workflow-password";
+    let state = tempfile::tempdir().unwrap();
+    let mut service = start(state.path(), vec![]).await;
+    let grant = service.owner.create_workspace().await.unwrap();
+    let host = Client::connect(&service.socket, &grant.host_token).await;
+    let _requests = host.unwrap().subscribe().await.unwrap();
+    let host = Client::connect(&service.socket, &grant.host_token).await;
+    let mut host = host.unwrap();
+    host.set_joinable(Some("window")).await.unwrap();
+    let tab = host.open_tab(Some("https://fixture.test/")).await.unwrap();
+    let mut pairing = Client::pair(&service.socket).await.unwrap();
+    let join = pairing.request_join(&grant.workspace, SECRET).await;
+    let join = join.unwrap();
+    let agent = Client::connect(&service.socket, &join.token).await;
+    let steps: Vec<WorkflowStep> =
+        serde_json::from_value(json!([{"step":"paste", "secret":"pw"}])).unwrap();
+    let secrets = [("pw".into(), clast_browser_sdk::SecretValue(SECRET.into()))].into();
+    let mut agent = agent.unwrap();
+    let report = agent.workflow_with_secrets(&tab, steps, secrets).await;
+    assert!(report.unwrap().failed.is_none());
+
+    service.service.flush_journal().await;
+    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let (events, _) = shown.unwrap();
+    let agent = events[0].agent.as_ref().unwrap();
+    assert_eq!(agent.grant, join.grant);
+    assert!(!format!("{events:?}").contains(SECRET), "{agent:?}");
+}
+
 #[tokio::test]
 async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
     let state = tempfile::tempdir().unwrap();

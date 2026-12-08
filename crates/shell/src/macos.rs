@@ -3542,6 +3542,50 @@ mod tests {
         assert!(cx.debug_bounds("joined-notice").is_none());
     }
 
+    /// #193: only the tab a joined agent used shows its chip, in the sidebar
+    /// and in the rail, and its tooltip names the agent.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn a_tab_row_shows_the_joined_agent_that_used_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        for collapsed in [false, true] {
+            cx.update(|_, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.sidebar_collapsed = collapsed;
+                    for tab in ["yours", "agents"] {
+                        shell.frame.opened(Tab(tab.into()));
+                    }
+                    shell.frame.apply(&Event::TabAgent {
+                        tab: "agents".into(),
+                        agent: Some(clast_browser_sdk::TabAgent {
+                            grant: "g1".into(),
+                            name: "Claude Code".into(),
+                            mark: clast_browser_sdk::AgentMark {
+                                color: 6,
+                                glyph: "CC".into(),
+                            },
+                        }),
+                    });
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tab-agent-agents").is_some());
+            assert!(cx.debug_bounds("tab-agent-yours").is_none());
+        }
+        let tooltips = cx.read(|cx| {
+            let tabs = shell.read(cx).frame.tabs();
+            let tooltip = |tab| sidebar::tab_tooltip(tab, &"Page".into(), false);
+            tabs.iter().map(tooltip).collect::<Vec<_>>()
+        });
+        assert_eq!(tooltips, ["Page", "Page (used by Claude Code)"]);
+    }
+
     /// #96: a query opens the results page of the engine `settings.toml`
     /// names at the time, an address opens itself, and an invalid address
     /// stays local.
