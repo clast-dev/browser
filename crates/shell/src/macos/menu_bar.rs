@@ -23,7 +23,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use super::notify::{Notifier, NotifyEvent};
-use super::{Shell, open_shell, open_shell_hidden, page_slot::chrome_view};
+use super::{Shell, open_shell, open_shell_hidden, page_slot::chrome_view, show_inactive};
 use crate::alerts::{self, About, AgentOpen, Alert, Alerts, Permission, Step};
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
@@ -337,10 +337,6 @@ pub fn run_app(
     cx.spawn(async move |cx| {
         while let Some(event) = received.recv().await {
             match event {
-                // The service asks this way for a window an agent can join.
-                Event::Launch(Request::Open { activate: false }) => {
-                    cx.update(open_for_agent);
-                }
                 Event::Launch(request) => cx.update(|cx| handle(cx, request)),
                 Event::Open => cx.update(open_browser),
                 Event::Settings => cx.update(|cx| {
@@ -587,6 +583,7 @@ fn handle(cx: &mut App, request: Request) {
     let (runtime, endpoint) = (runtime.clone(), endpoint.clone());
     let activate = match request {
         Request::Open { activate } => activate,
+        Request::OpenForAgent => return open_for_agent(cx),
         Request::Background => return,
         Request::Host { token, store } => {
             return super::engine_host::host(cx, &runtime, endpoint(), &token, store.as_deref());
@@ -605,7 +602,17 @@ fn handle(cx: &mut App, request: Request) {
                 window.activate_window();
             });
         }
-        Some(_) => {}
+        // A window opened for an agent may still be off screen.
+        Some(window) => {
+            let _ = window.update(cx, |_, window, _| {
+                if let Some(native) = chrome_view(window).and_then(|view| view.window())
+                    && !native.isVisible()
+                    && !native.isMiniaturized()
+                {
+                    show_inactive(&native);
+                }
+            });
+        }
         None => {
             open_shell(cx, &runtime, endpoint(), activate);
         }

@@ -102,7 +102,8 @@ quit it from the menu bar item or with **⌘Q**.
 
 One shell runs per service. A second launch for the same service socket hands
 its request to the running shell and exits. Without `--background` it opens a
-window there when none is open, and `--activate` brings the window forward.
+window there when none is open, or shows the one an agent opened off screen,
+and `--activate` brings the window forward.
 For the socket `browser.sock`, the shell holds `browser.shell.lock` and
 listens on `browser.shell.sock` beside it. A launch with
 `CLAST_BROWSER_HOST_TOKEN` set reopens that workspace in its own shell.

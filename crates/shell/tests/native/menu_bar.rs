@@ -14,8 +14,9 @@ use clast_browser_shell::{EndpointSource, Shell, ShellAssets, StatusMenu, open_s
 use gpui::{AnyWindowHandle, AsyncApp};
 use gpui_component::Root;
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow, NSWorkspace};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSView, NSWindow, NSWorkspace};
 use objc2_foundation::NSString;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 fn policy() -> NSApplicationActivationPolicy {
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).activationPolicy()
@@ -153,10 +154,9 @@ async fn agents_join_and_work_without_a_window(
     let frontmost = frontmost_pid();
     for setting in ["notify", "none"] {
         settings::set(state, "view.agent_open", setting).unwrap();
-        // As the service asks for a window an agent can join.
-        launch_again(runtime, dir, Request::Open { activate: false }).await;
+        launch_again(runtime, dir, Request::OpenForAgent).await;
         let window = wait_for(cx, "the window out of sight", first_window).await;
-        let native = browser_window();
+        let native = native_window(cx, window);
         let unseen = || {
             assert!(!native.isVisible(), "{setting} shows no window");
             assert_eq!(policy(), NSApplicationActivationPolicy::Accessory);
@@ -191,6 +191,13 @@ async fn agents_join_and_work_without_a_window(
         // Let the shell consume the first tab's event, which shows nothing.
         delay(cx, Duration::from_millis(300)).await;
         unseen();
+        // The setting is about agents: a person's launch shows the window.
+        launch_again(runtime, dir, Request::Open { activate: false }).await;
+        wait_for(cx, "the launch to show the agent's window", |_| {
+            native.isVisible().then_some(())
+        })
+        .await;
+        assert_eq!(frontmost_pid(), frontmost);
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -200,16 +207,37 @@ async fn agents_join_and_work_without_a_window(
         .await;
         println!("ok an agent joins and works without a window ({setting})");
     }
+    launch_again(runtime, dir, Request::Open { activate: false }).await;
+    let window = wait_for(cx, "a launch's own window", first_window).await;
+    let native = native_window(cx, window);
+    wait_for(cx, "the launch's window on screen", |_| {
+        native.isVisible().then_some(())
+    })
+    .await;
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    wait_for(cx, "the window to close", |cx| {
+        first_window(cx).is_none().then_some(())
+    })
+    .await;
     settings::set(state, "view.agent_open", "show_inactive").unwrap();
 }
 
-fn browser_window() -> Retained<NSWindow> {
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let title = NSString::from_str("Clast Browser");
-    let mut windows = app.windows().to_vec().into_iter();
-    windows
-        .find(|window| window.title() == title)
-        .expect("the browser NSWindow")
+/// The window's own NSWindow: AppKit may still list a closed one.
+fn native_window(cx: &mut AsyncApp, window: AnyWindowHandle) -> Retained<NSWindow> {
+    window
+        .update(cx, |_, window, _| {
+            let RawWindowHandle::AppKit(handle) =
+                HasWindowHandle::window_handle(window).unwrap().as_raw()
+            else {
+                panic!("the native harness needs an AppKit window");
+            };
+            // SAFETY: GPUI owns the live AppKit view for this window borrow.
+            let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+            view.window().expect("the browser NSWindow")
+        })
+        .unwrap()
 }
 
 async fn first_agent_tab_keeps_keyboard_focus(
@@ -218,9 +246,9 @@ async fn first_agent_tab_keeps_keyboard_focus(
     endpoint: &Endpoint,
     window: AnyWindowHandle,
 ) {
+    let native = native_window(cx, window);
     let window = window.downcast::<Root>().unwrap();
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let native = browser_window();
     let join = || join_window(runtime, endpoint);
     // A profile window always asks (#105); the person allows each join.
     let allow = async |cx: &mut AsyncApp| {
