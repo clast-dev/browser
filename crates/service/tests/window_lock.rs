@@ -12,10 +12,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[path = "../../../tests/support/window_lock.rs"]
 #[allow(dead_code, reason = "the native tests take the real lock")]
@@ -28,8 +28,9 @@ const ROLE: &str = "CLAST_WINDOW_LOCK_TEST_ROLE";
 const DIR: &str = "CLAST_WINDOW_LOCK_TEST_DIR";
 const PATIENCE: Duration = Duration::from_secs(120);
 const LEFT_BEHIND: Duration = Duration::from_secs(300);
-/// Longer than the lock's time to stop a test after its limit.
-const STOPPED: Duration = Duration::from_secs(12);
+/// The limit of a lock here. Where its order matters, it comes when a file
+/// appears instead ([`appears`]).
+const LIMIT: Duration = Duration::from_secs(1);
 
 /// A child of a stuck holder, which the limit ends, and that child's own
 /// background process, which it leaves alone: a build's compiler cache
@@ -39,15 +40,27 @@ const CHILD: &str = "(i=0; while [ ! -e stop ] && [ $i -lt 1500 ]; do sleep 0.2;
     [ -e stop ] && : > survived) > /dev/null 2>&1 &
     exec sleep 300";
 
-fn start(role: &str, dir: &Path, stderr: impl Into<Stdio>) -> Child {
-    Command::new(std::env::current_exe().unwrap())
+fn holder_command(role: &str, dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "holder", "--nocapture"])
         .env(ROLE, role)
         .env(DIR, dir)
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .unwrap()
+        .stdout(Stdio::piped());
+    command
+}
+
+/// Runs a holder to its end.
+fn run(mut holder: Command) -> (Option<i32>, String) {
+    let output = within(move || holder.output().unwrap(), "the holder is stuck");
+    let said = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8(said).unwrap())
+}
+
+fn appears(path: &Path) {
+    while !path.exists() {
+        sleep(Duration::from_millis(10));
+    }
 }
 
 /// What `wait` returns, which it does unless something is stuck.
@@ -67,10 +80,13 @@ fn holder() {
     };
     let dir = std::env::var_os(DIR).unwrap();
     let (lock, app) = (Path::new(&dir).join("lock"), Path::new(&dir).join("app"));
+    let limit = Path::new(&dir).join("limit");
+    let at_limit = limit.clone();
+    let at_limit = move |_| appears(&at_limit);
     let _desktop;
     match role.as_str() {
         "stuck" => {
-            _desktop = acquire_at(&lock, Duration::from_secs(10));
+            _desktop = acquire_at(&lock, LIMIT, at_limit);
             window_lock::owns(&app);
             let mut child = Command::new("/bin/sh")
                 .args(["-c", CHILD])
@@ -98,23 +114,41 @@ fn holder() {
             sleep(LEFT_BEHIND);
         }
         // Stuck in the lock's own line to stderr, which is full.
-        "full" => _desktop = acquire_at(&lock, Duration::from_secs(1)),
+        "full" => _desktop = acquire_at(&lock, LIMIT, sleep),
         "released" => {
-            let limit = Duration::from_secs(1);
-            let start = Instant::now();
-            let desktop = acquire_at(&lock, limit);
+            let (watched, watch) = channel::<()>();
+            let desktop = acquire_at(&lock, LIMIT, move |left| {
+                let _watched = &watched;
+                at_limit(left);
+            });
             let mut child = Command::new("sleep").arg("300").spawn().unwrap();
-            // As late as this process can still tell that it was in time.
-            sleep((limit - Duration::from_millis(50)).saturating_sub(start.elapsed()));
             drop(desktop);
-            if start.elapsed() < limit {
-                println!("in time");
-            }
-            sleep(STOPPED);
+            File::create(limit).unwrap();
+            // Fails once the limit has come for each of the lock's threads
+            // and they have ended.
+            watch.recv().unwrap_err();
             let runs = child.try_wait().unwrap().is_none();
             child.kill().unwrap();
-            println!("the child runs: {runs}");
+            assert!(runs, "the child was stopped");
             return;
+        }
+        "freed" => {
+            let desktop = acquire_at(&lock, LIMIT, at_limit);
+            let mut child = Command::new("sleep").arg("300").spawn().unwrap();
+            File::create(limit).unwrap();
+            // Until the limit ends the child. The lock may reap it first.
+            let _ = child.wait();
+            drop(desktop);
+            println!("passed");
+            return;
+        }
+        "threadless" => {
+            let path = lock.clone();
+            std::panic::set_hook(Box::new(move |_| {
+                let free = File::create(&path).unwrap().try_lock().is_ok();
+                println!("panicked, lock free: {free}");
+            }));
+            _desktop = acquire_at(&lock, LIMIT, sleep);
         }
         role => panic!("{role}"),
     }
@@ -125,7 +159,10 @@ fn holder() {
 fn a_stuck_holder_is_stopped_with_its_processes_and_a_waiting_one_gets_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     let errors = dir.path().join("stderr");
-    let mut holder = start("stuck", dir.path(), File::create(&errors).unwrap());
+    let mut holder = holder_command("stuck", dir.path())
+        .stderr(File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
     // The holder's child and its app write here too: it ends with the last.
     let mut output = BufReader::new(holder.stdout.take().unwrap());
     let mut output = within(
@@ -140,26 +177,29 @@ fn a_stuck_holder_is_stopped_with_its_processes_and_a_waiting_one_gets_the_lock(
         "the holder never started its processes",
     );
 
-    // This limit is shorter than the wait: it counts from getting the lock.
-    let limit = Duration::from_secs(4);
-    let path = dir.path().join("lock");
-    let waited = within(
-        move || {
-            let start = Instant::now();
-            let _desktop = acquire_at(&path, limit);
-            start.elapsed()
-        },
+    // The next holder's limit starts to count only with the lock, so after
+    // the stuck one's message.
+    let (path, log) = (dir.path().join("lock"), errors);
+    let (counts, counted) = channel();
+    std::thread::spawn(move || {
+        let _desktop = acquire_at(&path, LIMIT, move |_| {
+            let _ = counts.send(std::fs::read_to_string(&log).unwrap());
+            sleep(LEFT_BEHIND);
+        });
+    });
+    File::create(dir.path().join("limit")).unwrap();
+    let errors = within(
+        move || counted.recv().unwrap(),
         "the stuck holder keeps the lock",
     );
-    assert!(waited > limit, "waited only {waited:?}");
-
     assert_eq!(holder.wait().unwrap().code(), Some(1));
-    let errors = std::fs::read_to_string(errors).unwrap();
-    assert!(
-        errors.contains("window_lock-") && errors.contains("kept the desktop for 10."),
-        "{errors}"
-    );
-    assert!(errors.contains("over the limit of 10s"), "{errors}");
+    for part in [
+        "window_lock-",
+        "kept the desktop for ",
+        "over the limit of 1s",
+    ] {
+        assert!(errors.contains(part), "{errors}");
+    }
     within(
         move || output.read_to_end(&mut Vec::new()).unwrap(),
         "the holder's child or its app still runs",
@@ -167,11 +207,7 @@ fn a_stuck_holder_is_stopped_with_its_processes_and_a_waiting_one_gets_the_lock(
     File::create(dir.path().join("stop")).unwrap();
     let survived = dir.path().join("survived");
     within(
-        move || {
-            while !survived.exists() {
-                sleep(Duration::from_millis(10));
-            }
-        },
+        move || appears(&survived),
         "a process that was not the holder's own was stopped with it",
     );
 }
@@ -185,7 +221,10 @@ fn a_holder_that_cannot_write_to_stderr_is_stopped() {
         while full.write(&vec![0; bytes]).is_ok() {}
     }
     full.set_nonblocking(false).unwrap();
-    let mut holder = start("full", dir.path(), OwnedFd::from(full));
+    let mut holder = holder_command("full", dir.path())
+        .stderr(OwnedFd::from(full))
+        .spawn()
+        .unwrap();
     let status = within(move || holder.wait().unwrap(), "the holder was not stopped");
     assert_eq!(status.code(), Some(1));
     File::open(dir.path().join("lock"))
@@ -194,26 +233,35 @@ fn a_holder_that_cannot_write_to_stderr_is_stopped() {
         .expect("free");
 }
 
-/// Dropped right before the limit, the lock neither ends the process nor
+/// The limit comes right after the drop: the lock neither ends the process nor
 /// signals its child.
 #[test]
-fn a_lock_released_in_time_is_not_stopped() {
-    for _ in 0..5 {
-        let dir = tempfile::tempdir().unwrap();
-        let holder = start("released", dir.path(), Stdio::inherit());
-        let output = within(
-            move || holder.wait_with_output().unwrap(),
-            "the holder is stuck",
-        );
-        let said = String::from_utf8_lossy(&output.stdout);
-        // Too late, the limit may have stopped it, and rightly.
-        if said.contains("in time") {
-            assert!(said.contains("the child runs: true"), "{said}");
-            assert!(output.status.success(), "{:?}", output.status);
-            return;
-        }
-    }
-    panic!("the holder never released its lock in time");
+fn a_lock_released_before_the_limit_is_not_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, said) = run(holder_command("released", dir.path()));
+    assert_eq!(status, Some(0), "{said}");
+}
+
+/// The drop comes right after the limit, which freed the holder by ending the
+/// child it waited for.
+#[test]
+fn a_holder_that_the_limit_frees_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, said) = run(holder_command("freed", dir.path()));
+    assert_eq!(status, Some(1), "{said}");
+    assert!(!said.contains("passed"), "{said}");
+}
+
+/// A panic can block on a full stderr, so it must not come under the lock.
+#[test]
+fn a_holder_that_cannot_start_threads_never_takes_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = holder_command("threadless", dir.path());
+    // The holder runs on the main thread; no other gets a stack this large.
+    holder.arg("--test-threads=1");
+    holder.env("RUST_MIN_STACK", (1u64 << 60).to_string());
+    let (_, said) = run(holder);
+    assert!(said.contains("panicked, lock free: true"), "{said}");
 }
 
 #[test]
@@ -221,7 +269,7 @@ fn a_lock_can_be_taken_again_and_no_child_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lock");
     for _ in 0..2 {
-        let desktop = acquire_at(&path, Duration::from_secs(600));
+        let desktop = acquire_at(&path, PATIENCE * 5, sleep);
         let mut child = Command::new("sleep").arg("300").spawn().unwrap();
         let other = File::open(&path).unwrap();
         assert!(other.try_lock().is_err(), "held");

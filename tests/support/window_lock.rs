@@ -5,8 +5,9 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::Builder;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 /// Overrides [`LIMIT`], in whole seconds.
@@ -19,6 +20,8 @@ const LIMIT: Duration = Duration::from_secs(600);
 const GRACE: Duration = Duration::from_secs(10);
 /// Sockets in directories that only this test uses.
 static ENDPOINTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// After the limit: the next of its threads to finish ends the test.
+static LAST: AtomicBool = AtomicBool::new(false);
 
 /// Makes what listens on `socket` a process of this test: the app a daemon
 /// starts is no child of the test and outlives the daemon. `socket` is in a
@@ -39,8 +42,12 @@ pub struct Desktop {
 }
 
 impl Drop for Desktop {
+    /// Never returns after the limit: the cleanup can free a stuck test,
+    /// which must neither pass nor take the lock again before it is stopped.
     fn drop(&mut self) {
-        let _ = self.over_limit.set(false);
+        while *self.over_limit.get_or_init(|| false) {
+            std::thread::park();
+        }
     }
 }
 
@@ -53,9 +60,13 @@ impl Drop for Desktop {
 /// takes the same lock, and a test inside such a command runs under it.
 ///
 /// A test that keeps the desktop longer than [`LIMIT`] fails: it is stopped
-/// within [`GRACE`], with the processes that are its own ([`end_started`]).
+/// within [`GRACE`], with the processes that are its own ([`end_children`]).
 /// Under `lockf` each test has the same limit, from this call on; the lock is
 /// free once `lockf`'s command ends.
+///
+/// Accepted: a holder suspended with `SIGSTOP` keeps the lock, a symlink in a
+/// test's own directory is followed, and a test that the cleanup frees and
+/// that then calls `exit` before a drop, as AppKit does, has its own status.
 #[must_use]
 pub fn acquire() -> Desktop {
     let limit = std::env::var(LIMIT_VAR).map_or(LIMIT, |secs| {
@@ -64,39 +75,51 @@ pub fn acquire() -> Desktop {
     });
     let dir = std::env::home_dir().unwrap().join(".cache");
     std::fs::create_dir_all(&dir).unwrap();
-    acquire_at(&dir.join("clast-native-window.lock"), limit)
+    acquire_at(&dir.join("clast-native-window.lock"), limit, sleep)
 }
 
-/// [`acquire`] with the lock file `path`.
-pub fn acquire_at(path: &Path, limit: Duration) -> Desktop {
+/// [`acquire`] with the lock file `path`, whose limit comes when `wait`, called
+/// with the time left once the lock is taken, returns.
+pub fn acquire_at<W>(path: &Path, limit: Duration, wait: W) -> Desktop
+where
+    W: Fn(Duration) + Clone + Send + 'static,
+{
     let start = Instant::now();
-    let _lock = (!held_by_ancestor(path)).then(|| lock(path));
-    let held = Instant::now();
-    let over_limit = Arc::new(OnceLock::new());
-    // A thread of its own: AppKit may never give the main one back.
+    let (taken, over_limit) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+    // Threads of their own: AppKit may never give the main one back. Started
+    // before the lock is taken, so a failure here cannot keep it.
     let at_limit = |then: fn(Duration, Duration)| {
-        let over_limit = over_limit.clone();
-        Builder::new().spawn(move || {
-            std::thread::sleep(limit);
+        let (taken, over_limit, wait) = (taken.clone(), over_limit.clone(), wait.clone());
+        std::thread::spawn(move || {
+            let held: Instant = *taken.wait();
+            wait(limit.saturating_sub(held.elapsed()));
             if *over_limit.get_or_init(|| true) {
                 then(held.elapsed(), limit);
-                // SAFETY: _exit(2) takes any status. `std::process::exit`
-                // would run exit handlers, which can wait for a stuck thread.
-                unsafe { _exit(1) }
+                if LAST.swap(true, Relaxed) {
+                    // SAFETY: _exit(2) takes any status. `process::exit` would
+                    // run exit handlers, which can wait for a stuck thread.
+                    unsafe { _exit(1) }
+                }
             }
-        })
+        });
     };
-    // Started before anything that can block, such as a line to a full
-    // stderr, and it only sleeps and exits: nothing keeps this thread from
-    // ending a stuck test. Without it, the panic drops the lock.
-    at_limit(|_, _| std::thread::sleep(GRACE)).expect("a thread for the native window limit");
-    // This one may block or not start: then the test ends without it.
-    let _ = at_limit(|held, limit| {
-        end_started();
+    // Ends the test also when one or both of the other two block.
+    at_limit(|_, _| {
+        sleep(GRACE);
+        LAST.store(true, Relaxed);
+    });
+    at_limit(|held, limit| {
+        end_children();
         say(held, limit);
     });
+    // Until its daemon has ended, an app can still appear.
+    at_limit(|_, _| end(listeners, || !LAST.load(Relaxed)));
+    let _lock = (!held_by_ancestor(path)).then(|| lock(path));
+    let _ = taken.set(Instant::now());
+    let desktop = Desktop { over_limit, _lock };
+    // Last: stderr can be full or closed.
     eprintln!("native window lock after {:.1?}", start.elapsed());
-    Desktop { over_limit, _lock }
+    desktop
 }
 
 fn lock(path: &Path) -> File {
@@ -107,13 +130,14 @@ fn lock(path: &Path) -> File {
             .write(true)
             .open(path)
             .unwrap();
+        // Read before the lock is taken: from then on, nothing may panic.
+        let ours = file.metadata().unwrap().ino();
         if file.try_lock().is_err() {
             eprintln!("waiting for another native test: {}", path.display());
             file.lock().unwrap();
         }
         // `lockf` without `-k` removes the file when it ends. A lock on the
         // removed file excludes nobody, so take the new one.
-        let ours = file.metadata().unwrap().ino();
         if std::fs::metadata(path).is_ok_and(|now| now.ino() == ours) {
             return file;
         }
@@ -141,52 +165,55 @@ fn say(held: Duration, limit: Duration) {
     unsafe { write(2, message.as_ptr().cast(), message.len()) };
 }
 
-/// Ends this test's children and what listens on a socket it [`owns`], and
-/// no other process: a compiler cache's server that its build started serves
-/// other checkouts too. A browser ends with its daemon.
+/// Ends this test's children. With what listens on a socket it [`owns`], they
+/// are all that the limit ends: a compiler cache's server that its build
+/// started serves other checkouts too. A browser ends with its daemon.
+fn end_children() {
+    let (me, mut children) = (std::process::id().cast_signed(), vec![0i32; 1024]);
+    // SAFETY: proc_listchildpids writes at most the given 4096 bytes.
+    let count = unsafe { proc_listchildpids(me, children.as_mut_ptr().cast(), 4096) };
+    children.truncate(count.max(0) as usize);
+    let running = || {
+        // Zero is a child that still runs; 1 is `WNOHANG`.
+        // SAFETY: waitpid(2) takes any process id and no status pointer.
+        children.retain(|pid| *pid > 1 && unsafe { waitpid(*pid, std::ptr::null_mut(), 1) } == 0);
+        children.clone()
+    };
+    end(running, || false);
+}
+
+/// Asks what is `running` to end (`SIGTERM`), as a daemon then closes its
+/// browser. Kills what is left, or came while there was `more`, after a while.
 ///
 /// A child keeps its process id until this process waits for it, and a
 /// listener's is read from its socket before each signal. In the milliseconds
 /// until the signal another process can get the id: that much is accepted.
-fn end_started() {
-    let me = std::process::id().cast_signed();
-    let mut pids = [0i32; 1024];
-    // SAFETY: proc_listchildpids writes at most the given 4096 bytes.
-    let count = unsafe { proc_listchildpids(me, pids.as_mut_ptr().cast(), 4096) };
-    let mut children = pids[..count.clamp(0, 1024) as usize].to_vec();
-    // Without this process, which may listen itself.
-    let listeners = || -> Vec<i32> {
-        let sockets = ENDPOINTS.lock().map(|s| s.clone()).unwrap_or_default();
-        let pids = sockets.iter().filter_map(listener);
-        pids.filter(|pid| *pid != me).collect()
-    };
-    let signal = |children: &[i32], signal| {
-        // Zero and below would be whole groups of processes.
-        for pid in children.iter().chain(&listeners()).filter(|p| **p > 1) {
+fn end(mut running: impl FnMut() -> Vec<i32>, more: impl Fn() -> bool) {
+    for (signal, time) in [(15, GRACE / 2), (9, Duration::ZERO)] {
+        for pid in running() {
             // SAFETY: kill(2) takes any process id and signal.
-            unsafe { kill(*pid, signal) };
+            unsafe { kill(pid, signal) };
         }
-    };
-    // Asked first (`SIGTERM`): a daemon then closes its browser.
-    signal(&children, 15);
-    let asked = Instant::now();
-    while !(children.is_empty() && listeners().is_empty()) && asked.elapsed() < GRACE / 2 {
-        std::thread::sleep(Duration::from_millis(50));
-        // Zero is a child that still runs; 1 is `WNOHANG`.
-        // SAFETY: waitpid(2) takes any process id and no status pointer.
-        children.retain(|pid| unsafe { waitpid(*pid, std::ptr::null_mut(), 1) } == 0);
+        let sent = Instant::now();
+        while sent.elapsed() < time && (more() || !running().is_empty()) {
+            sleep(Duration::from_millis(50));
+        }
     }
-    signal(&children, 9);
 }
 
-/// The process that listens on `socket`, if one does.
-fn listener(socket: &PathBuf) -> Option<i32> {
-    let stream = UnixStream::connect(socket).ok()?;
-    let (mut pid, mut len) = (0i32, 4u32);
-    // SAFETY: getsockopt writes at most `len` bytes to `pid`. The level is
-    // `SOL_LOCAL` and the option `LOCAL_PEERPID`.
-    let found = unsafe { getsockopt(stream.as_raw_fd(), 0, 2, (&raw mut pid).cast(), &mut len) };
-    (found == 0).then_some(pid)
+/// What listens on the sockets this test [`owns`], without this process.
+fn listeners() -> Vec<i32> {
+    let sockets = ENDPOINTS.lock().map(|s| s.clone()).unwrap_or_default();
+    let pids = sockets.iter().filter_map(|socket| {
+        let stream = UnixStream::connect(socket).ok()?;
+        let (mut pid, mut len) = (0i32, 4u32);
+        // SAFETY: getsockopt writes at most `len` bytes to `pid`. The level is
+        // `SOL_LOCAL` and the option `LOCAL_PEERPID`.
+        unsafe { getsockopt(stream.as_raw_fd(), 0, 2, (&raw mut pid).cast(), &mut len) };
+        // Zero and below would be whole groups of processes.
+        (pid > 1 && pid.cast_unsigned() != std::process::id()).then_some(pid)
+    });
+    pids.collect()
 }
 
 /// Whether a `lockf` this process runs under holds `path`: waiting for it
