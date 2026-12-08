@@ -275,7 +275,10 @@ impl Observations {
             .entry((client.into(), actor.map(str::to_owned)))
             .or_insert(Ok(None));
         if let Ok(known) = evidence {
-            *evidence = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
+            *evidence = Redactor::for_brief(
+                known.iter().map(Arc::as_ref).chain([redactor]),
+                std::iter::empty(),
+            );
         }
     }
 
@@ -1022,12 +1025,16 @@ impl<'a> Read<'a> {
     }
 
     fn finish(mut self, nonce: String) -> SiteBrief {
-        let credentials = self.values.redactor();
-        let known = Redactor::for_brief(self.known.iter().chain(&credentials).map(Arc::as_ref))
-            .unwrap_or_else(|()| {
+        let known = match Redactor::for_brief(
+            self.known.iter().map(Arc::as_ref),
+            self.values.take_credentials(),
+        ) {
+            Ok(known) => known,
+            Err(()) => {
                 self.values.credentials_overflow = true;
                 None
-            });
+            }
+        };
         let host_known = known.as_ref().and_then(|known| known.for_host());
         self.gap(
             Gap::TimeLimitReached,
@@ -1787,6 +1794,29 @@ mod tests {
         );
         let brief = read.finish("fixture".into());
         assert_eq!(brief.endpoints[0].path, "/api/items/{id}");
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
+    #[test]
+    fn site_brief_rotating_short_cookies_preserve_names() {
+        let mut read = Read::new(&[]);
+        for response in 0..1_000 {
+            for cookie in 0..5 {
+                read.values.header(
+                    "Set-Cookie",
+                    &format!("session{cookie}=roll{cookie}-{response:04}; HttpOnly"),
+                );
+            }
+        }
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/catalog",
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/api/catalog");
         assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
     }
 
@@ -2630,19 +2660,64 @@ mod tests {
     }
 
     #[test]
-    fn site_brief_fails_closed_when_credentials_overflow() {
-        let mut values = Values::default();
-        for index in 0..10_000 {
-            values.header("authorization", &format!("Bearer credential-{index}"));
+    fn site_brief_finishes_with_a_full_credential_budget() {
+        let mut read = full_credential_budget();
+        read.site = parse_url("https://example.test/");
+        read.known
+            .extend(Redactor::passwords(&["typedfixture".into()]));
+        read.known
+            .extend(Redactor::from_values(["workflowfixture"].into_iter()));
+        for index in 0..MAX_REQUESTS {
+            let url = format!("https://example.test/api/catalog?filter={index}");
+            push(&mut read, "GET", &url, None, None);
         }
+        let start = Instant::now();
+        let brief = read.finish("fixture".into());
+        eprintln!("finish() at the credential limit: {:?}", start.elapsed());
+        assert_eq!(brief.origin.as_deref(), Some("https://example.test"));
+        assert_eq!(brief.endpoints[0].path, "/api/catalog");
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
+    fn full_credential_budget() -> Read<'static> {
+        let mut read = Read::new(&[]);
+        for index in 0..16_384 {
+            read.values
+                .header("Cookie", &format!("session={index:04x}{}", "x".repeat(60)));
+        }
+        assert!(!read.values.credentials_overflow);
+        read
+    }
+
+    #[test]
+    fn site_brief_fails_closed_when_credentials_overflow() {
+        let mut read = full_credential_budget();
+        let beyond_limit = "quietspillover";
+        read.values
+            .header("Cookie", &format!("session={beyond_limit}"));
         let names = Names {
-            values: &values,
+            values: &read.values,
             known: None,
         };
         let url = Url::parse("https://example.test/api/resource").unwrap();
         assert!(!names.safe("resource"));
         assert_eq!(names.path(&url, 0), "/{id}/{id}");
         assert!(!names.selector("main a"));
+        push(
+            &mut read,
+            "GET",
+            &format!("https://example.test/api/v{beyond_limit}"),
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.gaps.get(&Gap::CredentialLimitReached), Some(&1));
+        assert!(!describe_site_brief(&brief).contains(beyond_limit));
+        assert!(
+            !serde_json::to_string(&brief)
+                .unwrap()
+                .contains(beyond_limit)
+        );
     }
 
     #[test]

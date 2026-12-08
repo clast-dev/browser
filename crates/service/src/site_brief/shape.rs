@@ -24,7 +24,10 @@ const MAX_DEPTH: usize = 5;
 const MAX_ARRAY: usize = 16;
 const MAX_VISITS: usize = 512;
 const MAX_VALUES: usize = 4096;
-const MAX_CREDENTIAL_BYTES: usize = 512 << 10;
+const MAX_SEEN_CREDENTIAL_BYTES: usize = 512 << 10;
+// Chromium retains 1,000 requests per tab, each with several cookies.
+const MAX_CREDENTIALS: usize = 16_384;
+const MAX_CREDENTIAL_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
 pub(super) struct Values {
@@ -98,7 +101,7 @@ impl Values {
         // Memoization is optional. Only distinct usable forms count toward
         // the fail-closed redaction limit.
         if seen.len() < MAX_VALUES
-            && self.seen_credential_bytes + value.len() <= MAX_CREDENTIAL_BYTES
+            && self.seen_credential_bytes + value.len() <= MAX_SEEN_CREDENTIAL_BYTES
         {
             seen.insert(value.into());
             self.seen_credential_bytes += value.len();
@@ -116,7 +119,7 @@ impl Values {
     }
 
     fn keep_credential(&mut self, value: String) {
-        if self.credentials.len() >= MAX_VALUES
+        if self.credentials.len() >= MAX_CREDENTIALS
             || self.credential_bytes + value.len() > MAX_CREDENTIAL_BYTES
         {
             self.credentials_overflow = true;
@@ -126,11 +129,11 @@ impl Values {
         }
     }
 
-    pub(super) fn redactor(&mut self) -> Option<std::sync::Arc<Redactor>> {
-        if self.hide_names() {
-            return None;
-        }
-        Redactor::credentials(self.credentials.drain())
+    pub(super) fn take_credentials(&mut self) -> impl Iterator<Item = String> + '_ {
+        (!self.hide_names())
+            .then(|| self.credentials.drain())
+            .into_iter()
+            .flatten()
     }
 
     fn hide_names(&self) -> bool {

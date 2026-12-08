@@ -89,13 +89,6 @@ impl Redactor {
         }))
     }
 
-    pub(crate) fn credentials(values: impl Iterator<Item = String>) -> Option<Arc<Self>> {
-        Self::of(values.map(|text| Value {
-            text,
-            matching: Matching::Credential,
-        }))
-    }
-
     /// For what password fields held.
     pub(crate) fn passwords(values: &[String]) -> Option<Arc<Self>> {
         Self::of(values.iter().flat_map(|v| written(v)).map(|text| Value {
@@ -113,6 +106,8 @@ impl Redactor {
 
     pub(crate) fn for_brief<'a>(
         redactors: impl Iterator<Item = &'a Self>,
+        // Traffic credentials already have their own budget in site_brief.
+        credentials: impl Iterator<Item = String>,
     ) -> Result<Option<Arc<Self>>, ()> {
         let mut bytes: usize = 2 << 20;
         let mut values = Vec::new();
@@ -123,7 +118,12 @@ impl Redactor {
             }
             values.push(value.clone());
         }
-        Ok(Self::of(values.into_iter()))
+        Ok(Self::of(values.into_iter().chain(credentials.map(
+            |text| Value {
+                text,
+                matching: Matching::Credential,
+            },
+        ))))
     }
 
     pub(crate) fn for_host(&self) -> Option<Arc<Self>> {
