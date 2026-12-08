@@ -1982,9 +1982,9 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::BadRequest, e).await;
         }
         let grant = self.grants.read().await.get(&digest(token)).cloned();
-        let (workspace, hosted, closed) = match grant {
+        let (ws, hosted, closed) = match grant {
             Some(Grant::Workspace(w, Access::Host)) => match &w.hosted {
-                Some(h) => (w.id.clone(), h.clone(), w.session.watch()),
+                Some(h) => (w.clone(), h.clone(), w.session.watch()),
                 None => {
                     let e = "this workspace is not hosted";
                     return reject(&mut write, ErrorCode::Forbidden, e).await;
@@ -2007,7 +2007,12 @@ impl<E: Engine> Service<E> {
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
         drop(handshake);
-        let role = Role::Host { workspace };
+        self.settle_copied(&ws);
+        let role = Role::Host {
+            workspace: ws.id.clone(),
+        };
+        // The connection must not keep an ended workspace.
+        drop(ws);
         send(&mut write, &ServerMessage::Welcome { role }).await?;
         let gone = session.gone();
         let mut calls = session.take_calls();
@@ -5086,11 +5091,7 @@ impl<E: Engine> Service<E> {
         let handoff = tokio::spawn(async move {
             let _one = one;
             match service.upgrade() {
-                Some(service) => {
-                    service.host_webkit(&ws, &host_token).await?;
-                    service.settle_copied(&ws);
-                    Ok(())
-                }
+                Some(service) => service.host_webkit(&ws, &host_token).await,
                 None => Ok(()),
             }
         });

@@ -139,30 +139,42 @@ pub async fn read_cookies(
 /// [`Context::copy_cookies`](clast_browser_engine::Context::copy_cookies)
 /// does. Wait for it as for [`write_cookies`].
 pub async fn copy_cookies(store: StoreId, cookies: &[Cookie]) -> Result<CookieCopy> {
-    let before: Vec<CookieKey> = held(store).await?.iter().map(Cookie::key).collect();
+    let before = held(store).await?;
     let cookies: Vec<Cookie> = cookies.iter().map(canonical).collect();
     write_cookies(store, cookies.iter().map(to_store).collect()).await?;
-    let held = held(store).await?;
+    let (copy, strays) = read_back(&before, &cookies, &held(store).await?);
+    if !strays.is_empty() {
+        delete_cookies(store, &strays).await?;
+    }
+    Ok(copy)
+}
+
+/// What writing `given` over the cookies `before` left as `held`, and which
+/// cookies to delete again: a refused one whose key holds anything but what
+/// it held before. That may be the sign-in as a page just renewed it, which
+/// no approval would own.
+fn read_back(before: &[Cookie], given: &[Cookie], held: &[Cookie]) -> (CookieCopy, Vec<CookieKey>) {
     let mut copy = CookieCopy::default();
     let mut strays = Vec::new();
-    for cookie in &cookies {
+    for cookie in given {
         let key = cookie.key();
         if held.contains(cookie) {
             copy.copied.push(key);
             continue;
         }
         copy.refused.push(cookie.name.clone());
-        if !before.contains(&key) && held.iter().any(|c| c.key() == key) {
+        if held.iter().any(|c| c.key() == key && !before.contains(c)) {
             strays.push(key);
         }
     }
     // Of two given under one key, the last write is kept.
     strays.retain(|key| !copy.copied.contains(key));
-    if !strays.is_empty() {
-        delete_cookies(store, &strays).await?;
-    }
-    Ok(copy)
+    (copy, strays)
 }
+
+/// How often a delete is tried: a page's response may set the cookie again
+/// between the delete and the read-back.
+const DELETE_TRIES: usize = 3;
 
 /// Deletes the cookies under `keys` from the named persistent store, whatever
 /// their value, and fails when one is still there after. Wait for it as for
@@ -173,6 +185,16 @@ pub async fn delete_cookies(store: StoreId, keys: &[CookieKey]) -> Result<()> {
             "Persistent WebKit stores need macOS 14 or later.".into(),
         ));
     }
+    for _ in 0..DELETE_TRIES {
+        delete_once(store, keys).await?;
+        if !held(store).await?.iter().any(|c| keys.contains(&c.key())) {
+            return Ok(());
+        }
+    }
+    Err(EngineError::Engine("WebKit kept a deleted cookie".into()))
+}
+
+async fn delete_once(store: StoreId, keys: &[CookieKey]) -> Result<()> {
     let doomed = keys.to_vec();
     lifecycle::request("delete cookies", move |mtm, reply| {
         // SAFETY: called on AppKit, from macOS 14, using a non-zero identifier.
@@ -213,11 +235,7 @@ pub async fn delete_cookies(store: StoreId, keys: &[CookieKey]) -> Result<()> {
         // SAFETY: called on AppKit; the block owns the data store.
         unsafe { cookies.getAllCookies(&found) };
     })
-    .await?;
-    if held(store).await?.iter().any(|c| keys.contains(&c.key())) {
-        return Err(EngineError::Engine("WebKit kept a deleted cookie".into()));
-    }
-    Ok(())
+    .await
 }
 
 /// Whether this macOS has the named persistent stores cookies are copied to.
@@ -448,4 +466,47 @@ fn expiry_seconds(cookie: &NSHTTPCookie) -> Option<i64> {
     cookie
         .expiresDate()
         .map(|date| date.timeIntervalSince1970().floor() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie(name: &str, value: &str) -> Cookie {
+        Cookie {
+            name: name.into(),
+            value: value.into(),
+            domain: "a.test".into(),
+            path: "/".into(),
+            expires: None,
+            secure: false,
+            http_only: false,
+            same_site: None,
+        }
+    }
+
+    #[test]
+    fn a_refused_cookie_leaves_only_what_was_there_before() {
+        let before = [cookie("kept", "own"), cookie("renewed", "anonymous")];
+        let given = [
+            cookie("copied", "mine"),
+            cookie("kept", "mine"),
+            cookie("renewed", "mine"),
+            cookie("altered", "mine"),
+            cookie("twice", "first"),
+            cookie("twice", "last"),
+        ];
+        let held = [
+            cookie("copied", "mine"),
+            cookie("kept", "own"),
+            cookie("renewed", "mine-2"),
+            cookie("altered", "min"),
+            cookie("twice", "last"),
+        ];
+        let (copy, strays) = read_back(&before, &given, &held);
+        let names = |keys: &[CookieKey]| keys.iter().map(|k| k.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&copy.copied), ["copied", "twice"]);
+        assert_eq!(copy.refused, ["kept", "renewed", "altered", "twice"]);
+        assert_eq!(names(&strays), ["renewed", "altered"]);
+    }
 }

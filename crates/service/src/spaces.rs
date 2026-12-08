@@ -519,6 +519,9 @@ impl<E: Engine> Service<E> {
     /// told to, takes them off the disk too: a later sign-in in the space
     /// may set them again, and is the space's own.
     pub(crate) fn settle_copied(&self, ws: &Entry<E>) {
+        if ws.space.is_none() {
+            return;
+        }
         let (service, ws) = (self.me.clone(), ws.clone());
         tokio::spawn(async move {
             let Some(hosted) = &ws.hosted else { return };
