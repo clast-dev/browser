@@ -374,9 +374,10 @@ protocol names the project in `space`.
 `watch` (owner only, `Client::watch`) turns a connection into a live view of
 one tab of a headless session: the same tab, nothing copied, and the agent
 keeps working in it. After the reply the service sends the tab's viewport as
-`frame` messages (a PNG, its page revision and the viewport's size in CSS
-pixels), at most `view.watch_fps` (5) a second and only when the page
-changed since the last frame, so a still page sends nothing. While the
+`frame` messages (a PNG, its page revision, the viewport's size in CSS
+pixels and the tab's `url`), at most `view.watch_fps` (5) a second and only
+when the page or its address changed since the last frame, so a still page
+sends nothing. While the
 person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
 stream instead: JPEGs, at most `view.drive_fps` (60) a second. A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab

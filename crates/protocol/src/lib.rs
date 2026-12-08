@@ -257,6 +257,11 @@ pub enum ServerMessage {
         css_width: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         css_height: Option<f64>,
+        /// The tab's address, read just after the image. A change of it
+        /// sends a frame even when the image stays the same. Absent from a
+        /// service before #234, or when the engine could not tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     /// The last message of an [`Op::Watch`] stream: the tab closed
     /// ([`ErrorCode::UnknownTab`]) or its session ended.

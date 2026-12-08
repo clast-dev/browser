@@ -38,15 +38,16 @@ use clast_browser_view::{
     ViewEvent,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render, ScrollHandle,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    canvas, div, point, prelude::*, px, size,
+    AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render,
+    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
+    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 use objc2::{MainThreadMarker, MainThreadOnly as _, runtime::ProtocolObject, sel};
@@ -1148,9 +1149,28 @@ impl Shell {
         self.page.host.as_ref()?.store_id()
     }
 
-    /// The address field's current value, including unsubmitted edits.
+    /// The address the toolbar shows: the watched tab's, or the address
+    /// field's current value, including unsubmitted edits.
     pub fn address_text(&self, cx: &App) -> SharedString {
-        self.address.read(cx).value()
+        match self.watched_url() {
+            Some(url) => url.to_owned().into(),
+            None => self.address.read(cx).value(),
+        }
+    }
+
+    /// The load state the toolbar shows beside the address, if any. A
+    /// streamed tab's is not known.
+    pub fn load_state(&self) -> Option<&'static str> {
+        let page = match &self.showing {
+            Some(showing) => showing.page.as_ref(),
+            None => self.own_page(),
+        };
+        let page = page.filter(|tab| tab.url != "about:blank")?;
+        Some(match page {
+            tab if tab.loading => "Loading",
+            tab if tab.navigation_error.is_some() => "Failed",
+            _ => "Loaded",
+        })
     }
 
     /// Whether the address field currently has keyboard focus in the shell.
@@ -1329,6 +1349,8 @@ impl Shell {
 
     fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.connected && self.frame.active().is_some() {
+            // The field is the window's own page's: that page shows again.
+            self.stop_watching(cx);
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
             focus_chrome(window);
@@ -1801,43 +1823,68 @@ impl Shell {
             )
     }
 
-    /// The address with a lock for HTTPS pages and the tab's load state.
-    fn address_field(&self) -> Input {
+    /// The address with a lock for HTTPS pages and the tab's load state. A
+    /// watched tab's address is only shown: the window's field keeps its own
+    /// text, and what is typed there goes to the window's tab.
+    fn address_field(&self) -> AnyElement {
         let active = self.frame.active();
-        let page = active.filter(|tab| tab.url != "about:blank");
-        let secure = page.is_some_and(|tab| tab.url.starts_with("https://"));
-        let (state, color) = match active {
-            Some(tab) if tab.loading => ("Loading", theme::INFO),
-            Some(tab) if tab.navigation_error.is_some() => ("Failed", theme::NEGATIVE),
-            _ => ("Loaded", theme::POSITIVE),
-        };
+        let url = self
+            .watched_url()
+            .or_else(|| active.map(|tab| tab.url.as_str()))
+            .unwrap_or_default();
+        let icon = Icon::new(if url.starts_with("https://") {
+            IconName::Lock
+        } else {
+            IconName::Globe
+        })
+        .xsmall()
+        .text_color(theme::FG_3);
+        let state = self.load_state().map(|state| {
+            let color = match state {
+                "Loading" => theme::INFO,
+                "Failed" => theme::NEGATIVE,
+                _ => theme::POSITIVE,
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(theme::TEXT_XS)
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(state)
+        });
+        if self.watched_url().is_some() {
+            let address = SharedString::from(url.to_owned());
+            // The size and padding of the field it stands in for.
+            return div()
+                .id("watched-address")
+                .h_8()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .border_1()
+                .border_color(theme::LINE)
+                .rounded(theme::RADIUS_SM)
+                .text_color(theme::FG_2)
+                .child(icon)
+                .child(div().flex_1().min_w_0().truncate().child(address.clone()))
+                .children(state)
+                .when(!address.is_empty(), |field| {
+                    field.tooltip(move |window, cx| Tooltip::new(address.clone()).build(window, cx))
+                })
+                .into_any_element();
+        }
         Input::new(&self.address)
             .bg(theme::SURFACE)
             .border_color(theme::LINE)
             .rounded(theme::RADIUS_SM)
-            .prefix(
-                Icon::new(if secure {
-                    IconName::Lock
-                } else {
-                    IconName::Globe
-                })
-                .xsmall()
-                .text_color(theme::FG_3),
-            )
-            .when(page.is_some(), |field| {
-                field.suffix(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(theme::TEXT_XS)
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(div().size(px(6.)).rounded_full().bg(color))
-                        .child(state),
-                )
-            })
+            .prefix(icon)
+            .when_some(state, |field, state| field.suffix(state))
             .disabled(!self.connected || active.is_none())
+            .into_any_element()
     }
 
     fn new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2084,7 +2131,8 @@ fn connect_undo_menu() {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.frame.active();
+        // Back, Reload, the inspector and a load error are the own page's.
+        let active = self.own_page();
         let back = active.is_some_and(|tab| tab.can_go_back);
         let forward = active.is_some_and(|tab| tab.can_go_forward);
         let (label, icon, action): (_, _, fn(Tab) -> Action) =
@@ -2349,7 +2397,7 @@ impl Render for Shell {
                     )
                     .children(self.save_offer_bar(cx))
                     .children(self.fill_offer_bar(cx))
-                    .when(self.frame.active_reloaded(), |frame| {
+                    .when(active.is_some() && self.frame.active_reloaded(), |frame| {
                         frame.child(
                             div()
                                 .px_4()
@@ -2839,6 +2887,7 @@ mod tests {
                 start.slot.put(watch::Frame {
                     image: Arc::from(&b"png"[..]),
                     css_size: Some([800.0, 600.0]),
+                    url: None,
                 });
                 let frame = WatchUpdate::Frame;
                 shell.update(Update::Watch(start.slot.clone(), frame), window, cx);
@@ -2921,6 +2970,7 @@ mod tests {
         let frame = |image: &'static [u8]| watch::Frame {
             image: Arc::from(image),
             css_size: Some([800.0, 600.0]),
+            url: None,
         };
         window
             .update(cx, |shell, window, cx| {
@@ -2992,6 +3042,76 @@ mod tests {
                 shell.update(Update::Watch(slot, ended), window, cx);
                 assert_eq!(shell.watched(), None);
                 assert_eq!(shell.error.as_deref(), Some("The watched tab closed."));
+            })
+            .unwrap();
+    }
+
+    /// #234: a watched tab's address stands in the toolbar, never the
+    /// window's own, whose address and state come back afterwards.
+    #[gpui::test]
+    fn the_toolbar_shows_the_address_of_the_page_on_screen(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let own = Tab("t1".into());
+        let frame = |url: &str| {
+            let mut frame = Frame::default();
+            frame.opened(Tab("t1".into()));
+            frame.tab_mut("t1").unwrap().url = url.into();
+            frame
+        };
+        let toolbar = |shell: &Shell, cx: &App| {
+            let on_screen = shell.own_page().map(|tab| tab.tab.clone());
+            (
+                shell.address_text(cx).to_string(),
+                shell.load_state(),
+                on_screen,
+            )
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(Update::Changed(frame("https://own.test/")), window, cx);
+                let shown = (
+                    "https://own.test/".into(),
+                    Some("Loaded"),
+                    Some(own.clone()),
+                );
+                assert_eq!(toolbar(shell, cx), shown);
+
+                let banner = "Watching w1 · Chromium".to_owned();
+                shell.watch_tab("w1".into(), Tab("t1".into()), banner.clone(), cx);
+                assert_eq!(toolbar(shell, cx), (String::new(), None, None));
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                for url in ["https://shop.test/", "https://shop.test/login"] {
+                    slot.put(watch::Frame {
+                        image: Arc::from(&b"png"[..]),
+                        css_size: None,
+                        url: Some(url.into()),
+                    });
+                    shell.update(Update::Watch(slot.clone(), WatchUpdate::Frame), window, cx);
+                    assert_eq!(toolbar(shell, cx), (url.into(), None, None));
+                }
+                // The own tab navigates meanwhile.
+                shell.update(Update::Changed(frame("https://own.test/2")), window, cx);
+                let shown = ("https://shop.test/login".into(), None, None);
+                assert_eq!(toolbar(shell, cx), shown);
+
+                shell.stop_watching(cx);
+                let shown = (
+                    "https://own.test/2".into(),
+                    Some("Loaded"),
+                    Some(own.clone()),
+                );
+                assert_eq!(toolbar(shell, cx), shown);
+
+                // ⌘L edits the own page's address, so that page shows again.
+                shell.watch_tab("w1".into(), Tab("t1".into()), banner, cx);
+                shell.focus_address(window, cx);
+                assert_eq!(toolbar(shell, cx), shown);
             })
             .unwrap();
     }

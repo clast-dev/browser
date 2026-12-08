@@ -6,10 +6,11 @@
 //! it keeps running.
 
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use clast_browser_sdk::{Client, Tab};
+use clast_browser_sdk::{Client, Event, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewHost};
 use gpui::{Context, Pixels, Task, Window};
 use objc2::rc::Retained;
@@ -18,12 +19,17 @@ use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::NSPointInRect;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use super::engine_host::{self, Backstage};
 use super::page_slot::{self, FILL};
 use super::watch::{InputMonitor, drive_failed};
 use super::{Shell, theme};
+use crate::{Frame, FrameTab};
+
+/// The wait before asking again for the shown tab's address.
+const FOLLOW_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the person watches live in the window from the backstage.
 pub(super) struct Showing {
@@ -35,6 +41,46 @@ pub(super) struct Showing {
     commands: mpsc::UnboundedSender<Control>,
     monitor: Option<InputMonitor>,
     _control: Task<()>,
+    /// The tab's address and load state; `None` until the service told them.
+    pub(super) page: Option<FrameTab>,
+    _follow: Task<()>,
+}
+
+/// Keeps `page` at what the service says of `tab`, and at `None` while the
+/// service does not answer, so an old address never stands for a new page.
+async fn follow(
+    socket: PathBuf,
+    token: String,
+    tab: Tab,
+    page: watch::Sender<Option<FrameTab>>,
+) -> Infallible {
+    let read = async || -> clast_browser_sdk::Result<()> {
+        // Subscribed first, so no change falls between the list and the events.
+        let mut events = Client::connect(&socket, &token).await?.subscribe().await?;
+        let mut requests = Client::connect(&socket, &token).await?;
+        let mut frame = Frame::default();
+        frame.replace_tabs(requests.list_tabs().await?);
+        loop {
+            let now = frame.tabs().iter().find(|t| t.tab == tab);
+            page.send_if_modified(|page| {
+                let changed = page.as_ref() != now;
+                if changed {
+                    *page = now.cloned();
+                }
+                changed
+            });
+            match events.next().await? {
+                Some(Event::Lagged { .. }) => frame.replace_tabs(requests.list_tabs().await?),
+                Some(event) => frame.apply(&event),
+                None => return Ok(()),
+            }
+        }
+    };
+    loop {
+        let _ = read().await;
+        page.send_replace(None);
+        tokio::time::sleep(FOLLOW_RETRY).await;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -247,6 +293,30 @@ impl Showing {
                 }
             }
         });
+        let (page, mut pages) = watch::channel(None);
+        let (runtime, reading) = (
+            backstage.runtime.clone(),
+            follow(
+                backstage.socket.clone(),
+                backstage.token.clone(),
+                tab.clone(),
+                page,
+            ),
+        );
+        let follow = cx.spawn(async move |shell, cx| {
+            // Dropping the show ends the reading with its connections.
+            let mut reader = JoinSet::new();
+            reader.spawn_on(reading, &runtime);
+            while pages.changed().await.is_ok() {
+                let page = pages.borrow_and_update().clone();
+                let _ = shell.update(cx, |shell, cx| {
+                    if let Some(showing) = &mut shell.showing {
+                        showing.page = page;
+                        cx.notify();
+                    }
+                });
+            }
+        });
         Self {
             session,
             tab,
@@ -256,6 +326,8 @@ impl Showing {
             commands,
             monitor: None,
             _control: control,
+            page: None,
+            _follow: follow,
         }
     }
 

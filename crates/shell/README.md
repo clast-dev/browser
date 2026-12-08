@@ -205,6 +205,11 @@ follows the tab's navigations. **Stop watching**, choosing a window tab, opening
 Settings, or the tab closing ends it. Frames come at `view.watch_fps` (default
 5). A hosted session's tabs are already in its window and have no buttons.
 
+While you watch a tab, the toolbar shows that tab's address, so you can check
+the site before you type in it. The address is read-only, no tab of the window
+is marked as selected, and Back, Reload and Take control, which act on the
+window's own tab, are off. ⌘L stops watching and edits your own tab's address.
+
 When an agent that names its project asks to use the browser, the prompt lets
 you choose **Your window** or **Its own space** (macOS 14 or later): separate
 tabs and logins, kept for that project

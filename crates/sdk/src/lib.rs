@@ -2403,11 +2403,14 @@ pub struct WatchFrame {
     /// The viewport's size in CSS pixels, which the image shows whole;
     /// `None` from an older service or when the engine could not tell.
     pub css_size: Option<[f64; 2]>,
+    /// The tab's address; `None` from an older service or when the engine
+    /// could not tell.
+    pub url: Option<String>,
 }
 
 impl Watch {
-    /// The next frame of the tab's viewport, one that differs from the one
-    /// before. The tab closing or its session ending is the error the last
+    /// The next frame of the tab's viewport, one whose image or address
+    /// differs from the one before. The tab closing or its session ending is the error the last
     /// capture met ([`ErrorCode::UnknownTab`] for a closed tab); `None` once
     /// the service closed the connection. Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<WatchFrame>> {
@@ -2426,6 +2429,7 @@ impl Watch {
                 format,
                 css_width,
                 css_height,
+                url,
                 ..
             } => {
                 let image = base64::engine::general_purpose::STANDARD
@@ -2436,6 +2440,7 @@ impl Watch {
                     format,
                     revision,
                     css_size: css_width.zip(css_height).map(|(w, h)| [w, h]),
+                    url,
                 }))
             }
             ServerMessage::WatchEnded { error } => Err(Error::Service(error)),
