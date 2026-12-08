@@ -816,6 +816,7 @@ async fn lists_the_tools() {
             "open",
             "navigate",
             "snapshot",
+            "inspect",
             "click",
             "type",
             "press",
@@ -1065,6 +1066,33 @@ async fn a_scoped_snapshot_names_what_it_left_out() {
         )
         .await;
     assert!(both.starts_with("bad_request: "), "{both}");
+}
+
+#[tokio::test]
+async fn inspect_names_selectors_and_shows_html_as_untrusted() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({ "url": format!("{base}/inspect.html") }))
+        .await;
+    let shown = mcp
+        .ok("inspect", json!({ "tab": "t1", "selector": "li.row" }))
+        .await;
+    assert!(
+        shown.starts_with("<<<untrusted-page-content nonce=")
+            && shown.contains("\nli.row matches 3\n")
+            && shown.contains("\n  #results > li:nth-of-type(1)  (structure, matches 1, unique)\n")
+            && shown.contains("\nall like it: #results > li  (matches 3)\n")
+            && shown.contains("\nhtml:\n<li class=\"row\">\n  <a "),
+        "{shown}"
+    );
+    for args in [
+        json!({ "tab": "t1" }),
+        json!({ "tab": "t1", "ref": "e1", "selector": "li" }),
+        json!({ "tab": "t1", "selector": "li", "depth": -1 }),
+    ] {
+        let refused = mcp.err("inspect", args).await;
+        assert!(refused.starts_with("bad_request: "), "{refused}");
+    }
 }
 
 #[tokio::test]

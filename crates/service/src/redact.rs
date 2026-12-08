@@ -171,7 +171,7 @@ fn hides(value: &str) -> bool {
     )
 }
 
-fn is_secret(name: &str) -> bool {
+pub(crate) fn is_secret(name: &str) -> bool {
     let words = words(name);
     if words.last().is_some_and(|w| ABOUT.contains(&w.as_str())) {
         return false;

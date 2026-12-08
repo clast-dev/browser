@@ -10,7 +10,7 @@ use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, F
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
-    NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Untrusted, WorkflowStep,
+    NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target, Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -137,6 +137,9 @@ async fn operations_the_engine_lacks_are_unsupported() {
     let err = ws.network_messages(&tab, "r1", all).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.scripts(&tab, Default::default()).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let target = Target::Selector("button".into());
+    let err = ws.inspect(&tab, target, None, None).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     // An engine-specific (`chromium.*`) operation on another engine.
     let err = ws.chromium_trace_start(&tab).await.unwrap_err();

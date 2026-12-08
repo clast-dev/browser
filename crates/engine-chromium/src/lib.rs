@@ -30,12 +30,12 @@ use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, Located, Messages, NetworkRequest, PageScripts,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, SiteData, StreamFrame, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, anchor_expression, describe_expression,
-    from_page_json,
+    EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, Messages,
+    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption,
+    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
+    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -79,6 +79,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::Takeover,
     Capability::Describe,
+    Capability::Inspect,
     Capability::Stats,
     Capability::Drive,
     Capability::SiteCookies,
@@ -3404,6 +3405,54 @@ impl Context for ChromiumContext {
         }
         from_page_json(&json)
             .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.busy.lock().await;
+        let revision = tab.revision.get();
+        let (script, options) = (inspect_expression(), options.arguments());
+        let json = match target {
+            InspectTarget::Selector(selector) => {
+                let call = format!("({script})(null, {}, {options})", json!(selector));
+                let answer = self.in_world(&tab, &call).await;
+                answer.map(|v| v.as_str().unwrap_or("").to_owned())
+            }
+            InspectTarget::Ref(r) => {
+                let node = self.element(&tab, r).await?;
+                let group = "clast-inspect";
+                let function = format!(
+                    "function () {{ return this.isConnected ? ({script})(this, null, {options}) \
+                     : 'detached'; }}"
+                );
+                let json = async {
+                    let object = self.isolated_element(&tab, r, node, group).await?;
+                    self.on_isolated(&tab, &object, &function, json!([])).await
+                }
+                .await;
+                let release = json!({ "objectGroup": group });
+                let _ = self.call(&tab, "Runtime.releaseObjectGroup", release).await;
+                json
+            }
+        };
+        let moved = tab.revision.get() != revision;
+        match target {
+            InspectTarget::Ref(r) if moved || json.as_deref().ok() == Some("detached") => {
+                return Err(EngineError::StaleRef(r.clone()));
+            }
+            InspectTarget::Selector(_) if moved => {
+                return Err(EngineError::Engine(
+                    "page navigated while inspecting; retry".into(),
+                ));
+            }
+            _ => {}
+        }
+        parse_inspected(&json?, target)
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {

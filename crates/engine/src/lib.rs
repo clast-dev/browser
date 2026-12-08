@@ -182,6 +182,9 @@ pub enum Capability {
     /// Read the label, text and test id of the element behind a ref
     /// ([`Context::describe`]).
     Describe,
+    /// Read an element's markup and the selectors that find it
+    /// ([`Context::inspect`]).
+    Inspect,
     /// Report the engine's processes and its tabs' heaps
     /// ([`Engine::process_stats`], [`Context::tab_stats`]).
     Stats,
@@ -229,6 +232,7 @@ impl Capability {
             Capability::SelectTab => "select_tab",
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",
+            Capability::Inspect => "inspect",
             Capability::Stats => "stats",
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",
@@ -321,6 +325,153 @@ pub struct Described {
     pub label: Option<String>,
     pub text: Option<String>,
     pub test_id: Option<String>,
+}
+
+/// An element's markup and the selectors that find it: one engine-neutral
+/// JavaScript function expression, `(element, selector, depth, name) => JSON
+/// string`. See the script's header for its arguments and answers.
+const INSPECT_JS: &str = include_str!("inspect.js");
+
+/// [`INSPECT_JS`] as one expression to evaluate.
+pub fn inspect_expression() -> &'static str {
+    INSPECT_JS.trim_end().trim_end_matches(';')
+}
+
+/// What [`Context::inspect`] looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectTarget {
+    Ref(String),
+    /// The first match in the document, or else in an open shadow root or a
+    /// same-origin frame.
+    Selector(String),
+}
+
+/// How [`Context::inspect`] looks at it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InspectOptions {
+    /// Levels of elements below the target to read.
+    pub depth: u32,
+    /// The target's accessible name, to learn whether it may be shown
+    /// ([`Inspected::hides_name`]).
+    pub name: Option<String>,
+}
+
+impl InspectOptions {
+    /// The last arguments of [`inspect_expression`].
+    pub fn arguments(&self) -> String {
+        format!("{}, {}", self.depth, serde_json::json!(self.name))
+    }
+}
+
+/// The answer of [`inspect_expression`], as JSON.
+#[derive(serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum InspectAnswer {
+    Ok { inspected: Box<Inspected> },
+    None,
+    Invalid,
+}
+
+/// Reads what [`inspect_expression`] answered for `target`: `None` when its
+/// selector matches nothing.
+pub fn parse_inspected(json: &str, target: &InspectTarget) -> Result<Option<Inspected>> {
+    let answer = from_page_json(json)
+        .map_err(|e| EngineError::Engine(format!("invalid inspect result: {e}")))?;
+    match (answer, target) {
+        (InspectAnswer::Ok { inspected }, _) => Ok(Some(*inspected)),
+        (InspectAnswer::Invalid, InspectTarget::Selector(s)) => {
+            Err(EngineError::InvalidSelector(s.clone()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// An element as [`Context::inspect`] reads it. Page text throughout. The
+/// values of fields people fill in and of hidden ones are already left out;
+/// other credentials are not, so only the service may read it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Inspected {
+    /// The tab's URL.
+    pub url: String,
+    pub place: InspectedPlace,
+    /// The element and its ancestors, outermost first, as short selectors.
+    pub path: Vec<String>,
+    pub tree: InspectedNode,
+    /// In no particular order.
+    pub candidates: Vec<InspectedCandidate>,
+    /// [`InspectOptions::name`] holds a password field's value, or is too
+    /// long to tell.
+    pub hides_name: bool,
+    /// The selector of every element like this one, in a list or a table.
+    pub similar: Option<InspectedSimilar>,
+    /// What the target's selector matches, for a selector.
+    pub matched: Option<InspectedMatches>,
+}
+
+impl Inspected {
+    /// As JSON, for a host to send; [`from_page_json`] reads it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("strings and numbers")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectedPlace {
+    Document,
+    Shadow,
+    Frame,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedNode {
+    pub tag: String,
+    pub attributes: Vec<(String, String)>,
+    pub children: Vec<InspectedChild>,
+    /// Elements and texts in it that were left out.
+    pub omitted: u32,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum InspectedChild {
+    Text(String),
+    Element(InspectedNode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectedKind {
+    TestId,
+    Id,
+    Attribute,
+    Class,
+    Structure,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedCandidate {
+    pub kind: InspectedKind,
+    pub selector: String,
+    /// How many elements it matches in the element's document or shadow root.
+    pub matches: u32,
+    /// Run on the tab's document, it matches this element alone.
+    pub unique: bool,
+    /// It uses a name a build tool or framework made up.
+    pub generated: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedSimilar {
+    pub selector: String,
+    pub matches: u32,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedMatches {
+    pub count: u32,
+    /// The first few, without the elements in them.
+    pub first: Vec<InspectedNode>,
 }
 
 /// Longest anchor an engine keeps; a longer one (a page with a very deep
@@ -1806,6 +1957,19 @@ pub trait Context: Send + Sync + 'static {
     fn describe(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<Described>> + Send {
         let _ = (tab, r);
         async { Err(EngineError::Unsupported(Capability::Describe)) }
+    }
+
+    /// The markup of `target` and the selectors that find it. `None` when a
+    /// selector matches nothing; [`EngineError::InvalidSelector`] when it does
+    /// not parse. Reads only, out of reach of the page's scripts.
+    fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> impl Future<Output = Result<Option<Inspected>>> + Send {
+        let _ = (tab, target, options);
+        async { Err(EngineError::Unsupported(Capability::Inspect)) }
     }
 
     /// Makes every ref issued for the tab so far stale, as a navigation

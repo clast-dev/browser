@@ -27,8 +27,9 @@ use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Area, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine, EngineError,
-    Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Recorded,
-    Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, UploadFile,
+    InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField, MarkerPlacement,
+    MarkerTarget, PageSnapshot, Recorded, Result, Screenshot, SelectedOption, TabEvent, TabId,
+    TabInfo, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -96,6 +97,7 @@ impl WebKitEngine {
         Capability::Anchor,
         Capability::Locate,
         Capability::Describe,
+        Capability::Inspect,
         Capability::Dialogs,
         Capability::Console,
     ];
@@ -1180,6 +1182,19 @@ impl Context for WebKitContext {
         // rather than leaving it, and the tab's queue, waiting on the answer.
         self.on_page(tab, "describe", move |view, delegate, reply| {
             page::describe(view, delegate.clone(), r, reply);
+        })
+        .await
+    }
+
+    async fn inspect(
+        &self,
+        tab: &TabId,
+        target: &InspectTarget,
+        options: &InspectOptions,
+    ) -> Result<Option<Inspected>> {
+        let (target, options) = (target.clone(), options.clone());
+        self.on_page(tab, "inspect", move |view, delegate, reply| {
+            page::inspect(view, delegate.clone(), target, &options, reply);
         })
         .await
     }

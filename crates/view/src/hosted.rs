@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, EngineError, LoginField as EngineField, MarkerPlacement,
-    Refusal, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, ConsoleMessage, Context, EngineError, InspectOptions, InspectTarget,
+    LoginField as EngineField, MarkerPlacement, Refusal, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
     CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
@@ -19,7 +19,9 @@ use clast_browser_sdk::host::{
     HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_sdk::{Area, Bounds, ErrorBody, ErrorCode, Initiator, Level, LoadState, Tab};
+use clast_browser_sdk::{
+    Area, Bounds, ErrorBody, ErrorCode, Initiator, Level, LoadState, Tab, Target,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -1035,6 +1037,24 @@ impl HostedViews {
                     label: described.label,
                     text: described.text,
                     test_id: described.test_id,
+                }
+            }
+            HostOp::Inspect {
+                target,
+                depth,
+                name,
+            } => {
+                let target = match target {
+                    Target::Ref(r) => InspectTarget::Ref(r.clone()),
+                    Target::Selector(s) => InspectTarget::Selector(s.clone()),
+                };
+                let options = InspectOptions {
+                    depth: *depth,
+                    name: name.clone(),
+                };
+                let inspected = ctx.inspect(page, &target, &options).await?;
+                HostResult::Inspected {
+                    inspected: inspected.map(|i| i.to_json()),
                 }
             }
             HostOp::SelectTab => {
