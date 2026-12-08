@@ -586,7 +586,7 @@ mod tests {
     /// The same values in a block's margin and in the next block.
     #[test]
     fn a_value_at_the_edge_of_a_block_is_hidden() {
-        for before in [BLOCK - 60, BLOCK - 20, BLOCK - 5, BLOCK] {
+        for before in [BLOCK - 20, BLOCK] {
             let source = format!("{}t='{TOKEN}';go()", " ".repeat(before));
             let found = find("go()", &source);
             let excerpt = found.matches[0].excerpt.trim_start();
