@@ -40,13 +40,25 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
     // SAFETY: the view belongs to this AppKit thread.
     for zoom in [1.0, 1.5] {
         unsafe { view.setPageZoom(zoom) };
-        eval(run_loop, &view, "scrollTo(0, 0); ''");
         eval(run_loop, &view, "scrollTo(0, 500); ''");
-        eval_until(run_loop, &view, "String(moves.at(-1))", |v| v == "scroll");
+        // The page reports a zoom or scroll some frames later.
+        let settle = || {
+            let wait = "window.settled = ''; setTimeout(() => settled = 'yes', 300); ''";
+            eval(run_loop, &view, wait);
+            assert_eq!(
+                eval_until(run_loop, &view, "settled", |v| v == "yes"),
+                "yes"
+            );
+        };
+        settle();
         eval(run_loop, &view, "moves.length = 0; ''");
         let before = eval(run_loop, &view, STATE);
-        assert!(before.starts_with("[0,500,"), "{before}");
+        assert!(
+            before.starts_with("[0,500,") && before.ends_with(",[]]"),
+            "{before}"
+        );
         let shot = shoot().expect("capture a page taller than the window");
+        settle();
         assert_eq!(eval(run_loop, &view, STATE), before, "the page moved");
 
         let band = (700.0 * zoom) as usize;
