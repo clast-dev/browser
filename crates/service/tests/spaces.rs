@@ -660,6 +660,80 @@ async fn a_store_deleted_with_no_app_running_is_removed_by_the_next_app() {
     .await;
 }
 
+/// The store of a WebKit workspace that is no space goes with it. With no app
+/// running at its end, or with the service gone first, the next app is told
+/// to remove it. A running workspace's store and a space's stay.
+#[tokio::test]
+async fn the_next_app_removes_the_stores_workspaces_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let app = App::start(dir.path());
+    let mut window = daemon.window(true).await;
+    let joined = daemon.join(&mut window, "/a").await;
+    // The first call hands the space to the app.
+    let mut agent = daemon.client(&joined.token).await;
+    agent.list_tabs().await.unwrap();
+    let mut owner = daemon.client(&daemon.owner).await;
+    let ended = owner.create_webkit_workspace().await.unwrap();
+    let left = owner.create_webkit_workspace().await.unwrap();
+    let [_space, ended_store, left_store] = app.handed().try_into().unwrap();
+
+    drop(app);
+    owner.end_session(&ended.workspace).await.unwrap();
+    eventually("its store is up for removal", || async {
+        let file = spaces_file(dir.path());
+        let (deleted, running) = file.split_once("\"workspaces\"").unwrap();
+        deleted.contains(&ended_store) && running.contains(&left_store)
+    })
+    .await;
+    // The service has tried, and reached no app.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let app = App::start(dir.path());
+    let profile = daemon.client(&daemon.owner).await;
+    let profile = profile.attach_profile().await.unwrap();
+    eventually("the next app removed the ended one's store", || async {
+        !app.forgot().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(app.forgot(), [ended_store.as_str()]);
+    let sessions = daemon.sessions().await;
+    assert!(sessions.iter().any(|s| s.id == left.workspace));
+
+    // Nothing runs as this service goes: it is aborted, as by a kill.
+    drop((app, profile, agent, owner, window, daemon));
+    let daemon = start(dir.path()).await;
+    let app = App::start(dir.path());
+    let profile = daemon.client(&daemon.owner).await;
+    let _profile = profile.attach_profile().await.unwrap();
+    eventually("the next app removed the left one's store", || async {
+        app.forgot().contains(&left_store)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut forgot = app.forgot();
+    forgot.retain(|s| *s != ended_store);
+    assert_eq!(forgot, [left_store], "the space's store stays");
+    assert!(daemon.space("/a").await.is_some());
+}
+
+/// A state directory that cannot be written keeps no WebKit workspace from
+/// starting, and the running app still removes its store.
+#[tokio::test]
+async fn a_workspace_that_cannot_be_written_down_still_loses_its_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let app = App::start(dir.path());
+    std::fs::create_dir_all(dir.path().join("files/spaces.json.tmp")).unwrap();
+    let mut owner = daemon.client(&daemon.owner).await;
+    let grant = owner.create_webkit_workspace().await.unwrap();
+    owner.end_session(&grant.workspace).await.unwrap();
+    eventually("the app removed the store", || async {
+        app.forgot() == app.handed()
+    })
+    .await;
+}
+
 /// While the state directory cannot be written, a space the person approved
 /// from their profile lets nobody in, since the next service would not know
 /// to ask; and a deleted one keeps its store until the delete is written,

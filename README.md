@@ -2000,9 +2000,8 @@ disconnected and gets none of the workspace's tabs. Approvals end with the servi
 project's space loses its copied sign-ins the same way after a service
 restart, and the agent asks again. For this, `spaces.json` lists the copied
 cookies' names, domains and paths, never their values. Any other WebKit
-workspace ends with the service or its session. If no app runs at that moment,
-or the service restarts, its store stays on disk with the copied cookies in it.
-No later workspace opens that store.
+workspace ends with the service or its session, and its store is deleted with
+the copied cookies in it: at once by a running app, otherwise by the next one.
 
 #### Saved-login fill for a joined agent
 
