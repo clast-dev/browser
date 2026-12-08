@@ -85,7 +85,12 @@ pub fn render_from(
                     _ => None,
                 }),
                 ignored: n.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-                draggable: backend.is_some_and(|b| draggable.contains(&b)),
+                // A hidden or inert element can have an ignored node too, such
+                // as a hidden label; a plain <span> is only uninteresting.
+                draggable: backend.is_some_and(|b| draggable.contains(&b))
+                    && n.get("ignoredReasons")
+                        .and_then(Value::as_array)
+                        .is_none_or(|reasons| reasons.iter().all(|r| r["name"] == "uninteresting")),
                 backend,
                 children: n
                     .get("childIds")

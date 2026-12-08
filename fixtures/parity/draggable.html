@@ -30,6 +30,9 @@
 <div draggable="false">Not draggable</div>
 <div draggable="true" hidden>Hidden card</div>
 <div draggable="true" aria-hidden="true">Aria hidden card</div>
+<!-- Chromium's tree keeps a hidden label as an ignored node. -->
+<div draggable="true" aria-hidden="true" id="label">Labelled</div>
+<button aria-labelledby="label" data-id="labelled"></button>
 <script>
 	document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
 		'<div draggable="true" aria-label="Shadow card" data-id="shadow">In a shadow root</div>';

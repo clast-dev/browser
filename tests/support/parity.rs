@@ -167,6 +167,7 @@ const FIXTURES: &[Fixture] = &[
             act("link", "Moved link", "moved"),
             act("group", "Shadow card", "shadow"),
             act("link", "Default link", "link"),
+            act("button", "Labelled", "labelled"),
         ],
         structure: &[
             r#"group "Plain" [draggable] [ref="#,
