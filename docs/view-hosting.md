@@ -403,9 +403,10 @@ operation to exercise.
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the
-  observation. Older hosts omit the optional field. Takeover,
-  response bodies and the Chromium traces and recordings answer
-  `unsupported` on a hosted workspace.
+  observation. Older hosts omit the optional field. Response bodies and the
+  Chromium traces and recordings answer `unsupported` on a hosted workspace.
+  So do `console` and `network` with `AppKitHost`, which declares neither.
+  Takeover works with any host: the service keeps the lease itself.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
   before a document change, hand-back or reattach answers `stale_ref`.
   If the document changes between dispatch and the host's revision check,
@@ -482,8 +483,8 @@ service tab IDs to the in-process WebKit views.
   with `dialog_open` too) and sends `answer_dialog { accept, text }`. For a
   prompt, `accept: true` with `text: None` must answer the default text the
   prompt shows; `text` is ignored for other dialogs and when dismissing. A
-  host with no dialog open answers `no_dialog`. `AppKitHost` doesn't declare
-  it yet.
+  host with no dialog open answers `no_dialog`. `AppKitHost` declares
+  `dialogs` and reports `alert`, `confirm` and `prompt`, not `beforeunload`.
 - `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
   fill, select_option, paste) to a view in no window answers `view_not_mounted`, checked on
   AppKit right before the input, and the service refuses input to a
