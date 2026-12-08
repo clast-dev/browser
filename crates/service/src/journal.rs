@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clast_browser_engine::{Chord, Described, HeldKey};
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
-    Condition, ErrorBody, ErrorCode, JournalCondition, JournalCursor, JournalDay, JournalEvent,
-    JournalOutcome, JournalStep, JournalTarget, Op, ReceiptState, Reply, SECRET_MARK, SecretValue,
-    Step, Target, Text,
+    Condition, ErrorBody, ErrorCode, JournalAgent, JournalCondition, JournalCursor, JournalDay,
+    JournalEvent, JournalOutcome, JournalStep, JournalTarget, Op, ReceiptState, Reply, SECRET_MARK,
+    SecretValue, Step, Target, Text,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -525,6 +525,7 @@ impl Pending {
             accept: None,
             steps: None,
             name: None,
+            agent: None,
             outcome: JournalOutcome::Done,
             duration_ms: 0,
         };
@@ -642,6 +643,13 @@ impl Pending {
             secrets: secret,
             retained,
         })
+    }
+
+    /// Names the joined agent that acts. Taken before the call runs: its
+    /// grant may end meanwhile.
+    pub(crate) fn by(mut self, agent: Option<JournalAgent>) -> Self {
+        self.event.agent = agent;
+        self
     }
 
     /// Adds what the engine read from the change's target to the event's

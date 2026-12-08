@@ -12,6 +12,7 @@ use gpui_component::{
 
 use super::{
     Shell,
+    sessions::agent_chip,
     site_signin::{self, LoginFillAsk, SigninRequest},
 };
 
@@ -643,6 +644,7 @@ impl Shell {
             .map(|entry| {
                 (
                     format!("revoke-{}", entry.grant),
+                    entry.mark.as_ref(),
                     entry.name.clone(),
                     grant_lasts(entry),
                     PairingCommand::Revoke(entry.grant.clone()),
@@ -651,6 +653,7 @@ impl Shell {
             .chain(signins.iter().map(|entry| {
                 (
                     format!("revoke-signin-{}", entry.approval),
+                    None,
                     signin_title(entry),
                     signin_lasts(entry),
                     PairingCommand::RevokeSignin(entry.approval.clone()),
@@ -687,12 +690,13 @@ impl Shell {
                         .id("approved-agent-list")
                         .max_h(px(144.))
                         .overflow_y_scroll()
-                        .children(rows.map(|(id, title, lasts, revoke)| {
+                        .children(rows.map(|(id, mark, title, lasts, revoke)| {
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .py_1()
+                                .children(mark.map(agent_chip))
                                 .child(
                                     div()
                                         .flex_1()
@@ -857,6 +861,7 @@ mod tests {
             scope,
             project: project.map(str::to_owned),
             own_space: false,
+            mark: None,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -884,6 +889,7 @@ mod tests {
             scope: None,
             project: None,
             own_space: false,
+            mark: None,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

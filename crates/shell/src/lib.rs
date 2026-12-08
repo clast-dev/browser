@@ -34,7 +34,7 @@ use std::path::Path;
 
 use clast_browser_sdk::{
     Client, DevServerProject, Endpoint, Error, ErrorCode, Event, LoadState, Note, Notice, Result,
-    Role, Subscription, Tab, TabSummary, Usage,
+    Role, Subscription, Tab, TabAgent, TabSummary, Usage,
 };
 
 mod notes;
@@ -80,6 +80,8 @@ pub struct FrameTab {
     pub held_by_you: bool,
     /// The agent that claimed this tab's notes, by the name it gave.
     pub notes_holder: Option<String>,
+    /// The joined agent that opened this tab or last acted in it.
+    pub agent: Option<TabAgent>,
     browser_loading: bool,
     pub navigation_error: Option<String>,
 }
@@ -102,6 +104,7 @@ impl From<TabSummary> for FrameTab {
             loading: false,
             held_by_you: false,
             notes_holder: tab.notes_claimed_by,
+            agent: tab.agent,
             browser_loading: false,
             navigation_error: None,
         }
@@ -129,6 +132,8 @@ pub struct Frame {
     /// service sends a claim directly, but tab events through the engine's
     /// forwarder (Codex on #839).
     early_holders: HashMap<String, String>,
+    /// As `early_holders`, for the agent that opened the tab.
+    early_agents: HashMap<String, TabAgent>,
 }
 
 impl Frame {
@@ -215,6 +220,7 @@ impl Frame {
                 loading: false,
                 held_by_you: false,
                 notes_holder: self.early_holders.remove(&tab.0),
+                agent: self.early_agents.remove(&tab.0),
                 browser_loading: false,
                 navigation_error: None,
             });
@@ -224,6 +230,7 @@ impl Frame {
 
     fn closed(&mut self, id: &str) {
         self.early_holders.remove(id);
+        self.early_agents.remove(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.tab.0 == id) {
             let removed = self.tabs.remove(index);
             if self.active.as_ref() == Some(&removed.tab) {
@@ -237,8 +244,9 @@ impl Frame {
     }
 
     fn replace_tabs(&mut self, tabs: Vec<TabSummary>) {
-        // The listing carries every holder.
+        // The listing carries every holder and agent.
         self.early_holders.clear();
+        self.early_agents.clear();
         if !tabs.is_empty() {
             self.browser_exit = None;
         }
@@ -308,8 +316,18 @@ impl Frame {
                     self.early_holders.remove(id);
                 }
             }
+            Event::TabAgent { tab: id, agent } => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.agent.clone_from(agent);
+                } else if let Some(agent) = agent {
+                    self.early_agents.insert(id.clone(), agent.clone());
+                } else {
+                    self.early_agents.remove(id);
+                }
+            }
             Event::BrowserExited { crashed } => {
                 self.early_holders.clear();
+                self.early_agents.clear();
                 self.tabs.clear();
                 self.active = None;
                 self.browser_exit = Some(*crashed);
@@ -908,8 +926,9 @@ fn has_scheme(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, HashMap, JoinSet, LoadState, Tab, Usage, finish_load, navigation_url,
-        save_sidebar_collapsed, save_sidebar_width, sidebar_collapsed, sidebar_width, usage_label,
+        Event, Frame, HashMap, JoinSet, LoadState, Tab, TabAgent, Usage, finish_load,
+        navigation_url, save_sidebar_collapsed, save_sidebar_width, sidebar_collapsed,
+        sidebar_width, usage_label,
     };
 
     #[test]
@@ -978,6 +997,53 @@ mod tests {
                 .unwrap()
                 .contains("injected navigation panic")
         );
+    }
+
+    #[test]
+    fn a_joined_agents_mark_follows_its_tab() {
+        let event = |tab: &str, grant: Option<&str>| Event::TabAgent {
+            tab: tab.into(),
+            agent: grant.map(|grant| TabAgent {
+                grant: grant.into(),
+                name: "Claude Code".into(),
+                mark: clast_browser_sdk::AgentMark {
+                    color: 1,
+                    glyph: "CC".into(),
+                },
+            }),
+        };
+        let grant = |frame: &Frame, tab: usize| {
+            let agent = frame.tabs()[tab].agent.as_ref();
+            agent.map(|agent| agent.grant.clone())
+        };
+        let opened = |tab: &str| Event::TabOpened {
+            tab: tab.into(),
+            identity: None,
+        };
+        let mut frame = Frame::default();
+        frame.apply(&opened("yours"));
+        // The mark of a tab's opener can arrive before its `tab_opened`.
+        frame.apply(&event("agents", Some("g1")));
+        assert_eq!(frame.tabs().len(), 1, "a mark never opens a tab");
+        frame.apply(&opened("agents"));
+        assert_eq!(grant(&frame, 0), None);
+        assert_eq!(grant(&frame, 1).as_deref(), Some("g1"));
+        frame.apply(&event("agents", Some("g2")));
+        assert_eq!(grant(&frame, 1).as_deref(), Some("g2"));
+        frame.apply(&event("agents", None));
+        assert_eq!(grant(&frame, 1), None);
+        // One whose grant ends, or whose tab closes, before the open.
+        for end in [
+            event("gone", None),
+            Event::TabClosed { tab: "gone".into() },
+            Event::BrowserExited { crashed: false },
+        ] {
+            frame.apply(&event("gone", Some("g1")));
+            frame.apply(&end);
+            frame.apply(&opened("gone"));
+            assert_eq!(frame.tabs().last().unwrap().agent, None, "{end:?}");
+            frame.apply(&Event::TabClosed { tab: "gone".into() });
+        }
     }
 
     #[test]

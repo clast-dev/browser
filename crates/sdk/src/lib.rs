@@ -29,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{
     Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog, DialogKind,
     ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
@@ -55,8 +56,8 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{HistoryEntry, Initiator};
 pub use clast_browser_protocol::{
-    JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome, JournalStep,
-    JournalTarget,
+    JournalAgent, JournalCondition, JournalCursor, JournalDay, JournalEvent, JournalOutcome,
+    JournalStep, JournalTarget,
 };
 pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
@@ -370,6 +371,9 @@ pub struct TabSummary {
     pub can_go_forward: bool,
     /// The holder name of the agent that claimed the tab's notes.
     pub notes_claimed_by: Option<String>,
+    /// With the host token: the joined agent that opened the tab or last
+    /// acted in it, while its grant lasts.
+    pub agent: Option<TabAgent>,
 }
 
 /// Which requests [`Client::network`] returns; the default is all of them.
@@ -1108,6 +1112,7 @@ impl Client {
                     can_go_back: t.can_go_back,
                     can_go_forward: t.can_go_forward,
                     notes_claimed_by: t.notes_claimed_by,
+                    agent: t.agent,
                 })
                 .collect()),
             other => Err(unexpected(other)),

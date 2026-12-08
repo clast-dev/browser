@@ -28,10 +28,10 @@ use clast_browser_engine::{
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
-    DialogKind, ErrorBody, ErrorCode, Joinable, Level, LoginField, NetworkLog, NetworkRequest,
-    Notice, Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity,
-    ResponseBody, Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage,
-    WorkspaceEngine, monotonic_now_ms,
+    DialogKind, ErrorBody, ErrorCode, Joinable, JournalAgent, Level, LoginField, NetworkLog,
+    NetworkRequest, Notice, Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply,
+    ReplyIdentity, ResponseBody, Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted,
+    Usage, WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{
@@ -68,6 +68,7 @@ mod lease;
 mod saved;
 
 pub use install::{Installer, Progress};
+mod marks;
 mod notes;
 mod pairing;
 mod profile;
@@ -596,6 +597,9 @@ struct Stream {
     /// Tabs whose agent asked for the person (#911). Here so a tab's close
     /// or its browser's exit ends the request as the stream records it.
     human: human::Requests,
+    /// The joined agent each tab shows. Here so a tab's close or its
+    /// browser's exit ends the mark as the stream records it.
+    marks: marks::Marks,
     /// Values of running workflows that its events must not show.
     secrets: secrets::Live,
     /// What its tabs hold of secret workflows. Here so a tab's close, or
@@ -617,6 +621,7 @@ impl Stream {
             claims: claims::Claims::default(),
             pickers: holds::Pickers::default(),
             human: human::Requests::default(),
+            marks: marks::Marks::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
@@ -642,6 +647,7 @@ impl Stream {
             self.tab_secrets.close(tab);
             self.journal.close(tab);
             self.human.close_tab(tab);
+            self.marks.close(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
     }
@@ -694,6 +700,7 @@ impl Stream {
         self.tab_secrets.clear();
         self.journal.clear();
         self.human.clear();
+        self.marks.clear();
         self.history.clear();
         let exit = Some(self.claims.end_browser());
         let _ = self.sender.send(Recorded { event: last, exit });
@@ -1352,7 +1359,8 @@ impl<E: Engine> Service<E> {
                                 Event::JoinRequested { .. }
                                 | Event::JoinEnded { .. }
                                 | Event::Joined { .. }
-                                | Event::PairedTabOpened { .. },
+                                | Event::PairedTabOpened { .. }
+                                | Event::TabAgent { .. },
                             ..
                         }) if !host => continue,
                         Ok(e) => e.event,
@@ -2299,6 +2307,7 @@ impl<E: Engine> Service<E> {
                         action,
                         retained,
                     )
+                    .map(|pending| pending.by(joined(w, access)))
                 }
                 Grant::Workspace(w, Access::Host)
                     if self.journal.recording() && receipt.is_ok() =>
@@ -2863,7 +2872,7 @@ impl<E: Engine> Service<E> {
                             .into_iter()
                             .map(|(tab, info, _)| self.tab_entry(ws, epoch, tab, info))
                             .collect();
-                        client_tabs(Reply::Tabs { tabs }, epoch, &ws.id)
+                        marked(ws, access, client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
                     }
                     _ => Reply::Usage(Usage {
                         loaded_tabs: 0,
@@ -2973,6 +2982,14 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
+        // Before the call runs: the window shows who acts while it acts.
+        if let Access::Paired(grant) = access
+            && receipts::takes_action(&op)
+            && !closes
+            && let Some(tab) = tab_of(&mut op)
+        {
+            mark_tab(ws, &client_tab(tab.clone(), epoch), grant);
+        }
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
@@ -3007,7 +3024,7 @@ impl<E: Engine> Service<E> {
         if let (Ok(_), Some(tab)) = (&result, person_closes) {
             lock(&ws.tabs).closed_by_person(&tab);
         }
-        let result = result.map(|reply| client_tabs(reply, epoch, &ws.id));
+        let result = result.map(|reply| marked(ws, access, client_tabs(reply, epoch, &ws.id)));
         if let (Access::Paired(grant), Ok(Reply::Tab { tab })) = (access, &result)
             && let Some(name) = ws.pairing.name(grant)
         {
@@ -3016,6 +3033,7 @@ impl<E: Engine> Service<E> {
                 grant: grant.clone(),
                 name,
             });
+            mark_tab(ws, tab, grant);
         }
         let reloaded = page
             .zip(reload)
@@ -4533,6 +4551,7 @@ impl<E: Engine> Service<E> {
             revision: info.revision,
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
+            agent: None,
         }
     }
 
@@ -5363,7 +5382,11 @@ impl<E: Engine> Service<E> {
         for d in digests {
             grants.remove(d);
         }
+        let all = workspaces(&*grants);
         drop(grants);
+        for w in all {
+            w.events.marks.drop_ended(&w.pairing, |e| w.events.send(e));
+        }
         self.end_fill_approvals().await;
     }
 
@@ -5820,7 +5843,10 @@ impl<E: Engine> Service<E> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = random_hex();
         pairing::Approval {
-            grant: format!("g{n}"),
+            // The count starts over with the service, and a project's own
+            // space keeps its journal across that: the rest of the id keeps
+            // its agents apart there.
+            grant: format!("g{n}-{}", &random_hex()[..8]),
             digest: digest(&token),
             token,
         }
@@ -7170,6 +7196,34 @@ fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
         },
         other => other,
     }
+}
+
+/// A tab listing for the person's app also names the joined agent of each
+/// tab; agents learn nothing of each other's grants.
+fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply {
+    if let (Access::Host, Reply::Tabs { tabs }) = (access, &mut reply) {
+        for t in tabs {
+            t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
+        }
+    }
+    reply
+}
+
+fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str) {
+    let open = || lock(&ws.tabs).is_open(tab);
+    let publish = |e| ws.events.send(e);
+    ws.events.marks.set(tab, grant, &ws.pairing, open, publish);
+}
+
+/// The joined agent `access` is, as the journal names it.
+fn joined<C>(ws: &WorkspaceEntry<C>, access: &Access) -> Option<JournalAgent> {
+    let Access::Paired(grant) = access else {
+        return None;
+    };
+    Some(JournalAgent {
+        grant: grant.clone(),
+        name: ws.pairing.name(grant)?,
+    })
 }
 
 /// Longest page-controlled URL kept in a buffered event, as the engine

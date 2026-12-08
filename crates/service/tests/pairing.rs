@@ -208,8 +208,8 @@ async fn only_host_subscribers_see_which_approved_grant_opened_a_tab() {
         Event::TabOpened { tab, .. } if tab == host_tab.0
     ));
     let agent_tab = agent.open_tab(None).await.unwrap();
-    let (mut saw_open, mut saw_grant) = (false, false);
-    for _ in 0..2 {
+    let (mut saw_open, mut saw_grant, mut saw_mark) = (false, false, false);
+    for _ in 0..3 {
         match next(&mut shown.requests).await {
             Event::TabOpened { tab, .. } => {
                 assert_eq!(tab, agent_tab.0);
@@ -221,10 +221,15 @@ async fn only_host_subscribers_see_which_approved_grant_opened_a_tab() {
                 assert_eq!(name, "agent");
                 saw_grant = true;
             }
+            Event::TabAgent { tab, agent } => {
+                assert_eq!(tab, agent_tab.0);
+                assert_eq!(agent.unwrap().grant, joined.grant);
+                saw_mark = true;
+            }
             other => panic!("unexpected event {other:?}"),
         }
     }
-    assert!(saw_open && saw_grant);
+    assert!(saw_open && saw_grant && saw_mark);
 
     // A later ordinary event confirms the subscription skipped the
     // grant event, regardless of its order relative to TabOpened.
@@ -239,6 +244,89 @@ async fn only_host_subscribers_see_which_approved_grant_opened_a_tab() {
         next(&mut agent_events).await,
         Event::TabClosed { tab } if tab == agent_tab.0
     ));
+}
+
+/// The next change of a tab's agent: the tab, and the new agent's grant.
+async fn marked(events: &mut Subscription) -> (String, Option<String>) {
+    loop {
+        if let Event::TabAgent { tab, agent } = next(events).await {
+            return (tab, agent.map(|agent| agent.grant));
+        }
+    }
+}
+
+/// #193: agents that share the window under one name.
+#[tokio::test]
+async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
+    let env = start_default().await;
+    let mut shown = env.shown("Clast Browser").await;
+    let workspace = shown.grant.workspace.clone();
+    let mut joined = Vec::new();
+    for _ in 0..2 {
+        let mut pairing = env.pair().await;
+        let grant = pairing.request_join(&workspace, "Claude Code").await;
+        joined.push(grant.unwrap());
+    }
+    let grants = shown.host.list_grants().await.unwrap();
+    let mark = |i: usize| {
+        let entry = grants.iter().find(|g| g.grant == joined[i].grant);
+        entry.unwrap().mark.clone().unwrap()
+    };
+    assert_ne!(mark(0).color, mark(1).color);
+    assert_ne!(mark(0).glyph, mark(1).glyph);
+
+    let mut first = env.client(&joined[0].token).await;
+    let mut second = env.client(&joined[1].token).await;
+    let url = Some("http://fixture.test/a");
+    let yours = shown.host.open_tab(url).await.unwrap();
+    let a = first.open_tab(url).await.unwrap();
+    let b = second.open_tab(url).await.unwrap();
+    let grant = |i: usize| Some(joined[i].grant.clone());
+    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(0)));
+    assert_eq!(marked(&mut shown.requests).await, (b.0.clone(), grant(1)));
+
+    // Reading leaves a tab's agent, and so does the person's own use.
+    second.snapshot(&a).await.unwrap();
+    shown.host.reload(&a).await.unwrap();
+    let tabs = shown.host.list_tabs().await.unwrap();
+    let agent = |tab: &Tab| tabs.iter().find(|t| t.tab == *tab).unwrap().agent.clone();
+    assert_eq!(agent(&yours), None);
+    let shows = agent(&a).unwrap();
+    assert_eq!(
+        (shows.name.as_str(), &shows.mark),
+        ("Claude Code", &mark(0))
+    );
+    assert_eq!(agent(&b).unwrap().mark, mark(1));
+    // Agents do not learn each other's grants.
+    let seen = second.list_tabs().await.unwrap();
+    assert!(seen.iter().all(|t| t.agent.is_none()));
+
+    // Acting moves it, in the person's tab too; a tab that does not exist
+    // gets none.
+    let unknown = second.reload(&Tab("t999".into())).await;
+    assert_eq!(code(unknown), ErrorCode::UnknownTab);
+    second.reload(&a).await.unwrap();
+    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(1)));
+    first.reload(&yours).await.unwrap();
+    assert_eq!(
+        marked(&mut shown.requests).await,
+        (yours.0.clone(), grant(0))
+    );
+
+    shown.host.revoke_grant(&joined[1].grant).await.unwrap();
+    let mut ended = [
+        marked(&mut shown.requests).await,
+        marked(&mut shown.requests).await,
+    ];
+    ended.sort();
+    assert_eq!(ended, [(a.0.clone(), None), (b.0.clone(), None)]);
+    let tabs = shown.host.list_tabs().await.unwrap();
+    let left: Vec<_> = tabs.iter().filter(|t| t.agent.is_some()).collect();
+    assert_eq!(left.len(), 1, "the other agent keeps its tab");
+    assert_eq!(left[0].tab, yours);
+
+    let shown = format!("{grants:?} {tabs:?} {seen:?}");
+    assert!(joined.iter().all(|j| !shown.contains(&j.token)));
 }
 
 #[tokio::test]

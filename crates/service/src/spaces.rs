@@ -514,6 +514,8 @@ impl<E: Engine> Service<E> {
             .flat_map(|w| w.pairing.grants())
             .map(|g| GrantEntry {
                 own_space: true,
+                // Unique in its space only, whose tabs no window lists.
+                mark: None,
                 ..g
             })
             .collect();

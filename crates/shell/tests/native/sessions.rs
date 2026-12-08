@@ -1222,8 +1222,88 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     env.counts_become(cx, "the revived session", (3, 0)).await;
     println!("ok revive_moves_a_settled_session_to_active");
 
+    joined_agents_mark_their_tabs(cx, &env, &native).await;
+
     // Last: its session would change the counts above.
     show_a_backstage_tab(cx, &env, &state_dir, &native).await;
+}
+
+/// #193: two agents that joined this window under one name. The sidebar
+/// marks each one's tab, and the person's tab stays unmarked.
+async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    let marks = |cx: &mut AsyncApp| {
+        cx.read_entity(&env.shell, |shell, _| {
+            let tabs = shell.frame().tabs();
+            tabs.iter()
+                .map(|t| (t.tab.clone(), t.agent.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let yours = marks(cx);
+    assert!(!yours.is_empty() && yours.iter().all(|(_, agent)| agent.is_none()));
+    let socket = env.endpoint.socket.clone();
+    let mut agents = env
+        .runtime
+        .spawn(async move {
+            let mut agents = Vec::new();
+            for _ in 0..2 {
+                let mut pairing = Client::pair(&socket).await.unwrap();
+                let window = pairing.list_joinable().await.unwrap().workspaces.remove(0);
+                let join = pairing.request_join(&window.workspace, "Claude Code").await;
+                let join = join.unwrap();
+                let mut agent = Client::connect(&socket, &join.token).await.unwrap();
+                let page = "data:text/html,<title>Checkout flow</title>";
+                let tab = agent.open_tab(Some(page)).await.unwrap();
+                agents.push((agent, join.grant, tab));
+            }
+            agents
+        })
+        .await
+        .unwrap();
+    let shown = wait_for(cx, "each agent's mark on its tab", |cx| {
+        let marks = marks(cx);
+        let of = |(_, grant, tab): &(Client, String, Tab)| {
+            let (_, agent) = marks.iter().find(|(t, _)| t == tab)?;
+            agent.clone().filter(|agent| agent.grant == *grant)
+        };
+        Some([of(&agents[0])?, of(&agents[1])?])
+    })
+    .await;
+    assert_eq!(shown[0].name, shown[1].name);
+    assert_ne!(shown[0].mark.glyph, shown[1].mark.glyph);
+    assert_ne!(shown[0].mark.color, shown[1].mark.color);
+    let now = marks(cx);
+    assert!(yours.iter().all(|tab| now.contains(tab)));
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        let toggle_sidebar = || {
+            let held = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
+            send_chord(native, "s", 1, held);
+        };
+        let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_secs(6));
+        // The notice that an agent joined goes first.
+        pause(cx).await;
+        capture(native, "tab-agents-expanded");
+        env.act(cx, |shell, cx| shell.open_approved_agents(cx));
+        pause(cx).await;
+        capture(native, "tab-agents-approved");
+        toggle_sidebar();
+        pause(cx).await;
+        capture(native, "tab-agents-rail");
+        toggle_sidebar();
+    }
+    env.runtime
+        .spawn(async move {
+            for (agent, _, tab) in &mut agents {
+                agent.close_tab(tab).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the agents' tabs to close", |cx| {
+        (marks(cx) == yours).then_some(())
+    })
+    .await;
+    println!("ok joined_agents_mark_their_tabs");
 }
 
 pub(crate) fn run() {

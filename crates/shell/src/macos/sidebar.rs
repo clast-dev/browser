@@ -7,7 +7,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Shell, theme};
+use super::{Shell, sessions::agent_chip, theme};
 use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
@@ -223,7 +223,14 @@ impl Shell {
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
         let claimant = tab.notes_holder.clone();
+        let chip = tab.agent.as_ref().map(|agent| {
+            let selector = format!("tab-agent-{}", tab.tab.0);
+            agent_chip(&agent.mark).debug_selector(|| selector)
+        });
         let states = [
+            tab.agent
+                .as_ref()
+                .map(|agent| format!("used by {}", agent.name)),
             asleep.then(|| "sleeping".to_owned()),
             held.then(|| "held by you".to_owned()),
             claimant
@@ -259,6 +266,7 @@ impl Shell {
             .child(favicon(tab, &label));
         let row = if self.sidebar_collapsed {
             row.justify_center()
+                .children(chip.map(|chip| chip.absolute().top_0().left_0()))
                 .when(tab.loading, |row| {
                     row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
                 })
@@ -281,6 +289,7 @@ impl Shell {
                     )
                 })
                 .when(tab.loading, |row| row.child(activity_dot()))
+                .children(chip)
                 .when(claimant.is_some(), |row| row.child(claim_marker()))
                 .when(held, |row| row.child(held_marker()))
                 .child(

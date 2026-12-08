@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use clast_browser_engine::fake::LoggingEngine;
 use clast_browser_sdk::settings::{self, Setting};
-use clast_browser_sdk::{Client, ErrorCode, JournalEvent, UploadSource, WorkflowStep};
+use clast_browser_sdk::{
+    Client, ErrorCode, JournalAgent, JournalEvent, UploadSource, WorkflowStep,
+};
 use clast_browser_service::{Config, Service};
 use serde_json::json;
 
@@ -47,6 +49,70 @@ async fn start(state: &std::path::Path, settings: Vec<Setting>) -> Running {
 
 fn settings(toml: &str) -> Vec<Setting> {
     settings::from_file(&settings::File::parse(toml).unwrap())
+}
+
+/// #193: agents that share a session under one name.
+#[tokio::test]
+async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
+    let state = tempfile::tempdir().unwrap();
+    let mut service = start(state.path(), vec![]).await;
+    let grant = service.owner.create_workspace().await.unwrap();
+    let connect = |token: &str| {
+        let (socket, token) = (service.socket.clone(), token.to_owned());
+        async move { Client::connect(&socket, &token).await.unwrap() }
+    };
+    let _requests = connect(&grant.host_token).await.subscribe().await.unwrap();
+    let mut host = connect(&grant.host_token).await;
+    host.set_joinable(Some("window")).await.unwrap();
+    let mut own = connect(&grant.token).await;
+    own.open_tab(Some("https://fixture.test/")).await.unwrap();
+    let mut joined = Vec::new();
+    for _ in 0..2 {
+        let mut pairing = Client::pair(&service.socket).await.unwrap();
+        let join = pairing.request_join(&grant.workspace, "Claude Code").await;
+        let join = join.unwrap();
+        let mut agent = connect(&join.token).await;
+        agent.open_tab(Some("https://fixture.test/")).await.unwrap();
+        joined.push(join);
+    }
+    host.revoke_grant(&joined[0].grant).await.unwrap();
+
+    service.service.flush_journal().await;
+    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let (events, _) = shown.unwrap();
+    let agents: Vec<_> = events.iter().map(|e| e.agent.clone()).collect();
+    let named = |i: usize| {
+        Some(JournalAgent {
+            grant: joined[i].grant.clone(),
+            name: "Claude Code".into(),
+        })
+    };
+    assert_eq!(agents, [None, named(0), named(1)]);
+    assert_ne!(joined[0].grant, joined[1].grant);
+
+    let file = fs::read_dir(state.path().join("journal"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let written = fs::read_to_string(&file).unwrap();
+    assert!(joined.iter().all(|j| !written.contains(&j.token)));
+
+    // Journal files from before events named their agent still load.
+    let old: String = written
+        .lines()
+        .map(|line| {
+            let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event.as_object_mut().unwrap().remove("agent");
+            format!("{event}\n")
+        })
+        .collect();
+    fs::write(&file, old).unwrap();
+    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let (events, _) = shown.unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.agent.is_none()));
 }
 
 #[tokio::test]

@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use clast_browser_protocol::{
-    AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,
+    AgentContext, AgentInfo, AgentMark, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES,
+    SessionIdentity,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -147,6 +148,18 @@ fn base_glyph(source: &str) -> String {
         g.push('G');
     }
     g
+}
+
+/// A joined agent's mark, given those of the workspace's other grants: the
+/// least used color, and a glyph from its `name` that no other has.
+pub(crate) fn mark<'a>(live: impl Iterator<Item = &'a AgentMark> + Clone, name: &str) -> AgentMark {
+    let used = |c: u8| live.clone().filter(|m| m.color == c).count();
+    AgentMark {
+        color: (0..SESSION_COLORS.len() as u8)
+            .min_by_key(|&c| used(c))
+            .unwrap_or(0),
+        glyph: glyph(live.clone().map(|m| m.glyph.as_str()), Some(name)),
+    }
 }
 
 /// What names a session's glyph: its label, else its worktree's name.

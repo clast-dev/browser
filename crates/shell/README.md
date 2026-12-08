@@ -24,6 +24,13 @@ long each lasts, and lets you revoke them. Revoking one "always" grant ends
 that project's approval. **File → Copy Workspace Token** is available for
 manual setup; a copied token keeps full access.
 
+Each joined agent has a color and a two-character glyph. A tab it opened or
+last acted in shows them in the sidebar, and the tab's tooltip names the agent.
+The list of approved agents shows the same glyphs, so you can tell two agents
+with one name apart and revoke the right one. Tabs only you used show none. An
+agent's marks go when its approval ends. An agent that uses a copied workspace
+token has no mark.
+
 When an agent starts MCP with `--mode visible` and no host is connected, the
 service asks the shell to open a window without taking focus. It starts the
 shell with `--background` if needed. Once the window is ready, the existing
