@@ -308,6 +308,13 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
     // Nor does a call that is refused: the next mark is the reload's.
     let refused = second.workflow(&a, Vec::<Step>::new()).await;
     assert_eq!(code(refused), ErrorCode::BadRequest);
+    // A workflow refused at its first step answers with a report.
+    shown.host.take_over(&a).await.unwrap();
+    let url = "http://fixture.test/b".into();
+    let report = second.workflow(&a, [Step::Navigate { url }]).await.unwrap();
+    let refused = report.failed.unwrap().error.code;
+    assert_eq!(refused, ErrorCode::UnderHumanControl);
+    shown.host.hand_back(&a).await.unwrap();
     let tabs = shown.host.list_tabs().await.unwrap();
     let still = tabs.iter().find(|t| t.tab == a).unwrap().agent.clone();
     assert_eq!(still.unwrap().grant, joined[0].grant);

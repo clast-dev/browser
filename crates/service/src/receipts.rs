@@ -231,6 +231,19 @@ impl Drop for Pending {
     }
 }
 
+/// Whether the call may have done something. A workflow answers with a
+/// report also when its first step was refused, or all were skipped.
+pub(crate) fn acted(result: &Result<Reply, ErrorBody>) -> bool {
+    let (state, _, dialog) = outcome(result);
+    match result {
+        Ok(Reply::Workflow(report)) if report.passed == 0 => {
+            dialog || !matches!(state, ReceiptState::Done | ReceiptState::Failed)
+        }
+        Ok(_) => true,
+        Err(_) => state != ReceiptState::Failed,
+    }
+}
+
 /// The state an answer leaves, its error, and whether it opened a dialog.
 pub(crate) fn outcome(
     result: &Result<Reply, ErrorBody>,

@@ -3041,10 +3041,8 @@ impl<E: Engine> Service<E> {
             result
         })
         .await;
-        // A workflow that failed ran; another call that failed did nothing.
         if let Some((tab, grant)) = acts
-            && (result.is_ok()
-                || receipts::outcome(&result).0 != clast_browser_protocol::ReceiptState::Failed)
+            && receipts::acted(&result)
         {
             mark_tab(ws, &tab, grant, marks::Use::Acted);
         }
