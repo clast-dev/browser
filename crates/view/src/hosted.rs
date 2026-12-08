@@ -649,6 +649,7 @@ impl HostedViews {
         }
         let mut delivery = self.delivery.lock().await;
         self.drain_updates(&mut delivery.updates, sender).await?;
+        let refused = matches!(result, Err(EngineError::DialogOpen(_)));
         let (revision, outcome) = match result {
             Ok(answer) => {
                 let mut revision = answer.revision;
@@ -692,7 +693,10 @@ impl HostedViews {
             self.actions.record(&call.tab, &call.call, failure);
         }
         drop(delivery);
-        sender.reply(call.id, revision, outcome).await
+        match outcome {
+            Err(error) if refused => sender.refuse(call.id, revision, error).await,
+            outcome => sender.reply(call.id, revision, outcome).await,
+        }
     }
 
     async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
