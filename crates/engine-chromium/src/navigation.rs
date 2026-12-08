@@ -168,14 +168,24 @@ impl Shared {
     /// Chromium can only drop all other entries, so entries the page made
     /// while loading (pushState, an iframe) keep the blank one as well.
     pub(super) async fn forget_initial_blank(&self, tab: &Tab) -> Result<()> {
-        let history = self.history(tab).await?;
-        let url = |i: usize| history.entries.get(i).and_then(|e| e.get("url")?.as_str());
-        if history.entries.len() != 2 || history.current != 1 || url(0) != Some("about:blank") {
-            return Ok(());
+        let mut tries = 0;
+        loop {
+            let history = self.history(tab).await?;
+            let url = |i: usize| history.entries.get(i).and_then(|e| e.get("url")?.as_str());
+            if history.entries.len() != 2 || history.current != 1 || url(0) != Some("about:blank") {
+                return Ok(());
+            }
+            let reset = self.call(tab, "Page.resetNavigationHistory", json!({}));
+            match reset.await {
+                // The page is leaving for another site, as in `history`,
+                // and may add or replace an entry: read them again.
+                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                reply => return reply.map(drop),
+            }
         }
-        self.call(tab, "Page.resetNavigationHistory", json!({}))
-            .await
-            .map(drop)
     }
 
     /// Stops the load registered in `loading`, and the page's own loading
