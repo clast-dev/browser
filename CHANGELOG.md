@@ -95,8 +95,9 @@ this repository existed; its full history is in `git log`.
   for 2 minutes, or 24 hours) or "always for this project", and MCP and the
   CLI report their working directory as the project. A window on the
   person's profile always asks, whatever `sessions.auto_allow_join` says.
-- An agent in a headless Chromium workspace can ask for the person's
-  sign-in to one site (`request_site_signin`). The profile host asks the
+- An agent in a headless Chromium workspace, its project's own space or
+  another WebKit workspace can ask for the person's sign-in to one site
+  (`request_site_signin`). The profile host asks the
   person "this time", "always for this site" or "always for this project"
   and exports the site's cookies; the reply counts the cookies the workspace
   now holds. When the approval ends, the copied cookies are deleted again.
