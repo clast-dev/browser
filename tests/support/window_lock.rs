@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ const LIMIT: Duration = Duration::from_secs(600);
 const GRACE: Duration = Duration::from_secs(10);
 /// Sockets in directories that only this test uses.
 static ENDPOINTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Whether the limit came for a held lock: this process can only fail.
+static FAILED: AtomicBool = AtomicBool::new(false);
 /// After the limit: the next of its threads to finish ends the test.
 static LAST: AtomicBool = AtomicBool::new(false);
 
@@ -64,9 +66,8 @@ impl Drop for Desktop {
 /// Under `lockf` each test has the same limit, from this call on; the lock is
 /// free once `lockf`'s command ends.
 ///
-/// Accepted: a holder suspended with `SIGSTOP` keeps the lock, a symlink in a
-/// test's own directory is followed, and a test that the cleanup frees and
-/// that then calls `exit` before a drop, as AppKit does, has its own status.
+/// Accepted: a holder suspended with `SIGSTOP` keeps the lock, and a symlink in
+/// a test's own directory is followed.
 #[must_use]
 pub fn acquire() -> Desktop {
     let limit = std::env::var(LIMIT_VAR).map_or(LIMIT, |secs| {
@@ -84,6 +85,11 @@ pub fn acquire_at<W>(path: &Path, limit: Duration, wait: W) -> Desktop
 where
     W: Fn(Duration) + Clone + Send + 'static,
 {
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| {
+        // SAFETY: atexit(3) takes any function that does not unwind.
+        assert_eq!(unsafe { atexit(fail_after_limit) }, 0, "atexit");
+    });
     let start = Instant::now();
     let (taken, over_limit) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
     // Threads of their own: AppKit may never give the main one back. Started
@@ -93,7 +99,11 @@ where
         std::thread::spawn(move || {
             let held: Instant = *taken.wait();
             wait(limit.saturating_sub(held.elapsed()));
-            if *over_limit.get_or_init(|| true) {
+            let expire = || {
+                FAILED.store(true, Relaxed);
+                true
+            };
+            if *over_limit.get_or_init(expire) {
                 then(held.elapsed(), limit);
                 if LAST.swap(true, Relaxed) {
                     // SAFETY: _exit(2) takes any status. `process::exit` would
@@ -122,6 +132,18 @@ where
     desktop
 }
 
+/// Runs when the process exits, also as AppKit ends it: without a drop. A test
+/// that the cleanup freed must not pass.
+extern "C" fn fail_after_limit() {
+    if FAILED.load(Relaxed) {
+        // The cleanup ends the process when it is done, at the latest after
+        // this time.
+        sleep(GRACE);
+        // SAFETY: _exit(2) takes any status.
+        unsafe { _exit(1) }
+    }
+}
+
 fn lock(path: &Path) -> File {
     loop {
         let file = File::options()
@@ -146,6 +168,7 @@ fn lock(path: &Path) -> File {
 
 unsafe extern "C" {
     fn _exit(status: i32) -> !;
+    fn atexit(handler: extern "C" fn()) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn write(fd: i32, bytes: *const c_void, len: usize) -> isize;

@@ -132,15 +132,23 @@ fn holder() {
             assert!(runs, "the child was stopped");
             return;
         }
-        "freed" => {
+        "freed" | "exits" => {
             let desktop = acquire_at(&lock, LIMIT, at_limit);
             let mut child = Command::new("sleep").arg("300").spawn().unwrap();
             File::create(limit).unwrap();
             // Until the limit ends the child. The lock may reap it first.
             let _ = child.wait();
+            if role == "exits" {
+                // As AppKit ends an app: nothing is dropped.
+                std::process::exit(0);
+            }
             drop(desktop);
             println!("passed");
             return;
+        }
+        "exits in time" => {
+            _desktop = acquire_at(&lock, LIMIT, at_limit);
+            std::process::exit(0);
         }
         "threadless" => {
             let path = lock.clone();
@@ -250,6 +258,22 @@ fn a_holder_that_the_limit_frees_still_fails() {
     let (status, said) = run(holder_command("freed", dir.path()));
     assert_eq!(status, Some(1), "{said}");
     assert!(!said.contains("passed"), "{said}");
+}
+
+/// As above, but the holder exits with success and never drops the lock.
+#[test]
+fn a_holder_that_the_limit_frees_cannot_exit_with_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, said) = run(holder_command("exits", dir.path()));
+    assert_eq!(status, Some(1), "{said}");
+    assert!(said.contains("over the limit of 1s"), "{said}");
+}
+
+#[test]
+fn a_holder_that_exits_before_the_limit_keeps_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, said) = run(holder_command("exits in time", dir.path()));
+    assert_eq!(status, Some(0), "{said}");
 }
 
 /// A panic can block on a full stderr, so it must not come under the lock.
