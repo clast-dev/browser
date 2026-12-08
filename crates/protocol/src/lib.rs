@@ -505,6 +505,18 @@ pub enum HostOp {
     Describe {
         r#ref: String,
     },
+    /// The markup of `target`, down to `depth` levels below it, and the
+    /// selectors that find it; answers [`HostResult::Inspected`]. A selector
+    /// that does not parse answers [`ErrorCode::BadRequest`]. `name` is the
+    /// element's accessible name: the answer says whether it holds what a
+    /// password field does, which the service is not told. Hosts that
+    /// declare `inspect`.
+    Inspect {
+        target: Target,
+        depth: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     Wake,
     /// Shows the tab in the host's window without activating the app or
     /// taking focus from the person's frontmost app; answers once the
@@ -670,6 +682,13 @@ pub enum HostResult {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_id: Option<String>,
+    },
+    /// Answers [`HostOp::Inspect`]: what the engines' shared script
+    /// (`crates/engine/src/inspect.js`) read, as JSON, or none when nothing
+    /// matches.
+    Inspected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected: Option<String>,
     },
     /// Answers [`HostOp::Fill`]: the value the field then holds, empty for a
     /// password field.
@@ -1351,6 +1370,20 @@ pub enum Op {
         tab: String,
         #[serde(flatten)]
         scope: SnapshotScope,
+    },
+    /// The HTML of one element and the selectors that find it; reads only.
+    /// A selector names the first match in the document, or else in an open
+    /// shadow root or a same-origin frame, and answers
+    /// [`ErrorCode::NoMatch`] when there is none. `depth` levels below the
+    /// element are shown (3, at most 24), and `max_bytes` of HTML (8 KiB, at
+    /// most 256 KiB). Credentials read [`REDACTED`].
+    Inspect {
+        tab: String,
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
     },
     Click {
         tab: String,
@@ -3708,6 +3741,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    Inspected(Box<Inspected>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
@@ -4355,6 +4389,103 @@ pub struct RequestTiming {
     pub response_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<f64>,
+}
+
+/// One element of a page. The page chooses every string but `nonce` and
+/// `origin`: show them as [`Untrusted`] text with that origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Inspected {
+    pub origin: String,
+    pub nonce: String,
+    pub place: ElementPlace,
+    /// The element's nearest ancestors and itself, outermost first, as short
+    /// selectors.
+    pub path: Vec<String>,
+    /// The element's HTML, one element or text per line. Scripts and styles
+    /// are empty, field values read [`REDACTED`], and a comment says what
+    /// `depth` left out.
+    pub html: String,
+    /// `html` is only the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Ways to find the element: those that match it alone first, then the
+    /// more stable first, and those with generated names last.
+    pub candidates: Vec<SelectorCandidate>,
+    /// For an item of a list, or a part of one: the selector that matches
+    /// the same element in every item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar: Option<SelectorMatches>,
+    /// What the inspected selector matches; unset for a ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<SelectorMatches>,
+}
+
+/// Where an element is. A selector run on the tab's document reaches only
+/// [`ElementPlace::Document`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementPlace {
+    Document,
+    /// Inside a shadow root.
+    Shadow,
+    /// Inside a frame.
+    Frame,
+}
+
+/// One way to find an element.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectorCandidate {
+    #[serde(flatten)]
+    pub by: FindBy,
+    /// How many elements it matches now: in the tab's snapshot for a role,
+    /// else in the element's document or shadow root.
+    pub matches: u32,
+    /// A workflow's `selector` takes it as it is and finds this element
+    /// alone. Never set for a role, or outside the tab's document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique: bool,
+    /// It uses a name a build tool or framework made up, which the page's
+    /// next release or load may change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FindBy {
+    TestId {
+        selector: String,
+    },
+    Id {
+        selector: String,
+    },
+    /// The role and exact name a snapshot shows. No CSS selector says this.
+    Role {
+        role: String,
+        name: String,
+    },
+    Attribute {
+        selector: String,
+    },
+    Class {
+        selector: String,
+    },
+    /// Its place below a named ancestor.
+    Structure {
+        selector: String,
+    },
+}
+
+/// A CSS selector and the elements it matches now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectorMatches {
+    pub selector: String,
+    pub matches: u32,
+    /// The first few as HTML, without the elements in them, each cut to 500
+    /// bytes or `max_bytes`, after which it ends in `…`. Only in
+    /// [`Inspected::matched`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first: Vec<String>,
 }
 
 /// One open tab. The title is page-controlled, so it is untrusted.

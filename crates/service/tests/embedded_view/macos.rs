@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, Gesture, InputPath, Level, LoadState, Notice, Origin, Snapshot,
-    Step, Subscription, Tab, Unit, UploadSource, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, Notice, Origin,
+    Snapshot, Step, Subscription, Tab, Target, Unit, UploadSource, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -217,6 +217,17 @@ pub(super) fn run() {
     );
     println!("sdk_fill_never_returns_a_password passed");
     println!("sdk_select_option_reaches_the_hosted_view passed");
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("inspect.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_inspect_reads_the_hosted_view(&mut clients, &tab),
+    );
+    println!("sdk_inspect_reads_the_hosted_view passed");
     let tab = drive(
         &runtime,
         clients.app.open_tab(Some(&fixture_page("dialogs.html"))),
@@ -692,6 +703,48 @@ async fn sdk_fill_never_returns_a_password(clients: &mut Clients, tab: &Tab) {
     }
     let value = clients.agent.fill(tab, &field("Nickname"), "Ada").await;
     assert_eq!(value.unwrap().text, "Ada");
+    clients.app.close_tab(tab).await.unwrap();
+}
+
+/// #201: an element by ref and by selector, with the service's role
+/// candidate and redaction, and a selector of the reply in a workflow.
+async fn sdk_inspect_reads_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let agent = &mut clients.agent;
+    let snapshot = agent.snapshot(tab).await.unwrap().content.text;
+    let buy = snapshot
+        .lines()
+        .find(|line| line.contains("\"Buy now\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Buy now button: {snapshot}"));
+    let by_ref = agent.inspect(tab, Target::Ref(buy), None, None).await;
+    let by_selector = Target::Selector("button".into());
+    let by_selector = agent.inspect(tab, by_selector, None, None).await;
+    let (by_ref, by_selector) = (by_ref.unwrap(), by_selector.unwrap());
+    assert_eq!(by_ref.candidates, by_selector.candidates);
+    assert_eq!(by_ref.html, by_selector.html);
+    let role = FindBy::Role {
+        role: "button".into(),
+        name: "Buy now".into(),
+    };
+    assert!(by_ref.candidates.iter().any(|c| c.by == role));
+    let FindBy::TestId { selector } = &by_ref.candidates[0].by else {
+        panic!("{:?}", by_ref.candidates)
+    };
+    let click = Step::Click {
+        target: Target::Selector(selector.clone()),
+    };
+    assert_eq!(agent.workflow(tab, [click]).await.unwrap().failed, None);
+
+    let page = Target::Selector("html".into());
+    let page = agent.inspect(tab, page, Some(20), Some(1 << 18)).await;
+    let page = page.unwrap().html;
+    assert!(!page.contains("fixture-"), "{page}");
+    assert!(page.contains("/p/2?token=[redacted]"), "{page}");
+    let invalid = Target::Selector("a[".into());
+    let invalid = agent.inspect(tab, invalid, None, None).await.unwrap_err();
+    assert_eq!(invalid.code(), Some(ErrorCode::BadRequest));
     clients.app.close_tab(tab).await.unwrap();
 }
 

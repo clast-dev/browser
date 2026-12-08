@@ -543,6 +543,7 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::FindAnchor { .. } => Capability::Anchor,
         HostOp::Locate { .. } | HostOp::IsVisible { .. } => Capability::Locate,
         HostOp::Describe { .. } => Capability::Describe,
+        HostOp::Inspect { .. } => Capability::Inspect,
         HostOp::SelectTab => Capability::SelectTab,
         _ => Capability::Pointer,
     }
