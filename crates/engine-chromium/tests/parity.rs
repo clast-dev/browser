@@ -1,11 +1,20 @@
 //! #920: Chromium's snapshot of the parity fixtures. The native WebKit
 //! fixtures run the same check on macOS.
 
-use clast_browser_engine::Engine;
+use clast_browser_engine::{Context, Engine, EngineError, PointFrame, Pointer};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
 #[path = "../../../tests/support/parity.rs"]
 mod parity;
+
+fn fixture_url(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name)
+        .canonicalize()
+        .expect("find parity fixture");
+    format!("file://{}", path.display())
+}
 
 #[tokio::test]
 async fn snapshots_read_and_act_like_every_other_engine() {
@@ -19,13 +28,55 @@ async fn snapshots_read_and_act_like_every_other_engine() {
     };
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
     let context = chromium.create_context().await.unwrap();
-    parity::assert_parity("chromium", &context, |name| {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures")
-            .join(name)
-            .canonicalize()
-            .expect("find parity fixture");
-        format!("file://{}", path.display())
-    })
-    .await;
+    parity::assert_parity("chromium", &context, fixture_url).await;
+
+    let tab = context
+        .open_tab(Some(&fixture_url("parity/draggable.html")))
+        .await
+        .unwrap();
+    let snapshot = context.snapshot(&tab).await.unwrap().text;
+    assert_eq!(context.snapshot(&tab).await.unwrap().text, snapshot);
+    let reference = |prefix| {
+        snapshot
+            .lines()
+            .find(|line| line.trim_start().starts_with(prefix))
+            .and_then(|line| line.split_once("[ref="))
+            .and_then(|(_, rest)| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("no ref for {prefix:?} in\n{snapshot}"))
+    };
+    let outer = reference(r#"- group "Outer Inner Nested" [draggable]"#);
+    let inner = reference(r#"- group "Inner" [draggable]"#);
+    let nested = reference(r#"- button "Nested""#);
+    assert_eq!(
+        context.snapshot_root(&tab, outer).await.unwrap().text,
+        format!(
+            "- group \"Outer Inner Nested\" [draggable] [ref={outer}]\n  \
+             - text \"Outer\"\n  - group \"Inner\" [draggable] [ref={inner}]\n  \
+             - button \"Nested\" [ref={nested}]\n"
+        )
+    );
+
+    let image = reference("- img [draggable]");
+    context
+        .pointer(
+            &tab,
+            image,
+            &Pointer::Drag(vec![[2.0, 10.0], [17.0, 10.0]]),
+            PointFrame::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        context
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .text
+            .contains("Started image drag")
+    );
+    context.reload(&tab).await.unwrap();
+    assert!(matches!(
+        context.snapshot_root(&tab, image).await,
+        Err(EngineError::StaleRef(_))
+    ));
 }

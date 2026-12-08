@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Roles that get a ref: the ones a click, typed text or pointer is meant
 /// for.
@@ -54,6 +54,95 @@ struct Node<'a> {
     props: Vec<(&'a str, &'a Value)>,
 }
 
+/// Ignored can mean either hidden or a visible element with no AX role.
+pub fn draggable_in_ax(node: &Value) -> bool {
+    node["ignoredReasons"].as_array().is_none_or(|reasons| {
+        reasons.iter().all(|reason| {
+            matches!(
+                reason["name"].as_str(),
+                Some("uninteresting" | "presentationalRole" | "emptyAlt")
+            )
+        })
+    })
+}
+
+/// Restores omitted draggables using the main frame's flat DOM preorder.
+/// The AX tree promotes their children, so move the children back under the
+/// restored node while keeping existing AX siblings in their original order.
+pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>, dom: &Value) {
+    let document = &dom["documents"][0]["nodes"];
+    let (Some(backends), Some(parents)) = (
+        document["backendNodeId"].as_array(),
+        document["parentIndex"].as_array(),
+    ) else {
+        return;
+    };
+    let parent = |i: usize| parents[i].as_u64().map(|p| p as usize);
+    let dom_indices: HashMap<_, _> = backends
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| Some((id.as_i64()?, i)))
+        .collect();
+    let mut subtree_end: Vec<_> = (1..=backends.len()).collect();
+    for i in (0..backends.len()).rev() {
+        if let Some(p) = parent(i) {
+            subtree_end[p] = subtree_end[p].max(subtree_end[i]);
+        }
+    }
+    let mut ax_indices = vec![None; backends.len()];
+    let mut positions = HashMap::new();
+    for (ax, node) in nodes.iter().enumerate() {
+        if let Some(dom) = node["backendDOMNodeId"]
+            .as_i64()
+            .and_then(|id| dom_indices.get(&id).copied())
+            && let Some(id) = node["nodeId"].as_str()
+        {
+            ax_indices[dom].get_or_insert(ax);
+            positions.insert(id.to_owned(), dom);
+        }
+    }
+    for (i, backend) in backends.iter().enumerate() {
+        let Some(node) = backend.as_i64().and_then(|id| missing.get(&id)) else {
+            continue;
+        };
+        let Some(ax_parent) =
+            std::iter::successors(parent(i), |&p| parent(p)).find_map(|p| ax_indices[p])
+        else {
+            continue;
+        };
+        let Some(id) = node["nodeId"].as_str().filter(|id| *id != "0") else {
+            continue;
+        };
+        let siblings = &mut nodes[ax_parent]["childIds"];
+        if siblings.is_null() {
+            *siblings = json!([]);
+        }
+        let Some(siblings) = siblings.as_array_mut() else {
+            continue;
+        };
+        let position_of = |child: &Value| child.as_str().and_then(|id| positions.get(id).copied());
+        let at = siblings
+            .iter()
+            .position(|child| position_of(child).is_some_and(|p| p > i))
+            .unwrap_or(siblings.len());
+        let mut children = Vec::new();
+        siblings.retain(|child| {
+            let inside = position_of(child).is_some_and(|p| (i + 1..subtree_end[i]).contains(&p));
+            if inside {
+                children.push(child.clone());
+            }
+            !inside
+        });
+        siblings.insert(at, json!(id));
+
+        let mut node = node.clone();
+        node["childIds"] = Value::Array(children);
+        ax_indices[i] = Some(nodes.len());
+        positions.insert(id.to_owned(), i);
+        nodes.push(node);
+    }
+}
+
 /// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
 /// with the backend DOM node id of every actionable element to get its ref.
 /// An element in `draggable`, by backend DOM node id, is actionable whatever
@@ -74,23 +163,27 @@ pub fn render_from(
         };
         first.get_or_insert(id);
         let backend = n.get("backendDOMNodeId").and_then(Value::as_i64);
+        let draggable = backend.is_some_and(|b| draggable.contains(&b)) && draggable_in_ax(n);
+        let empty_image = draggable
+            && n["ignoredReasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason["name"] == "emptyAlt"));
         by_id.insert(
             id,
             Node {
-                role: str_at(n, &["role", "value"]),
+                role: if empty_image {
+                    "img"
+                } else {
+                    str_at(n, &["role", "value"])
+                },
                 name: str_at(n, &["name", "value"]),
                 value: n.pointer("/value/value").and_then(|v| match v {
                     Value::String(s) => Some(s.clone()),
                     Value::Number(x) => Some(x.to_string()),
                     _ => None,
                 }),
-                ignored: n.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-                // A hidden or inert element can have an ignored node too, such
-                // as a hidden label; a plain <span> is only uninteresting.
-                draggable: backend.is_some_and(|b| draggable.contains(&b))
-                    && n.get("ignoredReasons")
-                        .and_then(Value::as_array)
-                        .is_none_or(|reasons| reasons.iter().all(|r| r["name"] == "uninteresting")),
+                ignored: !empty_image && n["ignored"] == true,
+                draggable,
                 backend,
                 children: n
                     .get("childIds")

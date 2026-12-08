@@ -46,10 +46,13 @@ objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSG
 objc2-foundation = { workspace = true, features = ["NSDate", "NSError", "NSGeometry", "NSRunLoop", "NSString"] }
 objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWebView"] }
 
+# A window test: `test = false` keeps it out of plain `cargo test`
+# (AGENTS.md, "Gates").
 [[test]]
 name = "embedded_view"
 path = "tests/embedded_view.rs"
 harness = false
+test = false
 
 [lints]
 workspace = true
