@@ -11,16 +11,68 @@ use clast_browser_sdk::host::{Host, HostCalls, HostSender};
 use clast_browser_sdk::{Client, Event, Subscription};
 use clast_browser_service::Service;
 
-async fn run(state: &Path, args: &[&str]) -> tokio::process::Child {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+fn command(state: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"));
+    command
         .args(args)
         .env_clear()
         .env("CLAST_BROWSER_STATE_DIR", state)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+        .kill_on_drop(true);
+    command
+}
+
+async fn run(state: &Path, args: &[&str]) -> tokio::process::Child {
+    command(state, args).spawn().unwrap()
+}
+
+/// #21: a grant to a project's own space is used again by that project
+/// only, and ending the space takes the flag that says so.
+#[tokio::test]
+async fn an_own_space_grant_is_kept_for_its_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    service.set_auto_allow_join(false);
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    // No app ever hosts the space: the commands fail once they joined.
+    service.set_webkit_host(state.join("no-app"), socket.clone(), None);
+    service.set_webkit_host_timing(Duration::ZERO, Duration::ZERO);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let (_host, mut requests, mut person) = open_window(&socket, &mut owner).await;
+    let (one, two) = (state.join("one"), state.join("two"));
+    std::fs::create_dir(&one).unwrap();
+    std::fs::create_dir(&two).unwrap();
+    let tabs = |project: &Path| {
+        let mut command = command(state, &["tabs"]);
+        command.env("CLAST_BROWSER_MODE", "own-space");
+        command.current_dir(project).spawn().unwrap()
+    };
+
+    let first = tabs(&one);
+    let asked = request(&mut requests).await.expect("the first run asks");
+    person.answer_join(asked, true).await.unwrap();
+    let (_, _, err) = finished(first).await;
+    assert!(err.contains("app"), "only the app is missing: {err}");
+    let again = tabs(&one);
+    assert_eq!(request(&mut requests).await, None, "no second request");
+    finished(again).await;
+    let other = tabs(&two);
+    let asked = request(&mut requests).await.expect("another project asks");
+    person.answer_join(asked, false).await.unwrap();
+    finished(other).await;
+
+    let sessions = owner.list_sessions().await.unwrap();
+    let space = sessions.iter().find(|s| s.space.is_some()).unwrap();
+    let (code, _, err) = finished(run(state, &["sessions", "end", &space.id]).await).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("deletes its logins"), "{err}");
+    let delete = ["sessions", "end", &space.id, "--delete-space"];
+    assert_eq!(finished(run(state, &delete).await).await.0, 0);
 }
 
 async fn finished(child: tokio::process::Child) -> (i32, String, String) {

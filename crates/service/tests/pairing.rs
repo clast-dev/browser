@@ -475,6 +475,7 @@ async fn by_default_a_join_is_granted_at_once_and_the_host_hears_who_joined() {
         grant: joined.grant.clone(),
         name: "Claude Code".into(),
         project: None,
+        own_space: false,
     };
     assert_eq!(next(&mut shown.requests).await, notice);
     let grants = shown.host.list_grants().await.unwrap();
@@ -742,6 +743,7 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
         grant: second.grant.clone(),
         name: "second".into(),
         project: Some("/work/app".into()),
+        own_space: false,
     };
     assert_eq!(next(&mut profile.requests).await, notice);
     let listed = profile.host.list_grants().await.unwrap();

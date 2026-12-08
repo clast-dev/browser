@@ -76,8 +76,19 @@ impl Session {
         key: Option<[u8; 32]>,
         identity: Arc<Mutex<SessionIdentity>>,
     ) -> Arc<Self> {
+        Self::made_at(unix_ms(), provenance, key, identity)
+    }
+
+    /// [`Session::new`] for a session an earlier service made at
+    /// `created_ms`.
+    pub(crate) fn made_at(
+        created_ms: u64,
+        provenance: Provenance,
+        key: Option<[u8; 32]>,
+        identity: Arc<Mutex<SessionIdentity>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            created_ms: unix_ms(),
+            created_ms,
             provenance,
             key: Mutex::new(key),
             identity,
@@ -201,10 +212,15 @@ impl Session {
         ending
     }
 
+    /// Whether an agent can still join: active or settled.
+    pub(crate) fn open(&self) -> bool {
+        matches!(self.state().life, Life::Active | Life::Settled(_))
+    }
+
     /// Whether a harness reconnecting with key digest `key` gets this
     /// session back: made for it, and active or settled (#926).
     pub(crate) fn resumable(&self, key: &[u8; 32]) -> bool {
-        self.holds_key(key) && matches!(self.state().life, Life::Active | Life::Settled(_))
+        self.holds_key(key) && self.open()
     }
 
     pub(crate) fn holds_key(&self, key: &[u8; 32]) -> bool {
@@ -269,7 +285,7 @@ impl Drop for Connected {
     }
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -302,7 +318,7 @@ mod tests {
         let context = ws.binding.lock().await.context.as_ref().unwrap().1.clone();
         assert_eq!(context.list_tabs().await.unwrap().len(), 1);
 
-        service.end_session("w1").await.unwrap();
+        service.end_session("w1", false).await.unwrap();
         for _ in 0..100 {
             if context.list_tabs().await.unwrap().is_empty() {
                 break;
@@ -444,7 +460,7 @@ mod tests {
         };
         assert!(matches!(run(Op::ListTabs).await, Ok(Reply::Tabs { .. })));
 
-        service.end_session("w1").await.unwrap();
+        service.end_session("w1", false).await.unwrap();
         for _ in 0..100 {
             if ws.session.is_closed() {
                 break;

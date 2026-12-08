@@ -758,6 +758,7 @@ mod tests {
             name: "agent".into(),
             scope,
             project: project.map(str::to_owned),
+            own_space: false,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -779,6 +780,7 @@ mod tests {
             name: "old".into(),
             scope: None,
             project: None,
+            own_space: false,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

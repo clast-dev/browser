@@ -77,13 +77,14 @@ mod scope;
 mod secrets;
 mod sessions;
 mod signin;
+mod spaces;
 mod tab_lifecycle;
 mod traffic;
 mod uploads;
 mod webkit_host;
 mod workflow;
 
-use clast_browser_engine_hosted::{HostedContext, HostedEngine, Timing};
+use clast_browser_engine_hosted::{HostedContext, Timing};
 use hosted::Ctx;
 
 /// Longest accepted message line from an authenticated client.
@@ -213,6 +214,8 @@ pub struct Service<E: Engine> {
     webkit: std::sync::Mutex<Option<webkit_host::Launcher>>,
     /// The connection registered as the profile host ([`Op::AttachProfile`]).
     profile: profile::Profile,
+    /// The projects' own spaces, as the next service will find them.
+    spaces: spaces::Spaces,
     /// Site sign-in requests to the profile host, and the approvals made.
     signins: signin::Signins,
     join_timeout: std::sync::Mutex<Duration>,
@@ -392,9 +395,15 @@ fn workspaces<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<Arc<WorkspaceEntry
         .collect()
 }
 
-/// Every session's id, active or settled, in creation order.
+/// The ids of the sessions a stop of the service would end, active or
+/// settled, in creation order. A settled space is not one: the next service
+/// has it again ([`spaces`]).
 fn session_ids<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<String> {
-    let mut ids: Vec<_> = workspaces(grants).iter().map(|w| w.id.clone()).collect();
+    let mut ids: Vec<_> = workspaces(grants)
+        .iter()
+        .filter(|w| w.space.is_none() || w.session.settled_for().is_none() || w.held())
+        .map(|w| w.id.clone())
+        .collect();
     ids.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
     ids
 }
@@ -482,6 +491,8 @@ struct WorkspaceEntry<C> {
     /// A WebKit workspace's persistent store in the Mac app (32 hex
     /// digits): its cookies and site storage outlive any one app process.
     webkit_store: Option<String>,
+    /// The project whose own space this is ([`spaces`]).
+    space: Option<String>,
     /// Held while the Mac app is handed a WebKit workspace again, so
     /// concurrent calls start one handoff.
     rehosting: Arc<tokio::sync::Mutex<()>>,
@@ -857,6 +868,7 @@ impl<E: Engine> Service<E> {
     ) -> (Arc<Self>, String) {
         let owner = random_hex();
         let generation = u64::from(engine.is_some());
+        let spaces = spaces::Spaces::load(&config.files_dir);
         let journal = journal::Journal::new(&config.files_dir, &config.settings);
         let history = Arc::new(history::History::new(&config.files_dir, &config.settings));
         let service = Arc::new_cyclic(|me| Self {
@@ -891,6 +903,7 @@ impl<E: Engine> Service<E> {
             firefox: std::sync::Mutex::new(None),
             webkit: std::sync::Mutex::new(None),
             profile: profile::Profile::default(),
+            spaces,
             signins: signin::Signins::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
@@ -1027,7 +1040,8 @@ impl<E: Engine> Service<E> {
 
     /// Resolves once the service has held no session and had no open
     /// connection for `idle`; the daemon then exits. Settled sessions count
-    /// as sessions. Checks every quarter of `idle`, at least every minute.
+    /// as sessions, settled spaces do not ([`session_ids`]). Checks every
+    /// quarter of `idle`, at least every minute.
     pub async fn exit_when_unused(self: Arc<Self>, idle: Duration) {
         let mut tick = tokio::time::interval(check_period(idle));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1035,7 +1049,7 @@ impl<E: Engine> Service<E> {
         loop {
             tick.tick().await;
             let clients = self.clients.load(std::sync::atomic::Ordering::Relaxed);
-            if clients > 0 || !workspaces(&*self.grants.read().await).is_empty() {
+            if clients > 0 || !self.session_ids().await.is_empty() {
                 since = Instant::now();
             } else if since.elapsed() >= idle {
                 return;
@@ -2197,6 +2211,10 @@ impl<E: Engine> Service<E> {
                 let Ok(_registered) = registered else {
                     continue;
                 };
+                // An app runs now: it removes what was deleted without one.
+                if let Some(service) = self.me.upgrade() {
+                    tokio::spawn(async move { service.forget_deleted().await });
+                }
                 // Registered until the app hangs up.
                 let (to_host, events) = tokio::sync::mpsc::unbounded_channel();
                 let _attached = self.signins.attach(to_host);
@@ -2596,8 +2614,9 @@ impl<E: Engine> Service<E> {
                 let saved = self.journal_save(&session, &from, &to, &name, force);
                 return (saved.await, None);
             }
-            (Grant::Owner, Op::EndSession { id }) => {
-                return (self.end_session(&id).await.map(|()| Reply::Done), None);
+            (Grant::Owner, Op::EndSession { id, delete_space }) => {
+                let ended = self.end_session(&id, delete_space).await;
+                return (ended.map(|()| Reply::Done), None);
             }
             (Grant::Owner, Op::CancelEnd { id }) => {
                 return (self.cancel_end(&id).await.map(|()| Reply::Done), None);
@@ -4673,20 +4692,7 @@ impl<E: Engine> Service<E> {
                     };
                     return Err(webkit_unavailable(ErrorCode::Unsupported, why));
                 }
-                let timing = *lock(&self.host_timing);
-                let context = HostedEngine(timing).create_context().await.map_err(error)?;
-                let context = Arc::new(context);
-                tab_lifecycle::Tabs::observe(&tabs, context.as_ref(), 0, 0);
-                // Generation 0 is no browser's: only this context feeds it.
-                let ctx = Arc::new(Ctx::Hosted(context.clone()));
-                let forwarder = self.pipe(&ctx, &events, (0, 0));
-                let binding = Binding {
-                    context: None,
-                    epoch: 0,
-                    restart_owed: false,
-                    asleep: None,
-                    forwarder,
-                };
+                let (binding, context) = self.hosted_binding(&events, &tabs);
                 (binding, Some(context))
             }
         };
@@ -4702,45 +4708,20 @@ impl<E: Engine> Service<E> {
             .collect();
         let identity = identity::assign(&live, key.as_ref(), None, &mut lock(&self.recent_colors));
         let identity = Arc::new(std::sync::Mutex::new(identity));
-        let _ = events.identity.set(identity.clone());
-        let n = self
-            .next_workspace
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id = format!("w{n}");
-        events.history.start(self.history.clone(), id.clone());
+        let session =
+            sessions::Session::new(provenance.unwrap_or(Provenance::Explicit), key, identity);
         let entry = Arc::new(WorkspaceEntry {
-            id: id.clone(),
-            binding: tokio::sync::Mutex::new(binding),
-            evidence: std::sync::Mutex::default(),
-            notes: std::sync::Mutex::default(),
-            events,
-            tabs,
-            leases: lease::Leases::default(),
-            holds: holds::Holds::default(),
-            selecting: Arc::default(),
             hosted,
-            host_process: std::sync::Mutex::new(None),
-            host_lost: AtomicBool::new(false),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
-            rehosting: Arc::default(),
             startup: tokio::sync::watch::channel(match engine {
                 WorkspaceEngine::Firefox | WorkspaceEngine::Webkit => None,
                 _ => Some(Ok(())),
             })
             .0,
-            pairing: pairing::Pairing::default(),
-            cookie_owners: tokio::sync::Mutex::default(),
-            uploads: uploads::Uploads::default(),
-            receipts: receipts::Receipts::default(),
-            workflows: AtomicUsize::default(),
-            watchers: AtomicUsize::default(),
-            session: sessions::Session::new(
-                provenance.unwrap_or(Provenance::Explicit),
-                key,
-                identity,
-            ),
+            ..self.new_entry(events, tabs, binding, session)
         });
+        let id = entry.id.clone();
         let (token, mut host_token) = (random_hex(), random_hex());
         grants.insert(
             digest(&token),
@@ -4806,6 +4787,70 @@ impl<E: Engine> Service<E> {
             token,
             host_token,
         })
+    }
+
+    /// The tabs of a workspace an app hosts, feeding `events` and `tabs`.
+    fn hosted_binding(
+        &self,
+        events: &Arc<Stream>,
+        tabs: &Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
+    ) -> (Binding<Ctx<E::Context>>, Arc<HostedContext>) {
+        let context = Arc::new(HostedContext::new(*lock(&self.host_timing)));
+        tab_lifecycle::Tabs::observe(tabs, context.as_ref(), 0, 0);
+        // Generation 0 is no browser's: only this context feeds it.
+        let ctx = Arc::new(Ctx::Hosted(context.clone()));
+        let forwarder = self.pipe(&ctx, events, (0, 0));
+        let binding = Binding {
+            context: None,
+            epoch: 0,
+            restart_owed: false,
+            asleep: None,
+            forwarder,
+        };
+        (binding, context)
+    }
+
+    /// A workspace under the next id, hosted by no app and started, for the
+    /// caller to fill in and put in the grants.
+    fn new_entry(
+        &self,
+        events: Arc<Stream>,
+        tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
+        binding: Binding<Ctx<E::Context>>,
+        session: Arc<sessions::Session>,
+    ) -> WorkspaceEntry<Ctx<E::Context>> {
+        let _ = events.identity.set(session.identity.clone());
+        let n = self
+            .next_workspace
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("w{n}");
+        events.history.start(self.history.clone(), id.clone());
+        WorkspaceEntry {
+            id,
+            binding: tokio::sync::Mutex::new(binding),
+            evidence: std::sync::Mutex::default(),
+            notes: std::sync::Mutex::default(),
+            events,
+            tabs,
+            leases: lease::Leases::default(),
+            holds: holds::Holds::default(),
+            selecting: Arc::default(),
+            hosted: None,
+            host_process: std::sync::Mutex::new(None),
+            host_lost: AtomicBool::new(false),
+            service_host: false,
+            webkit_store: None,
+            space: None,
+            rehosting: Arc::default(),
+            startup: tokio::sync::watch::channel(Some(Ok(()))).0,
+            pairing: pairing::Pairing::default(),
+            cookie_owners: tokio::sync::Mutex::default(),
+            uploads: uploads::Uploads::default(),
+            receipts: receipts::Receipts::default(),
+            workflows: AtomicUsize::default(),
+            watchers: AtomicUsize::default(),
+            session,
+        }
     }
 
     /// Starts the process that hosts Firefox workspace `ws` and waits for it
@@ -4952,6 +4997,9 @@ impl<E: Engine> Service<E> {
             return;
         };
         let _handoffs = ws.rehosting.lock().await;
+        if ws.space.is_some() {
+            return self.forget_deleted().await;
+        }
         let launcher = lock(&self.webkit).clone();
         if let Some(launcher) = launcher {
             launcher.forget(store).await;
@@ -5044,6 +5092,7 @@ impl<E: Engine> Service<E> {
                     engine: browser.engine,
                     mode: Some(browser.mode),
                     open_tabs: tabs.open().to_vec(),
+                    space: w.space.clone(),
                 }
             })
             .collect();
@@ -5107,8 +5156,16 @@ impl<E: Engine> Service<E> {
         ws.session.reported(identity::check(context, peer), glyph);
     }
 
-    async fn end_session(&self, id: &str) -> Result<(), ErrorBody> {
-        self.begin_end(&self.find_session(id).await?);
+    async fn end_session(&self, id: &str, delete_space: bool) -> Result<(), ErrorBody> {
+        let ws = self.find_session(id).await?;
+        if let Some(project) = ws.space.as_ref().filter(|_| !delete_space) {
+            let tabs = lock(&ws.tabs).count();
+            let e = format!(
+                "{id} is the own space of {project}: ending it deletes its logins and its {tabs} open tabs for good; ask the person, then delete the space"
+            );
+            return Err(err(ErrorCode::BadRequest, &e));
+        }
+        self.begin_end(&ws);
         Ok(())
     }
 
@@ -5125,6 +5182,12 @@ impl<E: Engine> Service<E> {
 
     async fn revive_session(&self, id: &str) -> Result<(), ErrorBody> {
         let ws = self.find_session(id).await?;
+        if ws.space.is_some() {
+            // Also when it is active: the app that hosted it may have quit,
+            // and the person wants to see its tabs with no agent around.
+            let _ = ws.session.revive();
+            return self.rehost_webkit(&ws).await;
+        }
         ws.session
             .revive()
             .map_err(|_| err(ErrorCode::BadRequest, "that session is not settled"))
@@ -5153,6 +5216,8 @@ impl<E: Engine> Service<E> {
             return;
         }
         self.signins.closed(&ws.id);
+        // Before its tabs close, which would be kept as a space with none.
+        self.delete_space(ws);
         self.grants
             .write()
             .await
@@ -5802,13 +5867,31 @@ impl<E: Engine> Service<E> {
                 workspace,
                 name,
                 project,
+                own_space,
             } => {
+                let who = pairing::Requester {
+                    name,
+                    project,
+                    own_space,
+                };
+                if own_space {
+                    self.can_open_spaces()?;
+                }
+                let space = all
+                    .iter()
+                    .find(|w| w.space.is_some() && w.space == who.project)
+                    .cloned();
                 let w = all.into_iter().find(|w| w.id == workspace);
                 let w = w.ok_or_else(pairing::not_joinable)?;
                 let announce = |e| w.events.send(e);
                 let auto_allow = self
                     .auto_allow_join
                     .load(std::sync::atomic::Ordering::Relaxed);
+                if space.is_some_and(|s| s.pairing.always(&who)) {
+                    w.pairing.check(&who)?;
+                    let scope = Some(clast_browser_protocol::JoinScope::Project);
+                    return self.join_space(&w, who, scope, false).await;
+                }
                 let approval = self.mint_grant();
                 let (grant, token, d) = (
                     approval.grant.clone(),
@@ -5818,13 +5901,9 @@ impl<E: Engine> Service<E> {
                 // As for an answered request: the token works before the
                 // host hears of the join.
                 let mut grants = self.grants.write().await;
-                let admitted = w.pairing.admit(
-                    name.clone(),
-                    project.clone(),
-                    auto_allow,
-                    approval,
-                    &announce,
-                )?;
+                let admitted =
+                    w.pairing
+                        .admit(who.clone(), auto_allow && !own_space, approval, &announce)?;
                 if let Some(replaced) = admitted {
                     grants.insert(
                         d,
@@ -5839,7 +5918,10 @@ impl<E: Engine> Service<E> {
                     });
                 }
                 drop(grants);
-                let mut waiting = w.pairing.ask(name, project, &announce)?;
+                if own_space && auto_allow && !w.pairing.is_profile() {
+                    return self.join_space(&w, who, None, false).await;
+                }
+                let mut waiting = w.pairing.ask(who.clone(), &announce)?;
                 let timeout = *lock(&self.join_timeout);
                 let answer = match tokio::time::timeout(timeout, &mut waiting.answer).await {
                     Ok(Ok(answer)) => answer,
@@ -5860,6 +5942,9 @@ impl<E: Engine> Service<E> {
                         grant,
                         token,
                     }),
+                    pairing::Answer::OwnSpace { scope } => {
+                        self.join_space(&w, who, scope, true).await
+                    }
                     pairing::Answer::Deny => {
                         Err(err(ErrorCode::JoinDenied, "the person denied the request"))
                     }
@@ -5908,15 +5993,22 @@ impl<E: Engine> Service<E> {
                 request,
                 allow: false,
                 scope,
+                ..
             } => ws
                 .pairing
-                .answer(*request, None, *scope, &announce)
+                .answer(*request, None, *scope, None, &announce)
                 .map(|_| Reply::Done),
             Op::AnswerJoin {
                 request,
                 allow: true,
                 scope,
+                own_space,
             } => {
+                if *own_space == Some(true)
+                    && let Err(e) = self.can_open_spaces()
+                {
+                    return Some(Err(e));
+                }
                 let approval = self.mint_grant();
                 let (grant, d) = (approval.grant.clone(), approval.digest);
                 // The grant is recorded and its token works before anyone
@@ -5925,7 +6017,7 @@ impl<E: Engine> Service<E> {
                 let mut grants = self.grants.write().await;
                 match ws
                     .pairing
-                    .answer(*request, Some(approval), *scope, &announce)
+                    .answer(*request, Some(approval), *scope, *own_space, &announce)
                 {
                     Ok(true) => {
                         let paired = Access::Paired(grant.clone());
@@ -5938,16 +6030,26 @@ impl<E: Engine> Service<E> {
                     Err(e) => Err(e),
                 }
             }
-            Op::ListGrants => Ok(Reply::Grants {
-                grants: ws.pairing.grants(),
-            }),
-            Op::RevokeGrant { grant } => match ws.pairing.revoke(grant) {
-                Ok(ended) => {
-                    self.forget_grants(&ended).await;
-                    Ok(Reply::Done)
+            Op::ListGrants => {
+                let mut grants = ws.pairing.grants();
+                if !ws.service_host {
+                    grants.extend(self.space_grants().await);
                 }
-                Err(e) => Err(e),
-            },
+                Ok(Reply::Grants { grants })
+            }
+            Op::RevokeGrant { grant } => {
+                let mut revoked = ws.pairing.revoke(grant);
+                if revoked.is_err() && !ws.service_host {
+                    revoked = self.revoke_in_spaces(grant).await;
+                }
+                match revoked {
+                    Ok(ended) => {
+                        self.forget_grants(&ended).await;
+                        Ok(Reply::Done)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             _ => return None,
         };
         Some(reply)

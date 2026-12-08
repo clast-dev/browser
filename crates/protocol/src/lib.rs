@@ -969,6 +969,9 @@ pub enum Event {
         /// client-chosen, so untrusted. Absent when it reported none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// It asks for its project's own space instead of this window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_space: bool,
     },
     /// Host subscribers only: a join request ended.
     JoinEnded {
@@ -984,6 +987,9 @@ pub enum Event {
         /// The project the agent reported; client-chosen, so untrusted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// It joined its project's own space, not this window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_space: bool,
     },
     /// The profile host only: an agent of `workspace` asks for the person's
     /// sign-in to `site` ([`Op::RequestSiteSignin`]). Export the site's
@@ -1283,8 +1289,15 @@ pub enum Op {
     /// Owner only: puts the session in [`SessionState::Ending`]. Ten seconds
     /// later its tabs and context close, its tokens stop working and its
     /// open connections close, unless [`Op::CancelEnd`] came first.
+    ///
+    /// Ending a project's own space ([`SessionInfo::space`]) deletes its
+    /// logins and tabs for good, so it needs `delete_space`, which a client
+    /// sends once the person confirmed. Without it the service answers
+    /// [`ErrorCode::BadRequest`], saying what would be lost.
     EndSession {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_space: bool,
     },
     /// Owner only: a session that is ending works on as before.
     CancelEnd {
@@ -1858,6 +1871,13 @@ pub enum Op {
     /// reply waits for the answer: [`Reply::Joined`] with a grant token on
     /// approval, else [`ErrorCode::JoinDenied`], [`ErrorCode::JoinTimeout`]
     /// (60 s), [`ErrorCode::HostGone`] or [`ErrorCode::NotJoinable`].
+    ///
+    /// With `own_space` the agent asks for its project's own space instead:
+    /// a WebKit workspace the Mac app hosts, with its own tabs and logins,
+    /// kept until the person deletes it. `workspace` still names the window
+    /// that asks the person; the reply names the space. It needs a
+    /// `project`, and a service that reaches no Mac app answers
+    /// [`ErrorCode::Unsupported`].
     RequestJoin {
         workspace: String,
         name: String,
@@ -1865,6 +1885,8 @@ pub enum Op {
         /// "always for this project" approval; client-chosen, so untrusted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_space: bool,
     },
     /// Host only: lets agents ask to join this workspace under `title` (the
     /// shell window's), or stops that when absent. It lasts as long as this
@@ -1888,6 +1910,11 @@ pub enum Op {
         /// profile window, where it means [`JoinScope::ThisTime`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<JoinScope>,
+        /// Where an approved agent works: its project's own space, which
+        /// needs a request that reported a project, or this window. Absent:
+        /// what the agent asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own_space: Option<bool>,
     },
     /// Host only: the grants the person approved that are still valid.
     ListGrants,
@@ -2276,6 +2303,12 @@ pub struct SessionInfo {
     /// [`Op::Watch`]. Empty from a service before #9.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tabs: Vec<String>,
+    /// For a project's own space: that project's path, as its agent
+    /// reported it, so untrusted. Its logins and tabs outlive its agents,
+    /// the app and the service; only [`Op::EndSession`] with `delete_space`
+    /// removes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -2390,6 +2423,9 @@ pub struct GrantEntry {
     /// The project the agent reported, if any; client-chosen, so untrusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// It reaches the project's own space, not this window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_space: bool,
 }
 
 /// How long an approved join lasts ([`Op::AnswerJoin`]).
@@ -5034,11 +5070,24 @@ mod tests {
             workspace: "w1".into(),
             name: "agent".into(),
             project: None,
+            own_space: false,
         };
         let line = serde_json::to_string(&join).unwrap();
         assert_eq!(
             line,
             r#"{"op":"request_join","workspace":"w1","name":"agent"}"#
+        );
+        // #21: a space of the project's own is optional on the wire too.
+        let own = Op::RequestJoin {
+            workspace: "w1".into(),
+            name: "agent".into(),
+            project: Some("/p".into()),
+            own_space: true,
+        };
+        let line = serde_json::to_string(&own).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"request_join","workspace":"w1","name":"agent","project":"/p","own_space":true}"#
         );
         // #105: scopes, projects and profile windows are optional on the
         // wire, so older peers keep decoding each other.
@@ -5046,6 +5095,7 @@ mod tests {
             request: 2,
             allow: true,
             scope: Some(JoinScope::ThisTime),
+            own_space: None,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(
@@ -5289,7 +5339,10 @@ mod tests {
         };
         let line = serde_json::to_string(&resumed).unwrap();
         assert_eq!(line, r#"{"kind":"resumed","workspace":"w1","token":"t"}"#);
-        let end = Op::EndSession { id: "w1".into() };
+        let end = Op::EndSession {
+            id: "w1".into(),
+            delete_space: false,
+        };
         assert_eq!(
             serde_json::to_string(&end).unwrap(),
             r#"{"op":"end_session","id":"w1"}"#
@@ -5318,6 +5371,7 @@ mod tests {
             engine: None,
             mode: None,
             open_tabs: Vec::new(),
+            space: None,
         };
         let reply = Reply::Sessions {
             sessions: vec![info.clone()],

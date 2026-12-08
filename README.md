@@ -101,7 +101,8 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   one.
 - Before connecting, a client asks the socket for the service's protocol
   range and build. A service of another build that holds no session is
-  stopped and replaced. One with sessions, active or settled, keeps running:
+  stopped and replaced. One with sessions, active or settled (but for a
+  settled [own space](#a-projects-own-space), which is kept), keeps running:
   the client uses it while their protocols overlap, and otherwise fails
   with `service_outdated` naming the sessions. A service that speaks a
   newer protocol than the client is never replaced by it.
@@ -335,6 +336,37 @@ agent connecting with its token, makes it `active` again: its tabs load their
 last URLs on their next use, still signed in; unsaved form input is lost.
 `revive_session` on a session that is not settled is `bad_request`.
 
+### A project's own space
+
+On macOS an agent can work in its project's own space instead of the person's
+window: a WebKit workspace the Mac app hosts, with its own tabs, cookies and
+logins. The agent asks for it (`--mode own-space` for MCP,
+`CLAST_BROWSER_MODE=own-space` for MCP and the CLI), or the app answers a join
+with it ([Joining by approval](#joining-by-approval)). `sessions list` in the
+protocol names the project in `space`.
+
+- One space per project path. Every agent of that project the person lets in
+  shares it. It cannot list or act on the window's tabs or another project's
+  space, and they cannot act on its tabs.
+- It settles like any session, but nothing ends it on its own. Its store's
+  name and its tabs' URLs and titles are kept in `spaces.json` in the state
+  directory (mode 0600), so it is still there after its agents leave, the app
+  quits or the service restarts. Its tabs then load again by URL on their next
+  use. Cookies without an expiry date last only as long as the app runs, as in
+  any browser. A URL that holds a value a secret workflow typed is kept as its
+  origin only.
+- The join grants to it do not survive a service restart: the next agent needs
+  the person's approval again.
+- A settled space does not keep the service running, so an update can replace
+  the service under it.
+- `revive_session` also hands it to the app when the app that hosted it quit.
+- Only a delete removes it: `end_session{id, delete_space: true}` (SDK:
+  `Client::delete_space`, CLI: `clast-browser sessions end ID --delete-space`),
+  which a client sends after the person agreed. Without `delete_space` the
+  call is `bad_request` and says what would be lost. `cancel_end` still works
+  for 10 s. The app then removes the store; with no app running, the next one
+  to start does.
+
 ### Watching a tab
 
 `watch` (owner only, `Client::watch`) turns a connection into a live view of
@@ -565,6 +597,8 @@ between untrusted-page-content markers.
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
 - Codex: `codex mcp add browser -- clast-browser mcp`
 - Visible on macOS: add `--mode visible` or set `CLAST_BROWSER_MODE=visible`.
+  With `own-space` instead of `visible`, the agent asks for its
+  [project's own space](#a-projects-own-space) rather than your window.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
 
@@ -1865,12 +1899,18 @@ these calls:
   project path (SDK: `Client::request_join_from`); MCP and the CLI send
   their working directory. Like the name, it is client-chosen: a label for
   the person and the key of an "always for this project" approval.
+- `request_join{…, project, own_space: true}` (SDK:
+  `Client::request_own_space`): asks the same window for the
+  [project's own space](#a-projects-own-space), with the same approval. The
+  reply's `workspace` is the space. Without the Mac app it is `unsupported`.
 
 The person's app holds the host token. It makes the workspace joinable with
 `set_joinable{title}` for as long as that connection lasts, reports focus with
 `focused`, sees `join_requested`, `join_ended` and (unprompted) `joined`
 events on its subscription (agents' subscriptions never do), and answers
-with `answer_join{request, allow, scope?}`. A request
+with `answer_join{request, allow, scope?, own_space?}`. `own_space` puts the
+agent in its project's own space or in this window, whatever it asked for
+(SDK: `Client::allow_join_in`); absent, it gets what it asked for. A request
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
@@ -1882,7 +1922,12 @@ token and survives reconnects until revoked, unless its scope ends it first:
 - `project`: lasts until revoked, and a later `request_join` reporting the
   same project joins with no prompt and a `joined` event, replacing the
   project's grants no connection holds. Only for a request that reported a
-  project. Revoking any of the project's grants ends them all.
+  project. Revoking any of the project's grants ends them all. It covers
+  later requests for the same thing only: an approval of a request for the own
+  space never admits one for the window, nor the reverse.
+
+`list_grants` in any window includes the grants to own spaces, marked
+`own_space`. Revoking one cuts its agents off and leaves the space.
 
 "This time" counts wall-clock time, including while the Mac sleeps.
 

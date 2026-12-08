@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
-//! clast-browser mcp [--mode visible | --engine auto|chromium|webkit|firefox]  # MCP on stdio
+//! clast-browser mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser open [URL]               # prints the tab id
@@ -45,6 +45,8 @@
 //! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
+//! clast-browser sessions end ID --delete-space  # a project's own space, with
+//!     # its logins and tabs; without the flag it is refused
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
 //! clast-browser sessions revive ID       # a settled session is active again
 //! clast-browser journal list [--json]    # retained sessions and UTC days
@@ -84,7 +86,8 @@
 //! `CLAST_BROWSER_TOKEN` names. Without one, it joins the visible Clast
 //! Browser window once the person allows it there, and keeps that grant for
 //! later runs (see join.rs); with no window open it fails rather than act in
-//! a new, empty workspace. `workspace` and `config` need neither. Paths come
+//! a new, empty workspace. `CLAST_BROWSER_MODE=own-space` asks for its
+//! project's own space there instead of the window. `workspace` and `config` need neither. Paths come
 //! from `clast_browser_sdk::Endpoint`.
 //!
 //! `config` reads the running service's settings with the owner token; with
@@ -120,7 +123,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] | request TAB ID [--max-bytes N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] | request TAB ID [--max-bytes N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -262,6 +265,7 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "list"]
             | ["stats"]
             | ["sessions", "end", _]
+            | ["sessions", "end", _, "--delete-space"]
             | ["sessions", "cancel-end", _]
             | ["sessions", "revive", _]
             | ["journal", "list"]
@@ -754,6 +758,7 @@ async fn receipt(
 async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     match args {
         ["sessions", "end", id] => endpoint.end_session(id).await?,
+        ["sessions", "end", id, "--delete-space"] => endpoint.delete_space(id).await?,
         ["sessions", "cancel-end", id] => endpoint.cancel_end(id).await?,
         ["sessions", "revive", id] => endpoint.revive_session(id).await?,
         _ => {

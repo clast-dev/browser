@@ -785,7 +785,22 @@ impl Client {
     /// close and its tokens and connections end, unless
     /// [`Client::cancel_end`] comes first.
     pub async fn end_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession { id: id.to_owned() }).await
+        self.done(Op::EndSession {
+            id: id.to_owned(),
+            delete_space: false,
+        })
+        .await
+    }
+
+    /// Owner only: [`Self::end_session`] for a project's own space
+    /// ([`SessionInfo::space`]), which deletes its logins and tabs. Ask the
+    /// person first.
+    pub async fn delete_space(&mut self, id: &str) -> Result<()> {
+        self.done(Op::EndSession {
+            id: id.to_owned(),
+            delete_space: true,
+        })
+        .await
     }
 
     /// Owner only: restores a session that is `ending`.
@@ -836,10 +851,35 @@ impl Client {
         name: &str,
         project: Option<&str>,
     ) -> Result<JoinGrant> {
+        self.join(workspace, name, project, false).await
+    }
+
+    /// Pairing only: asks, through the window `workspace`, for `project`'s
+    /// own space: a workspace the Mac app hosts, with its own tabs and
+    /// logins, which the project's agents get back whenever they ask. The
+    /// person approves it as they do a join. [`JoinGrant::workspace`] is the
+    /// space, or the window when the person chose that instead.
+    pub async fn request_own_space(
+        &mut self,
+        workspace: &str,
+        name: &str,
+        project: &str,
+    ) -> Result<JoinGrant> {
+        self.join(workspace, name, Some(project), true).await
+    }
+
+    async fn join(
+        &mut self,
+        workspace: &str,
+        name: &str,
+        project: Option<&str>,
+        own_space: bool,
+    ) -> Result<JoinGrant> {
         let op = Op::RequestJoin {
             workspace: workspace.to_owned(),
             name: name.to_owned(),
             project: project.map(str::to_owned),
+            own_space,
         };
         match self.request(op).await? {
             Reply::Joined {
@@ -899,11 +939,11 @@ impl Client {
 
     /// Host only: approves or denies an [`Event::JoinRequested`].
     pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
-        let scope = None;
         self.done(Op::AnswerJoin {
             request,
             allow,
-            scope,
+            scope: None,
+            own_space: None,
         })
         .await
     }
@@ -911,11 +951,29 @@ impl Client {
     /// Host only: approves an [`Event::JoinRequested`] for `scope`.
     /// [`JoinScope::Project`] needs a request that reported a project.
     pub async fn allow_join(&mut self, request: u64, scope: JoinScope) -> Result<()> {
-        let scope = Some(scope);
+        self.done(Op::AnswerJoin {
+            request,
+            allow: true,
+            scope: Some(scope),
+            own_space: None,
+        })
+        .await
+    }
+
+    /// Host only: approves an [`Event::JoinRequested`], choosing where the
+    /// agent works: its project's own space, or this window. With no
+    /// `scope` the approval lasts as [`Self::answer_join`]'s does.
+    pub async fn allow_join_in(
+        &mut self,
+        request: u64,
+        scope: Option<JoinScope>,
+        own_space: bool,
+    ) -> Result<()> {
         self.done(Op::AnswerJoin {
             request,
             allow: true,
             scope,
+            own_space: Some(own_space),
         })
         .await
     }

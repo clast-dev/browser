@@ -126,9 +126,11 @@ impl Launcher {
 
     /// Tells a running app to delete persistent store `store`, whose
     /// workspace ended while no app hosted it. Starts no app: with none
-    /// running, the store stays on disk.
-    pub(crate) async fn forget(&self, store: &str) {
-        let _ = send(&self.instance, &format!("forget {store}")).await;
+    /// running, the store stays on disk. Whether an app took it.
+    pub(crate) async fn forget(&self, store: &str) -> bool {
+        send(&self.instance, &format!("forget {store}"))
+            .await
+            .is_ok()
     }
 }
 

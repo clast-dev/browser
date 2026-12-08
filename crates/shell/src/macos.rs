@@ -560,7 +560,7 @@ async fn drive(
                         }
                     }
                     match event {
-                        SessionEvent::Browser(Event::JoinRequested { request, name, project }) => {
+                        SessionEvent::Browser(Event::JoinRequested { request, name, project, .. }) => {
                             Update::Pairing(PairingUpdate::Requested { request, name, project })
                         }
                         SessionEvent::Browser(Event::JoinEnded { request, .. }) => {

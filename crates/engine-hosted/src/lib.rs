@@ -565,6 +565,23 @@ impl HostedContext {
         }
     }
 
+    /// Lists `tabs` (URL and title) as a context an earlier process had
+    /// them, before any host attaches: the first one opens each by its URL.
+    pub fn restore(&self, tabs: impl IntoIterator<Item = (String, String)>) {
+        let mut st = self.shared.lock();
+        for (url, title) in tabs {
+            st.next_tab += 1;
+            let id = TabId(format!("t{}", st.next_tab));
+            let tab = Tab {
+                title,
+                ..Tab::new(&url, st.next_ref_epoch)
+            };
+            st.tabs.push((id.clone(), tab));
+            self.shared.lifecycle.emit(&id, TabLifecycleEvent::Opened);
+            self.shared.emit(&id, TabEventKind::Opened);
+        }
+    }
+
     /// The abilities the live host declared, or `None` while no host is
     /// connected.
     pub fn capabilities(&self) -> Option<Vec<Capability>> {

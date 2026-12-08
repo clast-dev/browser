@@ -324,12 +324,20 @@ impl ShownWorkspace {
     }
 
     async fn request(&mut self) -> u64 {
+        self.request_for(false).await
+    }
+
+    /// The next join request, which must be for the project's own space or
+    /// not, as `own` says.
+    async fn request_for(&mut self, own: bool) -> u64 {
         match self.next_event().await {
             Event::JoinRequested {
                 request,
                 name,
                 project,
+                own_space,
             } => {
+                assert_eq!(own_space, own);
                 assert_eq!(name, "test", "MCP clientInfo names the requester");
                 assert!(
                     project.is_some(),
@@ -548,6 +556,45 @@ async fn mcp_visible_waits_for_a_connected_host_to_advertise_its_window() {
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
     assert_eq!(shown.requests.list_grants().await.unwrap().len(), 1);
+}
+
+/// #21: `own-space` mode asks for the project's own space, and the agent
+/// works there, not in the window.
+#[tokio::test]
+async fn mcp_own_space_mode_works_in_the_projects_space() {
+    let mut fixture = PairingFixture::start().await;
+    let app = fixture.state.path().join("no-app");
+    fixture
+        .service
+        .set_webkit_host(app, fixture.socket.clone(), None);
+    let instance =
+        tokio::net::UnixListener::bind(fixture.socket.with_extension("shell.sock")).unwrap();
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut own = Mcp::start_configured(fixture.state.path(), None, Some("own-space")).await;
+    let tabs = start_tool(&mut own, "tabs").await;
+    let request = shown.request_for(true).await;
+    shown.requests.answer_join(request, true).await.unwrap();
+
+    // The first call hands the space to the app.
+    let (stream, _) = tokio::time::timeout(PAIRING_WAIT, instance.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await.unwrap();
+    let token = line.split(' ').nth(1).expect("host <token> <store>");
+    let (views, _sender) = Host::connect(&fixture.socket, token, "webkit", &["open"])
+        .await
+        .unwrap();
+    write.write_all(b"ok\n").await.unwrap();
+    let reply = own.recv("tabs in the project's space").await;
+    assert_eq!(reply["id"], tabs);
+    assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
+    assert_ne!(views.workspace(), Some(shown.grant.workspace.as_str()));
+    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let space = sessions.iter().find(|s| s.space.is_some()).unwrap();
+    assert_eq!((views.workspace(), space.agents), (Some(&*space.id), 1));
 }
 
 #[cfg(target_os = "macos")]
