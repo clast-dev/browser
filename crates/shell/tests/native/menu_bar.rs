@@ -521,6 +521,15 @@ pub(crate) fn run() {
                 finished.set(true);
                 // The last window is still open, so the app is regular here.
                 assert_eq!(policy(), NSApplicationActivationPolicy::Regular);
+                // The app's SIGTERM listener runs on this runtime, so it has
+                // to outlive this task. A thread also ends a test whose main
+                // thread is stuck, which would keep the window lock.
+                std::thread::spawn(move || {
+                    let _runtime = runtime;
+                    std::thread::sleep(Duration::from_secs(30));
+                    eprintln!("the app did not quit within 30 s of SIGTERM");
+                    std::process::exit(1);
+                });
                 std::process::Command::new("kill")
                     .arg(std::process::id().to_string())
                     .status()
