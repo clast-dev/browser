@@ -398,6 +398,11 @@ agent change produces one event, even without an action ID. A workflow
 produces one event with the steps that passed. A change that opens a dialog
 is complete. Host actions, failures and reads have no entries.
 
+An event from an agent that joined the session has `agent`, with the `name` it
+asked under and its `grant` id. Agents with the same name have different
+grants. The id is not the grant's token, and it stays in the journal after the
+grant ends. Events of the session's own agent, and older ones, have no `agent`.
+
 Events use Unix milliseconds for `at`. A ref resolved from a full or scoped
 snapshot adds its target role, name, page URL and snapshot revision when
 available. Workflow steps can include a CSS selector or navigation URL.
@@ -2121,7 +2126,11 @@ agent in its project's own space or in this window, whatever it asked for
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
-and its token stops working. A grant reaches the workspace like the workspace
+and its token stops working. Each grant to the window has a `mark`, a color and
+a two-character glyph the service assigns. For the host token, `list_tabs`
+gives each tab the `agent` that opened it or last acted in it (grant id, name
+and mark), and its subscription gets `tab_agent` when that changes. When a
+grant ends, its tabs lose their `agent`. A grant reaches the workspace like the workspace
 token and survives reconnects until revoked, unless its scope ends it first:
 
 - `this_time`: ends when no connection has held the grant for 2 minutes

@@ -1095,6 +1095,14 @@ pub enum Event {
         grant: String,
         name: String,
     },
+    /// Host subscribers only: the joined agent that opened the tab or last
+    /// acted in it changed, or its grant ended (`agent` absent). A tab's
+    /// close or its browser's exit sends no event of this kind.
+    TabAgent {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<TabAgent>,
+    },
     /// An agent claimed the tab's notes ([`Op::NoteClaim`]), under the
     /// `holder` name its claims connection gave (client-chosen text), or
     /// the claim ended without the tab (`holder` absent): a release, or its
@@ -2292,8 +2300,22 @@ pub struct JournalEvent {
     /// The saved workflow a `run_saved` event ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The joined agent that acted; absent for the session's own agent and
+    /// in events from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<JournalAgent>,
     pub outcome: JournalOutcome,
     pub duration_ms: u64,
+}
+
+/// A joined agent as the journal names it. Agents that gave the same name
+/// differ in their grant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JournalAgent {
+    /// The grant's id, never its token.
+    pub grant: String,
+    /// The name the agent asked under; client-chosen, so untrusted.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2528,6 +2550,30 @@ pub struct GrantEntry {
     /// It reaches the project's own space, not this window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_space: bool,
+    /// How this window's tabs show the agent; absent for a project's own
+    /// space, and from a service that assigns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<AgentMark>,
+}
+
+/// How a joined agent looks to the person. The service assigns it when the
+/// grant is issued, so agents that gave the same name still differ.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMark {
+    /// An index into [`SESSION_COLORS`].
+    pub color: u8,
+    /// Two characters, unique among the workspace's grants.
+    pub glyph: String,
+}
+
+/// The joined agent that opened a tab or last acted in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabAgent {
+    /// The grant's id, never its token.
+    pub grant: String,
+    /// The name the agent asked under; client-chosen, so untrusted.
+    pub name: String,
+    pub mark: AgentMark,
 }
 
 /// How long an approved join lasts ([`Op::AnswerJoin`]).
@@ -4537,6 +4583,10 @@ pub struct TabEntry {
     /// #823's claimant badge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_claimed_by: Option<String>,
+    /// The joined agent that opened the tab or last acted in it, while its
+    /// grant lasts. Only the host token's listing carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<TabAgent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -5518,7 +5568,7 @@ mod tests {
         };
         assert_eq!(older, plain);
         let entry: GrantEntry = serde_json::from_str(r#"{"grant":"g1","name":"a"}"#).unwrap();
-        assert_eq!((entry.scope, entry.project), (None, None));
+        assert_eq!((entry.scope, entry.project, entry.mark), (None, None, None));
         let newer = r#"{"grant":"g1","name":"a","scope":"later","project":"/p"}"#;
         let entry: GrantEntry = serde_json::from_str(newer).unwrap();
         assert_eq!(entry.scope, Some(JoinScope::Unknown));
