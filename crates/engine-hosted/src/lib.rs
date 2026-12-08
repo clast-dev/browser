@@ -12,7 +12,7 @@
 //! client holds stays valid across a host loss.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use clast_browser_engine::{
     DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, Level, LoadState, Located,
     LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer,
     Recorded, Refusal, Result, Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Usage,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -44,6 +44,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::FillLogin,
     Capability::SelectOption,
     Capability::Paste,
+    Capability::Upload,
     Capability::Pointer,
     Capability::Dialogs,
     Capability::Screenshot,
@@ -80,6 +81,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::FillLogin,
     Capability::SelectOption,
     Capability::Paste,
+    Capability::Upload,
     Capability::Pointer,
     Capability::Dialogs,
     Capability::Screenshot,
@@ -92,6 +94,10 @@ const DECLARABLE: &[Capability] = &[
     Capability::Describe,
     Capability::SelectTab,
 ];
+
+/// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
+/// inside the host connection's 64 MiB message.
+const UPLOAD_CHUNK: usize = 1 << 20;
 
 /// How long a host gets to answer a call, and how long a host that missed
 /// a deadline may stay silent before it counts as gone.
@@ -741,6 +747,7 @@ impl HostedContext {
                 | Capability::FillLogin
                 | Capability::SelectOption
                 | Capability::Paste
+                | Capability::Upload
                 | Capability::Dialogs
                 | Capability::SelectTab
                 | Capability::SnapshotRoot
@@ -769,6 +776,8 @@ impl HostedContext {
             | wire::HostOp::Fill { r#ref, .. }
             | wire::HostOp::BindLogin { r#ref }
             | wire::HostOp::SelectOption { r#ref, .. }
+            | wire::HostOp::UploadChunk { r#ref, .. }
+            | wire::HostOp::Upload { r#ref, .. }
             | wire::HostOp::Place { r#ref, .. }
             | wire::HostOp::Press {
                 r#ref: Some(r#ref), ..
@@ -1047,8 +1056,8 @@ impl HostedContext {
         self.call(tab, op).await.map(|_| ())
     }
 
-    /// Queues cleanup after a failed or cancelled pointer call, ahead of
-    /// later input. On host loss, reattachment queues its own release.
+    /// Queues cleanup after a failed or cancelled call, ahead of later
+    /// input. On host loss, reattachment queues its own pointer release.
     fn release_soon(&self, tab: &TabId, up: wire::HostOp) {
         // Its answer goes nowhere; the host's reply clears the call.
         let _ = self.enqueue(&mut self.shared.lock(), tab, up);
@@ -1149,6 +1158,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::BindLogin { .. } | O::FillLogin { .. } => Capability::FillLogin,
         O::SelectOption { .. } => Capability::SelectOption,
         O::Paste { .. } => Capability::Paste,
+        O::UploadChunk { .. } | O::Upload { .. } | O::UploadDiscard { .. } => Capability::Upload,
         O::AnswerDialog { .. } => Capability::Dialogs,
         O::Screenshot { .. } => Capability::Screenshot,
         O::Console => Capability::Console,
@@ -1171,7 +1181,8 @@ fn unrun(e: EngineError, capability: Capability) -> EngineError {
         | Capability::Press
         | Capability::Fill
         | Capability::SelectOption
-        | Capability::Paste => e.before_input(),
+        | Capability::Paste
+        | Capability::Upload => e.before_input(),
         _ => e,
     }
 }
@@ -1793,6 +1804,53 @@ impl Context for HostedContext {
             text: text.to_owned(),
         };
         self.input_call(tab, op).await.map(|_| ())
+    }
+
+    async fn upload(&self, tab: &TabId, r: &str, files: &[UploadFile]) -> Result<()> {
+        /// Frees the host's chunks unless the commit succeeded, also when
+        /// the caller goes away: then no commit follows either.
+        struct Discard<'a>(&'a HostedContext, &'a TabId, u64);
+        impl Drop for Discard<'_> {
+            fn drop(&mut self) {
+                let op = wire::HostOp::UploadDiscard { upload: self.2 };
+                self.0.release_soon(self.1, op);
+            }
+        }
+        self.lacks(Capability::Upload)?;
+        static UPLOADS: AtomicU64 = AtomicU64::new(0);
+        let upload = UPLOADS.fetch_add(1, Ordering::Relaxed);
+        let discard = Discard(self, tab, upload);
+        for (i, file) in files.iter().enumerate() {
+            for chunk in file.bytes.chunks(UPLOAD_CHUNK) {
+                let op = wire::HostOp::UploadChunk {
+                    r#ref: r.to_owned(),
+                    upload,
+                    count: files.len(),
+                    file: i,
+                    data: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                self.input_call(tab, op).await.map_err(|e| match e {
+                    // The page's own dialog: the upload did not run.
+                    EngineError::DialogOpened(dialog) => EngineError::DialogOpen(dialog),
+                    e => e,
+                })?;
+            }
+        }
+        let op = wire::HostOp::Upload {
+            r#ref: r.to_owned(),
+            upload,
+            files: files
+                .iter()
+                .map(|f| wire::HostFile {
+                    name: f.name.clone(),
+                    mime: f.mime.clone(),
+                    size: f.bytes.len() as u64,
+                })
+                .collect(),
+        };
+        self.input_call(tab, op).await?;
+        std::mem::forget(discard);
+        Ok(())
     }
 
     fn input_path(&self) -> &'static str {

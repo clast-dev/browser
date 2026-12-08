@@ -428,6 +428,34 @@ pub enum HostOp {
         r#ref: Option<String>,
         text: String,
     },
+    /// The next bytes, base64 in `data`, of file `file` (from 0) of `upload`,
+    /// an id the service chose, which will set `count` files on the file
+    /// input behind `ref`. The host keeps them out of the page's reach until
+    /// [`HostOp::Upload`], and may drop what an earlier upload to the tab
+    /// left. An element that cannot take `count` files is
+    /// [`ErrorCode::NotInteractable`]. Hosts that declare `upload`.
+    UploadChunk {
+        r#ref: String,
+        upload: u64,
+        count: usize,
+        file: usize,
+        data: String,
+    },
+    /// Sets the file input behind `ref` to `files`, built from `upload`'s
+    /// chunks, with the page's `input` and `change` events. Sets nothing
+    /// when a file's chunks do not add up to its size. Hosts that declare
+    /// `upload`.
+    Upload {
+        r#ref: String,
+        upload: u64,
+        files: Vec<HostFile>,
+    },
+    /// Frees the chunks of `upload`, which will not be committed. Answers
+    /// [`HostResult::Done`] also when there are none, and while a dialog
+    /// blocks the page. Hosts that declare `upload`.
+    UploadDiscard {
+        upload: u64,
+    },
     /// Accepts or dismisses the tab's open dialog. `text` answers a prompt
     /// and is ignored by other kinds; accepting a prompt with no `text`
     /// answers the default text the prompt shows. Hosts that declare
@@ -512,6 +540,16 @@ pub enum HostOp {
     ReleasePointer,
 }
 
+/// A file of a [`HostOp::Upload`]: its name, type (empty for none) and
+/// length in bytes. Never a path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostFile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime: String,
+    pub size: u64,
+}
+
 /// A [`HostOp::Mouse`] event, at viewport point `(x, y)`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -555,6 +593,7 @@ impl HostOp {
                 | HostOp::FillLogin { .. }
                 | HostOp::SelectOption { .. }
                 | HostOp::Paste { .. }
+                | HostOp::Upload { .. }
                 | HostOp::AnswerDialog { .. }
                 | HostOp::Mouse { .. }
                 // A scroll may run page handlers.

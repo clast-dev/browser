@@ -17,6 +17,8 @@
 			state.ids = new WeakMap();
 			state.nodes.clear();
 			state.stopMarkers?.();
+			// What upload.rs keeps of an upload the navigation cut short.
+			delete globalThis.__clastUpload;
 		};
 		addEventListener(
 			'pagehide',

@@ -37,6 +37,10 @@ impl ActionLog {
         let Some(action) = describe(op) else {
             return false;
         };
+        // A file's chunks show only when one is refused: then no upload follows.
+        if matches!(op, HostOp::UploadChunk { .. }) && failure.is_none() {
+            return false;
+        }
         let failure = failure.map(failure_text);
         let mut tabs = self.tabs.lock().unwrap();
         self.recorded.fetch_add(1, Ordering::Relaxed);
@@ -92,6 +96,8 @@ fn describe(op: &HostOp) -> Option<String> {
         HostOp::Paste { text, .. } => format!("Paste {}", characters(text)),
         HostOp::Press { key, .. } => format!("Press {key}"),
         HostOp::SelectOption { .. } => "Choose an option".into(),
+        HostOp::UploadChunk { count, .. } => upload(*count),
+        HostOp::Upload { files, .. } => upload(files.len()),
         HostOp::AnswerDialog { accept: true, .. } => "Accept a dialog".into(),
         HostOp::AnswerDialog { accept: false, .. } => "Dismiss a dialog".into(),
         HostOp::Screenshot { .. } => "Take a screenshot".into(),
@@ -106,6 +112,13 @@ fn describe(op: &HostOp) -> Option<String> {
         _ => return None,
     };
     Some(text)
+}
+
+fn upload(files: usize) -> String {
+    match files {
+        1 => "Upload 1 file".into(),
+        n => format!("Upload {n} files"),
+    }
 }
 
 fn characters(text: &str) -> String {
@@ -162,6 +175,24 @@ mod tests {
         let recent = log.recent("t1");
         assert_eq!(recent[0].action, "Type 7 characters");
         assert!(!format!("{recent:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn an_upload_is_one_entry_also_when_a_chunk_is_refused() {
+        let log = ActionLog::default();
+        let chunk = HostOp::UploadChunk {
+            r#ref: "e1".into(),
+            upload: 1,
+            count: 2,
+            file: 0,
+            data: "YQ==".into(),
+        };
+        assert!(!log.record("t1", &chunk, None));
+        assert!(log.record("t1", &chunk, Some(ErrorCode::NotInteractable)));
+        let recent = log.recent("t1");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].action, "Upload 2 files");
+        assert_eq!(recent[0].failure.as_deref(), Some("not interactable"));
     }
 
     #[test]
