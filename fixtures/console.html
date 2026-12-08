@@ -1,0 +1,77 @@
+<!doctype html>
+<title>Console</title>
+<button onclick="flood()">Flood</button>
+<button onclick="console.log('before the alert'); alert('hi')">Alert</button>
+<input type="password" aria-label="Password" />
+<button onclick="console.log('typed', document.querySelector('input').value)">Say</button>
+<!-- Remembers the password in the address, which a reload asks for again. -->
+<button id="keep" onclick="keep(document.querySelector('input').value)">Keep</button>
+<script>
+	function keep(password) {
+		history.replaceState(null, '', `#${encodeURIComponent(password)}`);
+		console.log('kept', password);
+	}
+	if (location.hash) console.log('kept', decodeURIComponent(location.hash.slice(1)));
+	console.debug('debug', 1, true, null, undefined, 12n);
+	console.log('log', { a: 1 }, [1, 2], new Map());
+	console.warn('warn');
+	console.assert(true, 'holds');
+	console.assert(false, 'fails', 2);
+	console.assert(false);
+	console.error(new TypeError('logged'));
+	console.error(new DOMException('gone', 'AbortError'));
+	console.log('x'.repeat(9000));
+
+	// Logging an object runs none of its getters.
+	let ran = 0;
+	const getter = { get: () => ran++ };
+	const quiet = Object.defineProperties(
+		{},
+		{ stack: getter, name: getter, message: getter, constructor: getter }
+	);
+	console.log(quiet);
+	// The page sees no handler to forge a message with, and a native function.
+	console.info(ran, 'webkit' in window, console.log.name, /\[native code\]/.test(console.log));
+
+	// Built-ins the page replaces later change nothing.
+	const { stringify } = JSON;
+	const { dispatchEvent } = EventTarget.prototype;
+	JSON.stringify = EventTarget.prototype.dispatchEvent = () => {
+		throw new Error('replaced');
+	};
+	Object.defineProperty(Object.prototype, 'bubbles', { get: getter.get, configurable: true });
+	Object.defineProperty(Object.prototype, 'value', { get: getter.get, configurable: true });
+	const { stackTraceLimit } = Error;
+	Error.stackTraceLimit = 0;
+	console.log('after tampering', quiet);
+	Error.stackTraceLimit = stackTraceLimit;
+	delete Object.prototype.value;
+	console.log('getters', ran);
+	JSON.stringify = stringify;
+	EventTarget.prototype.dispatchEvent = dispatchEvent;
+	delete Object.prototype.bubbles;
+
+	addEventListener('pagehide', () => console.log('leaving'));
+
+	const later = (run) => new Promise((done) => setTimeout(() => (setTimeout(done, 50), run())));
+	const handle = (event) => event.preventDefault();
+	function flood() {
+		for (let i = 0; i < 5000; i++) console.log('flood', i);
+	}
+	onload = async () => {
+		await later(() => {
+			throw new Error('thrown');
+		});
+		await later(() => void Promise.reject(new Error('rejected')));
+		addEventListener('error', handle);
+		addEventListener('unhandledrejection', handle);
+		await later(() => {
+			throw new Error('handled');
+		});
+		await later(() => void Promise.reject(new Error('handled')));
+		removeEventListener('error', handle);
+		removeEventListener('unhandledrejection', handle);
+		console.log('done');
+	};
+</script>
+<iframe srcdoc="<script>console.log('in a frame')</script>"></iframe>

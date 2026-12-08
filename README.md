@@ -1270,6 +1270,32 @@ answers `duplicate_action` instead of running twice; look the receipt up
 again. A receipt keeps an error's code and at most 1 KiB of its message,
 redacted as the reply was for a workflow with secrets.
 
+## Console
+
+`console` returns what a tab logged since it opened, oldest first: `console`
+calls with their level, uncaught exceptions and unhandled promise rejections.
+An error the page handles with `preventDefault` is left out. A tab keeps its
+newest 1000 messages, each cut to 8 KiB, across navigations and while it is
+unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
+
+On hosted WebKit, what the tab's password fields held (the last 256 values) reads
+`[secret]`. The Mac app hides it, so it never reaches the service.
+
+Hosted WebKit records the same messages with a script that wraps the page's
+`console`, because WebKit gives an app no access to it. This has limits:
+
+- A page can tell that its `console` functions are wrapped, and can get an
+  unwrapped `console` or replace the wrapped one. Logging a `Proxy` runs its
+  traps. The page cannot read the log, and can add to it only what it could
+  also log or throw.
+- While one frame logs more than 100 messages in 100 ms, another frame's
+  messages can come before them. If the page then opens a dialog, the last of
+  them are missing until it is answered.
+- `console.count`, `console.time` and the other timers are not recorded, nor is
+  anything a worker logs.
+- An exception in a script from another origin loaded without CORS, or on a
+  `file:` page, reads only `Script error.`.
+
 ## Requests
 
 `network` lists a tab's requests with their ids. `request` (SDK:

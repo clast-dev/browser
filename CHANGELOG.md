@@ -40,7 +40,8 @@ this repository existed; its full history is in `git log`.
   element-local points, held across calls, plus answers to JavaScript dialogs.
 - Workflows run many steps in one call, with secret parameters redacted as
   `[secret]`, refusal of ambiguous selectors, and action receipts.
-- Evidence: console and network logs per tab, performance traces and video
+- Evidence: console and network logs per tab (the console also in the Mac
+  app's WebKit tabs), performance traces and video
   recording under `chromium.*`.
 - `request` shows what one request sent and got back (Chromium): query, headers,
   body, redirects, timing and the script that started it. `network`, `request`
