@@ -948,6 +948,12 @@ pub enum EngineError {
     UnknownTab(String),
     #[error("ref {0} belongs to a document that is gone; take a new snapshot")]
     StaleRef(String),
+    /// [`EngineError::StaleRef`] from an input call that sent the page no
+    /// input: the same call on a fresh ref repeats nothing. A plain
+    /// `StaleRef` does not say that, since the page may have navigated after
+    /// part of the input ran.
+    #[error("ref {0} belongs to a document that is gone; take a new snapshot")]
+    StaleBeforeInput(String),
     #[error("ref {0} was never issued for this tab")]
     UnknownRef(String),
     #[error("invalid selector {0}")]
@@ -1018,6 +1024,16 @@ pub enum EngineError {
     InstallFailed(String),
     #[error("engine: {0}")]
     Engine(String),
+}
+
+impl EngineError {
+    /// This error, from a point where the call had sent the page no input.
+    pub fn before_input(self) -> Self {
+        match self {
+            EngineError::StaleRef(r) => EngineError::StaleBeforeInput(r),
+            e => e,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

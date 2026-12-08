@@ -3020,7 +3020,7 @@ impl<E: Engine> Service<E> {
     /// The error a failure is, outside the one place a dialog is a reply.
     fn failed(&self, failure: Failure) -> ErrorBody {
         match failure {
-            Failure::Error(e) => e,
+            Failure::Error(e) | Failure::Moved(e) => e,
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => self.dialog_refusal(dialog),
         }
@@ -6652,6 +6652,9 @@ pub(crate) fn chord(key: &str) -> Result<Chord, ErrorBody> {
 /// an error: [`Service::executing`].
 pub(crate) enum Failure {
     Error(ErrorBody),
+    /// The page changed documents before the call sent it any input, so a
+    /// workflow step may resolve its element again.
+    Moved(ErrorBody),
     /// A dialog was open, so the call did not run.
     Refused(clast_browser_engine::Dialog),
     /// The call opened a dialog, or one opened while it ran.
@@ -6669,6 +6672,7 @@ pub(crate) fn fail(e: EngineError) -> Failure {
     match e {
         EngineError::DialogOpen(dialog) => Failure::Refused(dialog),
         EngineError::DialogOpened(dialog) => Failure::Opened(dialog),
+        e @ EngineError::StaleBeforeInput(_) => Failure::Moved(error(e)),
         e => Failure::Error(error(e)),
     }
 }
@@ -6677,7 +6681,7 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
-        EngineError::StaleRef(_) => ErrorCode::StaleRef,
+        EngineError::StaleRef(_) | EngineError::StaleBeforeInput(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
         EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
