@@ -1519,10 +1519,10 @@ Closing a tab releases that evidence.
 
 The brief learns copies of credentials from retained traffic. A recognized
 credential name qualifies a value unless it is all lowercase ASCII letters
-and shorter than eight bytes. Values of eight bytes or more can also qualify
-if they mix letters and digits, or mix upper and lowercase letters and
-punctuation with at least eight distinct bytes. This includes values under
-ordinary cookie or field names. Full URLs and paths starting with `/`,
+and shorter than eight bytes. A cookie with an ordinary name also qualifies
+if its value has eight bytes or more and mixes letters and digits, or mixes
+upper and lowercase letters and punctuation with at least eight distinct
+bytes. Full URLs and paths starting with `/`,
 `./` or `../` are ignored. Basic and Digest usernames are ignored, and only
 secret Digest parameters qualify. Learned values under eight bytes match
 whole tokens. Longer values also match inside names if they fit in the

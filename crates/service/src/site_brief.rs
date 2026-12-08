@@ -1940,6 +1940,29 @@ mod tests {
         );
     }
 
+    /// An id under an ordinary name is no credential: it is part of a public
+    /// host here, and a response full of such values must not use up the
+    /// credential limit, which hides every name.
+    #[test]
+    fn site_brief_learns_no_credentials_from_ordinary_parameters_and_fields() {
+        let mut read = Read::new(&[]);
+        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        let rows: Vec<_> = (0..5_000).map(|i| format!("2026-01-01T{i}Z")).collect();
+        push(
+            &mut read,
+            "POST",
+            "https://app7k2m9x-dsn.search.test/query?application=app7k2m9x",
+            Some(json!({"application": "app7k2m9x"})),
+            Some(json!({"updated": rows})),
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(
+            brief.endpoints[0].origin.as_deref(),
+            Some("https://app7k2m9x-dsn.search.test")
+        );
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
     #[test]
     fn site_brief_keeps_record_names_that_match_values() {
         let url = Url::parse("https://example.test/items?sort=price&order=sort").unwrap();

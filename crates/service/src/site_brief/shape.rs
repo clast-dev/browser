@@ -176,7 +176,9 @@ impl Values {
     }
 
     fn parameter_credential(&mut self, name: &str, value: &str, oauth: bool) {
-        self.learn(value, redact::is_secret_parameter(name, oauth));
+        if redact::is_secret_parameter(name, oauth) {
+            self.learn(value, true);
+        }
     }
 
     fn json(&mut self, value: &Value, response: bool) {
@@ -194,13 +196,12 @@ impl Values {
                             .and_modify(|repeated| *repeated = true)
                             .or_insert(false);
                     }
-                    if let Some(value) = value.as_str() {
-                        self.learn(
-                            value,
-                            redact::is_secret(key)
-                                || (oauth && key == "code")
-                                || (key == "query" && graphql::hash_like(value)),
-                        );
+                    if let Some(value) = value.as_str()
+                        && (redact::is_secret(key)
+                            || (oauth && key == "code")
+                            || (key == "query" && graphql::hash_like(value)))
+                    {
+                        self.learn(value, true);
                     }
                     if key == "extensions"
                         && let Some(hash) = graphql::persisted_hash(value)
