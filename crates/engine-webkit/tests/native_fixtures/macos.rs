@@ -26,6 +26,8 @@ mod drag;
 mod inspect;
 #[path = "keys.rs"]
 mod keys;
+#[path = "network.rs"]
+mod network;
 #[path = "../../../../tests/support/parity.rs"]
 mod parity;
 #[path = "picker.rs"]
@@ -78,6 +80,7 @@ pub(super) fn run() {
             upload::exercise_upload(&engine).await;
             dialogs_block_the_page_until_answered(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
+            network::requests_are_recorded_as_on_chromium(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
             let context = engine.create_context().await.unwrap();
             inspect::assert_inspects(&context, &fixture_url("inspect.html")).await;
@@ -924,6 +927,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Inspect,
         Capability::Dialogs,
         Capability::Console,
+        Capability::Network,
     ];
     let advertised = engine.capabilities();
     assert!(
@@ -1337,7 +1341,6 @@ async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
     assert_unsupported(ChromiumRecord, context.record_stop(tab).await);
     assert!(!trace.exists() && !recording.exists());
 
-    assert_unsupported(Network, context.network(tab).await);
     assert_unsupported(Network, context.response_body(tab, "request", 10).await);
     assert_unsupported(Budget, context.usage().await);
     assert_unsupported(Budget, context.set_max_loaded_tabs(Some(1)));

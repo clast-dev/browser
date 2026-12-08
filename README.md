@@ -1357,9 +1357,20 @@ Hosted WebKit records the same messages with a script that wraps the page's
 
 ## Requests
 
-`network` lists a tab's requests with their ids. `request` (SDK:
-`Client::request_details`, CLI: `clast-browser request TAB ID`) takes one and
-returns what it sent and got back:
+`network` lists the requests a tab made since it opened, in the order they
+started: method, URL, type, status and, when no answer came, the failure. A
+redirect is a request of its own. A tab keeps its newest 1000 requests across
+navigations and while it is unloaded. A browser or app that restarts begins a
+new list.
+
+Hosted WebKit lists them too. The page cannot see or change that record. WebKit
+does not report WebSockets, `data:` URLs, what a page takes from its memory
+cache, or a request it blocks before sending. A load from its disk cache can be
+missing, lack its status or leave out its redirects, and a request the page
+cancels before an answer came stays without a status.
+
+`request` (SDK: `Client::request_details`, CLI: `clast-browser request TAB ID`)
+takes an id from `network` and returns what that request sent and got back:
 
 - the request and each redirect it followed as `steps`, each with its URL, path,
   decoded query parameters, request and response headers, and status;
@@ -1472,9 +1483,10 @@ read `[redacted]`:
   prefix (GitHub, GitLab, Slack, Stripe, AWS, Google, npm and others), under any
   name.
 
-Values the service knows read `[secret]`: workflow secrets, and on Chromium
-what the tab's password fields held (the last 256 values), also URL- or
-JSON-encoded. While one was being typed, it is hidden from its fourth character
+Values the service knows read `[secret]`: workflow secrets, and on Chromium and
+hosted WebKit what the tab's password fields held (the last 256 values), also
+URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
+service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
 `network`'s filters match what is shown, and `search` skips a match that touches a

@@ -14,6 +14,7 @@ mod lifecycle;
 mod markers;
 mod metadata;
 mod navigation;
+mod network;
 mod page;
 mod passwords;
 mod picker;
@@ -28,8 +29,8 @@ use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Area, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine, EngineError,
     InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField, MarkerPlacement,
-    MarkerTarget, PageSnapshot, Recorded, Result, Screenshot, SelectedOption, TabEvent, TabId,
-    TabInfo, UploadFile,
+    MarkerTarget, NetworkRequest, PageSnapshot, Recorded, Result, Screenshot, SelectedOption,
+    TabEvent, TabId, TabInfo, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -43,7 +44,6 @@ use navigation::Navigation;
 use page::Action;
 
 pub use backstage::Backstage;
-pub use console::CONSOLE_KEPT;
 pub use cookies::{
     SameSite, StoreCookie, copy_cookies, delete_cookies, persistent_stores, read_cookies,
     write_cookies,
@@ -55,6 +55,10 @@ pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
 pub use unthrottle::{HiddenThrottling, hidden_throttling};
 pub use upload::UploadMeta;
+
+/// Console messages, and requests, kept per tab, as the Chromium engine
+/// keeps them.
+pub const RECORDS_KEPT: usize = 1000;
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -103,6 +107,7 @@ impl WebKitEngine {
         Capability::Inspect,
         Capability::Dialogs,
         Capability::Console,
+        Capability::Network,
     ];
 }
 
@@ -1166,6 +1171,16 @@ impl Context for WebKitContext {
         let records = lifecycle::records(self.id, tab).await?;
         Ok(Recorded {
             entries: records.hidden().console,
+            missed_events: false,
+        })
+    }
+
+    async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
+        let records = lifecycle::records(self.id, tab).await?.hidden();
+        Ok(Recorded {
+            entries: records
+                .network
+                .ok_or(EngineError::Unsupported(Capability::Network))?,
             missed_events: false,
         })
     }
