@@ -110,7 +110,10 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     let socket = state.join("browser.sock");
     // A dead daemon's socket file: present, with no listener.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(socket.exists() && !answers(&socket).await);
+    // A process that another test starts right now can inherit the listener
+    // and hold it until it exits.
+    wait_for("the dead socket to close", async || !answers(&socket).await).await;
+    assert!(socket.exists());
 
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));
