@@ -251,16 +251,17 @@ impl Shell {
             .child(favicon(tab, &label));
         let row = if self.sidebar_collapsed {
             row.justify_center()
-                .children(chip.map(|chip| chip.absolute().top_0().left_0()))
+                // Into the list's padding: further right, the chip or a badge
+                // covers the favicon's letter.
+                .children(chip.map(|chip| chip.w(px(18.)).absolute().top_0().left(px(-4.))))
                 .when(tab.loading, |row| {
                     row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
                 })
                 .when(held, |row| {
-                    row.child(held_marker().absolute().bottom(px(2.)).right(px(3.)))
+                    row.child(held_marker().absolute().bottom_0().right(px(3.)))
                 })
                 .when(claimant.is_some(), |row| {
-                    // Flush left: an inset badge covers the favicon's letter.
-                    row.child(claim_marker().absolute().bottom(px(2.)).left_0())
+                    row.child(claim_marker().absolute().bottom_0().left(px(-4.)))
                 })
         } else {
             row.pl(px(8.))
@@ -446,7 +447,7 @@ pub(super) fn tab_tooltip(tab: &FrameTab, label: &SharedString, asleep: bool) ->
     let agent = tab.agent.as_ref();
     let holder = tab.notes_holder.as_ref();
     let states = [
-        agent.map(|agent| format!("used by {}", agent.name)),
+        agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
         asleep.then(|| "sleeping".to_owned()),
         tab.held_by_you.then(|| "held by you".to_owned()),
         holder.map(|holder| format!("notes go to {holder}")),

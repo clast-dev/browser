@@ -750,11 +750,14 @@ impl Shell {
     }
 }
 
+/// The width of [`agent_chip`].
+pub(super) const AGENT_CHIP: f32 = 20.;
+
 /// A joined agent's color with its glyph, as tab rows and the list of
 /// approved agents show it.
 pub(super) fn agent_chip(mark: &AgentMark) -> gpui::Div {
     glyph_chip(sessions::chip_color(mark.color), &mark.glyph)
-        .w(px(18.))
+        .w(px(AGENT_CHIP))
         .h(px(14.))
 }
 

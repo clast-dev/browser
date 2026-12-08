@@ -305,11 +305,12 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
     // gets none.
     let unknown = second.reload(&Tab("t999".into())).await;
     assert_eq!(code(unknown), ErrorCode::UnknownTab);
-    // A call that is refused gives the tab back.
+    // Nor does a call that is refused: the next mark is the reload's.
     let refused = second.workflow(&a, Vec::<Step>::new()).await;
     assert_eq!(code(refused), ErrorCode::BadRequest);
-    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(1)));
-    assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(0)));
+    let tabs = shown.host.list_tabs().await.unwrap();
+    let still = tabs.iter().find(|t| t.tab == a).unwrap().agent.clone();
+    assert_eq!(still.unwrap().grant, joined[0].grant);
     second.reload(&a).await.unwrap();
     assert_eq!(marked(&mut shown.requests).await, (a.0.clone(), grant(1)));
     first.reload(&yours).await.unwrap();

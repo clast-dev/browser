@@ -12,7 +12,7 @@ use gpui_component::{
 
 use super::{
     Shell,
-    sessions::agent_chip,
+    sessions::{AGENT_CHIP, agent_chip},
     site_signin::{self, LoginFillAsk, SigninRequest},
 };
 
@@ -639,6 +639,7 @@ impl Shell {
                 (Some([]), Some([])) => (Some("No agents have been approved."), &[][..], &[][..]),
                 (Some(grants), Some(signins)) => (None, grants, signins),
             };
+        let marked = grants.iter().any(|entry| entry.mark.is_some());
         let rows = grants
             .iter()
             .map(|entry| {
@@ -696,7 +697,11 @@ impl Shell {
                                 .items_center()
                                 .gap_2()
                                 .py_1()
-                                .children(mark.map(agent_chip))
+                                // Every row keeps the chip's place, so names align.
+                                .when(marked, |row| {
+                                    let place = || div().w(px(AGENT_CHIP)).flex_shrink_0();
+                                    row.child(mark.map_or_else(place, agent_chip))
+                                })
                                 .child(
                                     div()
                                         .flex_1()

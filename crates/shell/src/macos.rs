@@ -3583,7 +3583,7 @@ mod tests {
             let tooltip = |tab| sidebar::tab_tooltip(tab, &"Page".into(), false);
             tabs.iter().map(tooltip).collect::<Vec<_>>()
         });
-        assert_eq!(tooltips, ["Page", "Page (used by Claude Code)"]);
+        assert_eq!(tooltips, ["Page", "Page (used by Claude Code [CC])"]);
     }
 
     /// #96: a query opens the results page of the engine `settings.toml`

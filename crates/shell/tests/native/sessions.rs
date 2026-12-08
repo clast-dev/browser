@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Client, Endpoint, HumanReason, SessionInfo, SessionState, Tab, WorkspaceEngine,
+    Client, Endpoint, HumanReason, JoinGrant, SessionInfo, SessionState, Tab, WorkspaceEngine,
 };
 use clast_browser_shell::alerts::{Alerts, Permission, Step, Target, notification_target};
 use clast_browser_shell::instance::{Claim, Request, claim};
@@ -1251,9 +1251,9 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
             let join = pairing.request_join(&window.workspace, "Claude Code").await;
             let join = join.unwrap();
             let mut agent = Client::connect(&socket, &join.token).await.unwrap();
-            let page = "data:text/html,%3Ctitle%3ECheckout%20flow%3C/title%3E";
+            let page = "data:text/html,%3Ctitle%3EMerchant%20page%3C/title%3E";
             let tab = agent.open_tab(Some(page)).await.unwrap();
-            (agent, join.grant, tab)
+            (agent, join, tab)
         });
         // The window is on the person's profile, which always asks.
         wait_for(cx, "the join request", |cx| {
@@ -1271,9 +1271,9 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
     }
     let shown = wait_for(cx, "each agent's mark on its tab", |cx| {
         let marks = marks(cx);
-        let of = |(_, grant, tab): &(Client, String, Tab)| {
+        let of = |(_, join, tab): &(Client, JoinGrant, Tab)| {
             let (_, agent) = marks.iter().find(|(t, _)| t == tab)?;
-            agent.clone().filter(|agent| agent.grant == *grant)
+            agent.clone().filter(|agent| agent.grant == join.grant)
         };
         Some([of(&agents[0])?, of(&agents[1])?])
     })
@@ -1284,8 +1284,8 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
     let now = marks(cx);
     assert!(yours.iter().all(|tab| now.contains(tab)));
     if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
-        // Clicks the toolbar's sidebar button, `x` points from the left: a
-        // shortcut does not reach a window that is not key.
+        // Clicks a toolbar button, `x` points from the left: a shortcut does
+        // not reach a window that is not key.
         let click_toolbar = |x: f64| {
             let height = native.contentView().unwrap().bounds().size.height;
             let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
@@ -1313,6 +1313,36 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         .await;
         pause(cx).await;
         capture(native, "tab-agents-rail");
+
+        // The second agent's tab with every badge: it takes the tab's notes,
+        // and the person takes the tab with the toolbar's hand.
+        let (_, join, tab) = &agents[1];
+        let (socket, token) = (env.endpoint.socket.clone(), join.token.clone());
+        let claimed = tab.clone();
+        let claims = env.runtime.spawn(async move {
+            let agent = Client::connect(&socket, &token).await.unwrap();
+            let mut claims = agent.note_claims("Claude Code").await.unwrap();
+            claims.claim(&claimed).await.unwrap();
+            claims
+        });
+        let _claims = claims.await.unwrap();
+        let badges = |want: (bool, bool)| {
+            let (shell, tab) = (&env.shell, tab.clone());
+            move |cx: &mut AsyncApp| {
+                cx.read_entity(shell, |shell, _| {
+                    let row = shell.frame().tabs().iter().find(|t| t.tab == tab)?;
+                    ((row.notes_holder.is_some(), row.held_by_you) == want).then_some(())
+                })
+            }
+        };
+        wait_for(cx, "the claimed notes", badges((true, false))).await;
+        let hand = native.contentView().unwrap().bounds().size.width - 90.;
+        click_toolbar(hand);
+        wait_for(cx, "the person to hold the tab", badges((true, true))).await;
+        pause(cx).await;
+        capture(native, "tab-agents-rail-badges");
+        click_toolbar(hand);
+        wait_for(cx, "the tab handed back", badges((true, false))).await;
         click_toolbar(100.);
     }
     env.runtime

@@ -2990,15 +2990,11 @@ impl<E: Engine> Service<E> {
             Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
-        let open = |tab: &str| lock(&ws.tabs).is_open(tab);
-        let publish = |e| ws.events.send(e);
-        // Before the call runs: the window shows who acts while it acts.
-        let acting = match (access, receipts::takes_action(&op) && !closes) {
-            (Access::Paired(grant), true) => tab_of(&mut op).and_then(|tab| {
-                let tab = client_tab(tab.clone(), epoch);
-                let marks = &ws.events.marks;
-                marks.act(&tab, grant, &ws.pairing, open, publish)
-            }),
+        // The tab a joined agent's call acts in, and its grant.
+        let acts = match access {
+            Access::Paired(grant) if receipts::takes_action(&op) => {
+                tab_of(&mut op).map(|tab| (client_tab(tab.clone(), epoch), grant))
+            }
             _ => None,
         };
         // The operation itself reloads an unloaded tab (or the description
@@ -3044,11 +3040,12 @@ impl<E: Engine> Service<E> {
             result
         })
         .await;
-        if let Some(acting) = acting
-            && result.is_err()
-            && receipts::outcome(&result).0 == clast_browser_protocol::ReceiptState::Failed
+        // A workflow that failed ran; another call that failed did nothing.
+        if let Some((tab, grant)) = acts
+            && (result.is_ok()
+                || receipts::outcome(&result).0 != clast_browser_protocol::ReceiptState::Failed)
         {
-            ws.events.marks.undo(acting, &ws.pairing, publish);
+            mark_tab(ws, &tab, grant, marks::Use::Acted);
         }
         let crashed = match &result {
             Err(e) => Some(e),
@@ -3073,8 +3070,7 @@ impl<E: Engine> Service<E> {
                 grant: grant.clone(),
                 name,
             });
-            let marks = &ws.events.marks;
-            marks.opened(tab, grant, &ws.pairing, open, publish);
+            mark_tab(ws, tab, grant, marks::Use::Opened);
         }
         let reloaded = page
             .zip(reload)
@@ -7306,6 +7302,13 @@ fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply
         }
     }
     reply
+}
+
+fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str, how: marks::Use) {
+    let open = |tab: &str| lock(&ws.tabs).is_open(tab);
+    let publish = |e| ws.events.send(e);
+    let marks = &ws.events.marks;
+    marks.set(tab, (grant, how), &ws.pairing, open, publish);
 }
 
 /// Takes the marks of `ws`'s ended grants off its tabs.
