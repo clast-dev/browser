@@ -106,6 +106,8 @@ impl<C: Context> Context for Ctx<C> {
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;
         inspect(tab: &TabId, target: &InspectTarget, options: &InspectOptions) -> Option<Inspected>;
+        live_selector_count(tab: &TabId, selector: &str, origin: &str) -> Option<u32>;
+        hold_live_tab(tab: &TabId) -> Option<Box<dyn Send>>;
         forget_refs(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
         request_details(tab: &TabId, request: &str) -> RequestDetails;

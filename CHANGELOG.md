@@ -53,6 +53,9 @@ this repository existed; its full history is in `git log`.
   (Chromium), with credentials as `[redacted]`.
 - `inspect` shows an element's HTML and the CSS selectors that find it, the most
   stable first, with their match counts (Chromium and WebKit).
+- `site_brief` summarizes a Chromium session's pages, endpoint shapes,
+  action-linked requests and selector counts for one origin. The CLI can save
+  the structural evidence as JSON.
 - A smaller MCP tool set that costs agents less context. Sessions survive an
   MCP server restart and can be listed, ended and revived; each gets its own
   color and glyph.

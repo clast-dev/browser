@@ -119,6 +119,35 @@ pub(crate) fn header(name: &str, value: &mut String) {
     }
 }
 
+/// Values a credential header can expose if the page copies them somewhere
+/// without the header name. Reuse the header-name policy for those copies.
+pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<&'a str> {
+    if !is_secret(name) {
+        return Vec::new();
+    }
+    let cookie = |pair: &'a str| {
+        let (_, value) = pair.trim().split_once('=')?;
+        Some(value.trim().trim_matches('"'))
+    };
+    if name.eq_ignore_ascii_case("cookie") {
+        return value.split([';', '\n']).filter_map(cookie).collect();
+    }
+    if name.eq_ignore_ascii_case("set-cookie") {
+        return value
+            .lines()
+            .filter_map(|line| cookie(line.split(';').next()?))
+            .collect();
+    }
+    match value.split_once(' ') {
+        Some((scheme, credential))
+            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic") =>
+        {
+            vec![credential.trim()]
+        }
+        _ => vec![value.trim()],
+    }
+}
+
 /// The same for the decoded query parameter or form field `name`. `oauth`:
 /// [`is_oauth`] of all the names it came with.
 pub(crate) fn parameter(name: &str, value: &mut String, oauth: bool) {

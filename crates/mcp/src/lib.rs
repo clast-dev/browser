@@ -34,7 +34,7 @@ use clast_browser_sdk::{
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
-use clast_browser_sdk::{ScriptsQuery, describe_scripts};
+use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
@@ -597,6 +597,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("max_bytes", Kind::Count, false),
             ("limit", Kind::Count, false),
         ],
+        "site_brief" => &[TAB],
         "tabs" => &[],
         "workflow" => &[
             TAB,
@@ -1606,6 +1607,11 @@ impl Session {
                 main.capture(c);
                 vec![text_item(describe_scripts(&scripts?, searched))]
             }
+            "site_brief" => {
+                let brief = c.site_brief(&tab).await;
+                main.capture(c);
+                vec![text_item(describe_site_brief(&brief?))]
+            }
             "chromium_trace_start" | "chromium_record_start" => {
                 let done = if name == "chromium_trace_start" {
                     c.chromium_trace_start(&tab).await
@@ -2197,9 +2203,10 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
-/// `network_messages` (#202), 15.5 KiB since `inspect` (#201).
+/// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
+/// since `site_brief` (#204).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 15 * 1024 + 512;
+const TOOLS_BUDGET: usize = 16 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2287,6 +2294,7 @@ fn tools() -> Value {
         { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "scripts", "description": "The page's scripts: id, size, URL. search finds exact text in them and shows excerpts; script (an id) reads its source from line and column. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "search": string, "script": string, "line": count, "column": count, "max_bytes": count, "limit": count }), &["tab"]) },
+        { "name": "site_brief", "description": "Summarize your session's pages, endpoint shapes, action-linked requests and selectors for the tab's current origin. Chromium only.", "inputSchema": schema(json!({ "tab": tab }), &["tab"]) },
         {
             "name": "workflow",
             "description": "Run steps on a tab in one call, such as [{\"step\":\"click\",\"ref\":\"e3\"}]. Stops at the first failure; returns the outcome and evidence handles. Steps and secrets: browser_help workflow.",

@@ -595,7 +595,8 @@ sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
-[Requests](#requests)), `scripts` (see [Scripts](#scripts)), plus
+[Requests](#requests)), `scripts` (see [Scripts](#scripts)),
+`site_brief` (see [Site brief](#site-brief)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
@@ -1478,6 +1479,37 @@ answer `unsupported`. The list leaves out:
 - WebAssembly;
 - a script that ran once, whose code the browser freed, and that is no longer in
   a `<script>` tag of the main document.
+
+## Site brief
+
+`site_brief` (SDK `Client::site_brief`, CLI `clast-browser site-brief TAB`)
+summarizes the current HTTP or HTTPS origin of a tab opened by this session.
+Use `clast-browser site-brief TAB --json brief.json` to print the same summary
+and save its structured evidence to a file.
+
+- Pages and endpoints use relative path patterns, such as `/item/{id}`.
+  The brief keeps a short route prefix and generalizes later segments,
+  including opaque slugs. Query parameters appear by name. JSON and form
+  bodies contribute field paths and types. `{key}` marks withheld names.
+  GraphQL operations have brief-local numbers.
+- Endpoints say whether they appeared in traffic or only as literal
+  `fetch` URLs in a script. Script hints come from current pages and have no
+  observed method, status or body. Computed URLs need traffic evidence.
+- Action IDs refer to requests that started after a retained receipt's
+  starting point and before the next recorded action in that tab.
+  Background requests can fall in the same interval.
+- Simple document selectors from `inspect` and workflows carry current
+  match counts, including zero. Attribute values, page titles, body values,
+  headers and script source stay outside the brief.
+
+The brief reads recent evidence from up to eight tabs opened by the asking
+session. A tab used by another caller is excluded. It sends no requests to
+the site and leaves frozen or unloaded tabs asleep. Gaps count missing and omitted evidence,
+including expired recordings and unavailable documents. The service caps
+the brief at 96 requests and 48 endpoints. The text is an excerpt when
+it reaches 8 KiB. Treat both forms as untrusted page evidence.
+Chromium only. Other engines answer `unsupported` when they lack traffic
+recording.
 
 ## Credentials in replies
 

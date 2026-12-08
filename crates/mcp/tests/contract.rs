@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[path = "../../../tests/support/site_brief.rs"]
+mod shop;
+
 /// Longest wait for one reply. Navigations time out on their own well before.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -839,6 +842,7 @@ async fn lists_the_tools() {
             "request",
             "response_body",
             "scripts",
+            "site_brief",
             "workflow",
             "run_saved",
             "evidence",
@@ -1840,6 +1844,372 @@ async fn until(mcp: &mut Mcp, name: &str, args: Value, needles: &[&str]) -> Stri
 }
 
 #[tokio::test]
+async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
+    use clast_browser_sdk::{BriefGap, BriefSource, BriefType, ErrorCode, Tab};
+
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let state = browser.state.path();
+    let socket = state.join("browser.sock");
+    let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env("CLAST_BROWSER_STATE_DIR", state)
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let mut replies = Vec::new();
+    let opened = mcp
+        .ok("open", json!({"url": shop.url("/"), "action": "open-shop"}))
+        .await;
+    let tab = Tab(opened
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("opened tab ")
+        .to_owned());
+    replies.push(opened);
+    let args = json!({"tab": &tab.0});
+
+    // Same origin in the same window and in a separate workspace.
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let hosted = host
+        .open_tab(Some(&shop.url("/hostprivate")))
+        .await
+        .unwrap();
+    host.set_joinable(Some("Fixture shop")).await.unwrap();
+    let mut host_events = Client::connect(&socket, &grant.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut pairing = Client::pair(&socket).await.unwrap();
+    let answer = async {
+        while let Some(event) = host_events.next().await.unwrap() {
+            match event {
+                Event::JoinRequested { request, .. } => {
+                    host.answer_join(request, true).await.unwrap()
+                }
+                Event::Joined { .. } => return,
+                _ => {}
+            }
+        }
+    };
+    let (joined, ()) = tokio::time::timeout(PAIRING_WAIT, async {
+        tokio::join!(
+            pairing.request_join(&grant.workspace, "another fixture agent"),
+            answer
+        )
+    })
+    .await
+    .unwrap();
+    let mut joined = Client::connect(&socket, &joined.unwrap().token)
+        .await
+        .unwrap();
+    let joined_tab = joined
+        .open_tab(Some(&shop.url("/joinedprivate")))
+        .await
+        .unwrap();
+    assert_eq!(
+        joined.site_brief(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        sdk.site_brief(&joined_tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    let other = owner.create_chromium_workspace().await.unwrap();
+    let mut other = Client::connect(&socket, &other.token).await.unwrap();
+    other
+        .open_tab(Some(&shop.url("/otherprivate")))
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.site_brief(&hosted).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    let elsewhere = shop::Shop::start().await;
+    sdk.open_tab(Some(&elsewhere.url("/elsewhere")))
+        .await
+        .unwrap();
+
+    // The session has seen two detail pages in another tab, which is on
+    // the same origin. Numeric and opaque item IDs become one path.
+    let detail = sdk
+        .open_tab(Some(&shop.url("/item/7#detail-fragment-canary")))
+        .await
+        .unwrap();
+    sdk.navigate(&detail, &shop.url("/item/saffron-teapot"))
+        .await
+        .unwrap();
+    replies.push(
+        mcp.ok(
+            "workflow",
+            json!({
+                "tab": &tab.0, "action": "shop-search",
+                "secrets": {"key": shop::SECRET},
+                "steps": [
+                    {"step":"fill","selector":"#private-input","secret":"key"},
+                    {"step":"click","selector":"#search"},
+                    {"step":"wait","text":"Search finished","timeout_ms":10000}
+                ]
+            }),
+        )
+        .await,
+    );
+    replies.push(
+        mcp.ok("inspect", json!({"tab": &tab.0, "selector": "#results"}))
+            .await,
+    );
+    replies.push(
+        mcp.ok(
+            "inspect",
+            json!({
+                "tab": &tab.0, "selector": r#"[data-example="selector-canary"]"#
+            }),
+        )
+        .await,
+    );
+    let traffic = mcp
+        .ok(
+            "network",
+            json!({"tab": &tab.0, "url_contains": "/api/search"}),
+        )
+        .await;
+    let id = traffic.split_whitespace().next().unwrap();
+    replies.push(
+        mcp.ok("request", json!({"tab": &tab.0, "request": id}))
+            .await,
+    );
+    replies.push(traffic);
+
+    let n = shop.request_count();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let text = mcp.ok("site_brief", args.clone()).await;
+    assert_eq!(shop.request_count(), n, "a read sent traffic to the shop");
+    assert!(text.contains("<<<untrusted-page-content"), "{text}");
+    assert!(brief.untrusted);
+    assert!(
+        brief.pages.iter().any(|page| page == "/item/{id}"),
+        "{brief:?}"
+    );
+    let items = |path| brief.endpoints.iter().filter(move |e| e.path == path);
+    let detail_api = items("/api/item/{id}")
+        .next()
+        .expect("grouped detail endpoint");
+    assert_eq!(detail_api.method.as_deref(), Some("GET"));
+    assert_eq!(detail_api.parameters, ["currency"]);
+    assert_eq!(detail_api.statuses, [200]);
+    assert!(
+        detail_api
+            .response
+            .iter()
+            .any(|f| f.field == "description" && f.types == [BriefType::String])
+    );
+    assert_eq!(items("/api/item/{id}").count(), 1);
+    let graphql: Vec<_> = items("/api/graphql").collect();
+    assert_eq!(graphql.len(), 2, "{brief:?}");
+    assert_ne!(graphql[0].operation.unwrap(), graphql[1].operation.unwrap());
+    assert!(graphql.iter().any(|e| {
+        e.request
+            .iter()
+            .any(|f| f.field == "variables.limit" && f.types == [BriefType::Number])
+    }));
+    assert!(graphql.iter().any(|e| {
+        e.response
+            .iter()
+            .any(|f| f.field == "data.stock" && f.types == [BriefType::Boolean])
+    }));
+    assert_eq!(
+        items("/api/recommendations").next().unwrap().source,
+        BriefSource::Script
+    );
+    assert_eq!(
+        items("/api/search").next().unwrap().source,
+        BriefSource::Traffic
+    );
+    assert!(
+        brief
+            .gaps
+            .contains_key(&BriefGap::ScriptEndpointsUnexercised)
+    );
+    let search = brief
+        .endpoints
+        .iter()
+        .position(|e| e.path == "/api/search")
+        .unwrap();
+    let action = brief
+        .actions
+        .iter()
+        .find(|action| action.id == "shop-search")
+        .unwrap();
+    assert!(action.requests.contains(&(search as u32)), "{action:?}");
+    assert!(
+        brief
+            .actions
+            .iter()
+            .find(|action| action.id == "open-shop")
+            .is_none_or(|action| { !action.requests.contains(&(search as u32)) })
+    );
+
+    // Use only MCP's text to learn the path, parameter and field names, and
+    // selector. The independent script below uses the learned API directly.
+    let mut lines = text.lines();
+    let endpoint = lines
+        .find(|line| line.contains("GET /api/search [observed in traffic]"))
+        .unwrap();
+    let path = endpoint.split_whitespace().nth(2).unwrap();
+    let names = lines
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("Query: ")
+        .unwrap();
+    let (limit, query) = names.split_once(", ").unwrap();
+    let response = lines
+        .find(|line| line.trim_start().starts_with("Response:"))
+        .unwrap();
+    assert!(
+        response.contains("items (array)") && response.contains("items[].name (string)"),
+        "{response}"
+    );
+    let selector = text
+        .lines()
+        .find(|line| line.starts_with("Selector #results "))
+        .unwrap();
+    assert!(selector.ends_with("1 match"), "{selector}");
+    let selector = selector.split_whitespace().nth(1).unwrap();
+    let page = mcp
+        .ok(
+            "workflow",
+            json!({
+                "tab": &tab.0, "steps":[{"step":"extract", "selector": selector}]
+            }),
+        )
+        .await;
+    let replayed = shop.search(path, query, limit).await;
+    assert_eq!(replayed["total"], 2, "{replayed}");
+    let first_extract = page
+        .lines()
+        .skip_while(|line| !line.starts_with("<<<untrusted-page-content"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("<<<end-untrusted-page-content"));
+    let page_names: Vec<_> = first_extract
+        .map(str::trim)
+        .filter(|line| !matches!(*line, "" | "•"))
+        .collect();
+    let replayed_names: Vec<_> = replayed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(page_names, replayed_names, "{page}");
+    replies.push(page);
+    replies.push(text.clone());
+    for reply in &replies {
+        assert!(
+            !reply.contains(shop::COOKIE) && !reply.contains(shop::BEARER),
+            "{reply}"
+        );
+    }
+    let serialized = serde_json::to_string(&brief).unwrap();
+    for value in [
+        shop::COOKIE,
+        shop::BEARER,
+        shop::SECRET,
+        "workflow%2Fsecret",
+        "workflow%252Fsecret",
+        "graphql-literal-canary",
+        "selector-canary",
+        "fragment-canary",
+        "value-canary",
+        "saffron-teapot",
+        "reader@example.test",
+        "reader%40example.test",
+        "Private fixture title",
+        "Hidden detail title",
+        "Desk lamp",
+        "hostprivate",
+        "joinedprivate",
+        "otherprivate",
+        "elsewhere",
+    ] {
+        assert!(
+            !text.contains(value) && !serialized.contains(value),
+            "{value}: {text}\n{serialized}"
+        );
+    }
+    println!("{text}");
+
+    mcp.ok(
+        "workflow",
+        json!({"tab": &tab.0, "steps":[{"step":"click", "selector":"#hide"}]}),
+    )
+    .await;
+    let changed = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        changed
+            .elements
+            .iter()
+            .any(|element| element.selector == "#results" && element.matches == 0)
+    );
+    host.navigate(&tab, &shop.url("/hostprivate"))
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.site_brief(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn site_brief_reports_unloaded_selectors_without_loading_the_tab() {
+    use clast_browser_sdk::{BriefGap, Tab, Target};
+
+    let browser = browser_with(Some(1)).await;
+    let shop = shop::Shop::start().await;
+    let state = browser.state.path();
+    let socket = state.join("browser.sock");
+    let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = sdk.open_tab(Some(&shop.url("/"))).await.unwrap();
+    sdk.inspect(&tab, Target::Selector("#results".into()), None, None)
+        .await
+        .unwrap();
+    let Tab(other) = sdk.open_tab(Some(&shop.url("/item/7"))).await.unwrap();
+    let before = shop.request_count();
+    assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(brief.pages.iter().any(|page| page == "/"));
+    assert!(brief.gaps.contains_key(&BriefGap::SelectorsUnavailable));
+    assert!(brief.gaps.contains_key(&BriefGap::ScriptSourcesOmitted));
+    assert!(brief.elements.iter().all(|element| element.tab == other));
+    assert_eq!(shop.request_count(), before);
+    assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
+}
+
+#[tokio::test]
+async fn site_brief_reports_unsupported_when_the_engine_has_no_traffic_record() {
+    let mut fixture = PairingFixture::start().await;
+    let grant = fixture.owner.create_chromium_workspace().await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env("CLAST_BROWSER_STATE_DIR", fixture.state.path())
+            .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let error = mcp.err("site_brief", json!({"tab": "t1"})).await;
+    assert!(error.starts_with("unsupported:"), "{error}");
+}
+
+#[tokio::test]
 async fn console_network_and_a_response_body() {
     let (browser, base) = (browser().await, fixtures().await);
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -2059,6 +2429,10 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("response_body", json!({ "tab": "t1" })),
         ("scripts", json!({ "tab": "t1", "line": -1 })),
         ("scripts", json!({ "tab": "t1", "search": 1 })),
+        (
+            "site_brief",
+            json!({ "tab": "t1", "origin": "http://example.test" }),
+        ),
         (
             "response_body",
             json!({ "tab": "t1", "request": "r1", "max_bytes": -1 }),

@@ -1,0 +1,162 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const COOKIE: &str = "fixture-shop-cookie";
+pub const BEARER: &str = "fixture-shop-bearer";
+pub const SECRET: &str = "workflow/secret word";
+
+pub struct Shop {
+    address: SocketAddr,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Shop {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or_default() == 0 {
+                        return;
+                    }
+                    let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let mut size = 0;
+                    loop {
+                        line.clear();
+                        if stream.read_line(&mut line).await.unwrap_or_default() == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            size = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; size];
+                    if stream.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let (status, kind, extra, content) = answer(&target, &body);
+                    if target != "/favicon.ico" {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n{content}",
+                        content.len()
+                    );
+                    let _ = stream.get_mut().write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self { address, requests }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// What an independent script can do with the endpoint, parameter
+    /// names and item fields learned from the browser's replies.
+    pub async fn search(&self, path: &str, query: &str, limit: &str) -> Value {
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        let request = format!(
+            "GET {path}?{query}=lamp&{limit}=2 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.address
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    }
+}
+
+fn answer(target: &str, body: &[u8]) -> (&'static str, &'static str, String, String) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let json = |body: Value| {
+        (
+            "200 OK",
+            "application/json",
+            String::new(),
+            body.to_string(),
+        )
+    };
+    match path {
+        "/" => (
+            "200 OK",
+            "text/html",
+            format!("set-cookie: sid={COOKIE}; HttpOnly; Path=/\r\n"),
+            include_str!("../../fixtures/site-brief-shop.html").into(),
+        ),
+        "/api/search" => {
+            let field = |key| {
+                query
+                    .split('&')
+                    .filter_map(|s| s.split_once('='))
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value)
+            };
+            let limit = field("limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_default();
+            let products = [
+                json!({"id": "7", "name": "Desk lamp", "price": 14.5}),
+                json!({"id": "saffron-teapot", "name": "Floor lamp", "price": 32}),
+            ];
+            let q = field("q").unwrap_or_default();
+            let filtered: Vec<_> = products
+                .into_iter()
+                .filter(|item| item["name"].as_str().unwrap().ends_with(q))
+                .take(limit)
+                .collect();
+            json(json!({"items": filtered, "total": filtered.len()}))
+        }
+        "/api/graphql" => {
+            let sent: Value = serde_json::from_slice(body).unwrap();
+            if sent["operationName"] == "Prices" {
+                json(json!({"data": {"prices": [15, 32]}}))
+            } else {
+                json(json!({"data": {"stock": true}}))
+            }
+        }
+        path if path.starts_with("/api/item/") => json(
+            json!({"id": path.rsplit('/').next().unwrap(), "description": "Fixture item description", "available": true}),
+        ),
+        path if path.starts_with("/api/private/") => {
+            let value: Value = serde_json::from_slice(body).unwrap();
+            json(json!({"echo": value["fields"], "source": "value-canary"}))
+        }
+        path if path.starts_with("/item/") => (
+            "200 OK",
+            "text/html",
+            String::new(),
+            "<title>Hidden detail title</title>".into(),
+        ),
+        "/hostprivate" | "/otherprivate" => (
+            "200 OK",
+            "text/html",
+            String::new(),
+            "<title>Another caller's tab</title>".into(),
+        ),
+        _ => ("404 Not Found", "text/plain", String::new(), String::new()),
+    }
+}

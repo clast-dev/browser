@@ -173,7 +173,7 @@ fn named<'a>(
         .collect()
 }
 
-fn body(sent: engine::SentBody, headers: &[(String, String)]) -> RequestBody {
+pub(crate) fn body(sent: engine::SentBody, headers: &[(String, String)]) -> RequestBody {
     let content_type = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))

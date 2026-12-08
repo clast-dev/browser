@@ -80,6 +80,7 @@ mod scripts;
 mod secrets;
 mod sessions;
 mod signin;
+mod site_brief;
 mod spaces;
 mod tab_lifecycle;
 mod traffic;
@@ -611,6 +612,7 @@ struct Stream {
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
     journal: journal::Session,
+    brief: std::sync::Mutex<site_brief::Observations>,
     /// Who each of its commits belongs to, for the history (#97).
     history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
@@ -630,6 +632,7 @@ impl Stream {
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
+            brief: std::sync::Mutex::default(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
         })
@@ -641,6 +644,7 @@ impl Stream {
 
     /// Sends `event`; `person`: a host said the person started this commit.
     fn send_marked(&self, mut event: Event, person: bool) {
+        lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
         self.history.event(&event, person);
         if let Event::TabOpened { identity, .. } = &mut event
@@ -702,6 +706,7 @@ impl Stream {
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
         self.pickers.clear();
+        lock(&self.brief).browser_ended();
         self.tab_secrets.clear();
         self.journal.clear();
         self.human.clear();
@@ -2827,6 +2832,9 @@ impl<E: Engine> Service<E> {
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
+        if let Op::SiteBrief { tab } = &op {
+            return (self.site_brief(ws, access, tab, &caps).await, None);
+        }
         // Staging needs no browser and no tab.
         match op {
             Op::UploadStart { name, mime, size } => {
@@ -3025,7 +3033,16 @@ impl<E: Engine> Service<E> {
                 }
             }
             let action = dispatched.action.as_ref();
-            let action = action.filter(|_| caps.contains(&Capability::Traffic));
+            let tracks_brief = caps.contains(&Capability::Traffic);
+            if tracks_brief
+                && let Some(tab) = tab_of(&mut op).map(|id| client_tab(id.clone(), epoch))
+                && (receipts::takes_action(&op)
+                    || matches!(op, Op::Takeover { .. } | Op::Drive { .. }))
+            {
+                let registered = lock(&ws.tabs).is_open(&tab);
+                lock(&ws.events.brief).changed(access, &tab, registered);
+            }
+            let action = action.filter(|_| tracks_brief);
             if let Some(action) = action
                 && let Some(tab) = tab_of(&mut op)
                 && let Ok(point) = context.traffic_point(&TabId(tab.clone())).await
@@ -3037,7 +3054,14 @@ impl<E: Engine> Service<E> {
                 Access::Paired(grant) => Some(grant.as_str()),
                 _ => None,
             };
+            let inspected = matches!(op, Op::Inspect { .. });
             let result = self.executing(ws, &context, epoch, conn, grant, op).await;
+            if tracks_brief && let Ok(Reply::Tab { tab }) = &result {
+                lock(&ws.events.brief).opened(access, client_tab(tab.clone(), epoch));
+            }
+            if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
+                lock(&ws.events.brief).inspected(access, tab, found);
+            }
             // All the traffic of a tab came after the action that opened it.
             if let Some(action) = action
                 && let Ok(Reply::Tab { tab }) = &result
@@ -3337,6 +3361,7 @@ impl<E: Engine> Service<E> {
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
             | Op::ListDevServers
+            | Op::SiteBrief { .. }
             | Op::ReviveSession { .. }
             | Op::ResumeSession { .. }
             | Op::ListJoinable
@@ -3385,6 +3410,7 @@ impl<E: Engine> Service<E> {
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
+                lock(&entry.events.brief).closed(&client);
                 entry.events.tab_secrets.close(&client);
                 entry.events.journal.close(&client);
                 entry.leases.remove(&client);
@@ -3974,13 +4000,20 @@ impl<E: Engine> Service<E> {
             }
             Op::Workflow {
                 tab,
-                steps,
+                mut steps,
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
+                let selectors = site_brief::workflow_selectors(&mut steps);
                 let items = steps.into_iter().map(saved::Planned::from).collect();
-                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
-                    .await
+                let client = client_tab(tab.clone(), epoch);
+                let reply = self
+                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .await?;
+                if let Reply::Workflow(report) = &reply {
+                    lock(&entry.events.brief).workflow(&client, report, selectors);
+                }
+                Ok(reply)
             }
             Op::RunSaved {
                 tab,
@@ -7580,6 +7613,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ResponseBody { tab, .. }
         | Op::RequestDetails { tab, .. }
         | Op::Scripts { tab, .. }
+        | Op::SiteBrief { tab }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
@@ -7724,6 +7758,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ResponseBody { .. }
         | Op::RequestDetails { .. }
         | Op::Scripts { .. }
+        | Op::SiteBrief { .. }
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
@@ -7836,6 +7871,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { since: Some(_), .. } | Op::NetworkMessages { .. } => Capability::Traffic,
+        Op::SiteBrief { .. } => Capability::Traffic,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
         Op::RequestDetails { .. } => Capability::RequestDetails,
         Op::Scripts { .. } => Capability::Scripts,

@@ -1984,6 +1984,28 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Inspect)) }
     }
 
+    /// Counts a selector on an already loaded document without waking or
+    /// reloading it. `None` if no document can be read in place.
+    fn live_selector_count(
+        &self,
+        tab: &TabId,
+        selector: &str,
+        origin: &str,
+    ) -> impl Future<Output = Result<Option<u32>>> + Send {
+        let _ = (tab, selector, origin);
+        async { Err(EngineError::Unsupported(Capability::Inspect)) }
+    }
+
+    /// Pins an already awake tab for a group of reads. While the guard lives
+    /// idle maintenance cannot freeze or unload it. An asleep tab stays asleep.
+    fn hold_live_tab(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<Option<Box<dyn Send>>>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
+    }
+
     /// Makes every ref issued for the tab so far stale, as a navigation
     /// would, while the page stays as it is. Refs issued afterwards are new
     /// numbers, so an old ref never names another element.
