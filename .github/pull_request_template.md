@@ -5,7 +5,7 @@
 ## Checks
 
 <!-- Run `cargo run -q --manifest-path scripts/check/Cargo.toml` and paste its
-last lines (passed, FAILED, NOT RUN). -->
+last lines (passed, FAILED, NOT RUN, OPEN). -->
 
 - [ ] Every required check passed here or on the host it names
 - [ ] Changed behaviour has a test

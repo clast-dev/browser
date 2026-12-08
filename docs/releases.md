@@ -93,8 +93,10 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    tag or draft of its own name that a failed run left behind.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
-4. The native macOS tests are not rerun: they gate macOS PRs before merge
-   (`AGENTS.md`), and some depend on the desktop session's window occlusion.
+4. It runs no native window test; some depend on the desktop session's window
+   occlusion. PRs run only a risky area's window tests (`AGENTS.md`). Until
+   #277 exists, nightlies ship without a full window run, and other releases
+   need one on a maintainer's Mac.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
    commit. It verifies the app's signature, and for the release channel the

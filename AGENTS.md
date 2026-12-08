@@ -40,9 +40,11 @@ and runs what this host can. A changed file with Linux-only code also lists
   covers it. Add programs by name (`-- window <program>...`) when you know a
   risk the paths miss.
 - A visible or behaviour change (the `manual` line): run the real app or
-  service on its OS and try the change. The PR names the OS, commit, steps and
+  service on one OS it affects, on each only if you changed OS-specific parts
+  of several, and try the change. The PR names the OS, commit, steps and
   result, with a capture for anything visible and the command output
-  otherwise. A passing test is not this evidence.
+  otherwise. A passing test is not this evidence. Without it the change does
+  not merge, even at exit 0.
 - Exit 3 means nothing failed but an `elsewhere` check is still required.
   Open the PR and name each such check as open. Green CI on the PR's final
   head satisfies a check whose line says CI runs it (`linux`, for one).
@@ -57,7 +59,8 @@ with `-- window page_view`. `test = false` in the crate's `Cargo.toml` keeps
 them out of plain `cargo test`, and the lint check still compiles them
 (`cargo clippy --locked --test '*'`). All of them belong to a daily run on
 `main` and to releases (#277, not built yet). Until it exists, a maintainer's
-Mac runs `-- window` once a day and before each release.
+Mac runs `-- window` once a day and before each release except a nightly,
+never as part of a PR or a queue run.
 
 Each window test waits for the desktop itself (`tests/support/window_lock.rs`),
 so checkouts can run tests at the same time. Never wrap a build or the whole
@@ -86,8 +89,10 @@ rules. Beyond those defaults:
 - Mirror progress with `status:in-progress` and `status:in-review`, and
   remove them when the issue closes; these labels are display state, not
   ownership locks. A closed issue needs no label.
-- Merge only after every CI job passed on the PR's final head, using
-  `gh pr merge --squash --match-head-commit <sha>`. Merges stay serial.
+- Merge only after every CI job passed on the PR's final head and, for a
+  visible or behaviour change, the PR has the evidence from running it
+  (Gates). Use `gh pr merge --squash --match-head-commit <sha>`. Merges stay
+  serial.
 - Every issue, PR and commit message follows "Public repository" above.
 
 ## Layout

@@ -207,9 +207,11 @@ jobs:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: scripts/release-package.sh macos "$LABEL" dist
 
-      # The native macOS tests gate macOS PRs before merge (AGENTS.md); some
-      # depend on the desktop session's window occlusion, so a release does
-      # not rerun them. It checks that the packaged app opens instead.
+      # Some native window tests depend on the desktop session's window
+      # occlusion, so a release runs none and checks that the packaged app
+      # opens. PRs run only a risky area's window tests (AGENTS.md); until
+      # #277 exists, nightlies ship without a full window run, and other
+      # releases need one on a maintainer's Mac.
       - name: Open the packaged app
         run: |
           unpacked="$RUNNER_TEMP/smoke"

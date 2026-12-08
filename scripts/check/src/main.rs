@@ -37,7 +37,8 @@ Exit status:
   2  wrong arguments, not this repository, or git could not read the change
   3  nothing failed, but a required check could not run on this host
 
-A \"manual\" line is yours to do. This command never marks it as passed.
+A \"manual\" line is yours to do. This command never marks it as passed, and a
+run ends by repeating it as OPEN, at exit 0 too.
 
 Examples:
   cargo run -q --manifest-path scripts/check/Cargo.toml -- --print
@@ -210,8 +211,9 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
     Ok(child.status()?.success())
 }
 
-/// Runs what this host can and reports the rest.
-fn execute(repo: &Path, checks: &[Check]) -> ExitCode {
+/// Runs what this host can and reports the rest. `manual` is what stays open
+/// whatever the checks say.
+fn execute(repo: &Path, checks: &[Check], manual: Option<&str>) -> ExitCode {
     let (mut passed, mut failed, mut not_run) = (Vec::new(), Vec::new(), Vec::new());
     for check in checks {
         if let Some(place) = check.elsewhere {
@@ -237,6 +239,10 @@ fn execute(repo: &Path, checks: &[Check]) -> ExitCode {
         if !ids.is_empty() {
             println!("{label}: {}", ids.join(", "));
         }
+    }
+    if let Some(manual) = manual {
+        println!("OPEN, manual: {manual}");
+        println!("A visible or behaviour change does not merge without it.");
     }
     if !failed.is_empty() {
         ExitCode::from(1)
@@ -314,17 +320,20 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
     };
     println!("Required on this host ({}):", host.os);
     print(&checks);
-    if let Some(place) = app {
-        println!(
-            "  manual     run the real app or service {place}, try the change, \
+    let manual = app.map(|place| {
+        format!(
+            "run the real app or service {place}, try the change, \
              and attach captures or output to the PR"
-        );
+        )
+    });
+    if let Some(manual) = &manual {
+        println!("  manual     {manual}");
     }
     println!("{MORE}");
     Ok(if args.print {
         ExitCode::SUCCESS
     } else {
-        execute(&repo, &checks)
+        execute(&repo, &checks, manual.as_deref())
     })
 }
 

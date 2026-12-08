@@ -25,7 +25,10 @@ const AREAS: &[(&str, &[&str], &str)] = &[
     (
         "logins and passwords: an agent's fill",
         &["login_fill"],
-        "engine/passwords.rs engine-webkit/passwords.rs service/signin.rs",
+        // `pairing.rs` and `site_signin.rs` forward the username the person
+        // picked in the prompt.
+        "engine/passwords.rs engine-webkit/passwords.rs service/signin.rs \
+         shell/macos/pairing.rs shell/macos/site_signin.rs",
     ),
     (
         "session and space separation: profile stores",
@@ -37,19 +40,31 @@ const AREAS: &[(&str, &[&str], &str)] = &[
     (
         "session and space separation: sessions and spaces",
         &["sessions", "spaces"],
-        "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/sessions.rs",
+        "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/sessions.rs \
+         shell/macos/show.rs",
+    ),
+    (
+        "session and space separation: spaces in the app",
+        &["engine_host"],
+        "service/spaces.rs",
     ),
     (
         "parallel input",
         &["embedded_view", "native_fixtures"],
         "engine/keys.rs engine-hosted/pointer.rs engine-webkit/drag.rs engine-webkit/keys.rs \
-         engine-webkit/pointer.rs service/holds.rs",
+         engine-webkit/pointer.rs",
+    ),
+    // `native_fixtures` drives the engine without the service.
+    (
+        "parallel input: holds and takeover",
+        &["embedded_view"],
+        "service/holds.rs service/lease.rs",
     ),
     (
         "WebKit hosting",
         &["engine_host", "hidden_host"],
         "engine-webkit/backstage.rs engine-webkit/unthrottle.rs service/webkit_host.rs \
-         shell/macos/engine_host.rs shell/macos/show.rs",
+         shell/macos/engine_host.rs",
     ),
 ];
 
@@ -77,6 +92,8 @@ const MAC: u8 = 1;
 const APP: u8 = 2;
 const LICENSES: u8 = 4;
 const CHECKER: u8 = 8;
+/// The file exists for macOS only, so the real app is tried there.
+const MAC_ONLY: u8 = 16;
 
 /// Why `path` needs its checks, which of the flags above it needs, and the
 /// window programs it selects.
@@ -94,7 +111,9 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
         ["scripts", "licenses.sh"] | ["deny.toml" | "about.toml" | "about.hbs"] => {
             ("licence policy", LICENSES)
         }
-        ["scripts", "mac-app.sh" | "mac-app-install.sh"] => ("Mac app script", MAC | APP),
+        ["scripts", "mac-app.sh" | "mac-app-install.sh"] => {
+            ("Mac app script", MAC | MAC_ONLY | APP)
+        }
         ["scripts", ..] => ("script", APP),
         ["bench", ..] => ("bench", APP),
         ["Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"] => {
@@ -140,7 +159,7 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
                 .iter()
                 .filter(|(_, _, files)| files.split_whitespace().any(|f| f == source));
             let os = match *krate {
-                "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC,
+                "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
                 "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
                 | "import" | "mcp" | "protocol" | "sdk" | "service" => 0,
                 _ => MAC | LICENSES,
@@ -163,19 +182,21 @@ pub struct Plan {
     /// A changed file has Linux-only code.
     pub linux: bool,
     pub app: bool,
+    /// A changed file exists for macOS only.
+    pub mac_only: bool,
     pub licenses: bool,
     pub checker: bool,
     pub windows: BTreeSet<String>,
 }
 
 impl Plan {
-    /// Where the person tries the change.
+    /// Where the person tries the change: one OS. An OS gate inside a shared
+    /// file names none, because the change may not touch the gated part.
     pub fn affected(&self) -> &'static str {
-        match (self.mac, self.linux) {
-            (true, true) => "on macOS and Linux",
-            (true, false) => "on macOS",
-            (false, true) => "on Linux",
-            (false, false) => "on the OS the change affects",
+        if self.mac_only {
+            "on macOS"
+        } else {
+            "on any OS this affects (Linux is fine)"
         }
     }
 }
@@ -187,6 +208,7 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
         plan.mac |= needs & MAC != 0 || change.mac_gated;
         plan.linux |= change.linux_gated;
         plan.app |= needs & APP != 0;
+        plan.mac_only |= needs & MAC_ONLY != 0;
         plan.licenses |= needs & LICENSES != 0;
         plan.checker |= needs & CHECKER != 0;
         // A program that no longer exists is no `--test` to name.
@@ -413,6 +435,37 @@ mod tests {
             windows(&["crates/service/src/signin.rs"]),
             ["login_fill", "profile_store"]
         );
+        for (path, expected) in [
+            (
+                "shell/src/macos/site_signin.rs",
+                &["login_fill", "profile_store"][..],
+            ),
+            ("shell/src/macos/pairing.rs", &["login_fill"]),
+            ("shell/src/macos/show.rs", &["sessions", "spaces"]),
+            (
+                "service/src/spaces.rs",
+                &["engine_host", "sessions", "spaces"],
+            ),
+            ("service/src/lease.rs", &["embedded_view"]),
+            ("service/src/holds.rs", &["embedded_view"]),
+        ] {
+            assert_eq!(windows(&[&format!("crates/{path}")]), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_of_one_os_names_the_os_to_try_it_on() {
+        const ANY: &str = "on any OS this affects (Linux is fine)";
+        for (path, place) in [
+            ("crates/shell/src/macos.rs", "on macOS"),
+            ("crates/engine-webkit/src/lib.rs", "on macOS"),
+            ("crates/view/src/hosted.rs", "on macOS"),
+            ("scripts/mac-app.sh", "on macOS"),
+            ("crates/engine-chromium/src/lib.rs", ANY),
+            ("Cargo.lock", ANY),
+        ] {
+            assert_eq!(plan_for(&[path]).affected(), place, "{path}");
+        }
     }
 
     #[test]
@@ -425,7 +478,7 @@ mod tests {
         let plan = plan(&[change], &programs());
         assert_eq!(split(&plan, MAC_HOST).1, ["linux"]);
         assert_eq!(split(&plan, LINUX).1, ["macos"]);
-        assert_eq!(plan.affected(), "on macOS and Linux");
+        assert_eq!(plan.affected(), "on any OS this affects (Linux is fine)");
     }
 
     #[test]
