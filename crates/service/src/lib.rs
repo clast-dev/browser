@@ -5160,7 +5160,9 @@ impl<E: Engine> Service<E> {
             return;
         };
         let _handoffs = ws.rehosting.lock().await;
-        if ws.space.is_some() || self.spaces.end_workspace(store).is_ok() {
+        let listed = ws.space.is_some()
+            || webkit_host::persistent_stores() && self.spaces.end_workspace(store).is_ok();
+        if listed {
             return self.forget_deleted(false).await;
         }
         // Not written down, but no later service opens this store: the
