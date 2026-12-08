@@ -161,10 +161,14 @@ pub enum ClientMessage {
         capabilities: Vec<String>,
     },
     /// The host's answer to one [`ServerMessage::HostCall`]. `revision` is
-    /// the host's revision of the tab's page after the call.
+    /// the host's revision of the tab's page after the call. `refused` goes
+    /// with [`ErrorCode::DialogOpen`]: a dialog kept the call from running,
+    /// even one that opened after the call was sent.
     HostReply {
         id: u64,
         revision: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refused: bool,
         #[serde(flatten)]
         outcome: HostOutcome,
     },
@@ -798,7 +802,7 @@ pub enum HostEvent {
     /// with [`ErrorCode::DialogOpen`]. The service reads that answer as
     /// "this call opened the dialog" (the call ran) only when this event
     /// came while the call was in flight; when a dialog was already open
-    /// before the call, the answer is a refusal and nothing ran. Either way
+    /// before the call, or the answer says `refused`, nothing ran. Either way
     /// the service refuses later changes to the tab until
     /// [`HostEvent::DialogClosed`]. A dialog a page opens while it loads in
     /// answer to [`HostOp::OpenTab`] (or the reopen on a replacement host)
@@ -5262,11 +5266,49 @@ mod tests {
             let reply = ClientMessage::HostReply {
                 id: 4,
                 revision: 3,
+                refused: false,
                 outcome,
             };
             assert_eq!(serde_json::to_string(&reply).unwrap(), json);
             assert_eq!(serde_json::from_str::<ClientMessage>(json).unwrap(), reply);
         }
+
+        let refused = ClientMessage::HostReply {
+            id: 4,
+            revision: 3,
+            refused: true,
+            outcome: HostOutcome::Error(ErrorBody {
+                code: ErrorCode::DialogOpen,
+                message: "m".into(),
+            }),
+        };
+        let line = serde_json::to_string(&refused).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"host_reply","id":4,"revision":3,"refused":true,"error":{"code":"dialog_open","message":"m"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&line).unwrap(),
+            refused
+        );
+        // A service from before `refused` reads the rest.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Before {
+            HostReply {
+                id: u64,
+                revision: u64,
+                #[serde(flatten)]
+                outcome: HostOutcome,
+            },
+        }
+        let Before::HostReply {
+            id,
+            revision,
+            outcome,
+        } = serde_json::from_str(&line).unwrap();
+        assert_eq!((id, revision), (4, 3));
+        assert!(matches!(outcome, HostOutcome::Error(e) if e.code == ErrorCode::DialogOpen));
 
         let event = ClientMessage::HostEvent {
             tab: "t1".into(),

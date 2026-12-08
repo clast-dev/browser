@@ -8,6 +8,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
 use clast_browser_engine::{
@@ -274,32 +276,48 @@ pub(crate) fn refuse_open(dialog: Option<Dialog>) -> Result<()> {
     dialog.map_or(Ok(()), |d| Err(EngineError::DialogOpen(d)))
 }
 
-/// Runs `work`, which needs the tab's page: with a dialog open it fails at
-/// once with [`EngineError::DialogOpen`], and with
-/// [`EngineError::DialogOpened`] as soon as one opens while it runs. The
-/// page is blocked then, and `work` would wait until the dialog closes; it
-/// is dropped, and its late reply finds no waiter.
-pub(crate) async fn unless_open<T>(
-    shown: Option<Shown>,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    watch(shown, true, work).await
+/// Whether a call began on the page. AppKit takes it right before the
+/// call's work, or the caller does when a dialog ends the call first: then
+/// the work never runs.
+#[derive(Clone, Default)]
+pub(crate) struct Start(Arc<AtomicBool>);
+
+impl Start {
+    /// Whether this is the first take.
+    pub(crate) fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
-/// Runs `work` until it finishes or a dialog opens, then fails with
-/// [`EngineError::DialogOpened`]. Work that must run with a dialog open,
-/// such as ending a pointer hold, uses this without [`unless_open`]'s
-/// refusal.
-pub(crate) async fn until_opened<T>(
+/// Runs `work`, which needs the tab's page and takes `start` as it begins
+/// there: with a dialog open it fails at once with
+/// [`EngineError::DialogOpen`], and as soon as one opens, with
+/// [`EngineError::DialogOpened`] if it began and [`EngineError::DialogOpen`]
+/// if not. The page is blocked then, and `work` would wait until the dialog
+/// closes; it is dropped, and its late reply finds no waiter.
+pub(crate) async fn unless_open<T>(
     shown: Option<Shown>,
+    start: Start,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    watch(shown, false, work).await
+    watch(shown, true, start, work).await
+}
+
+/// Runs `work` until it finishes or a dialog opens, then fails as
+/// [`unless_open`] does. Work that must run with a dialog open, such as
+/// ending a pointer hold, uses this without [`unless_open`]'s refusal.
+pub(crate) async fn until_opened<T>(
+    shown: Option<Shown>,
+    start: Start,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    watch(shown, false, start, work).await
 }
 
 async fn watch<T>(
     shown: Option<Shown>,
     refuse: bool,
+    start: Start,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let Some(mut shown) = shown else {
@@ -316,7 +334,11 @@ async fn watch<T>(
     };
     tokio::select! {
         biased;
-        dialog = opened(&mut shown, before) => Err(EngineError::DialogOpened(dialog)),
+        dialog = opened(&mut shown, before) => Err(if start.take() {
+            EngineError::DialogOpen(dialog)
+        } else {
+            EngineError::DialogOpened(dialog)
+        }),
         done = work => done,
     }
 }
@@ -363,18 +385,45 @@ mod tests {
         d.latest = Some(alert());
     }
 
+    fn started() -> Start {
+        let start = Start::default();
+        assert!(start.take());
+        start
+    }
+
+    /// A dialog between the call and its work refuses the call, and the
+    /// work finds its start taken.
+    #[tokio::test]
+    async fn a_dialog_that_opens_before_a_call_begins_refuses_it() {
+        let (shown, receiver) = watch::channel(Dialogs::default());
+        let start = Start::default();
+        let work = std::future::pending::<Result<()>>();
+        let call = unless_open(Some(receiver), start.clone(), work);
+        let open = async {
+            tokio::task::yield_now().await;
+            shown.send_modify(open);
+        };
+        let (ran, ()) = tokio::join!(call, open);
+        assert!(matches!(ran, Err(EngineError::DialogOpen(d)) if d == alert()));
+        assert!(!start.take());
+    }
+
     #[tokio::test]
     async fn a_call_fails_at_once_while_a_dialog_is_open() {
         let (shown, receiver) = watch::channel(Dialogs::default());
         shown.send_modify(open);
-        let ran = unless_open(Some(receiver), async { Ok(()) }).await;
+        let ran = unless_open(Some(receiver), Start::default(), async { Ok(()) }).await;
         assert!(matches!(ran, Err(EngineError::DialogOpen(d)) if d == alert()));
     }
 
     #[tokio::test]
     async fn a_dialog_that_opens_while_a_call_runs_ends_it() {
         let (shown, receiver) = watch::channel(Dialogs::default());
-        let call = unless_open(Some(receiver), std::future::pending::<Result<()>>());
+        let call = unless_open(
+            Some(receiver),
+            started(),
+            std::future::pending::<Result<()>>(),
+        );
         let open = async {
             tokio::task::yield_now().await;
             shown.send_modify(open);
@@ -386,7 +435,11 @@ mod tests {
     #[tokio::test]
     async fn a_dialog_answered_before_the_call_looks_again_still_ends_it() {
         let (shown, receiver) = watch::channel(Dialogs::default());
-        let call = unless_open(Some(receiver), std::future::pending::<Result<()>>());
+        let call = unless_open(
+            Some(receiver),
+            started(),
+            std::future::pending::<Result<()>>(),
+        );
         let open_and_answer = async {
             tokio::task::yield_now().await;
             shown.send_modify(open);
@@ -401,7 +454,7 @@ mod tests {
         let (shown, receiver) = watch::channel(Dialogs::default());
         shown.send_modify(open);
         shown.send_modify(|d| d.open = None);
-        let ran = unless_open(Some(receiver), async { Ok(7) }).await;
+        let ran = unless_open(Some(receiver), Start::default(), async { Ok(7) }).await;
         assert_eq!(ran.unwrap(), 7);
     }
 
@@ -409,7 +462,7 @@ mod tests {
     async fn a_closed_tab_leaves_the_call_to_finish() {
         let (shown, receiver) = watch::channel(Dialogs::default());
         drop(shown);
-        let ran = unless_open(Some(receiver), async { Ok(7) }).await;
+        let ran = unless_open(Some(receiver), Start::default(), async { Ok(7) }).await;
         assert_eq!(ran.unwrap(), 7);
     }
 
