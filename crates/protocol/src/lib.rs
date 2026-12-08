@@ -559,6 +559,20 @@ pub enum HostOp {
     /// Safe to repeat, including before a tab exists on a replacement host.
     /// Hosts that declare `pointer_hold`.
     ReleasePointer,
+    /// Writes `cookies` into the workspace's own cookie store and reads
+    /// them back; answers [`HostResult::CookiesCopied`]. Like
+    /// [`HostOp::DeleteCookies`] it names no tab (an empty `tab`), and the
+    /// host finishes it before it starts a later call. Only hosts whose
+    /// store is the workspace's alone, never the person's profile, declare
+    /// `site_cookies`.
+    CopyCookies {
+        cookies: Vec<SiteCookie>,
+    },
+    /// Deletes the cookies under `keys`, whatever their value now; fails
+    /// when one is still there after. Hosts that declare `site_cookies`.
+    DeleteCookies {
+        keys: Vec<SiteCookieKey>,
+    },
 }
 
 /// A file of a [`HostOp::Upload`]: its name, type (empty for none) and
@@ -617,6 +631,8 @@ impl HostOp {
                 | HostOp::Upload { .. }
                 | HostOp::AnswerDialog { .. }
                 | HostOp::Mouse { .. }
+                | HostOp::CopyCookies { .. }
+                | HostOp::DeleteCookies { .. }
                 // A scroll may run page handlers.
                 | HostOp::Place { scroll: true, .. }
         )
@@ -726,6 +742,13 @@ pub enum HostResult {
         points: Vec<[f64; 2]>,
         rect: [f64; 4],
         style: String,
+    },
+    /// Answers [`HostOp::CopyCookies`]: the keys of the cookies read back as
+    /// they were given, and the names of the others.
+    CookiesCopied {
+        copied: Vec<SiteCookieKey>,
+        #[serde(default)]
+        refused: Vec<String>,
     },
 }
 
@@ -2073,6 +2096,16 @@ pub struct SiteCookie {
     /// Absent when the cookie sets no `SameSite`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_site: Option<CookieSameSite>,
+}
+
+/// What names a cookie in a store: one written with the same key replaces
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteCookieKey {
+    pub name: String,
+    /// As in [`SiteCookie`]: a leading dot includes subdomains.
+    pub domain: String,
+    pub path: String,
 }
 
 /// Shows the cookie's name and domain, never its value.

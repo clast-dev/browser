@@ -8,19 +8,22 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, EngineError, InspectOptions, InspectTarget,
-    LoginField as EngineField, MarkerPlacement, Refusal, TabEvent, TabEventKind, TabId, TabInfo,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
+    InspectTarget, LoginField as EngineField, MarkerPlacement, Refusal, SameSite, TabEvent,
+    TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
-    CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
+    CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, StoreId, TabMetadata, UploadMeta, WebKitContext,
+    copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
     DialogKind, HostCall, HostCalls, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
-    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
+    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{
-    Area, Bounds, ErrorBody, ErrorCode, Initiator, Level, LoadState, Tab, Target,
+    Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState, SiteCookie,
+    Tab, Target,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -104,6 +107,8 @@ pub(super) struct HostedViews {
     /// The agents' recent actions per tab, for the app's action log.
     pub(super) actions: ActionLog,
     state_dir: Option<PathBuf>,
+    /// The workspace's own store, for a site sign-in's cookies.
+    own_store: Option<StoreId>,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
@@ -260,6 +265,7 @@ impl HostedViews {
         context: WebKitContext,
         events: broadcast::Sender<ViewEvent>,
         state_dir: Option<PathBuf>,
+        own_store: Option<StoreId>,
     ) -> Self {
         let delivery = AsyncMutex::new(Delivery {
             updates: context.tab_updates(),
@@ -278,6 +284,7 @@ impl HostedViews {
             cursor: AgentCursor::new(),
             actions: ActionLog::default(),
             state_dir,
+            own_store,
         }
     }
 
@@ -350,6 +357,65 @@ impl HostedViews {
             .collect()
     }
 
+    /// Answers a cookie call while the service still waits for it. False
+    /// after a delete that was not done: the views must go, or their pages
+    /// would keep using a sign-in that ended. The lost connection is the
+    /// service's answer then.
+    async fn answer_cookies(
+        &self,
+        call: &HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<bool> {
+        let timed_out = || Err(EngineError::Timeout("change cookies".into()));
+        let outcome = if call.expired() {
+            timed_out()
+        } else {
+            // Short of the deadline, so the views are gone when it passes.
+            tokio::time::timeout(call.left().mul_f32(0.9), self.change_cookies(&call.call))
+                .await
+                .unwrap_or_else(|_| timed_out())
+        };
+        if outcome.is_err() && matches!(call.call, HostOp::DeleteCookies { .. }) {
+            return Ok(false);
+        }
+        sender
+            .reply(call.id, 0, outcome.map_err(error_body))
+            .await?;
+        Ok(true)
+    }
+
+    /// Runs a [`HostOp::CopyCookies`] or [`HostOp::DeleteCookies`] on the
+    /// workspace's own store.
+    async fn change_cookies(&self, op: &HostOp) -> clast_browser_engine::Result<HostResult> {
+        let store = self
+            .own_store
+            .ok_or(EngineError::Unsupported(Capability::SiteCookies))?;
+        match op {
+            HostOp::CopyCookies { cookies } => {
+                let cookies: Vec<Cookie> = cookies.iter().map(engine_cookie).collect();
+                let copy = copy_cookies(store, &cookies).await?;
+                let copied = copy.copied.iter().map(|key| SiteCookieKey {
+                    name: key.name.clone(),
+                    domain: key.cookie_domain(),
+                    path: key.path.clone(),
+                });
+                Ok(HostResult::CookiesCopied {
+                    copied: copied.collect(),
+                    refused: copy.refused,
+                })
+            }
+            HostOp::DeleteCookies { keys } => {
+                let keys: Vec<CookieKey> = keys
+                    .iter()
+                    .map(|key| CookieKey::new(&key.name, &key.domain, &key.path))
+                    .collect();
+                delete_cookies(store, &keys).await?;
+                Ok(HostResult::Done)
+            }
+            _ => unreachable!("only cookie calls come here"),
+        }
+    }
+
     pub(super) async fn serve(
         self: Arc<Self>,
         mut calls: HostCalls,
@@ -371,6 +437,14 @@ impl HostedViews {
             let work = tokio::select! {
                 call = calls.next_call() => {
                     let Some(call) = call? else { return Ok(()) };
+                    // Finished before any later call starts: the service
+                    // deletes a revoked sign-in ahead of the tabs it reopens.
+                    if matches!(call.call, HostOp::CopyCookies { .. } | HostOp::DeleteCookies { .. }) {
+                        if !self.answer_cookies(&call, &sender).await? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     ViewWork::Call(call)
                 }
                 request = local.recv() => {
@@ -1120,6 +1194,8 @@ impl HostedViews {
             | HostOp::Wake
             | HostOp::Stop
             | HostOp::Console
+            | HostOp::CopyCookies { .. }
+            | HostOp::DeleteCookies { .. }
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
@@ -1500,6 +1576,23 @@ fn pointer(event: MouseEvent) -> Pointer {
         }
         MouseEvent::Down { x, y } => Pointer::Press([x, y]),
         MouseEvent::Up { x, y } => Pointer::Release([x, y]),
+    }
+}
+
+fn engine_cookie(cookie: &SiteCookie) -> Cookie {
+    Cookie {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        path: cookie.path.clone(),
+        expires: cookie.expires,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: cookie.same_site.map(|policy| match policy {
+            CookieSameSite::Strict => SameSite::Strict,
+            CookieSameSite::Lax => SameSite::Lax,
+            CookieSameSite::None => SameSite::None,
+        }),
     }
 }
 
