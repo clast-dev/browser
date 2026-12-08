@@ -5,7 +5,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Chord, Context, Engine, TabId};
+use clast_browser_engine::{Chord, Context, Engine, EngineError, TabId};
 use clast_browser_engine_webkit::{
     Filled, LoginEvent, LoginForm, Password, SignIn, WebKitContext, WebKitEngine, fill_login,
 };
@@ -648,7 +648,12 @@ fn enter(
         let quoted = format!("\"{label}\"");
         let mut text = String::new();
         for _ in 0..100 {
-            text = shared.snapshot(&tab).await.unwrap().text;
+            match shared.snapshot(&tab).await {
+                Ok(snapshot) => text = snapshot.text,
+                // The step before may still be loading this page.
+                Err(EngineError::Engine(e)) if e.contains("page changed during snapshot") => {}
+                Err(e) => panic!("{e}"),
+            }
             if text.contains(&quoted) {
                 break;
             }
