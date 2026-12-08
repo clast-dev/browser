@@ -16,8 +16,8 @@ document, and goes away at once when the tab's view leaves the window (another
 tab is selected, the tab sleeps or closes). With Reduce Motion on, it jumps
 to each target instead of gliding and still fades in and out.
 
-By default, `click`, `type`, `fill`, `press`, `select_option` and `paste`
-with a ref also show the cursor. It briefly aims at the element's centre
+By default, `click`, `type`, `fill`, `press`, `select_option`, `upload` and
+`paste` with a ref also show the cursor. It briefly aims at the element's centre
 and outlines the target before the action. A click dips and releases the
 cursor. If the centre cannot be located on screen, the action runs as usual.
 

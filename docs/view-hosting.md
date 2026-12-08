@@ -384,6 +384,7 @@ operation to exercise.
   per-tab base, which a reattaching host raises to the tab's last revision, so
   a tab's revision only grows. `HostCall.revision` uses the host's numbering.
   The service sends it with `click`, `type`, `fill`, `select_option`,
+  `upload_chunk`, `upload`,
   `is_visible`, `describe`, and `press` and `paste` with a ref,
   rooted snapshots, element screenshots and `set_markers` with anchors.
 - `engine-hosted` depends on `protocol` as well as `engine` (the host call and
@@ -392,7 +393,12 @@ operation to exercise.
 - The first version forwards `open_tab`, `close_tab`, `navigate`, `back`,
   `forward`, `reload`, `stop`, `snapshot`, `click`, `type`, `press`, `fill`,
   `select_option`, `paste`, `place` and `mouse` (for `pointer`), `answer_dialog`, `screenshot`, `console`, `network`, `pick_start`, `pick_cancel`, `find_anchor`,
-  `set_markers` and `wake`. A host that declares `locate` also answers
+  `set_markers` and `wake`. A host that declares `upload` gets a file input's
+  files as `upload_chunk` calls of at most 1 MiB before base64, since a 50 MB
+  file in one call would exceed the 64 MiB message, then one `upload` that
+  names each file, its type and size and sets the input. `upload_discard`
+  frees the chunks of an upload that failed or whose client went away. The
+  host gets contents, never a path. A host that declares `locate` also answers
   `locate` (the first element a CSS selector matches, as `found`; a
   selector that does not parse answers `bad_request`) and `is_visible`
   (as `visible`), so workflow selectors and waits run as on Chromium. A
@@ -485,7 +491,7 @@ service tab IDs to the in-process WebKit views.
   host with no dialog open answers `no_dialog`. `AppKitHost` doesn't declare
   it yet.
 - `AppKitHost` declares `select_tab` (#813). Input (click, type, press,
-  fill, select_option, paste) to a view in no window answers `view_not_mounted`, checked on
+  fill, select_option, paste, upload) to a view in no window answers `view_not_mounted`, checked on
   AppKit right before the input, and the service refuses input to a
   sleeping tab the same way instead of waking it. An agent's `select_tab`
   arrives as `Select(tab)`: show the tab and mount its view without

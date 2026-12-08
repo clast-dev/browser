@@ -740,21 +740,18 @@ when staging or a commit fails, so a failed call never holds the room.
 A workspace also stages at most 64 uploads at once, empty ones included.
 The SDK checks the count (at most 32 per commit) and the total size before
 it reads or sends anything, and reads only regular files, never past
-50 MB. On Chromium each chunk is decoded into an isolated world as
-it arrives and the files are built there at the commit, so nothing is
+50 MB. On Chromium and hosted WebKit the bytes go to an isolated world of
+the page in 1 MiB chunks and the files are built there at the commit, so nothing is
 written to disk and each file keeps the client's name and type; the page
 process briefly holds about twice the files' size. The page gets synthetic
 `input` and `change` events. A commit that ran counts as done even if the
 page's `change` handler then navigates. A caller that goes away mid-transfer
-never commits, and the page's partial copy is dropped. One limit: when a
-dialog opens mid-transfer, the partial copy stays on that element until the
-next upload to it or the page's next document. An element that is not
+never commits, and the page's partial copy is dropped; when a dialog opens
+mid-transfer, the copy goes once the dialog is answered. An element that is not
 an enabled file input, or several files for an input without `multiple`,
 is `not_interactable`. The SDK and CLI set the type from the file's
-extension for common types, else leave it empty. Hosted engines answer
-`unsupported` for now; a hosted implementation must chunk too, because a
-50 MB file in base64 exceeds the host connection's 64 MiB message. Not a
-workflow step yet.
+extension for common types, else leave it empty. Firefox answers
+`unsupported`. Not a workflow step yet.
 
 ### Dialogs
 
@@ -833,7 +830,7 @@ second deadline and is released with the keys.
 
 The visible shell shows one tab at a time; the others' views are detached,
 and sleeping tabs have none. Input to a hosted tab that is not on screen
-(`click`, `type`, `press`, `fill`, `select_option`, `paste`, `pointer`) answers `view_not_mounted`: no click,
+(`click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`) answers `view_not_mounted`: no click,
 key or text reaches the page (a view that leaves mid-call may already have
 focused or selected the target), and a sleeping tab is not woken for it. `select_tab` (SDK:
 `Client::select_tab`, MCP: `select_tab`, CLI: `select TAB`) asks the shell

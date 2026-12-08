@@ -18,17 +18,19 @@ mod picker;
 mod pointer;
 mod sign_in;
 mod unthrottle;
+mod upload;
 
+use base64::Engine as _;
 use clast_browser_engine::{
     Area, Capability, Chord, Context, Described, Dialog, Engine, EngineError, Located,
     LoginBinding, LoginField, MarkerPlacement, MarkerTarget, PageSnapshot, Result, Screenshot,
-    SelectedOption, TabEvent, TabId, TabInfo,
+    SelectedOption, TabEvent, TabId, TabInfo, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::WKWebView;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{broadcast, oneshot};
 
@@ -42,6 +44,7 @@ pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
 pub use unthrottle::{HiddenThrottling, hidden_throttling};
+pub use upload::UploadMeta;
 
 /// An async handle to native WebKit contexts on the process's main thread.
 ///
@@ -80,6 +83,7 @@ impl WebKitEngine {
         Capability::Fill,
         Capability::SelectOption,
         Capability::Paste,
+        Capability::Upload,
         Capability::Screenshot,
         Capability::Pick,
         Capability::Markers,
@@ -219,6 +223,9 @@ impl Bindings {
         self.0.retain(|(_, held)| held.tab != *tab);
     }
 }
+
+/// Bytes of a file sent to the page per call, before base64.
+const UPLOAD_CHUNK: usize = 1 << 20;
 
 /// A paste whose page changed under it, with or without a target ref.
 fn paste_page_changed(r: Option<String>) -> EngineError {
@@ -460,6 +467,61 @@ impl WebKitContext {
             });
         })
         .await
+    }
+
+    /// Keeps `data`, base64, in the page as the next bytes of file `file`
+    /// of `upload`, an id its caller chose. The input behind `r` must take
+    /// `count` files, as for [`Context::upload`]. The page sees nothing until
+    /// [`Self::upload_commit`].
+    pub async fn upload_chunk(
+        &self,
+        tab: &TabId,
+        r: &str,
+        upload: u64,
+        (count, file): (usize, usize),
+        data: String,
+    ) -> Result<()> {
+        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        self.on_page(tab, "send a file", move |view, _, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
+            upload::chunk(view, r, upload, (count, file), &data, move |r| {
+                let _ = reply.send(r);
+            });
+        })
+        .await
+    }
+
+    /// Sets the file input behind `r` to `files`, built from the chunks
+    /// `upload` sent, with `input` and `change`. Fails and sets nothing when
+    /// a file's chunks do not add up to its size. A commit that ran counts
+    /// as done, also when the page's handler then navigates.
+    pub async fn upload_commit(
+        &self,
+        tab: &TabId,
+        r: &str,
+        upload: u64,
+        files: Vec<UploadMeta>,
+    ) -> Result<()> {
+        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        self.on_page(tab, "set files", move |view, _, reply| {
+            if let Err(e) = require_window(windowed, view, &id) {
+                let _ = reply.send(Err(e));
+                return;
+            }
+            upload::commit(view, r, upload, &files, move |r| {
+                let _ = reply.send(r);
+            });
+        })
+        .await
+    }
+
+    /// Frees the chunks `upload` left in the page, without waiting for it: a
+    /// page a dialog blocks frees them once the dialog closes.
+    pub fn upload_discard(&self, tab: &TabId, upload: u64) {
+        lifecycle::on_view(self.id, tab, move |view| upload::discard(view, upload));
     }
 
     /// Whether the tab's view is in a window.
@@ -976,6 +1038,36 @@ impl Context for WebKitContext {
             }
         })
         .await
+    }
+
+    async fn upload(&self, tab: &TabId, r: &str, files: &[UploadFile]) -> Result<()> {
+        /// Frees the page's chunks, also when the caller goes away. After a
+        /// commit there are none left.
+        struct Discard<'a>(&'a WebKitContext, &'a TabId, u64);
+        impl Drop for Discard<'_> {
+            fn drop(&mut self) {
+                self.0.upload_discard(self.1, self.2);
+            }
+        }
+        static UPLOADS: AtomicU64 = AtomicU64::new(0);
+        let upload = UPLOADS.fetch_add(1, Ordering::Relaxed);
+        let _discard = Discard(self, tab, upload);
+        for (i, file) in files.iter().enumerate() {
+            for chunk in file.bytes.chunks(UPLOAD_CHUNK) {
+                let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+                self.upload_chunk(tab, r, upload, (files.len(), i), data)
+                    .await?;
+            }
+        }
+        let files = files
+            .iter()
+            .map(|f| UploadMeta {
+                name: f.name.clone(),
+                mime: f.mime.clone(),
+                size: f.bytes.len() as u64,
+            })
+            .collect();
+        self.upload_commit(tab, r, upload, files).await
     }
 
     fn events(&self) -> Result<broadcast::Receiver<TabEvent>> {

@@ -387,20 +387,23 @@ pub(crate) fn input(
         Action::Select => ("fill", serde_json::json!([number])),
     };
     evaluate(view, operation, argument.to_string(), move |result| {
-        let result = result.and_then(|json| match parse(&json)? {
-            InputResult::Ok => Ok(()),
-            InputResult::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
-            InputResult::Stale => Err(EngineError::UnknownRef(reference)),
-            InputResult::Hidden => Err(EngineError::NotInteractable(
-                reference,
-                "element has no visible box".into(),
-            )),
-            InputResult::Rejected { reason } => {
-                Err(EngineError::NotInteractable(reference, reason))
-            }
-        });
-        reply(result);
+        reply(result.and_then(|json| input_result(&json, reference, previously_issued)));
     });
+}
+
+/// What a script that answers an [`InputResult`] did to the element behind
+/// `reference`, a ref this view issued before when `issued`.
+pub(super) fn input_result(json: &str, reference: String, issued: bool) -> Result<()> {
+    match parse(json)? {
+        InputResult::Ok => Ok(()),
+        InputResult::Stale if issued => Err(EngineError::StaleRef(reference)),
+        InputResult::Stale => Err(EngineError::UnknownRef(reference)),
+        InputResult::Hidden => Err(EngineError::NotInteractable(
+            reference,
+            "element has no visible box".into(),
+        )),
+        InputResult::Rejected { reason } => Err(EngineError::NotInteractable(reference, reason)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -462,20 +465,8 @@ pub(crate) fn bind_login(
         let argument = serde_json::json!([number, nonce]).to_string();
         let bound = view.clone();
         evaluate(&view, "bind_login", argument, move |result| {
-            let result = result.and_then(|json| match parse(&json)? {
-                InputResult::Ok => Ok(()),
-                InputResult::Stale if previously_issued => {
-                    Err(EngineError::StaleRef(reference.clone()))
-                }
-                InputResult::Stale => Err(EngineError::UnknownRef(reference.clone())),
-                InputResult::Hidden => Err(EngineError::NotInteractable(
-                    reference.clone(),
-                    "element has no visible box".into(),
-                )),
-                InputResult::Rejected { reason } => {
-                    Err(EngineError::NotInteractable(reference.clone(), reason))
-                }
-            });
+            let result =
+                result.and_then(|json| input_result(&json, reference.clone(), previously_issued));
             if let Err(error) = result {
                 return finish(Err(error));
             }

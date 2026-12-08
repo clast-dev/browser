@@ -532,6 +532,9 @@ fn missing(op: &HostOp) -> Capability {
     match op {
         HostOp::Back | HostOp::Forward | HostOp::Reload | HostOp::Stop => Capability::History,
         HostOp::Paste { .. } => Capability::Paste,
+        HostOp::UploadChunk { .. } | HostOp::Upload { .. } | HostOp::UploadDiscard { .. } => {
+            Capability::Upload
+        }
         HostOp::AnswerDialog { .. } => Capability::Dialogs,
         HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,

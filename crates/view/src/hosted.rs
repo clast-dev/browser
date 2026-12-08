@@ -10,7 +10,9 @@ use clast_browser_engine::{
     Capability, Context, EngineError, LoginField as EngineField, MarkerPlacement, Refusal,
     TabEvent, TabEventKind, TabId, TabInfo,
 };
-use clast_browser_engine_webkit::{LoadPhase, LoadStatus, Mouse, TabMetadata, WebKitContext};
+use clast_browser_engine_webkit::{
+    LoadPhase, LoadStatus, Mouse, TabMetadata, UploadMeta, WebKitContext,
+};
 use clast_browser_sdk::host::{
     DialogKind, HostCall, HostCalls, HostDialog, HostElementShot, HostEvent, HostOp, HostResult,
     HostSender, LoginField, MarkerTarget, MouseEvent, ViewState,
@@ -836,6 +838,8 @@ impl HostedViews {
             | HostOp::FillLogin { .. }
             | HostOp::SelectOption { .. }
             | HostOp::Paste { .. }
+            | HostOp::UploadChunk { .. }
+            | HostOp::Upload { .. }
             | HostOp::Place { .. }
             | HostOp::Mouse { .. } => EngineError::ViewNotMounted(call.tab.clone()),
             _ => EngineError::HostUnavailable("view went to sleep before the call ran".into()),
@@ -911,6 +915,37 @@ impl HostedViews {
             }
             HostOp::Paste { r#ref, text } => {
                 ctx.paste(page, r#ref.as_deref(), text).await?;
+                HostResult::Done
+            }
+            HostOp::UploadChunk {
+                r#ref,
+                upload,
+                count,
+                file,
+                data,
+            } => {
+                ctx.upload_chunk(page, r#ref, *upload, (*count, *file), data.clone())
+                    .await?;
+                HostResult::Done
+            }
+            HostOp::Upload {
+                r#ref,
+                upload,
+                files,
+            } => {
+                let files = files
+                    .iter()
+                    .map(|f| UploadMeta {
+                        name: f.name.clone(),
+                        mime: f.mime.clone(),
+                        size: f.size,
+                    })
+                    .collect();
+                ctx.upload_commit(page, r#ref, *upload, files).await?;
+                HostResult::Done
+            }
+            HostOp::UploadDiscard { upload } => {
+                ctx.upload_discard(page, *upload);
                 HostResult::Done
             }
             HostOp::AnswerDialog { accept, text } => {
@@ -1032,7 +1067,8 @@ impl HostedViews {
             HostOp::Click { r#ref }
             | HostOp::Type { r#ref, .. }
             | HostOp::Fill { r#ref, .. }
-            | HostOp::SelectOption { r#ref, .. } => r#ref,
+            | HostOp::SelectOption { r#ref, .. }
+            | HostOp::Upload { r#ref, .. } => r#ref,
             HostOp::Press { r#ref: Some(r), .. } | HostOp::Paste { r#ref: Some(r), .. } => r,
             _ => return None,
         };

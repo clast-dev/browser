@@ -5,7 +5,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, Gesture, InputPath, LoadState, Notice, Origin, Snapshot, Step,
-    Subscription, Tab, Unit, WorkspaceGrant,
+    Subscription, Tab, Unit, UploadSource, WorkspaceGrant,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -187,6 +187,22 @@ pub(super) fn run() {
         &runtime,
         sdk_select_option_reaches_the_hosted_view(&mut clients, &tab),
     );
+    let tab = drive(
+        &runtime,
+        clients.app.open_tab(Some(&fixture_page("controls.html"))),
+    )
+    .unwrap();
+    host.mount(&tab, &parent, FRAME).unwrap();
+    drive(
+        &runtime,
+        sdk_upload_at_the_size_limit_reaches_the_hosted_view(&mut clients, &tab),
+    );
+    let actions = host.agent_actions(&tab);
+    assert_eq!(actions[0].action, "Upload 2 files", "{actions:?}");
+    assert!(actions[0].failure.is_some(), "{actions:?}");
+    assert_eq!(actions[1].action, "Upload 1 file", "{actions:?}");
+    drive(&runtime, clients.app.close_tab(&tab)).unwrap();
+    println!("sdk_upload_at_the_size_limit_reaches_the_hosted_view passed");
     let tab = drive(
         &runtime,
         clients
@@ -674,6 +690,50 @@ async fn sdk_select_option_reaches_the_hosted_view(clients: &mut Clients, tab: &
         "{after}"
     );
     clients.app.close_tab(tab).await.unwrap();
+}
+
+/// #190: a 50 MB file, larger in base64 than the host connection's message,
+/// reaches a file input whole, with its name; two files for an input that
+/// takes one are refused.
+async fn sdk_upload_at_the_size_limit_reaches_the_hosted_view(clients: &mut Clients, tab: &Tab) {
+    let snapshot = clients.agent.snapshot(tab).await.unwrap().content.text;
+    let doc = snapshot
+        .lines()
+        .find(|line| line.contains("\"Doc\""))
+        .and_then(|line| line.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(r, _)| r.to_owned())
+        .unwrap_or_else(|| panic!("no Doc input: {snapshot}"));
+    let size = clast_browser_sdk::MAX_UPLOAD_BYTES;
+    let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let sum = bytes
+        .iter()
+        .fold(0u64, |s, &b| (s + u64::from(b)) % 1_000_000_007);
+    let file = |name: &str, bytes: Vec<u8>| UploadSource {
+        name: name.into(),
+        mime: "application/zip".into(),
+        bytes,
+    };
+    let started = std::time::Instant::now();
+    clients
+        .agent
+        .upload(tab, &doc, &[file("limit.zip", bytes)])
+        .await
+        .unwrap();
+    println!("uploaded {size} bytes in {:?}", started.elapsed());
+    let want = format!("input doc limit.zip:{size}:application/zip:{sum}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = clients.agent.snapshot(tab).await.unwrap().content.text;
+        if page.contains(&want) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let two = [file("a", vec![1]), file("b", vec![2])];
+    let error = clients.agent.upload(tab, &doc, &two).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NotInteractable), "{error}");
 }
 
 /// #957: a page's prompt reaches the agent through the real host, blocks

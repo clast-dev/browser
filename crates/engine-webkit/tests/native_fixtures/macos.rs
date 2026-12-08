@@ -30,6 +30,8 @@ mod picker;
 mod pointer;
 #[path = "sign_in.rs"]
 mod sign_in;
+#[path = "upload.rs"]
+mod upload;
 
 pub(super) fn run() {
     // A timeout on the async task alone cannot catch an AppKit call that
@@ -69,6 +71,7 @@ pub(super) fn run() {
             stop_interrupts_a_held_load(&engine).await;
             a_persistent_store_keeps_cookies_until_removed(&engine).await;
             select_option_chooses_by_value_or_label_with_change_events(&engine).await;
+            upload::exercise_upload(&engine).await;
             dialogs_block_the_page_until_answered(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
         });
@@ -903,6 +906,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Fill,
         Capability::SelectOption,
         Capability::Paste,
+        Capability::Upload,
         Screenshot,
         Capability::Pick,
         Capability::Markers,

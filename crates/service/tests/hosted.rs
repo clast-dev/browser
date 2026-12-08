@@ -11,7 +11,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostDialog, HostEvent, HostOp, HostResult, HostSender, ViewState,
+    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResult, HostSender,
+    ViewState,
 };
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
@@ -1211,7 +1212,7 @@ async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     let error = agent.paste(&tab, None, "x").await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
-    // No hosted engine takes uploads yet: refused before anything is staged.
+    // Nor `upload`: refused before anything is staged.
     let file = clast_browser_sdk::UploadSource {
         name: "a.txt".into(),
         mime: String::new(),
@@ -1293,6 +1294,148 @@ async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
             ),
         ]
     );
+}
+
+/// A host that takes uploads: it logs each call and answers it once
+/// `answer` lets it. The snapshot has one file input, `e1`.
+async fn uploading_host(env: &Env, token: &str) -> (Arc<Mutex<Vec<HostOp>>>, Arc<AtomicBool>) {
+    let caps = ["open", "snapshot", "upload"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(token), "webkit", &caps)
+        .await
+        .unwrap();
+    let (log, answer) = (
+        Arc::<Mutex<Vec<HostOp>>>::default(),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (seen, answering) = (log.clone(), answer.clone());
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            seen.lock().unwrap().push(call.call.clone());
+            let result = match &call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    url: "http://fixture.test/a".into(),
+                    content: "- button \"Doc\" [ref=e1]".into(),
+                },
+                _ => HostResult::Done,
+            };
+            while !answering.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = sender.reply(call.id, 1, Ok(result)).await;
+        }
+    });
+    (log, answer)
+}
+
+async fn file_input(agent: &mut Client) -> (Tab, String) {
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let (_, rest) = snapshot.split_once("[ref=").unwrap();
+    (tab, rest.split_once(']').unwrap().0.to_owned())
+}
+
+/// An upload goes to the host in chunks far below its 64 MiB message, then
+/// one commit with each file's name, type and size.
+#[tokio::test]
+async fn an_upload_reaches_the_host_in_chunks_then_one_commit() {
+    use base64::Engine as _;
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (log, _) = uploading_host(&env, &token).await;
+    let mut agent = env.client(&token).await;
+    let (tab, input) = file_input(&mut agent).await;
+    let file = |name: &str, mime: &str, bytes: Vec<u8>| clast_browser_sdk::UploadSource {
+        name: name.into(),
+        mime: mime.into(),
+        bytes,
+    };
+    let big: Vec<u8> = (0..2_500_000u32).map(|i| (i % 251) as u8).collect();
+    let files = [
+        file("empty.txt", "text/plain", Vec::new()),
+        file("big.bin", "", big.clone()),
+    ];
+    log.lock().unwrap().clear();
+    agent.upload(&tab, &input, &files).await.unwrap();
+
+    let calls = log.lock().unwrap().clone();
+    let (commit, chunks) = calls.split_last().unwrap();
+    let mut sent = Vec::new();
+    let mut id = None;
+    for call in chunks {
+        let HostOp::UploadChunk {
+            r#ref,
+            upload,
+            count,
+            file,
+            data,
+        } = call
+        else {
+            panic!("expected a chunk, got {call:?}");
+        };
+        assert_eq!((r#ref.as_str(), *count, *file), ("e1", 2, 1));
+        assert_eq!(*id.get_or_insert(*upload), *upload);
+        assert!(data.len() < 2 << 20, "{} bytes in one call", data.len());
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data);
+        sent.extend(bytes.unwrap());
+    }
+    assert_eq!(chunks.len(), 3);
+    assert!(sent == big, "the chunks are the file, in order");
+    let named = |name: &str, mime: &str, size| HostFile {
+        name: name.into(),
+        mime: mime.into(),
+        size,
+    };
+    let expected = HostOp::Upload {
+        r#ref: "e1".into(),
+        upload: id.unwrap(),
+        files: vec![
+            named("empty.txt", "text/plain", 0),
+            named("big.bin", "", 2_500_000),
+        ],
+    };
+    assert_eq!(*commit, expected);
+}
+
+/// A client that goes away while its chunks are on their way never commits,
+/// and the host is told to free what it got.
+#[tokio::test]
+async fn a_client_dropped_mid_upload_never_commits() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (log, answer) = uploading_host(&env, &token).await;
+    let mut agent = env.client(&token).await;
+    let (tab, input) = file_input(&mut agent).await;
+    answer.store(false, Ordering::SeqCst);
+    let uploading = tokio::spawn(async move {
+        let file = clast_browser_sdk::UploadSource {
+            name: "big.bin".into(),
+            mime: String::new(),
+            bytes: vec![7; 5_000_000],
+        };
+        agent.upload(&tab, &input, &[file]).await
+    });
+    let has = |want: fn(&HostOp) -> bool| log.lock().unwrap().iter().any(want);
+    within("the first chunk arrives", async {
+        while !has(|op| matches!(op, HostOp::UploadChunk { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    uploading.abort();
+    let _ = uploading.await;
+    // Long enough for the service to see the connection close.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    answer.store(true, Ordering::SeqCst);
+    within("the host is told to free the chunks", async {
+        while !has(|op| matches!(op, HostOp::UploadDiscard { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    // A call after it shows that nothing more was queued.
+    let mut other = env.client(&token).await;
+    file_input(&mut other).await;
+    assert!(!has(|op| matches!(op, HostOp::Upload { .. })));
 }
 
 /// #820: a dialog reaches only a host that declares `dialogs`. The host
