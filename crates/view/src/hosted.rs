@@ -9,11 +9,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
-    InspectTarget, LoginField as EngineField, MarkerPlacement, Refusal, SameSite, TabEvent,
-    TabEventKind, TabId, TabInfo,
+    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
+    SameSite, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_webkit::{
-    CONSOLE_KEPT, LoadPhase, LoadStatus, Mouse, StoreId, TabMetadata, UploadMeta, WebKitContext,
+    LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
     copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
@@ -22,8 +22,8 @@ use clast_browser_sdk::host::{
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{
-    Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState, SiteCookie,
-    Tab, Target,
+    Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState,
+    NetworkRequest, SiteCookie, Tab, Target,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -129,6 +129,8 @@ struct HostedTab {
     logged: Arc<[ConsoleMessage]>,
     /// What its password fields held in them, which the next view hides too.
     passwords: Arc<Passwords>,
+    /// The requests it made in them.
+    requested: Arc<[Request]>,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -204,9 +206,23 @@ impl HostedTab {
 /// What a tab recorded in `earlier` views and has `now`, as much as one
 /// view keeps.
 fn newest<T: Clone>(earlier: &[T], now: Vec<T>) -> Vec<T> {
-    let dropped = (earlier.len() + now.len()).saturating_sub(CONSOLE_KEPT);
+    let dropped = (earlier.len() + now.len()).saturating_sub(RECORDS_KEPT);
     let all = earlier.iter().cloned().chain(now);
     all.skip(dropped).collect()
+}
+
+fn network_request(request: Request) -> NetworkRequest {
+    NetworkRequest {
+        id: request.id,
+        method: request.method,
+        url: request.url,
+        resource_type: request.resource_type,
+        status: request.status,
+        mime_type: request.mime_type,
+        failure: request.failure,
+        script: None,
+        messages: None,
+    }
 }
 
 fn console_message(message: ConsoleMessage) -> HostConsoleMessage {
@@ -923,6 +939,7 @@ impl HostedViews {
                 let earlier = Passwords::clone(&tab.passwords);
                 ctx.restore_passwords(page, earlier).await?;
             }
+            awake.requested = tab.requested.clone();
             let url = awake.info.url.clone();
             return Ok(Answer::live(awake, HostResult::Reloaded { url }));
         }
@@ -930,6 +947,14 @@ impl HostedViews {
             let messages = self.console(tab).await?;
             let outcome = HostResult::Console {
                 messages: messages.into_iter().map(console_message).collect(),
+                missed_events: false,
+            };
+            return Ok(Answer::live(tab.clone(), outcome));
+        }
+        if matches!(&call.call, HostOp::Network) {
+            let requests = self.network(tab).await?;
+            let outcome = HostResult::Network {
+                requests: requests.into_iter().map(network_request).collect(),
                 missed_events: false,
             };
             return Ok(Answer::live(tab.clone(), outcome));
@@ -1092,7 +1117,6 @@ impl HostedViews {
                     }),
                 }
             }
-            HostOp::Network => return Err(EngineError::Unsupported(Capability::Network)),
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::FindAnchor { anchor } => HostResult::Found {
@@ -1196,6 +1220,7 @@ impl HostedViews {
             | HostOp::Console
             | HostOp::CopyCookies { .. }
             | HostOp::DeleteCookies { .. }
+            | HostOp::Network
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
@@ -1266,6 +1291,7 @@ impl HostedViews {
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),
+            requested: Arc::default(),
             base,
             info,
             load,
@@ -1280,6 +1306,15 @@ impl HostedViews {
             None => Vec::new(),
         };
         Ok(newest(&tab.logged, now))
+    }
+
+    /// The requests the tab made since it opened, asleep or not.
+    async fn network(&self, tab: &HostedTab) -> clast_browser_engine::Result<Vec<Request>> {
+        let now = match &tab.page {
+            Some(page) => self.context.network(page).await?.entries,
+            None => Vec::new(),
+        };
+        Ok(newest(&tab.requested, now))
     }
 
     async fn sleep(
@@ -1340,6 +1375,7 @@ impl HostedViews {
                 still: Some(png.clone()),
                 logged: newest(&previous.logged, records.console).into(),
                 passwords: passwords.into(),
+                requested: newest(&previous.requested, records.network.unwrap_or_default()).into(),
                 ..previous.with(metadata)
             };
             // Once the view is unmapped, its final load update cannot be delivered.
@@ -1738,10 +1774,10 @@ mod tests {
 
     #[test]
     fn a_woken_tab_keeps_as_much_as_one_view() {
-        let earlier: Vec<_> = (0..CONSOLE_KEPT).collect();
+        let earlier: Vec<_> = (0..RECORDS_KEPT).collect();
         assert_eq!(newest(&earlier, Vec::new()), earlier);
-        let kept = newest(&earlier, vec![CONSOLE_KEPT, CONSOLE_KEPT + 1]);
-        assert_eq!(kept, (2..CONSOLE_KEPT + 2).collect::<Vec<_>>());
+        let kept = newest(&earlier, vec![RECORDS_KEPT, RECORDS_KEPT + 1]);
+        assert_eq!(kept, (2..RECORDS_KEPT + 2).collect::<Vec<_>>());
     }
 
     fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
@@ -1750,6 +1786,7 @@ mod tests {
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),
+            requested: Arc::default(),
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

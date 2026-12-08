@@ -421,7 +421,6 @@ operation to exercise.
   service binds that frame to the tab, ref and revision to make the
   observation. Older hosts omit the optional field. Response bodies and the
   Chromium traces and recordings answer `unsupported` on a hosted workspace.
-  So does `network` with `AppKitHost`, which does not declare it.
   Takeover works with any host: the service keeps the lease itself.
 - Hosted refs include a scope and document revision (`e1~0.2`). A ref from
   before a document change, hand-back or reattach answers `stale_ref`.
