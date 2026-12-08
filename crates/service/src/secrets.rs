@@ -213,10 +213,12 @@ impl Redactor {
             if self.whole.is_empty() || (at > 0 && !b"=\"'".contains(&b[at - 1])) {
                 continue;
             }
+            // Once for all lengths, of which there are a few: ordinary JSON
+            // has a quote every few bytes.
+            if !work.spend(LOOKUP) {
+                return found;
+            }
             for end in self.whole_lengths.iter().map(|n| at + n) {
-                if !work.spend(LOOKUP) {
-                    return found;
-                }
                 let value = s.get(at..end);
                 if value.is_some_and(|v| self.whole.contains(v)) && ends_value(&s[end..]) {
                     found.push(at..end);
@@ -814,6 +816,18 @@ mod tests {
             s,
             r#"/?a=[secret]&b=1234&c=[secret] {"x":123,"y":"1234","z": "[secret]"}"#
         );
+    }
+
+    /// Typing, deleting and retyping leaves short values of several lengths.
+    #[test]
+    fn ordinary_json_stays_within_the_budget_of_short_values() {
+        let held = ["h", "hu", "hun", "hü", "hunter2"].map(str::to_owned);
+        let r = Redactor::passwords(&held).unwrap();
+        let item = r#"{"id":"1","sku":"A0","size":"S","c":"b","url":"~/p~/1?r=%20x","d":"A &amp; B <a href=~"x~">"},"#;
+        let mut s = item.replace('~', "\\").repeat(4000);
+        let before = s.clone();
+        r.str(&mut s);
+        assert!(s == before, "{} bytes left of {}", s.len(), before.len());
     }
 
     /// What ends in `%41` or holds an escape is a value as well.

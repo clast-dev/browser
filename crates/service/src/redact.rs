@@ -419,7 +419,9 @@ fn parameters(s: &str, oauth: bool) -> Vec<Range<usize>> {
     while let Some(eq) = s[from..].find('=').map(|at| from + at) {
         from = eq + 1;
         let first = eq.saturating_sub(MAX_NAME);
-        let part = |c: u8| !c.is_ascii_whitespace() && !b"?&#;=\"'<>\\`".contains(&c);
+        // Without `(`, `)` and `,`, a name would run across a script's
+        // expressions: `a&&(b.token=c`.
+        let part = |c: u8| !c.is_ascii_whitespace() && !b"?&#;=\"'<>\\`(),".contains(&c);
         let start = (first..eq)
             .rev()
             .find(|&i| !part(b[i]))
@@ -608,6 +610,7 @@ mod tests {
             r#"{"client_id":"app","error":{"code":401,"type":"x"},"code":"invalid_request"}"#,
             r#"{"grant_type":"x","code":401}"#,
             ";key=f(e);x=y;token=e.data;g(function(){return a})",
+            "e&&(r.token=n.value,o(r),c.x=1,d(function(){return 5}));",
         ] {
             assert_eq!(shown(harmless), harmless);
         }

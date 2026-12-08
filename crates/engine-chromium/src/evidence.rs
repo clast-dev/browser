@@ -616,6 +616,33 @@ mod tests {
         assert!(log.details("2").is_none());
     }
 
+    /// The headers' own time counts, not the event's, which can come after
+    /// the body. A cached response repeats the timing of an earlier one.
+    #[test]
+    fn the_response_time_is_between_the_start_and_the_end() {
+        for (headers_at, event_at, expected) in [(10.0, 10.5, 100.0), (2.0, 10.15, 150.0)] {
+            let mut log = Log::default();
+            for (method, params) in [
+                (
+                    "Network.requestWillBeSent",
+                    json!({"timestamp": 10.0, "request": {"url": "http://a/"}}),
+                ),
+                (
+                    "Network.responseReceived",
+                    json!({"timestamp": event_at, "response": {"status": 200,
+                        "timing": {"requestTime": headers_at, "receiveHeadersEnd": 100.0}}}),
+                ),
+                ("Network.loadingFinished", json!({"timestamp": 10.2})),
+            ] {
+                let mut params = params;
+                params["requestId"] = "1".into();
+                log.record(method, &params);
+            }
+            let response_ms = log.details("1").unwrap().response_ms.unwrap();
+            assert!((response_ms - expected).abs() < 0.01, "{response_ms}");
+        }
+    }
+
     #[test]
     fn bodies_are_cut_and_old_details_make_room() {
         let mut log = Log::default();
