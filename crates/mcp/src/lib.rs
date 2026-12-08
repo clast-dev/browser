@@ -10,6 +10,9 @@
 //!
 //! Messages are JSON-RPC 2.0, one per line (the MCP stdio transport).
 
+// The tool list is one `json!`, which expands token by token.
+#![recursion_limit = "256"]
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
@@ -29,6 +32,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
+use clast_browser_sdk::{ScriptsQuery, describe_scripts};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
@@ -562,6 +566,15 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             TAB,
             ("request", Kind::Str, true),
             ("max_bytes", Kind::Count, false),
+        ],
+        "scripts" => &[
+            TAB,
+            ("search", Kind::Str, false),
+            ("script", Kind::Str, false),
+            ("line", Kind::Count, false),
+            ("column", Kind::Count, false),
+            ("max_bytes", Kind::Count, false),
+            ("limit", Kind::Count, false),
         ],
         "tabs" => &[],
         "workflow" => &[
@@ -1534,6 +1547,18 @@ impl Session {
                 main.capture(c);
                 vec![text_item(body_text(&body?))]
             }
+            "scripts" => {
+                let query: ScriptsQuery = serde_json::from_value(args.clone()).map_err(|e| {
+                    Error::Service(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: e.to_string(),
+                    })
+                })?;
+                let searched = query.search.is_some();
+                let scripts = c.scripts(&tab, query).await;
+                main.capture(c);
+                vec![text_item(describe_scripts(&scripts?, searched))]
+            }
             "chromium_trace_start" | "chromium_record_start" => {
                 let done = if name == "chromium_trace_start" {
                     c.chromium_trace_start(&tab).await
@@ -2124,9 +2149,9 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
-/// `request` (#200).
+/// `request` (#200), 14 KiB since `scripts` (#203).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 13 * 1024 + 512;
+const TOOLS_BUDGET: usize = 14 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2158,6 +2183,7 @@ fn tools() -> Value {
     let r#ref = json!({ "type": "string", "description": "From the tab's latest snapshot." });
     let schema = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
     let on_tab = schema(json!({ "tab": tab }), &["tab"]);
+    let count = json!({ "type": "integer", "minimum": 0 });
     let tab_ref = |extra: Value, required: &[&str]| {
         let mut props = json!({ "tab": tab, "ref": r#ref });
         for (key, value) in extra.as_object().into_iter().flatten() {
@@ -2210,6 +2236,7 @@ fn tools() -> Value {
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" } }), &["tab"]) },
         { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
+        { "name": "scripts", "description": "The page's scripts: id, size, URL. search finds exact text in them and shows excerpts; script (an id) reads its source from line and column. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "search": string, "script": string, "line": count, "column": count, "max_bytes": count, "limit": count }), &["tab"]) },
         {
             "name": "workflow",
             "description": "Run steps on a tab in one call, such as [{\"step\":\"click\",\"ref\":\"e3\"}]. Stops at the first failure; returns the outcome and evidence handles. Steps and secrets: browser_help workflow.",

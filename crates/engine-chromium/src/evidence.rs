@@ -66,6 +66,16 @@ impl Log {
             .map(|r| r.url.clone())
     }
 
+    /// The latest request to `url`.
+    pub fn latest_to(&self, url: &str) -> Option<&NetworkRequest> {
+        self.requests.iter().rev().find(|r| r.url == url)
+    }
+
+    /// No request the tab made is missing from the list.
+    pub fn has_all_requests(&self) -> bool {
+        self.requests.len() < MAX_ENTRIES && !self.missed
+    }
+
     /// Everything kept about the request with this id.
     pub fn details(&self, id: &str) -> Option<RequestDetails> {
         let exchange = self.exchanges.iter().rev().find(|e| e.id == id)?;
