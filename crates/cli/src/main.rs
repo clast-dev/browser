@@ -35,6 +35,7 @@
 //! clast-browser scripts TAB [--search TEXT] [--script ID] [--line N [--column N]]
 //!     [--max-bytes N] [--limit N]  # the page's scripts, places that match, or
 //!     # one's source, with credentials as [redacted]; Chromium only
+//! clast-browser site-brief TAB [--json FILE]
 //! clast-browser tabs
 //! clast-browser close TAB
 //! clast-browser request-human TAB login|captcha|confirm|other [DETAIL]  # prints the request id
@@ -135,12 +136,12 @@ use clast_browser_sdk::{
     MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
     describe_request,
 };
-use clast_browser_sdk::{ScriptsQuery, describe_scripts};
+use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -298,6 +299,7 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["network-messages", _, _, options @ ..] if message_filter(options).is_some())
         || matches!(args, ["request", _, _, "--max-bytes", n] if n.parse::<u64>().is_ok())
         || matches!(args, ["scripts", _, options @ ..] if scripts_query(options).is_some())
+        || matches!(args, ["site-brief", tab] | ["site-brief", tab, "--json", _] if !tab.starts_with('-'))
         || matches!(args, ["notes", "watch", options @ ..] if watch::options(options).is_some())
         || matches!(args, ["journal", "save", _, options @ ..] if save_options(options).is_some())
         || matches!(args, ["run", name, options @ ..] if !name.starts_with('-') && run_options(options).is_some_and(|o| o.session.is_some() || o.tab.is_none()))
@@ -711,6 +713,15 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 let searched = query.search.is_some();
                 let scripts = c.scripts(&tab(t), query).await?;
                 println!("{}", describe_scripts(&scripts, searched));
+            }
+            ["site-brief", t, options @ ..] => {
+                let brief = c.site_brief(&tab(t)).await?;
+                if let ["--json", file] = options {
+                    let json = serde_json::to_vec_pretty(&brief)
+                        .map_err(|e| Error::Protocol(e.to_string()))?;
+                    tokio::fs::write(file, json).await.map_err(Error::Io)?;
+                }
+                println!("{}", describe_site_brief(&brief));
             }
             ["tabs"] => {
                 for t in c.list_tabs().await? {

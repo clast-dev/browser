@@ -80,6 +80,7 @@ mod scripts;
 mod secrets;
 mod sessions;
 mod signin;
+mod site_brief;
 mod spaces;
 mod tab_lifecycle;
 mod traffic;
@@ -611,6 +612,8 @@ struct Stream {
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
     journal: journal::Session,
+    brief: std::sync::Mutex<site_brief::Observations>,
+    brief_transition: tokio::sync::Mutex<()>,
     /// Who each of its commits belongs to, for the history (#97).
     history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
@@ -630,6 +633,8 @@ impl Stream {
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
+            brief: std::sync::Mutex::default(),
+            brief_transition: tokio::sync::Mutex::default(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
         })
@@ -641,6 +646,7 @@ impl Stream {
 
     /// Sends `event`; `person`: a host said the person started this commit.
     fn send_marked(&self, mut event: Event, person: bool) {
+        lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
         self.history.event(&event, person);
         if let Event::TabOpened { identity, .. } = &mut event
@@ -702,6 +708,7 @@ impl Stream {
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
         self.pickers.clear();
+        lock(&self.brief).browser_ended();
         self.tab_secrets.clear();
         self.journal.clear();
         self.human.clear();
@@ -2827,6 +2834,9 @@ impl<E: Engine> Service<E> {
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
+        if let Op::SiteBrief { tab } = &op {
+            return (self.site_brief(ws, access, tab, &caps).await, None);
+        }
         // Staging needs no browser and no tab.
         match op {
             Op::UploadStart { name, mime, size } => {
@@ -3024,32 +3034,65 @@ impl<E: Engine> Service<E> {
                     *lock(&dispatched.described) = Some(described);
                 }
             }
-            let action = dispatched.action.as_ref();
-            let action = action.filter(|_| caps.contains(&Capability::Traffic));
-            if let Some(action) = action
-                && let Some(tab) = tab_of(&mut op)
-                && let Ok(point) = context.traffic_point(&TabId(tab.clone())).await
+            let tracks_brief = caps.contains(&Capability::Traffic);
+            let action = dispatched.action.as_deref().filter(|_| tracks_brief);
+            let kind = tracks_brief.then(|| site_brief::action_kind(&op)).flatten();
+            let agent = matches!(access, Access::Agent | Access::Resumed | Access::Paired(_));
+            if let Some(kind) = kind
+                && let Some(raw) = tab_of(&mut op)
             {
-                ws.receipts
-                    .starts(action, client_tab(tab.clone(), epoch), point);
+                let tab = client_tab(raw.clone(), epoch);
+                let registered = lock(&ws.tabs).is_open(&tab);
+                if registered {
+                    site_brief::before_action(
+                        &*context,
+                        &ws.events,
+                        access,
+                        &tab,
+                        &TabId(raw.clone()),
+                    )
+                    .await;
+                }
+                if agent || action.is_some() {
+                    let point = context.traffic_point(&TabId(raw.clone())).await.ok();
+                    if let (Some(action), Some(point)) = (action, point) {
+                        ws.receipts.starts(action, tab.clone(), point);
+                    }
+                    if agent {
+                        lock(&ws.events.brief).action(&tab, kind, action, point);
+                    }
+                }
             }
-            let grant = match access {
-                Access::Paired(grant) => Some(grant.as_str()),
-                _ => None,
-            };
-            let result = self.executing(ws, &context, epoch, conn, grant, op).await;
+            let inspected = matches!(op, Op::Inspect { .. });
+            let result = self.executing(ws, &context, epoch, conn, access, op).await;
+            if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
+                lock(&ws.events.brief).inspected(access, tab, found);
+            }
             // All the traffic of a tab came after the action that opened it.
-            if let Some(action) = action
-                && let Ok(Reply::Tab { tab }) = &result
-                && let Ok(now) = context.traffic_point(&TabId(tab.clone())).await
-            {
-                let start = TrafficPoint {
+            if tracks_brief && let Ok(Reply::Tab { tab }) = &result {
+                let tab_id = client_tab(tab.clone(), epoch);
+                let tab = TabId(tab.clone());
+                let now = if agent || action.is_some() {
+                    context.traffic_point(&tab).await.ok()
+                } else {
+                    None
+                };
+                let start = now.map(|now| TrafficPoint {
                     requests: 0,
                     messages: 0,
                     ..now
-                };
-                ws.receipts
-                    .starts(action, client_tab(tab.clone(), epoch), start);
+                });
+                if let (Some(action), Some(start)) = (action, start) {
+                    ws.receipts.starts(action, tab_id.clone(), start);
+                }
+                if agent {
+                    let origin = site_brief::committed_origin(&*context, &tab).await;
+                    let mut brief = lock(&ws.events.brief);
+                    brief.opened(access, tab_id.clone(), origin);
+                    brief.action(&tab_id, "open", action, start);
+                } else {
+                    lock(&ws.events.brief).opened(access, tab_id, None);
+                }
             }
             result
         })
@@ -3127,11 +3170,11 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
-        grant: Option<&str>,
+        access: &Access,
         op: Op,
     ) -> Result<Reply, ErrorBody> {
         // Boxed: its future is large, and a workflow nests more under it.
-        match Box::pin(self.execute(entry, ws, epoch, conn, grant, op)).await {
+        match Box::pin(self.execute(entry, ws, epoch, conn, access, op)).await {
             Ok(reply) => Ok(reply),
             Err(Failure::Opened(dialog)) => Ok(Reply::DialogOpen {
                 dialog: wire_dialog(dialog, &self.nonce),
@@ -3220,6 +3263,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
+        access: &Access,
         tab: String,
         items: Vec<saved::Planned>,
         secrets: BTreeMap<String, SecretValue>,
@@ -3232,13 +3276,23 @@ impl<E: Engine> Service<E> {
         // moment after, are redacted too.
         let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
         let client = client_tab(tab.clone(), epoch);
+        let caps = self.caps(entry);
         // Not while the tab is recorded, nor while a recording starts
         // or stops; and its logs stay redacted.
         let _running = match &redactor {
             None => None,
             Some(r) => {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
-                Some(entry.events.tab_secrets.run(&client, r)?)
+                let running = entry.events.tab_secrets.run(&client, r)?;
+                if caps.contains(&Capability::Traffic) {
+                    // A close takes the brief's lock after the tab is no
+                    // longer open, so it releases what is kept here.
+                    let mut brief = lock(&entry.events.brief);
+                    if lock(&entry.tabs).is_open(&client) {
+                        brief.secret_workflow(access, &client, r);
+                    }
+                }
+                Some(running)
             }
         };
         let mark = entry.leases.mark(&client);
@@ -3255,7 +3309,6 @@ impl<E: Engine> Service<E> {
             Ok(())
         };
         let tab = TabId(tab);
-        let caps = self.caps(entry);
         let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
             if self.journal.recording() {
                 entry.events.journal.snapshot(&client, snap, false);
@@ -3316,7 +3369,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         epoch: u32,
         conn: u64,
-        grant: Option<&str>,
+        access: &Access,
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
@@ -3337,6 +3390,7 @@ impl<E: Engine> Service<E> {
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
             | Op::ListDevServers
+            | Op::SiteBrief { .. }
             | Op::ReviveSession { .. }
             | Op::ResumeSession { .. }
             | Op::ListJoinable
@@ -3385,6 +3439,7 @@ impl<E: Engine> Service<E> {
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
+                lock(&entry.events.brief).closed(&client);
                 entry.events.tab_secrets.close(&client);
                 entry.events.journal.close(&client);
                 entry.leases.remove(&client);
@@ -3527,7 +3582,9 @@ impl<E: Engine> Service<E> {
                 })
             }
             Op::FillLogin { tab, r#ref } => {
-                let grant = grant.ok_or_else(|| forbidden("only a join grant fills logins"))?;
+                let Access::Paired(grant) = access else {
+                    return Err(forbidden("only a join grant fills logins").into());
+                };
                 let client = client_tab(tab.clone(), epoch);
                 self.fill_login(entry, ws, conn, grant, (TabId(tab), &client), &r#ref)
                     .await
@@ -3974,13 +4031,20 @@ impl<E: Engine> Service<E> {
             }
             Op::Workflow {
                 tab,
-                steps,
+                mut steps,
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
+                let selectors = site_brief::workflow_selectors(&mut steps);
                 let items = steps.into_iter().map(saved::Planned::from).collect();
-                self.run_steps(entry, ws, epoch, conn, tab, items, secrets)
-                    .await
+                let client = client_tab(tab.clone(), epoch);
+                let reply = self
+                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
+                    .await?;
+                if let Reply::Workflow(report) = &reply {
+                    lock(&entry.events.brief).workflow(&client, report, selectors);
+                }
+                Ok(reply)
             }
             Op::RunSaved {
                 tab,
@@ -3997,7 +4061,7 @@ impl<E: Engine> Service<E> {
                 };
                 let shown = client_tab(tab.clone(), epoch);
                 let ran = self
-                    .run_steps(entry, ws, epoch, conn, tab, items, secrets)
+                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
                     .await?;
                 Ok(match ran {
                     Reply::Workflow(mut report) => {
@@ -7596,6 +7660,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ResponseBody { tab, .. }
         | Op::RequestDetails { tab, .. }
         | Op::Scripts { tab, .. }
+        | Op::SiteBrief { tab }
         | Op::ChromiumTraceStart { tab }
         | Op::ChromiumTraceStop { tab }
         | Op::ChromiumRecordStart { tab }
@@ -7740,6 +7805,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ResponseBody { .. }
         | Op::RequestDetails { .. }
         | Op::Scripts { .. }
+        | Op::SiteBrief { .. }
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::Takeover { .. }
@@ -7852,6 +7918,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Screenshot { .. } => Capability::Screenshot,
         Op::Console { .. } => Capability::Console,
         Op::Network { since: Some(_), .. } | Op::NetworkMessages { .. } => Capability::Traffic,
+        Op::SiteBrief { .. } => Capability::Traffic,
         Op::Network { .. } | Op::ResponseBody { .. } => Capability::Network,
         Op::RequestDetails { .. } => Capability::RequestDetails,
         Op::Scripts { .. } => Capability::Scripts,

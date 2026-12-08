@@ -53,6 +53,10 @@ fn bad_commands_print_usage_without_touching_the_service() {
         &["request", "t1", "r1", "--max-bytes", "x"],
         &["scripts", "t1", "--search"],
         &["scripts", "t1", "--line", "x"],
+        &["site-brief"],
+        &["site-brief", "--json"],
+        &["site-brief", "t1", "--json"],
+        &["site-brief", "t1", "--other", "brief.json"],
         &["inspect", "t1"],
         &["inspect", "t1", "--selector"],
         &["inspect", "t1", "e1", "--selector", "li"],
@@ -115,6 +119,8 @@ fn a_valid_command_without_a_token_says_how_to_get_one() {
     for args in [
         &["tabs"][..],
         &["select", "t1"],
+        &["site-brief", "t1"],
+        &["site-brief", "t1", "--json", "brief.json"],
         &[
             "pointer",
             "t1",

@@ -18,10 +18,16 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+mod site_brief;
 mod start;
 mod unit;
 pub use clast_browser_protocol::settings;
+pub use clast_browser_protocol::{
+    BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
+    SiteBrief,
+};
 pub use endpoint::{Endpoint, HostedTokens, parse_workspace_engine, session_key};
+pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args};
 
 use base64::Engine as _;
@@ -1835,6 +1841,15 @@ impl Client {
         let tab = tab.0.clone();
         match self.request(Op::Scripts { tab, query }).await? {
             Reply::Scripts(scripts) => Ok(*scripts),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// A read-only structural summary of the calling session's evidence for
+    /// the current origin of `tab`. Chromium supports this read.
+    pub async fn site_brief(&mut self, tab: &Tab) -> Result<SiteBrief> {
+        match self.request(Op::SiteBrief { tab: tab.0.clone() }).await? {
+            Reply::SiteBrief(brief) => Ok(*brief),
             other => Err(unexpected(other)),
         }
     }

@@ -1065,6 +1065,27 @@ pub struct Traffic {
     pub navigated: bool,
 }
 
+/// Traffic with the provenance and sequence needed for a site brief.
+pub struct BriefTraffic {
+    pub entries: Vec<BriefRequest>,
+    /// Matched headers from retained exchanges, by request ID. The service
+    /// uses these for redaction only, including for excluded resources.
+    pub credential_headers: std::collections::HashMap<String, Vec<(String, String)>>,
+    pub now: TrafficPoint,
+    pub dropped: u64,
+    pub missed_events: bool,
+}
+
+pub struct BriefRequest {
+    pub request: NetworkRequest,
+    /// The request's position in this tab's traffic log.
+    pub number: u64,
+    /// The document URL or HTTP Origin/Referer that identifies its sender.
+    pub document_url: Option<String>,
+    /// Whether a Document request navigated the tab's main frame.
+    pub main_frame: bool,
+}
+
 /// The messages of one WebSocket or event stream, oldest first. Nothing in
 /// it is redacted, as in [`RequestDetails`].
 #[derive(Clone)]
@@ -1182,6 +1203,8 @@ pub struct Script {
     pub id: String,
     /// The document's for an inline script.
     pub url: String,
+    /// The URL of the document it runs in: the page's, or a frame's.
+    pub document: String,
     pub inline: bool,
     pub module: bool,
     /// Where the source starts in what `url` names, from 1. 1:1 for an
@@ -1988,6 +2011,28 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Inspect)) }
     }
 
+    /// Counts a selector on an already loaded document without waking or
+    /// reloading it. `None` if no document can be read in place.
+    fn live_selector_count(
+        &self,
+        tab: &TabId,
+        selector: &str,
+        origin: &str,
+    ) -> impl Future<Output = Result<Option<u32>>> + Send {
+        let _ = (tab, selector, origin);
+        async { Err(EngineError::Unsupported(Capability::Inspect)) }
+    }
+
+    /// Pins an already awake tab for a group of reads. While the guard lives
+    /// idle maintenance cannot freeze or unload it. An asleep tab stays asleep.
+    fn hold_live_tab(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<Option<Box<dyn Send>>>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
+    }
+
     /// Makes every ref issued for the tab so far stale, as a navigation
     /// would, while the page stays as it is. Refs issued afterwards are new
     /// numbers, so an old ref never names another element.
@@ -2056,6 +2101,15 @@ pub trait Context: Send + Sync + 'static {
                 navigated: false,
             })
         }
+    }
+
+    fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> impl Future<Output = Result<BriefTraffic>> + Send {
+        let _ = (tab, credential_header);
+        async { Err(EngineError::Unsupported(Capability::Traffic)) }
     }
 
     /// The messages of the WebSocket or event stream `request` (an id from

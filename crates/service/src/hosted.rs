@@ -106,11 +106,14 @@ impl<C: Context> Context for Ctx<C> {
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;
         inspect(tab: &TabId, target: &InspectTarget, options: &InspectOptions) -> Option<Inspected>;
+        live_selector_count(tab: &TabId, selector: &str, origin: &str) -> Option<u32>;
+        hold_live_tab(tab: &TabId) -> Option<Box<dyn Send>>;
         forget_refs(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
         request_details(tab: &TabId, request: &str) -> RequestDetails;
         traffic_point(tab: &TabId) -> TrafficPoint;
         network_since(tab: &TabId, since: Option<TrafficPoint>) -> Traffic;
+        brief_traffic(tab: &TabId, credential_header: fn(&str) -> bool) -> clast_browser_engine::BriefTraffic;
         network_messages(tab: &TabId, request: &str, since: Option<TrafficPoint>) -> Messages;
         scripts(tab: &TabId, query: &ScriptQuery, until: Instant) -> PageScripts;
         typed_passwords(tab: &TabId) -> Vec<String>;

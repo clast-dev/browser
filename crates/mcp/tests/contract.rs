@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[path = "../../../tests/support/site_brief.rs"]
+mod shop;
+
 /// Longest wait for one reply. Navigations time out on their own well before.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -839,6 +842,7 @@ async fn lists_the_tools() {
             "request",
             "response_body",
             "scripts",
+            "site_brief",
             "workflow",
             "run_saved",
             "evidence",
@@ -1840,6 +1844,886 @@ async fn until(mcp: &mut Mcp, name: &str, args: Value, needles: &[&str]) -> Stri
 }
 
 #[tokio::test]
+async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
+    use clast_browser_sdk::{BriefGap, BriefSource, BriefType, ErrorCode, Tab};
+
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let state = browser.state.path();
+    let socket = state.join("browser.sock");
+    let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env("CLAST_BROWSER_STATE_DIR", state)
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let mut replies = Vec::new();
+    let opened = mcp
+        .ok("open", json!({"url": shop.url("/"), "action": "open-shop"}))
+        .await;
+    let tab = Tab(opened
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("opened tab ")
+        .to_owned());
+    replies.push(opened);
+    let args = json!({"tab": &tab.0});
+
+    // Same origin in the same window and in a separate workspace.
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let hosted = host
+        .open_tab(Some(&shop.url("/hostprivate")))
+        .await
+        .unwrap();
+    host.set_joinable(Some("Fixture shop")).await.unwrap();
+    let mut host_events = Client::connect(&socket, &grant.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    let mut pairing = Client::pair(&socket).await.unwrap();
+    let answer = async {
+        while let Some(event) = host_events.next().await.unwrap() {
+            match event {
+                Event::JoinRequested { request, .. } => {
+                    host.answer_join(request, true).await.unwrap()
+                }
+                Event::Joined { .. } => return,
+                _ => {}
+            }
+        }
+    };
+    let (joined, ()) = tokio::time::timeout(PAIRING_WAIT, async {
+        tokio::join!(
+            pairing.request_join(&grant.workspace, "another fixture agent"),
+            answer
+        )
+    })
+    .await
+    .unwrap();
+    let mut joined = Client::connect(&socket, &joined.unwrap().token)
+        .await
+        .unwrap();
+    let joined_tab = joined
+        .open_tab(Some(&shop.url("/joinedprivate")))
+        .await
+        .unwrap();
+    assert_eq!(
+        joined.site_brief(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        sdk.site_brief(&joined_tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    let other = owner.create_chromium_workspace().await.unwrap();
+    let mut other = Client::connect(&socket, &other.token).await.unwrap();
+    other
+        .open_tab(Some(&shop.url("/otherprivate")))
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.site_brief(&hosted).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    // The session has seen two detail pages in another tab, which is on
+    // the same origin. Numeric and opaque item IDs become one path.
+    let detail = sdk
+        .open_tab(Some(&shop.url("/item/7#detail-fragment-canary")))
+        .await
+        .unwrap();
+    sdk.navigate(&detail, &shop.url("/item/saffron-teapot"))
+        .await
+        .unwrap();
+    sdk.navigate(&detail, &shop.peer_url("/elsewhere"))
+        .await
+        .unwrap();
+    replies.push(
+        until(
+            &mut mcp,
+            "network",
+            json!({"tab": &detail.0, "url_contains": "/api/foreigncanary"}),
+            &["/api/foreigncanary"],
+        )
+        .await,
+    );
+    replies.push(
+        mcp.ok(
+            "workflow",
+            json!({
+                "tab": &tab.0, "action": "shop-search",
+                "secrets": {"key": shop::SECRET},
+                "steps": [
+                    {"step":"fill","selector":"#private-input","secret":"key"},
+                    {"step":"click","selector":"#search"},
+                    {"step":"wait","text":"Search finished","timeout_ms":10000}
+                ]
+            }),
+        )
+        .await,
+    );
+    replies.push(
+        mcp.ok("inspect", json!({"tab": &tab.0, "selector": "#results"}))
+            .await,
+    );
+    for selector in ["#results > li", r#"[data-testid="refresh2"]"#] {
+        replies.push(
+            mcp.ok("inspect", json!({"tab": &tab.0, "selector": selector}))
+                .await,
+        );
+    }
+    replies.push(
+        mcp.ok(
+            "inspect",
+            json!({
+                "tab": &tab.0, "selector": r#"[data-example="selector-canary"]"#
+            }),
+        )
+        .await,
+    );
+    let traffic = mcp
+        .ok(
+            "network",
+            json!({"tab": &tab.0, "url_contains": "/api/search"}),
+        )
+        .await;
+    let id = traffic.split_whitespace().next().unwrap();
+    replies.push(
+        mcp.ok("request", json!({"tab": &tab.0, "request": id}))
+            .await,
+    );
+    replies.push(traffic);
+
+    let snapshot = mcp.ok("snapshot", args.clone()).await;
+    let refresh = ref_of(&snapshot, "Refresh availability");
+    replies.push(snapshot);
+    replies.push(
+        mcp.ok("click", json!({"tab": &tab.0, "ref": refresh}))
+            .await,
+    );
+    replies.push(until(&mut mcp, "snapshot", args.clone(), &["Refreshed"]).await);
+
+    let n = shop.request_count();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let text = mcp.ok("site_brief", args.clone()).await;
+    assert_eq!(shop.request_count(), n, "a read sent traffic to the shop");
+    assert!(text.contains("<<<untrusted-page-content"), "{text}");
+    assert!(brief.untrusted);
+    assert!(
+        brief.pages.iter().any(|page| page == "/item/{id}"),
+        "{brief:?}"
+    );
+    let items = |path| brief.endpoints.iter().filter(move |e| e.path == path);
+    let detail_api = items("/api/item/{id}")
+        .next()
+        .expect("grouped detail endpoint");
+    assert_eq!(detail_api.method.as_deref(), Some("GET"));
+    assert_eq!(detail_api.parameters, ["currency"]);
+    assert_eq!(detail_api.statuses, [200]);
+    assert!(
+        detail_api
+            .response
+            .iter()
+            .any(|f| f.field == "description" && f.types == [BriefType::String])
+    );
+    assert_eq!(items("/api/item/{id}").count(), 1);
+    let owners = items("/api/item/{id}/owners").next().unwrap();
+    assert!(
+        owners
+            .response
+            .iter()
+            .any(|field| field.field == "owners.{key}.active")
+    );
+    let downloads = items("/api/item/{id}/downloads").next().unwrap();
+    assert!(
+        downloads
+            .response
+            .iter()
+            .any(|field| field.field == "count")
+    );
+    let external = items("/api/external").next().unwrap();
+    assert_eq!(external.origin.as_deref(), Some(shop.peer_url("").as_str()));
+    assert_eq!(external.source, BriefSource::Traffic);
+    assert!(
+        external
+            .response
+            .iter()
+            .any(|field| field.field == "availability")
+    );
+    assert_eq!(brief.gaps[&BriefGap::StaticResourcesExcluded], 110);
+    assert!(
+        !brief.gaps.contains_key(&BriefGap::RequestsOmitted),
+        "{brief:?}"
+    );
+    for (selector, matches) in [("#results > li", 2), (r#"[data-testid="refresh2"]"#, 1)] {
+        assert!(
+            brief
+                .elements
+                .iter()
+                .any(|element| element.selector == selector && element.matches == matches)
+        );
+    }
+    let graphql: Vec<_> = items("/api/graphql").collect();
+    assert_eq!(graphql.len(), 2, "{brief:?}");
+    assert_ne!(graphql[0].operation.unwrap(), graphql[1].operation.unwrap());
+    for name in ["Prices", "Stock"] {
+        assert!(
+            graphql
+                .iter()
+                .any(|endpoint| endpoint.operation_name.as_deref() == Some(name))
+        );
+    }
+    assert!(graphql.iter().any(|e| {
+        e.request
+            .iter()
+            .any(|f| f.field == "variables.limit" && f.types == [BriefType::Number])
+    }));
+    assert!(graphql.iter().any(|e| {
+        e.response
+            .iter()
+            .any(|f| f.field == "data.stock" && f.types == [BriefType::Boolean])
+    }));
+    assert_eq!(
+        items("/api/recommendations").next().unwrap().source,
+        BriefSource::Script
+    );
+    assert_eq!(
+        items("/api/suggestions/{id}").next().unwrap().source,
+        BriefSource::Script
+    );
+    assert_eq!(
+        items("/api/search").next().unwrap().source,
+        BriefSource::Traffic
+    );
+    assert!(
+        brief
+            .gaps
+            .contains_key(&BriefGap::ScriptEndpointsUnexercised)
+    );
+    let search = brief
+        .endpoints
+        .iter()
+        .position(|e| e.path == "/api/search")
+        .unwrap();
+    assert!(
+        search
+            < brief
+                .endpoints
+                .iter()
+                .position(|e| e.path == "/api/external")
+                .unwrap()
+    );
+    let action = brief
+        .actions
+        .iter()
+        .find(|action| action.id.as_deref() == Some("shop-search"))
+        .unwrap();
+    assert_eq!(action.kind, "workflow");
+    assert!(action.requests.contains(&(search as u32)), "{action:?}");
+    assert!(
+        brief
+            .actions
+            .iter()
+            .find(|action| action.id.as_deref() == Some("open-shop"))
+            .is_none_or(|action| { !action.requests.contains(&(search as u32)) })
+    );
+    let refresh = brief
+        .endpoints
+        .iter()
+        .position(|e| e.path == "/api/refresh")
+        .unwrap();
+    assert!(
+        brief.actions.iter().any(|action| {
+            action.kind == "click" && action.id.is_none() && action.requests == [refresh as u32]
+        }),
+        "{brief:?}"
+    );
+
+    // Learn the origin, path, names and selector from MCP's text.
+    let mut lines = text.lines();
+    let origin = lines
+        .next()
+        .unwrap()
+        .split_once(" origin=")
+        .unwrap()
+        .1
+        .strip_suffix(">>>")
+        .unwrap();
+    assert_eq!(format!("{origin}/"), shop.url("/"));
+    assert_eq!(brief.origin.as_deref(), Some(origin));
+    let endpoint = lines
+        .find(|line| line.contains("GET /api/search [observed in traffic]"))
+        .unwrap();
+    let path = endpoint.split_whitespace().nth(2).unwrap();
+    let names = lines
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("Query: ")
+        .unwrap();
+    let [limit, query, sort]: [&str; 3] = names.split(", ").collect::<Vec<_>>().try_into().unwrap();
+    let response = lines
+        .find(|line| line.trim_start().starts_with("Response:"))
+        .unwrap();
+    assert!(
+        response.contains("items (array)")
+            && response.contains("items[].name (string)")
+            && response.contains("items[].price (number)")
+            && response.contains("utf8 (boolean)"),
+        "{response}"
+    );
+    let selector = text
+        .lines()
+        .find(|line| line.starts_with("Selector #results "))
+        .unwrap();
+    assert!(selector.ends_with("1 match"), "{selector}");
+    let selector = selector.split_whitespace().nth(1).unwrap();
+    let page = mcp
+        .ok(
+            "workflow",
+            json!({
+                "tab": &tab.0, "steps":[{"step":"extract", "selector": selector}]
+            }),
+        )
+        .await;
+    let replayed = shop::search(origin, path, query, limit, sort).await;
+    assert_eq!(replayed["total"], 2, "{replayed}");
+    let first_extract = page
+        .lines()
+        .skip_while(|line| !line.starts_with("<<<untrusted-page-content"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("<<<end-untrusted-page-content"));
+    let page_names: Vec<_> = first_extract
+        .map(str::trim)
+        .filter(|line| !matches!(*line, "" | "•"))
+        .collect();
+    let replayed_names: Vec<_> = replayed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(page_names, replayed_names, "{page}");
+    replies.push(page);
+    replies.push(text.clone());
+    for reply in &replies {
+        for secret in [
+            shop::COOKIE,
+            shop::BEARER,
+            shop::SECRET,
+            "workflow%2Fsecret",
+            "workflow%252Fsecret",
+        ] {
+            assert!(!reply.contains(secret), "{reply}");
+        }
+    }
+    let serialized = serde_json::to_string(&brief).unwrap();
+    for value in [
+        shop::COOKIE,
+        shop::BEARER,
+        shop::SECRET,
+        "workflow%2Fsecret",
+        "workflow%252Fsecret",
+        "graphql-literal-canary",
+        "selector-canary",
+        "fragment-canary",
+        "value-canary",
+        "static-shop-cookie-canary",
+        "saffron-teapot",
+        "reader@example.test",
+        "reader%40example.test",
+        "buyer@example.test",
+        "Private fixture title",
+        "Hidden detail title",
+        "Desk lamp",
+        "hostprivate",
+        "joinedprivate",
+        "otherprivate",
+        "elsewhere",
+        "foreigncanary",
+    ] {
+        assert!(
+            !text.contains(value) && !serialized.contains(value),
+            "{value}: {text}\n{serialized}"
+        );
+    }
+    println!("{text}");
+
+    mcp.ok(
+        "workflow",
+        json!({"tab": &tab.0, "steps":[{"step":"click", "selector":"#hide"}]}),
+    )
+    .await;
+    let changed = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        changed
+            .elements
+            .iter()
+            .any(|element| element.selector == "#results" && element.matches == 0)
+    );
+    host.navigate(&tab, &shop.url("/hostprivate"))
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.site_brief(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn site_brief_reports_unloaded_selectors_without_loading_the_tab() {
+    use clast_browser_sdk::{BriefGap, Tab, Target};
+
+    let browser = browser_with(Some(1)).await;
+    let shop = shop::Shop::start().await;
+    let state = browser.state.path();
+    let socket = state.join("browser.sock");
+    let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = sdk.open_tab(Some(&shop.url("/"))).await.unwrap();
+    sdk.inspect(&tab, Target::Selector("#results".into()), None, None)
+        .await
+        .unwrap();
+    let Tab(other) = sdk.open_tab(Some(&shop.url("/item/7"))).await.unwrap();
+    let before = shop.request_count();
+    assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(brief.pages.iter().any(|page| page == "/"));
+    assert!(brief.gaps.contains_key(&BriefGap::SelectorsUnavailable));
+    assert!(brief.gaps.contains_key(&BriefGap::ScriptSourcesOmitted));
+    assert!(brief.elements.iter().all(|element| element.tab == other));
+    assert_eq!(shop.request_count(), before);
+    assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
+}
+
+async fn brief_clients(browser: &Browser) -> (Client, Client) {
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    (
+        Client::connect(&socket, &grant.token).await.unwrap(),
+        Client::connect(&socket, &grant.token).await.unwrap(),
+    )
+}
+
+async fn wait_for_brief_tab(sdk: &mut Client, tab: &clast_browser_sdk::Tab, ready: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sdk.tab_info(tab).await.unwrap().url.contains(ready) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture did not navigate");
+}
+
+#[tokio::test]
+async fn site_brief_leaves_out_script_hints_of_another_sites_frame() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk.open_tab(Some(&shop.url("/framed"))).await.unwrap();
+    // The frame's script is there to be found.
+    let query = clast_browser_sdk::ScriptsQuery {
+        search: Some("framehint".into()),
+        ..Default::default()
+    };
+    let found = sdk.scripts(&tab, query).await.unwrap();
+    assert!(clast_browser_sdk::describe_scripts(&found, true).contains("framehint"));
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let hint = |path: &str| brief.endpoints.iter().any(|e| e.path == path);
+    assert!(hint("/api/ownhint"), "{brief:?}");
+    assert!(!hint("/api/framehint"), "{brief:?}");
+}
+
+#[tokio::test]
+async fn site_brief_learns_credentials_before_filtering_the_requesting_site() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.peer_url("/auth-then-shop")))
+        .await
+        .unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, shop::FOREIGN).await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}"),
+        "{brief:?}"
+    );
+    assert!(
+        brief.endpoints.iter().all(|e| e.path != "/api/refresh"),
+        "{brief:?}"
+    );
+    assert!(
+        !serde_json::to_string(&brief)
+            .unwrap()
+            .contains(shop::FOREIGN)
+    );
+    assert!(!clast_browser_sdk::describe_site_brief(&brief).contains(shop::FOREIGN));
+}
+
+#[tokio::test]
+async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_close() {
+    let browser = browser_with(Some(2)).await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let secret = "quietsecret";
+    let password = "quietpass";
+    let oldest = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    let report = sdk
+        .workflow_with_secrets(
+            &oldest,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"},
+                {"step":"fill","selector":"#password","text":password},
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":secret})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    for _ in 0..7 {
+        sdk.open_tab(Some(&shop.peer_url("/otherprivate")))
+            .await
+            .unwrap();
+    }
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url(&format!("/item/7/feed/{secret}/{password}")),
+        ))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}/{id}"),
+        "{brief:?}"
+    );
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for value in [secret, password] {
+        assert!(!json.contains(value) && !text.contains(value));
+    }
+    sdk.close_tab(&oldest).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page.ends_with(&format!("/{secret}/{password}"))),
+        "{brief:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let shared = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    host.take_over(&shared).await.unwrap();
+    let report = host
+        .workflow_with_secrets(
+            &shared,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"}
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":"fixturehost"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    host.hand_back(&shared).await.unwrap();
+
+    let report = sdk
+        .workflow_with_secrets(
+            &shared,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                {"step":"fill","selector":"#private-input","secret":"key"},
+                {"step":"fill","selector":"#password","secret":"password"},
+                {"step":"click","selector":"#password["},
+            ]))
+            .unwrap(),
+            serde_json::from_value(json!({"key":"quietsecret","password":"quietpass"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(report.failed.unwrap().step, 3);
+
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url("/item/7/feed/quietsecret/quietpass/fixturehost"),
+        ))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/{id}/{id}/fixturehost")
+    );
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for value in ["quietsecret", "quietpass"] {
+        assert!(!json.contains(value) && !text.contains(value));
+    }
+
+    sdk.close_tab(&shared).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/quietsecret/quietpass/fixturehost")
+    );
+}
+
+#[tokio::test]
+async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let shared = host
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    for (client, value) in [(&mut host, "fixturehost"), (&mut sdk, "fixtureagent")] {
+        let report = client
+            .workflow_with_secrets(
+                &shared,
+                serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                    {"step":"fill","selector":"#private-input","secret":"key"}
+                ]))
+                .unwrap(),
+                serde_json::from_value(json!({"key": value})).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(report.failed.is_none(), "{report:?}");
+    }
+
+    let tab = sdk
+        .open_tab(Some(&shop.url("/item/7/feed/fixtureagent/fixturehost")))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for reply in [&json, &text] {
+        assert!(
+            reply.contains("/item/{id}/feed/{id}/fixturehost"),
+            "{reply}"
+        );
+        assert!(!reply.contains("fixtureagent"), "{reply}");
+    }
+
+    host.close_tab(&shared).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/fixtureagent/fixturehost"),
+        "{brief:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url("/item/7/feed/fixtureperson/fixturebefore/fixtureafter"),
+        ))
+        .await
+        .unwrap();
+    let private = host
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    let shared = sdk
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    for (person, tab, value) in [
+        (true, &private, "fixtureperson"),
+        (false, &shared, "fixturebefore"),
+        (true, &shared, "fixtureafter"),
+    ] {
+        let client = if person { &mut host } else { &mut sdk };
+        let report = client
+            .workflow(
+                tab,
+                serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                    {"step":"fill","selector":"#password","text":value}
+                ]))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(report.failed.is_none(), "{report:?}");
+    }
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    let json = serde_json::to_string(&brief).unwrap();
+    assert!(
+        text.contains("/item/{id}/feed/fixtureperson/{id}/fixtureafter"),
+        "{text}"
+    );
+    assert!(
+        json.contains("/item/{id}/feed/fixtureperson/{id}/fixtureafter"),
+        "{json}"
+    );
+    assert!(!text.contains("fixturebefore") && !json.contains("fixturebefore"));
+}
+
+#[tokio::test]
+async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.peer_url("/redirect-to-shop")))
+        .await
+        .unwrap();
+    let report = sdk
+        .workflow_with_secrets(
+            &tab,
+            serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(
+                json!([{"step":"click","selector":"#hide"}]),
+            )
+            .unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_none(), "{report:?}");
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .actions
+            .iter()
+            .any(|a| a.kind == "workflow" && a.requests.is_empty()),
+        "{brief:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sdk.tab_info(&tab).await.unwrap().title.text != "Budget ready" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture did not finish its requests");
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let json = serde_json::to_value(&brief).unwrap();
+    assert!(
+        json["gaps"]["body_budget_exceeded"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{brief:?}"
+    );
+    let post = brief
+        .endpoints
+        .iter()
+        .find(|e| e.method.as_deref() == Some("POST") && e.path == "/api/large")
+        .unwrap();
+    assert!(post.request.is_empty(), "{post:?}");
+    assert!(
+        post.response.iter().any(|f| f.field == "payload"),
+        "{post:?}"
+    );
+}
+
+#[tokio::test]
+async fn site_brief_leaves_a_tab_available_for_concurrent_eviction() {
+    let browser = browser_with(Some(2)).await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, mut second) = brief_clients(&browser).await;
+    let a = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    let b = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
+    for tab in [&a, &b] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sdk.tab_info(tab).await.unwrap().title.text != "Budget ready" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fixture did not finish its requests");
+    }
+    let (brief, opened) = tokio::join!(sdk.site_brief(&b), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        second.open_tab(Some(&shop.url("/item/7"))).await
+    },);
+    assert!(!brief.unwrap().endpoints.is_empty());
+    assert!(opened.is_ok(), "{opened:?}");
+}
+
+#[tokio::test]
+async fn site_brief_reports_unsupported_when_the_engine_has_no_traffic_record() {
+    let mut fixture = PairingFixture::start().await;
+    let grant = fixture.owner.create_chromium_workspace().await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env("CLAST_BROWSER_STATE_DIR", fixture.state.path())
+            .env("CLAST_BROWSER_SOCKET", &fixture.socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let error = mcp.err("site_brief", json!({"tab": "t1"})).await;
+    assert!(error.starts_with("unsupported:"), "{error}");
+}
+
+#[tokio::test]
 async fn console_network_and_a_response_body() {
     let (browser, base) = (browser().await, fixtures().await);
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -2059,6 +2943,10 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("response_body", json!({ "tab": "t1" })),
         ("scripts", json!({ "tab": "t1", "line": -1 })),
         ("scripts", json!({ "tab": "t1", "search": 1 })),
+        (
+            "site_brief",
+            json!({ "tab": "t1", "origin": "http://example.test" }),
+        ),
         (
             "response_body",
             json!({ "tab": "t1", "request": "r1", "max_bytes": -1 }),

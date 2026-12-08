@@ -3572,6 +3572,54 @@ impl Context for ChromiumContext {
         parse_inspected(&json?, target)
     }
 
+    async fn hold_live_tab(&self, tab: &TabId) -> Result<Option<Box<dyn Send>>> {
+        let tab = self
+            .slot(tab, |slot| match slot {
+                Slot::Live(tab) => Some(tab.clone()),
+                Slot::Unloaded(_) => None,
+            })
+            .await?;
+        if let Some(tab) = tab
+            && !*tab.frozen.lock().await
+        {
+            return Ok(Some(Box::new(tab)));
+        }
+        Ok(None)
+    }
+
+    async fn live_selector_count(
+        &self,
+        tab: &TabId,
+        selector: &str,
+        origin: &str,
+    ) -> Result<Option<u32>> {
+        let Some(tab) = self
+            .slot(tab, |slot| match slot {
+                Slot::Live(tab) => Some(tab.clone()),
+                Slot::Unloaded(_) => None,
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let _busy = tab.busy.lock().await;
+        if *tab.frozen.lock().await {
+            return Ok(None);
+        }
+        let revision = tab.revision.get();
+        let (css, origin) = (json!(selector), json!(origin));
+        let count = self
+            .in_world(
+                &tab,
+                &format!("location.origin === {origin} ? Document.prototype.querySelectorAll.call(document, {css}).length : null"),
+            )
+            .await?;
+        if tab.revision.get() != revision {
+            return Ok(None);
+        }
+        Ok(count.as_u64().and_then(|n| u32::try_from(n).ok()))
+    }
+
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
@@ -4052,6 +4100,18 @@ impl Context for ChromiumContext {
     async fn network_since(&self, tab: &TabId, since: Option<TrafficPoint>) -> Result<Traffic> {
         let log = self.log(tab).await?;
         Ok(log.lock().unwrap_or_else(|e| e.into_inner()).traffic(since))
+    }
+
+    async fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> Result<clast_browser_engine::BriefTraffic> {
+        let log = self.log(tab).await?;
+        Ok(log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .brief_traffic(credential_header))
     }
 
     async fn network_messages(
@@ -5087,6 +5147,33 @@ mod tests {
         assert!(
             (216.0..219.0).contains(&got[0]) && (132.0..135.0).contains(&got[1]),
             "{log}; the mark is at 216..219, 132..135"
+        );
+    }
+
+    #[tokio::test]
+    async fn site_brief_read_guard_never_thaws_a_frozen_tab() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let guard = context.hold_live_tab(&tab).await.unwrap().unwrap();
+        assert!(
+            context
+                .freeze_idle(Duration::ZERO)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(guard);
+        assert_eq!(
+            context.freeze_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        assert!(context.hold_live_tab(&tab).await.unwrap().is_none());
+        assert!(
+            context
+                .live_selector_count(&tab, "body", "null")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

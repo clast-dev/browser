@@ -595,7 +595,8 @@ sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
-[Requests](#requests)), `scripts` (see [Scripts](#scripts)), plus
+[Requests](#requests)), `scripts` (see [Scripts](#scripts)),
+`site_brief` (see [Site brief](#site-brief)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
@@ -1484,6 +1485,75 @@ answer `unsupported`. The list leaves out:
 - WebAssembly;
 - a script that ran once, whose code the browser freed, and that is no longer in
   a `<script>` tag of the main document.
+
+## Site brief
+
+`site_brief` (SDK `Client::site_brief`, CLI `clast-browser site-brief TAB`)
+summarizes the current HTTP or HTTPS origin of a tab opened by this session.
+Use `clast-browser site-brief TAB --json brief.json` to print the same summary
+and save its structured evidence to a file. Both forms show the origin with
+the same credential redaction as cross-origin destinations.
+
+- Paths keep route words and replace IDs with `{id}` when their shape,
+  observed values or repeated requests provide evidence. A word-like slug
+  seen once with no other evidence can remain. Query parameters appear by
+  name. JSON and form bodies contribute field paths and types, and
+  `{key}` marks withheld names. The brief checks a JSON object's full key set
+  for copies of observed response strings, including strings from arrays.
+  The brief masks the keys when they all match observed response strings,
+  or when the object's values share a type and at least two keys match.
+  Repeated fetches use the same rule. GraphQL operations and batches have
+  brief-local numbers. A single operation shows its name when safe.
+  Persisted query hashes and document IDs stay private.
+- Traffic endpoints include documents, Fetch, XHR, event streams, WebSocket
+  handshakes and form posts. Cross-origin calls from the selected origin's
+  pages show their destination origin. Same-site endpoints come first.
+  Static assets and requests with unknown provenance count toward gaps.
+- Script hints come from relative `fetch` strings and simple URL templates
+  in current pages. They carry no observed method, status or body.
+- Actions report the call kind and any safe caller-supplied ID. They list
+  requests started before the next recorded action in that tab. Background
+  requests can fall in the same interval.
+- Structural document selectors from `inspect` and workflows carry current
+  match counts, including zero. Word-like test IDs can appear. Attribute
+  values such as titles, link targets and input values are withheld.
+
+The brief reads recent evidence from up to eight tabs opened by the asking
+session. Requesting a brief for a tab used by another caller returns
+`forbidden`. The brief excludes other tabs used by another caller. If
+ownership changes during the read, the brief returns `busy` and the caller
+can retry. Focusing a tab preserves its ownership.
+
+Redaction uses retained traffic across the session's sites, typed passwords
+from its open tabs, and workflow secrets that the asking caller supplied in
+any open tab. This includes tabs outside the eight-tab sample. A mixed tab
+contributes password evidence captured before handover. Closing a tab or
+ending the browser releases that evidence.
+
+The brief learns copies of credentials from retained traffic. A recognized
+credential name qualifies a value unless it is all lowercase ASCII letters and
+shorter than eight bytes. JSON numbers under credential names qualify when they
+have at least four digits. So do values in a list under such a name, and values
+in an object there that look like credentials. A cookie with an ordinary name
+also qualifies if its value has eight bytes or more and mixes letters and
+digits, or mixes upper and lowercase letters and punctuation with at least
+eight distinct bytes. Full URLs and paths starting with `/`, `./` or `../` are
+ignored. Basic uses the password when present and the username when the
+password is empty. Only secret Digest parameters qualify. Learned values under
+eight bytes match whole tokens. Longer values also match inside names if they
+fit in the rendered text. Workflow secrets and typed passwords use their usual
+stricter matching.
+
+The brief sends no requests to the site and leaves frozen or unloaded tabs
+asleep. Gaps count missing and omitted evidence, including expired recordings,
+unavailable documents and bodies skipped by the shared 3 MiB parsing limit.
+The service caps the brief at 96 endpoint requests, 48 endpoints and 64 fields
+per schema.
+Page titles, body values, headers and script source stay outside the brief.
+When the text reaches its limit, it counts the pages and endpoints left out.
+Treat both forms as untrusted page evidence.
+Chromium only. Other engines answer `unsupported` when they lack traffic
+recording.
 
 ## Credentials in replies
 

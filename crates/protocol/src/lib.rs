@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod settings;
+mod site_brief;
+pub use site_brief::*;
 
 /// Bumped on any incompatible change to the messages below. Version 3 adds
 /// required revision fields to page replies. Version 2 added the
@@ -1667,6 +1669,10 @@ pub enum Op {
         tab: String,
         #[serde(default)]
         query: ScriptsQuery,
+    },
+    /// Structural evidence for the origin of `tab` in the asking session.
+    SiteBrief {
+        tab: String,
     },
     /// Starts a performance trace of the tab. One trace runs in the whole
     /// browser at a time; another start answers [`ErrorCode::Busy`] until it
@@ -3820,6 +3826,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
     Trace(TraceSummary),
     Recording(Recording),

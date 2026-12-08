@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Private fixture title</title>
+<h1>Fixture shop</h1>
+<button id="search">Search the fixture shop</button>
+<button id="refresh" data-testid="refresh2">Refresh availability</button>
+<button id="hide">Hide the result list</button>
+<input id="private-input" aria-label="Private input">
+<div data-example="selector-canary" hidden></div>
+<ul id="results"></ul>
+<p id="state" role="status">Ready</p>
+<script>
+const headers = {authorization: 'Bearer fixture-shop-bearer'};
+const list = document.querySelector('#results');
+const state = document.querySelector('#state');
+const input = document.querySelector('#private-input');
+
+for (let index = 0; index < 110; index++) {
+  const image = new Image();
+  image.hidden = true;
+  document.body.append(image);
+  image.src = '/assets/dot?index=' + index;
+}
+
+document.querySelector('#search').onclick = async () => {
+  const search = await fetch('/api/search?q=lamp&limit=2&sort=price', {headers});
+  const {items} = await search.json();
+  for (const {id, name} of items) {
+    const row = document.createElement('li');
+    row.textContent = name;
+    list.append(row);
+    await fetch('/api/item/' + id + '?currency=USD', {headers});
+  }
+  await fetch('/api/item/7/owners', {headers});
+  await fetch('/api/item/7/downloads', {headers});
+  await fetch('http://__PEER__/api/external');
+  for (const [operationName, query] of [
+    ['Prices', 'query Prices { prices(filter: "graphql-literal-canary") }'],
+    ['Stock', 'query Stock { stock }'],
+  ]) {
+    await fetch('/api/graphql', {
+      method: 'POST',
+      headers: {...headers, 'content-type': 'application/json'},
+      body: JSON.stringify({operationName, query, variables: {limit: 2}}),
+    });
+  }
+  const key = input.value;
+  input.value = '';
+  const fields = {
+    ['reader@example.test']: 1,
+    ['fixture-shop-cookie']: 2,
+    ['fixture-shop-bearer']: 3,
+    [encodeURIComponent(key)]: key,
+  };
+  await fetch('/api/private/' + encodeURIComponent(key) + '?' + new URLSearchParams({
+    'reader@example.test': 'value-canary',
+    'fixture-shop-bearer': 'value-canary',
+    [encodeURIComponent(key)]: key,
+  }), {
+    method: 'POST',
+    headers: {...headers, 'content-type': 'application/json'},
+    body: JSON.stringify({fields}).replace('fixture-shop-bearer', '\\u0066ixture-shop-bearer'),
+  });
+  state.textContent = 'Search finished';
+};
+
+document.querySelector('#refresh').onclick = async () => {
+  await fetch('/api/refresh');
+  state.textContent = 'Refreshed';
+};
+document.querySelector('#hide').onclick = () => list.remove();
+
+// Script-only hints. No request should reach these paths.
+function unused() {
+  return fetch('/api/recommendations?limit=7#fragment-canary');
+}
+function copiedCredential() {
+  return fetch('/fixture-shop-cookie?fixture-shop-bearer=value-canary');
+}
+function copiedAssetCredential() {
+  return fetch('/static-shop-cookie-canary/status');
+}
+function unusedTemplate(id) {
+  return fetch(`/api/suggestions/${id}`);
+}
+</script>

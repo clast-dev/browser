@@ -119,6 +119,81 @@ pub(crate) fn header(name: &str, value: &mut String) {
     }
 }
 
+/// Values a credential header can expose if the page copies them somewhere
+/// without the header name. The flag identifies values with a credential name,
+/// including cookies whose own name suggests a credential.
+pub(crate) fn header_values<'a>(name: &str, value: &'a str) -> Vec<(Cow<'a, str>, bool)> {
+    let value = value.trim();
+    if !is_secret(name) || !hides(value) {
+        return Vec::new();
+    }
+    let cookie = |pair: &'a str| {
+        let (key, value) = pair.trim().split_once('=')?;
+        Some((
+            Cow::Borrowed(value.trim().trim_matches('"')),
+            is_secret(key.trim()),
+        ))
+    };
+    if name.eq_ignore_ascii_case("cookie") {
+        return value.split([';', '\n']).filter_map(cookie).collect();
+    }
+    if name.eq_ignore_ascii_case("set-cookie") {
+        return value
+            .lines()
+            .filter_map(|line| cookie(line.split(';').next()?))
+            .collect();
+    }
+    let mut values = vec![Cow::Borrowed(value)];
+    if let Some((scheme, credential)) = value.split_once(char::is_whitespace)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        let credential = credential.trim();
+        values.push(Cow::Borrowed(credential));
+        if scheme.eq_ignore_ascii_case("basic") {
+            use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+            if let Ok(decoded) = STANDARD
+                .decode(credential)
+                .or_else(|_| STANDARD_NO_PAD.decode(credential))
+                && let Some(colon) = decoded.iter().position(|&b| b == b':')
+            {
+                let password = &decoded[colon + 1..];
+                let secret = if password.is_empty() {
+                    &decoded[..colon]
+                } else {
+                    password
+                };
+                values.push(Cow::Owned(String::from_utf8_lossy(secret).into_owned()));
+            }
+        } else {
+            values.extend(auth_parameters(credential).map(Cow::Borrowed));
+        }
+    }
+    values.into_iter().map(|value| (value, true)).collect()
+}
+
+fn auth_parameters(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        let key = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))?;
+        let param = rest[key..].trim_start().strip_prefix('=')?.trim_start();
+        let (value, tail) = if let Some((at, end)) = string(param, 0) {
+            (&param[at], &param[end..])
+        } else {
+            param.split_at(param.find(',').unwrap_or(param.len()))
+        };
+        let name = &rest[..key];
+        rest = tail.trim_start().strip_prefix(',').unwrap_or_default();
+        Some((name, value.trim()))
+    })
+    .filter_map(|(name, value)| {
+        let name = name.to_ascii_lowercase();
+        (matches!(name.as_str(), "response" | "nonce" | "cnonce" | "opaque") || is_secret(&name))
+            .then_some(value)
+    })
+}
+
 /// The same for the decoded query parameter or form field `name`. `oauth`:
 /// [`is_oauth`] of all the names it came with.
 pub(crate) fn parameter(name: &str, value: &mut String, oauth: bool) {
@@ -133,7 +208,7 @@ pub(crate) fn is_oauth<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|n| matches!(n, "state" | "grant_type" | "code_verifier" | "client_id"))
 }
 
-fn is_secret_parameter(name: &str, oauth: bool) -> bool {
+pub(crate) fn is_secret_parameter(name: &str, oauth: bool) -> bool {
     is_secret(name) || name == "key" || (oauth && name == "code")
 }
 
@@ -164,7 +239,7 @@ pub(crate) fn spans(s: &str) -> Vec<Span> {
 
 /// Whether a value has anything to hide: a flag or an empty value has not,
 /// and a mark already there stays the one it is.
-fn hides(value: &str) -> bool {
+pub(crate) fn hides(value: &str) -> bool {
     !matches!(
         value,
         "" | "true" | "false" | "null" | "undefined" | REDACTED | SECRET_MARK
