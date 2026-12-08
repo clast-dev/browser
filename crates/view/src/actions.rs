@@ -41,8 +41,14 @@ pub(crate) struct ActionLog {
 impl ActionLog {
     /// Records `op`'s outcome in `tab`'s log; `false` when the log shows no
     /// such operation (reads the service makes for itself, tab lifecycle).
+    /// What an agent does in the tab counts as use of it, shown or not.
     pub(crate) fn record(&self, tab: &str, op: &HostOp, failure: Option<ErrorCode>) -> bool {
-        let Some(action) = describe(op) else {
+        let action = describe(op);
+        if action.is_some() || uses_unshown(op) {
+            let mut tabs = self.tabs.lock().unwrap();
+            tabs.entry(tab.to_owned()).or_default().last = Some(Instant::now());
+        }
+        let Some(action) = action else {
             return false;
         };
         // A file's chunks show only when one is refused: then no upload follows.
@@ -52,9 +58,7 @@ impl ActionLog {
         let failure = failure.map(failure_text);
         let mut tabs = self.tabs.lock().unwrap();
         self.recorded.fetch_add(1, Ordering::Relaxed);
-        let log = tabs.entry(tab.to_owned()).or_default();
-        log.last = Some(Instant::now());
-        let log = &mut log.actions;
+        let log = &mut tabs.entry(tab.to_owned()).or_default().actions;
         if let Some(last) = log.back_mut()
             && last.action == action
             && last.failure == failure
@@ -96,6 +100,18 @@ impl ActionLog {
     pub(crate) fn forget(&self, tab: &str) {
         self.tabs.lock().unwrap().remove(tab);
     }
+}
+
+/// Agent operations the log does not name that still mean an agent works in
+/// the tab: a sleep would drop what they filled in, or the refs they read.
+fn uses_unshown(op: &HostOp) -> bool {
+    matches!(
+        op,
+        HostOp::Snapshot { .. }
+            | HostOp::Mouse { .. }
+            | HostOp::BindLogin { .. }
+            | HostOp::FillLogin { .. }
+    )
 }
 
 /// The log's name for an agent operation, or `None` for one it skips.
@@ -222,6 +238,30 @@ mod tests {
         assert_eq!(log.last("t2"), None);
         log.forget("t1");
         assert_eq!(log.last("t1"), None);
+    }
+
+    #[test]
+    fn work_the_log_does_not_show_still_uses_the_tab() {
+        let chunk = HostOp::UploadChunk {
+            r#ref: "e1".into(),
+            upload: 1,
+            count: 1,
+            file: 0,
+            data: "YQ==".into(),
+        };
+        let fill = HostOp::FillLogin {
+            binding: "b1".into(),
+            username: "ada".into(),
+        };
+        for op in [chunk, fill, HostOp::Snapshot { root: None }] {
+            let log = ActionLog::default();
+            assert!(!log.record("t1", &op, None));
+            assert!(log.last("t1").is_some(), "{op:?}");
+            assert!(log.recent("t1").is_empty());
+        }
+        let log = ActionLog::default();
+        log.record("t1", &HostOp::Wake, None);
+        assert_eq!(log.last("t1"), None, "the service's own call");
     }
 
     #[test]
