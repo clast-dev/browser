@@ -3,16 +3,18 @@
 //! outlives its agents, the app and this service, so each change is written
 //! at once; only the person's delete removes one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{Context as _, Engine};
+use clast_browser_engine::{Context as _, CookieKey, Engine};
+use clast_browser_engine_hosted::{key_of_wire, wire_key};
 use clast_browser_protocol::{
     ErrorBody, ErrorCode, Event, GrantEntry, JoinScope, Provenance, Reply, SessionIdentity,
+    SiteCookieKey,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -46,6 +48,10 @@ pub(crate) struct Space {
     /// The person let an agent in from a window on their profile: from then
     /// on `sessions.auto_allow_join` no longer opens it.
     pub(crate) asks: bool,
+    /// The cookies in the store that came from the person's site sign-ins,
+    /// never their values: the next service has them deleted.
+    #[serde(default)]
+    pub(crate) copied: Vec<SiteCookieKey>,
 }
 
 /// The store of a deleted space.
@@ -382,6 +388,7 @@ impl<E: Engine> Service<E> {
             identity: identity::assign(&taken, None, None, &mut lock(&self.recent_colors)),
             tabs: Vec::new(),
             asks: false,
+            copied: Vec::new(),
         };
         // Kept first: a space whose store no file names loses its logins
         // with this service.
@@ -395,6 +402,8 @@ impl<E: Engine> Service<E> {
         let events = Stream::new();
         let tabs = Arc::new(Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = self.hosted_binding(&events, &tabs);
+        // Site sign-in approvals end with the service that held them.
+        hosted.doom_cookies(space.copied.iter().map(key_of_wire));
         hosted.restore(space.tabs);
         let identity = Arc::new(Mutex::new(space.identity));
         // `Explicit`: never ended by `sessions.keep_settled`.
@@ -472,6 +481,53 @@ impl<E: Engine> Service<E> {
         if let Err(e) = saved {
             eprintln!("clast-browserd: the tabs of {project}'s space were not saved: {e}");
         }
+    }
+
+    /// Writes which cookies in `ws`'s store came from site sign-ins: the
+    /// `owners`' ones, those an app still has to delete, and those about to
+    /// be written. Nothing unless `ws` is a space. Call with its ownership
+    /// lock held.
+    pub(crate) fn keep_copied(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        owners: &HashMap<CookieKey, String>,
+        writing: &[CookieKey],
+    ) -> Result<(), ErrorBody> {
+        let (Some(_), Some(store), Some(hosted)) = (&ws.space, &ws.webkit_store, &ws.hosted) else {
+            return Ok(());
+        };
+        let doomed = hosted.doomed_cookies();
+        let keys: BTreeSet<_> = owners.keys().chain(&doomed).chain(writing).collect();
+        let copied = keys.into_iter().map(wire_key).collect();
+        let kept = self.spaces.update(store, |space| space.copied = copied);
+        kept.map_err(|e| not_kept(&e))
+    }
+
+    /// [`Service::keep_copied`] after a change. A write that fails is made
+    /// up for by the next one; until then the file names more than it must.
+    pub(crate) fn save_copied(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        owners: &HashMap<CookieKey, String>,
+    ) {
+        if let Err(e) = self.keep_copied(ws, owners, &[]) {
+            eprintln!("clast-browserd: {}", e.message);
+        }
+    }
+
+    /// Once the app that just attached to `ws` deleted the cookies it was
+    /// told to, takes them off the disk too: a later sign-in in the space
+    /// may set them again, and is the space's own.
+    pub(crate) fn settle_copied(&self, ws: &Entry<E>) {
+        let (service, ws) = (self.me.clone(), ws.clone());
+        tokio::spawn(async move {
+            let Some(hosted) = &ws.hosted else { return };
+            hosted.attach_deletes_settled().await;
+            let owners = ws.cookie_owners.lock().await;
+            if let Some(service) = service.upgrade() {
+                service.save_copied(&ws, &owners);
+            }
+        });
     }
 
     /// Takes `ws`, which the person deleted, out of what the next service
@@ -552,6 +608,7 @@ mod tests {
                 recipe: 1,
             },
             tabs: vec![("https://a.test/".into(), "A".into())],
+            copied: Vec::new(),
         }
     }
 

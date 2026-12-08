@@ -792,13 +792,7 @@ impl std::fmt::Debug for Cookie {
 
 impl Cookie {
     pub fn key(&self) -> CookieKey {
-        let host_only = !self.domain.starts_with('.');
-        CookieKey {
-            name: self.name.clone(),
-            domain: self.domain.trim_start_matches('.').to_owned(),
-            host_only,
-            path: self.path.clone(),
-        }
+        CookieKey::new(&self.name, &self.domain, &self.path)
     }
 }
 
@@ -818,6 +812,24 @@ pub struct CookieKey {
     pub domain: String,
     pub host_only: bool,
     pub path: String,
+}
+
+impl CookieKey {
+    /// `domain` as in [`Cookie`]: a leading dot includes subdomains.
+    pub fn new(name: &str, domain: &str, path: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            domain: domain.trim_start_matches('.').to_owned(),
+            host_only: !domain.starts_with('.'),
+            path: path.to_owned(),
+        }
+    }
+
+    /// The domain as in [`Cookie`].
+    pub fn cookie_domain(&self) -> String {
+        let dot = if self.host_only { "" } else { "." };
+        format!("{dot}{}", self.domain)
+    }
 }
 
 /// What a [`Context::copy_cookies`] left in the context.

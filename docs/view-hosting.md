@@ -405,7 +405,13 @@ operation to exercise.
   host that declares `describe` answers `describe` with the label, text
   and test id of the element behind a ref (as `described`), which the
   service puts in an agent change's audit event; without it, the event
-  names the element by role and name only. An element `screenshot` reply can include
+  names the element by role and name only. A host whose cookie store is the
+  workspace's alone declares `site_cookies` and answers `copy_cookies` (as
+  `cookies_copied`) and `delete_cookies`. Both name no tab, and the host
+  finishes them before it starts a later call. A newly attached host that
+  owes a delete gets no other call until it answered; one that fails a
+  delete, or does not declare the capability, is dropped. A window on the
+  person's profile never declares it. An element `screenshot` reply can include
   `element: { rect, style, content }`: the frame from the same geometry
   helpers as `place`, and the content box in the CSS-scale PNG. The
   service binds that frame to the tab, ref and revision to make the

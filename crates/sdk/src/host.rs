@@ -30,7 +30,7 @@ use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{
     DialogKind, HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostFile, HostOp,
-    HostResult, LoginField, MarkerTarget, MouseEvent, ViewState,
+    HostResult, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -74,6 +74,22 @@ impl HostCall {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         self.expired_at(wall, monotonic_now_ms())
+    }
+
+    /// How long the service still waits, by the monotonic bounds: the time
+    /// the call spent unread counts where the service sent one.
+    pub fn left(&self) -> Duration {
+        self.left_at(monotonic_now_ms())
+    }
+
+    fn left_at(&self, mono_ms: Option<u64>) -> Duration {
+        let left = Duration::from_millis(self.remaining_ms).saturating_sub(self.received.elapsed());
+        match (self.deadline_mono_ms, mono_ms) {
+            (Some(deadline), Some(now)) => {
+                left.min(Duration::from_millis(deadline.saturating_sub(now)))
+            }
+            _ => left,
+        }
     }
 
     fn expired_at(&self, wall_ms: u64, mono_ms: Option<u64>) -> bool {
@@ -280,6 +296,9 @@ mod tests {
         let wall = sent_wall + 301 - 60_000;
         assert!(c.expired_at(wall, Some(sent_mono + 301)));
         assert!(!c.expired_at(wall, Some(sent_mono + 100)), "still in time");
+        let left = |since| c.left_at(Some(sent_mono + since));
+        assert_eq!(left(100), Duration::from_millis(50), "unread time counts");
+        assert_eq!(left(301), Duration::ZERO);
         // A host without the clock falls back to the other bounds.
         assert!(!c.expired_at(wall, None));
         c.deadline_mono_ms = None;

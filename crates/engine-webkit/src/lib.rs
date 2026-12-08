@@ -43,7 +43,10 @@ use page::Action;
 
 pub use backstage::Backstage;
 pub use console::CONSOLE_KEPT;
-pub use cookies::{SameSite, StoreCookie, read_cookies, write_cookies};
+pub use cookies::{
+    SameSite, StoreCookie, copy_cookies, delete_cookies, persistent_stores, read_cookies,
+    write_cookies,
+};
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot};
 pub use pointer::{Mouse, Placement};

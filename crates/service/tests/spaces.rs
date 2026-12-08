@@ -3,14 +3,16 @@
 //! the one-instance socket and hosts each space it is handed, as the Mac app
 //! does; `crates/shell/tests/engine_host.rs` covers the real one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{Engine, fake::FakeEngine};
-use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult};
+use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinGrant, JoinScope, SessionInfo, SessionState, Subscription,
+    Client, ErrorCode, Event, JoinGrant, JoinScope, ProfileHost, SessionInfo, SessionState,
+    SigninScope, SiteCookie, SiteSignin, Subscription,
 };
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,6 +20,9 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// What the stand-in app declares, for a window too.
+const HOSTS: [&str; 3] = ["open", "navigate", "site_cookies"];
 
 /// One service process on state directory `dir`; dropping it ends it.
 struct Daemon {
@@ -84,16 +89,11 @@ impl Daemon {
     async fn window(&self, profile: bool) -> Window {
         let mut owner = self.client(&self.owner).await;
         let grant = owner.create_hosted_workspace().await.unwrap();
-        let views = Host::connect(
-            &self.socket,
-            &grant.host_token,
-            "webkit",
-            &["open", "navigate"],
-        )
-        .await
-        .unwrap();
+        let views = Host::connect(&self.socket, &grant.host_token, "webkit", &HOSTS)
+            .await
+            .unwrap();
         // The window's own views answer every call.
-        let views = tokio::spawn(host_views(views));
+        let views = tokio::spawn(host_views(views, Stores::default(), "profile".into()));
         let host = self.client(&grant.host_token).await;
         let requests = host.subscribe().await.unwrap();
         let mut host = self.client(&grant.host_token).await;
@@ -171,15 +171,64 @@ impl Window {
     }
 }
 
-/// Answers every call of a host connection as views that load at once.
+/// A persistent store on the Mac's disk, which outlives the app.
+#[derive(Default)]
+struct Store {
+    cookies: Vec<SiteCookie>,
+    /// Each page loaded, with the names of the cookies it was sent.
+    loads: Vec<(String, Vec<String>)>,
+}
+
+type Stores = Arc<Mutex<HashMap<String, Store>>>;
+
+/// Runs a cookie call as the app does; it refuses a cookie named `refused`.
+fn change_cookies(cookies: &mut Vec<SiteCookie>, op: &HostOp) -> HostResult {
+    let key = |c: &SiteCookie| SiteCookieKey {
+        name: c.name.clone(),
+        domain: c.domain.clone(),
+        path: c.path.clone(),
+    };
+    match op {
+        HostOp::CopyCookies { cookies: given } => {
+            let (refused, kept): (Vec<_>, Vec<_>) =
+                given.iter().cloned().partition(|c| c.name == "refused");
+            let copied: Vec<_> = kept.iter().map(key).collect();
+            cookies.retain(|c| !copied.contains(&key(c)));
+            cookies.extend(kept);
+            HostResult::CookiesCopied {
+                copied,
+                refused: refused.into_iter().map(|c| c.name).collect(),
+            }
+        }
+        HostOp::DeleteCookies { keys } => {
+            cookies.retain(|c| !keys.contains(&key(c)));
+            HostResult::Done
+        }
+        _ => HostResult::Done,
+    }
+}
+
+/// Answers every call of a host connection as views in `store` that load at
+/// once.
 async fn host_views(
     (mut calls, sender): (
         clast_browser_sdk::host::HostCalls,
         clast_browser_sdk::host::HostSender,
     ),
+    stores: Stores,
+    store: String,
 ) {
     let mut revision = 0;
     while let Ok(Some(call)) = calls.next_call().await {
+        let result = {
+            let mut stores = stores.lock().unwrap();
+            let store = stores.entry(store.clone()).or_default();
+            if let HostOp::OpenTab { url: Some(url) } | HostOp::Navigate { url } = &call.call {
+                let sent = store.cookies.iter().map(|c| c.name.clone()).collect();
+                store.loads.push((url.clone(), sent));
+            }
+            change_cookies(&mut store.cookies, &call.call)
+        };
         let url = match call.call {
             HostOp::OpenTab { url } => Some(url.unwrap_or_else(|| "about:blank".into())),
             HostOp::Navigate { url } => Some(url),
@@ -196,7 +245,7 @@ async fn host_views(
             };
             let _ = sender.event(&call.tab, committed).await;
         }
-        let _ = sender.reply(call.id, revision, Ok(HostResult::Done)).await;
+        let _ = sender.reply(call.id, revision, Ok(result)).await;
     }
 }
 
@@ -216,6 +265,15 @@ impl Drop for App {
 
 impl App {
     fn start(dir: &Path) -> Self {
+        Self::on(dir, Stores::default())
+    }
+
+    /// An app that finds `stores` on the disk.
+    fn on(dir: &Path, stores: Stores) -> Self {
+        Self::declaring(dir, stores, &HOSTS)
+    }
+
+    fn declaring(dir: &Path, stores: Stores, declared: &'static [&'static str]) -> Self {
         let instance = dir.join("browser.shell.sock");
         let _ = std::fs::remove_file(&instance);
         let listener = UnixListener::bind(instance).unwrap();
@@ -234,10 +292,10 @@ impl App {
                 match words.as_slice() {
                     [verb, token, store] if verb == "host" => {
                         taken.lock().unwrap().push(store.clone());
-                        let views = Host::connect(&socket, token, "webkit", &["open", "navigate"])
+                        let views = Host::connect(&socket, token, "webkit", declared)
                             .await
                             .unwrap();
-                        hosts.spawn(host_views(views));
+                        hosts.spawn(host_views(views, stores.clone(), store.clone()));
                     }
                     [verb, store] if verb == "forget" => {
                         let removed: &Mutex<Vec<String>> = &removed;
@@ -661,5 +719,281 @@ async fn a_space_needs_a_project_and_the_app() {
     tokio::spawn(service.serve(listener));
     let mut pairing = Client::pair(&socket).await.unwrap();
     let refused = pairing.request_own_space("w1", "agent", "/a").await;
+    assert_eq!(code(refused), ErrorCode::Unsupported);
+}
+
+fn cookie(name: &str, domain: &str) -> SiteCookie {
+    SiteCookie {
+        name: name.into(),
+        value: format!("{name}-value"),
+        domain: domain.into(),
+        path: "/".into(),
+        expires: Some(4_000_000_000),
+        secure: true,
+        http_only: true,
+        same_site: None,
+    }
+}
+
+/// `agent` asks for a.test and the person allows it "always for this site"
+/// with `cookies`.
+async fn sign_in(
+    profile: &mut ProfileHost,
+    agent: &mut Client,
+    cookies: Vec<SiteCookie>,
+) -> SiteSignin {
+    let allow = async {
+        loop {
+            if let Some(Event::SiteSigninRequested { request, .. }) = profile.next().await.unwrap()
+            {
+                let scope = SigninScope::Site;
+                return profile.allow_site_signin(request, scope, cookies).await;
+            }
+        }
+    };
+    let (signin, allowed) = tokio::join!(agent.request_site_signin("a.test", None), allow);
+    allowed.unwrap();
+    signin.unwrap()
+}
+
+/// The names of the cookies in `store`, sorted.
+fn names(stores: &Stores, store: &str) -> Vec<String> {
+    let stores = stores.lock().unwrap();
+    let mut names: Vec<_> = stores[store]
+        .cookies
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The cookies the last load of `url` in `store` was sent, once there were
+/// `loads` of it.
+async fn sent(stores: &Stores, store: &str, url: &str, loads: usize) -> Vec<String> {
+    let of = || {
+        let stores = stores.lock().unwrap();
+        let all = stores[store].loads.iter().filter(|(u, _)| u == url);
+        all.map(|(_, sent)| sent.clone()).collect::<Vec<_>>()
+    };
+    eventually("the page loads", || async { of().len() >= loads }).await;
+    of().pop().unwrap()
+}
+
+async fn revoke_all(daemon: &Daemon) {
+    let mut owner = daemon.client(&daemon.owner).await;
+    for approval in owner.list_site_signins().await.unwrap() {
+        owner.revoke_site_signin(&approval.approval).await.unwrap();
+    }
+}
+
+fn spaces_file(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("files/spaces.json")).unwrap()
+}
+
+/// #198: an approved site's cookies, and no other's, land in the space that
+/// asked; a revoke deletes them and nothing else there.
+#[tokio::test]
+async fn a_site_sign_in_is_copied_into_the_space_until_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let stores = Stores::default();
+    let app = App::on(dir.path(), stores.clone());
+    let mut profile = daemon
+        .client(&daemon.owner)
+        .await
+        .attach_profile()
+        .await
+        .unwrap();
+    let mut window = daemon.window(true).await;
+    let joined = daemon.join(&mut window, "/a").await;
+    let mut agent = daemon.client(&joined.token).await;
+    agent.open_tab(Some("https://a.test/")).await.unwrap();
+    let store = app.handed().remove(0);
+    let own = cookie("own", "a.test");
+    let on_disk = |c| {
+        stores
+            .lock()
+            .unwrap()
+            .get_mut(&store)
+            .unwrap()
+            .cookies
+            .push(c)
+    };
+    on_disk(own);
+
+    let given = vec![
+        cookie("sid", ".a.test"),
+        cookie("host", "www.a.test"),
+        cookie("refused", "a.test"),
+        cookie("other", "b.test"),
+    ];
+    let signin = sign_in(&mut profile, &mut agent, given).await;
+    assert_eq!(signin.copied, 2);
+    assert_eq!(signin.refused, ["refused", "other"]);
+    assert_eq!(names(&stores, &store), ["host", "own", "sid"]);
+    let file = spaces_file(dir.path());
+    assert!(file.contains("\"sid\""), "{file}");
+    assert!(!file.contains("sid-value"), "no value is written: {file}");
+    assert!(!file.contains("refused"), "{file}");
+
+    revoke_all(&daemon).await;
+    assert_eq!(names(&stores, &store), ["own"]);
+    assert!(!spaces_file(dir.path()).contains("\"sid\""));
+}
+
+/// An approval revoked while no app hosts the space: the next app deletes
+/// its cookies before the space's tabs load again.
+#[tokio::test]
+async fn a_sign_in_revoked_while_the_app_is_gone_is_deleted_before_any_tab_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let stores = Stores::default();
+    let app = App::on(dir.path(), stores.clone());
+    let mut profile = daemon
+        .client(&daemon.owner)
+        .await
+        .attach_profile()
+        .await
+        .unwrap();
+    let mut window = daemon.window(true).await;
+    let joined = daemon.join(&mut window, "/a").await;
+    let mut agent = daemon.client(&joined.token).await;
+    let url = "https://a.test/";
+    agent.open_tab(Some(url)).await.unwrap();
+    let store = app.handed().remove(0);
+    sign_in(&mut profile, &mut agent, vec![cookie("sid", ".a.test")]).await;
+
+    drop(app);
+    let app = App::on(dir.path(), stores.clone());
+    eventually("a new app hosts the space", async || {
+        agent.list_tabs().await.is_ok() && !app.handed().is_empty()
+    })
+    .await;
+    let kept = sent(&stores, &store, url, 2).await;
+    assert_eq!(kept, ["sid"], "an approval outlives the app");
+
+    drop(app);
+    // Until the service noticed, a delete would go to the app that left.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    revoke_all(&daemon).await;
+    assert_eq!(names(&stores, &store), ["sid"], "no app could delete it");
+    let app = App::on(dir.path(), stores.clone());
+    eventually("a new app hosts the space", async || {
+        agent.list_tabs().await.is_ok() && !app.handed().is_empty()
+    })
+    .await;
+    assert!(sent(&stores, &store, url, 3).await.is_empty());
+    assert!(names(&stores, &store).is_empty());
+    eventually("the file no longer names it", || async {
+        !spaces_file(dir.path()).contains("\"sid\"")
+    })
+    .await;
+}
+
+/// Approvals end with the service, so the next one has their cookies deleted
+/// before the space's tabs load. One the space sets itself after that stays.
+#[tokio::test]
+async fn a_sign_in_does_not_outlive_the_service_that_approved_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let stores = Stores::default();
+    let app = App::on(dir.path(), stores.clone());
+    let mut profile = daemon
+        .client(&daemon.owner)
+        .await
+        .attach_profile()
+        .await
+        .unwrap();
+    let mut window = daemon.window(true).await;
+    let joined = daemon.join(&mut window, "/a").await;
+    let mut agent = daemon.client(&joined.token).await;
+    let url = "https://a.test/";
+    agent.open_tab(Some(url)).await.unwrap();
+    let store = app.handed().remove(0);
+    sign_in(&mut profile, &mut agent, vec![cookie("sid", ".a.test")]).await;
+    saved(dir.path(), url).await;
+    drop((agent, window, profile, daemon, app));
+
+    for (loads, expected) in [(2, vec![]), (3, vec!["sid".to_owned()])] {
+        let daemon = start(dir.path()).await;
+        let _app = App::on(dir.path(), stores.clone());
+        let space = daemon.space("/a").await.unwrap();
+        let mut owner = daemon.client(&daemon.owner).await;
+        owner.revive_session(&space.id).await.unwrap();
+        assert_eq!(sent(&stores, &store, url, loads).await, expected);
+        eventually("the file no longer names it", || async {
+            !spaces_file(dir.path()).contains("\"sid\"")
+        })
+        .await;
+        // The person signs in inside the space.
+        let mut stores = stores.lock().unwrap();
+        stores.get_mut(&store).unwrap().cookies = vec![cookie("sid", ".a.test")];
+    }
+}
+
+/// A copy that never ran takes nothing back: the space's own cookie of the
+/// same name stays.
+#[tokio::test]
+async fn a_copy_that_never_ran_leaves_the_spaces_own_cookie() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let stores = Stores::default();
+    let app = App::on(dir.path(), stores.clone());
+    let mut profile = daemon
+        .client(&daemon.owner)
+        .await
+        .attach_profile()
+        .await
+        .unwrap();
+    let mut window = daemon.window(true).await;
+    let joined = daemon.join(&mut window, "/a").await;
+    let mut agent = daemon.client(&joined.token).await;
+    let url = "https://a.test/";
+    agent.open_tab(Some(url)).await.unwrap();
+    let store = app.handed().remove(0);
+    let sid = || vec![cookie("sid", ".a.test")];
+    stores.lock().unwrap().get_mut(&store).unwrap().cookies = sid();
+
+    let mut asking = daemon.client(&joined.token).await;
+    let asked = tokio::spawn(async move { asking.request_site_signin("a.test", None).await });
+    let request = loop {
+        if let Some(Event::SiteSigninRequested { request, .. }) = profile.next().await.unwrap() {
+            break request;
+        }
+    };
+    // While the person decides, an app that takes no cookies replaces it.
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let app = App::declaring(dir.path(), stores.clone(), &["open", "navigate"]);
+    let allowed = profile.allow_site_signin(request, SigninScope::Site, sid());
+    allowed.await.unwrap();
+    assert_eq!(code(asked.await.unwrap()), ErrorCode::Unsupported);
+    assert!(!spaces_file(dir.path()).contains("\"sid\""));
+
+    drop(app);
+    let app = App::on(dir.path(), stores.clone());
+    eventually("a new app hosts the space", async || {
+        agent.list_tabs().await.is_ok() && !app.handed().is_empty()
+    })
+    .await;
+    assert_eq!(sent(&stores, &store, url, 3).await, ["sid"]);
+}
+
+/// A window's store is the person's own: a copy there, and the revoke after
+/// it, would change their sign-ins. Nobody is asked.
+#[tokio::test]
+async fn a_window_takes_no_site_sign_in_whatever_its_host_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let _profile = daemon
+        .client(&daemon.owner)
+        .await
+        .attach_profile()
+        .await
+        .unwrap();
+    let window = daemon.window(true).await;
+    let mut agent = daemon.client(&window.token).await;
+    let refused = agent.request_site_signin("a.test", None).await;
     assert_eq!(code(refused), ErrorCode::Unsupported);
 }
