@@ -4866,7 +4866,17 @@ impl<E: Engine> Service<E> {
             // the failure before the grants go.
             let guard = StartupGuard(&entry.startup);
             let started = if engine == WorkspaceEngine::Webkit {
+                // Held from here: an end meanwhile forgets the store only
+                // after the handoff.
                 let one = entry.rehosting.clone().lock_owned().await;
+                if webkit_host::persistent_stores()
+                    && let Some(store) = &entry.webkit_store
+                    && let Err(e) = self.spaces.add_workspace(store)
+                {
+                    eprintln!(
+                        "clast-browserd: a WebKit workspace's store may outlive this service: {e}"
+                    );
+                }
                 self.hand_off(&entry, one, host_token.clone()).await
             } else {
                 self.host_firefox(&entry, &host_token).await
@@ -5105,15 +5115,17 @@ impl<E: Engine> Service<E> {
 
     /// Tells the running app to delete WebKit workspace `ws`'s store, after
     /// any handoff under way: an app it reached has opened the store first.
-    /// With no app running the store stays on disk.
+    /// With no app running the next one is told.
     async fn forget_store(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
         let Some(store) = &ws.webkit_store else {
             return;
         };
         let _handoffs = ws.rehosting.lock().await;
-        if ws.space.is_some() {
+        if ws.space.is_some() || self.spaces.end_workspace(store).is_ok() {
             return self.forget_deleted(false).await;
         }
+        // Not written down, but no later service opens this store: the
+        // running app can remove it now.
         let launcher = lock(&self.webkit).clone();
         if let Some(launcher) = launcher {
             launcher.forget(store).await;

@@ -272,6 +272,45 @@ async fn restart(daemon: &mut daemon::Daemon, endpoint: &Endpoint) {
     .expect("the new daemon serves");
 }
 
+/// The app quits and the service is killed, so nobody ends the workspace:
+/// the next app deletes its store, and no running workspace's.
+#[tokio::test]
+async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
+    if !persistent_stores() {
+        eprintln!("skipped: WebKit has persistent stores from macOS 14");
+        return;
+    }
+    let _one = STORES.lock().await;
+    let (mut daemon, endpoint) = daemon::start().await;
+    let instance = endpoint.socket.with_extension("shell.sock");
+    let _host = EngineHost(instance.clone());
+    let base = cookie_server().await;
+    let before = stores();
+    let grant = owner(&endpoint).await.create_webkit_workspace().await;
+    let mut agent = Client::connect(&endpoint.socket, &grant.unwrap().token)
+        .await
+        .unwrap();
+    agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    let left = new_store(&before);
+
+    quit_app(&instance).await;
+    daemon.0.kill().unwrap();
+    restart(&mut daemon, &endpoint).await;
+    assert!(stores().contains(&left), "no app ran to delete it");
+
+    let before = stores();
+    let mut owner = owner(&endpoint).await;
+    let grant = owner.create_webkit_workspace().await.unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
+    store_deleted(&left).await;
+    let running = new_store(&before);
+    owner.end_session(&grant.workspace).await.unwrap();
+    store_deleted(&running).await;
+}
+
 async fn owner(endpoint: &Endpoint) -> Client {
     let file = endpoint.state_dir.as_ref().unwrap().join("owner-token");
     let token = std::fs::read_to_string(file).unwrap();

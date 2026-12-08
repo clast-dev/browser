@@ -706,13 +706,20 @@ waits for the attach (or its deadline) before it sends `forget`, so a store
 is never opened after it was forgotten. The app clears the store's data
 before deleting the files,
 since a store object a closed view still holds keeps cookies in memory.
-With no app running at the end, the store stays on disk; so does the store
-of a workspace whose app and service both went away.
+With no app running at the end, the next app is told. `spaces.json` in the
+state directory names the store of each running workspace before an app opens
+it. A workspace ends with its service, so the next service, also after a kill,
+has an app delete every store it finds there. While the file cannot be
+written, only a running app is told, and a store can stay on disk. An app
+answers `forget` before the store is gone, so the service asks twice, the
+second time when an app registers again; a store that WebKit keeps both times
+stays on disk too.
 
 `crates/service/tests/webkit.rs` covers the handoff, the second handoff and
-`forget` with a stand-in app; `crates/shell/tests/engine_host.rs` covers the
-real app, started by a real daemon, including a login kept across a killed
-app and the store gone after the workspace ends.
+`forget` with a stand-in app, and `crates/service/tests/spaces.rs` the stores
+left for the next app; `crates/shell/tests/engine_host.rs` covers the real
+app, started by a real daemon, including a login kept across a killed app,
+the store gone after the workspace ends, and the one a killed service left.
 
 ### App Nap in the bundled app
 

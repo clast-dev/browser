@@ -54,7 +54,7 @@ pub(crate) struct Space {
     pub(crate) copied: Vec<SiteCookieKey>,
 }
 
-/// The store of a deleted space.
+/// The store of a deleted space or an ended WebKit workspace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Deleted {
     store: String,
@@ -69,6 +69,17 @@ struct Kept {
     deleted: Vec<Deleted>,
     /// The highest id a space ever had; none is used twice.
     last_id: u64,
+    /// The stores of the running WebKit workspaces that are no space. They
+    /// end with the service, so the next one deletes those it finds here.
+    #[serde(default)]
+    workspaces: Vec<String>,
+}
+
+impl Kept {
+    /// Puts `store`, whose space or workspace is gone, up for removal.
+    fn discard(&mut self, store: String) {
+        self.deleted.push(Deleted { store, told: false });
+    }
 }
 
 #[derive(Default)]
@@ -124,7 +135,11 @@ impl Spaces {
             saving: tokio::sync::Mutex::default(),
             telling: tokio::sync::Mutex::default(),
         };
-        let _ = spaces.flush();
+        let _ = spaces.change(|kept| {
+            for store in std::mem::take(&mut kept.workspaces) {
+                kept.discard(store);
+            }
+        });
         spaces
     }
 
@@ -178,17 +193,35 @@ impl Spaces {
     pub(crate) fn delete(&self, store: &str) -> io::Result<()> {
         self.change(|kept| {
             kept.spaces.retain(|s| s.store != store);
-            kept.deleted.push(Deleted {
-                store: store.to_owned(),
-                told: false,
-            });
+            kept.discard(store.to_owned());
         })
     }
 
-    /// The deleted spaces' stores to tell an app of: those none took yet
-    /// and, for a `new_app`, the others once more.
+    /// Keeps the store of a WebKit workspace that is no space, before an app
+    /// opens it.
+    pub(crate) fn add_workspace(&self, store: &str) -> io::Result<()> {
+        self.change(|kept| kept.workspaces.push(store.to_owned()))
+    }
+
+    /// The workspace in `store` ended: an app still has to remove its site
+    /// data. Nothing when it ended before.
+    pub(crate) fn end_workspace(&self, store: &str) -> io::Result<()> {
+        self.change(|kept| {
+            if let Some(at) = kept.workspaces.iter().position(|s| s == store) {
+                let store = kept.workspaces.swap_remove(at);
+                kept.discard(store);
+            }
+        })
+    }
+
+    /// The stores to tell an app to remove: those none took yet and, for a
+    /// `new_app`, the others once more. None while the last write failed: a
+    /// delete the disk does not have yet could come undone.
     fn to_forget(&self, new_app: bool) -> Vec<String> {
         let state = lock(&self.state);
+        if state.unwritten {
+            return Vec::new();
+        }
         let due = state.kept.deleted.iter().filter(|d| new_app || !d.told);
         due.map(|d| d.store.clone()).collect()
     }
@@ -543,15 +576,13 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Tells the running app to remove the deleted spaces' site data. With
-    /// none running it stays due until one registers as the profile host
-    /// (`new_app`).
+    /// Tells the running app to remove the site data of deleted spaces and
+    /// ended workspaces. With none running it stays due until one registers
+    /// as the profile host (`new_app`).
     pub(crate) async fn forget_deleted(&self, new_app: bool) {
         let launcher = lock(&self.webkit).clone();
         let Some(launcher) = launcher else { return };
         let _one = self.spaces.telling.lock().await;
-        // A delete the disk does not have yet could come undone: its store
-        // stays until it is written.
         if self.spaces.flush().is_err() {
             return;
         }
@@ -559,7 +590,7 @@ impl<E: Engine> Service<E> {
             if launcher.forget(&store).await
                 && let Err(e) = self.spaces.told(&store)
             {
-                eprintln!("clast-browserd: a deleted space stays listed: {e}");
+                eprintln!("clast-browserd: a removed store stays listed: {e}");
             }
         }
     }
@@ -644,6 +675,33 @@ mod tests {
         assert!(Spaces::load(dir.path()).to_forget(true).is_empty());
     }
 
+    /// A workspace's store is removed once it ended, or once the service that
+    /// ran it is gone; a space's never is.
+    #[test]
+    fn the_next_service_removes_the_stores_of_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        // As an earlier version wrote it.
+        let old = r#"{"spaces":[],"deleted":[],"last_id":0}"#;
+        std::fs::write(dir.path().join(FILE), old).unwrap();
+        let spaces = Spaces::load(dir.path());
+        spaces.add(space("/a", "1")).unwrap();
+        spaces.add_workspace("ended").unwrap();
+        spaces.add_workspace("left").unwrap();
+        spaces.end_workspace("ended").unwrap();
+        // A failed start ends it twice.
+        spaces.end_workspace("ended").unwrap();
+        assert_eq!(spaces.to_forget(true), ["ended"]);
+
+        let next = Spaces::load(dir.path());
+        assert_eq!(next.all(), [space("/a", "1")]);
+        assert_eq!(next.to_forget(false), ["ended", "left"]);
+        assert_eq!(
+            Spaces::load(dir.path()).to_forget(false),
+            ["ended", "left"],
+            "listed once, however many services start"
+        );
+    }
+
     /// While the directory cannot be written a new space is refused, and a
     /// delete holds and is written with the next change.
     #[test]
@@ -654,6 +712,7 @@ mod tests {
         let blocked = dir.path().join("spaces.json.tmp");
         std::fs::create_dir(&blocked).unwrap();
         assert!(spaces.delete("1").is_err());
+        assert!(spaces.to_forget(true).is_empty(), "not written yet");
         assert!(spaces.add(space("/b", "2")).is_err());
         assert!(spaces.all().is_empty());
         std::fs::remove_dir(&blocked).unwrap();
