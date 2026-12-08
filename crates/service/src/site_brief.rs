@@ -38,6 +38,7 @@ const MAX_SCRIPT_PATHS: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 256 << 10;
 const MAX_BODY_BYTES: usize = 3 << 20;
 const MAX_URL: usize = 8 << 10;
+const MAX_FRAGMENT_BYTES: usize = 64 << 10;
 const MAX_SCHEMA_BYTES: usize = 64 << 10;
 const READ_TIME: Duration = Duration::from_secs(5);
 const FINISH_TIME: Duration = Duration::from_millis(300);
@@ -49,12 +50,19 @@ pub(crate) struct Observations {
     scopes: HashMap<String, TabScope>,
     /// Secret workflows are tied to the caller and the tab they ran in.
     workflows: HashMap<(String, Option<String>), RedactionEvidence>,
-    /// An input reached a registered tab before any open call named its
-    /// owner. That tab's first traffic may already mix callers.
+    fragments: HashMap<String, Result<FragmentCredentials, ()>>,
+    /// Tabs without an agent scope that are host-owned or received input
+    /// before an open call named their owner.
     unconfirmed: HashSet<String>,
     dropped: u64,
     /// Invalidates an in-flight brief when a tab left its agent's control.
     scope_changed: u64,
+}
+
+#[derive(Clone, Default)]
+struct FragmentCredentials {
+    values: HashSet<String>,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -136,6 +144,8 @@ impl Observations {
     pub(crate) fn opened(&mut self, access: &Access, client: String, origin: Option<Origin>) {
         let mixed = self.unconfirmed.remove(&client);
         let Some(actor) = brief_actor(access) else {
+            self.fragments.remove(&client);
+            self.unconfirmed.insert(client);
             return;
         };
         self.scopes.insert(
@@ -197,10 +207,12 @@ impl Observations {
     fn changed(&mut self, access: &Access, client: &str, before_mix: RedactionEvidence) {
         if let Some(scope) = self.scopes.get_mut(client) {
             if scope.before_mix.is_none() && !scope.belongs_to(access) {
+                self.fragments.remove(client);
                 scope.before_mix = Some(before_mix);
                 self.scope_changed += 1;
             }
         } else {
+            self.fragments.remove(client);
             self.unconfirmed.insert(client.to_owned());
         }
     }
@@ -225,12 +237,31 @@ impl Observations {
             self.changed(&Access::Host, client, Err(()));
             return;
         }
+        if self.unconfirmed.contains(client)
+            || self
+                .scopes
+                .get(client)
+                .is_some_and(|s| s.before_mix.is_some())
+        {
+            return;
+        }
+        let parsed = parse_url(url);
+        if let Some(fragment) = parsed.as_ref().and_then(Url::fragment) {
+            // The first commit can arrive before the open call sets the scope.
+            self.keep_fragment(client, fragment);
+        } else if url.len() > MAX_URL
+            && url
+                .split_once('#')
+                .is_some_and(|(base, _)| parse_url(base).is_some())
+        {
+            // A bounded event can end partway through its fragment.
+            self.fragments.insert(client.clone(), Err(()));
+        }
         let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
-        let url = parse_url(url);
-        tab.current_origin = url.as_ref().map(Url::origin);
-        let Some(url) = url else {
+        tab.current_origin = parsed.as_ref().map(Url::origin);
+        let Some(url) = parsed else {
             return;
         };
         if tab.pages.back() == Some(&url) {
@@ -243,17 +274,38 @@ impl Observations {
         tab.pages.push_back(url);
     }
 
+    fn keep_fragment(&mut self, client: &str, fragment: &str) {
+        shape::fragment_credentials(fragment, |value| {
+            let evidence = self
+                .fragments
+                .entry(client.to_owned())
+                .or_insert_with(|| Ok(FragmentCredentials::default()));
+            let Ok(kept) = evidence else { return };
+            if kept.values.contains(value) {
+                return;
+            }
+            kept.bytes += value.len();
+            if kept.bytes > MAX_FRAGMENT_BYTES {
+                *evidence = Err(());
+            } else {
+                kept.values.insert(value.to_owned());
+            }
+        });
+    }
+
     pub(crate) fn browser_ended(&mut self) {
         self.dropped += self.tabs.len() as u64;
         self.tabs.clear();
         self.scopes.clear();
         self.workflows.clear();
+        self.fragments.clear();
         self.unconfirmed.clear();
         self.scope_changed += 1;
     }
 
     pub(crate) fn closed(&mut self, client: &str) {
         self.workflows.retain(|(tab, _), _| tab != client);
+        self.fragments.remove(client);
         self.unconfirmed.remove(client);
         if self.scopes.remove(client).is_some() {
             self.scope_changed += 1;
@@ -516,6 +568,13 @@ impl<E: Engine> Service<E> {
         let mut candidates = Vec::new();
         let mut live_tabs = Vec::new();
         for (index, observed) in tabs.into_iter().enumerate() {
+            let fragments = lock(&entry.events.brief)
+                .fragments
+                .get(&observed.client)
+                .cloned();
+            if let Some(fragments) = fragments {
+                read.fragment_credentials(fragments);
+            }
             let Some(id) = engine_tab(&observed.client, epoch) else {
                 if index < MAX_TABS {
                     read.gap(Gap::TabUnavailable, 1);
@@ -709,6 +768,20 @@ impl<'a> Read<'a> {
         self.gap(Gap::RedactionEvidenceUnavailable, 1);
     }
 
+    fn fragment_credentials(&mut self, fragments: Result<FragmentCredentials, ()>) {
+        let Ok(fragments) = fragments else {
+            self.redaction_unavailable();
+            return;
+        };
+        for value in fragments.values {
+            if Instant::now() >= self.until - FINISH_TIME {
+                self.redaction_unavailable();
+                return;
+            }
+            self.values.learn(&value, true);
+        }
+    }
+
     async fn traffic_credentials(&mut self, traffic: &mut clast_browser_engine::BriefTraffic) {
         let deadline = self.until - FINISH_TIME;
         for (_, headers) in traffic.credential_headers.drain() {
@@ -729,7 +802,7 @@ impl<'a> Read<'a> {
             for raw in
                 std::iter::once(entry.request.url.as_str()).chain(entry.document_url.as_deref())
             {
-                if raw.contains(['@', '?'])
+                if raw.contains(['@', '?', '#'])
                     && let Some(url) = parse_endpoint_url(raw)
                 {
                     self.values.url_credentials(&url);
@@ -1846,6 +1919,50 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_learns_credentials_from_fragment_parameters() {
+        for fragment in [
+            "access_token=quietcredential&mode=test",
+            "/callback?access_token=quietcredential",
+            "/access_token=quietcredential",
+            "/item;id=3?access_token=quietcredential",
+            "!/callback!access_token=quietcredential",
+            "/callback?state=active&code=quietcredential",
+            "access_token=%71uietcredential",
+        ] {
+            let mut read = Read::new(&[]);
+            let callback = Url::parse(&format!("https://shop.test/#{fragment}")).unwrap();
+            read.values.url_credentials(&callback);
+            push(
+                &mut read,
+                "GET",
+                "https://shop.test/api/vquietcredential",
+                None,
+                None,
+            );
+            let brief = read.finish("fixture".into());
+            assert_eq!(brief.endpoints[0].path, "/api/{id}", "{fragment}");
+        }
+    }
+
+    #[test]
+    fn site_brief_keeps_graphql_document_ids_private_with_a_fragment_query() {
+        let mut read = Read::new(&[]);
+        let id = "a".repeat(32);
+        let graphql = format!("https://shop.test/graphql?id={id}&variables=%7B%7D#query=local");
+        push(&mut read, "GET", &graphql, None, None);
+        push(
+            &mut read,
+            "GET",
+            &format!("https://shop.test/api/v{id}"),
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].operation, Some(1));
+        assert_eq!(brief.endpoints[1].path, "/api/{id}");
+    }
+
+    #[test]
     fn site_brief_distinguishes_search_text_from_graphql() {
         let mut read = Read::new(&[]);
         push(
@@ -2414,6 +2531,64 @@ mod tests {
         observed.closed("t1");
         assert!(observed.tabs.is_empty());
         assert_eq!(observed.dropped, 1);
+    }
+
+    #[test]
+    fn site_brief_keeps_fragments_only_for_own_unmixed_tabs() {
+        let mut observed = Observations::default();
+        let commit = |tab: &str| Event::NavigationCommitted {
+            tab: tab.into(),
+            url: "https://shop.test/#access_token=quietcredential".into(),
+        };
+        observed.event(&commit("t1"), false);
+        observed.opened(&Access::Agent, "t1".into(), None);
+        observed.event(&commit("t1"), false);
+        let kept = observed.fragments["t1"].as_ref().ok().unwrap();
+        assert_eq!(kept.values.len(), 1);
+        assert_eq!(kept.bytes, "quietcredential".len());
+        observed.event(&commit("t1"), true);
+        observed.event(&commit("t1"), false);
+        assert!(!observed.fragments.contains_key("t1"));
+
+        observed.event(&commit("t2"), true);
+        observed.event(&commit("t2"), false);
+        assert!(!observed.fragments.contains_key("t2"));
+        observed.opened(&Access::Host, "t3".into(), None);
+        observed.event(&commit("t3"), false);
+        assert!(!observed.fragments.contains_key("t3"));
+
+        observed.event(&commit("t4"), false);
+        observed.closed("t4");
+        assert!(observed.fragments.is_empty());
+        observed.event(&commit("t5"), false);
+        observed.browser_ended();
+        assert!(observed.fragments.is_empty());
+    }
+
+    #[test]
+    fn site_brief_withholds_names_after_fragment_evidence_overflows() {
+        let mut observed = Observations::default();
+        observed.keep_fragment(
+            "t1",
+            &format!("access_token={}", "x".repeat(MAX_CREDENTIAL_TEXT + 1)),
+        );
+        assert!(observed.fragments.is_empty());
+        for index in 0..=MAX_FRAGMENT_BYTES / 256 {
+            let value = format!("{index:04x}{}", "x".repeat(252));
+            observed.keep_fragment("t1", &format!("access_token={value}"));
+        }
+        let mut read = Read::new(&[]);
+        read.fragment_credentials(observed.fragments.remove("t1").unwrap());
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/catalog",
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/{id}/{id}");
+        assert_eq!(brief.gaps.get(&Gap::RedactionEvidenceUnavailable), Some(&1));
     }
 
     #[test]

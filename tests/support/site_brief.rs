@@ -193,6 +193,11 @@ fn answer(
             "200 OK", "text/html", String::new(),
             format!("<title>Auth fixture</title><script>fetch('/api/refresh',{{headers:{{authorization:'Bearer {FOREIGN}'}}}}).then(r=>r.text()).then(()=>{{location='http://{peer}/item/7/feed/{FOREIGN}'}})</script>"),
         ),
+        "/fragment-callback" => (
+            "200 OK", "text/html", String::new(),
+            "<script>history.replaceState(null, '', location.pathname);fetch('/api/vquietcredential').then(r=>r.text()).then(()=>history.replaceState(null, '', '/fragment-ready'))</script>".into(),
+        ),
+        "/api/vquietcredential" => json(json!({"ready": true})),
         "/body-budget" => (
             "200 OK", "text/html", String::new(),
             "<title>Body budget</title><script>(async()=>{await Promise.all(Array.from({length:20},(_,i)=>fetch('/api/large?id='+i).then(r=>r.text())));await fetch('/api/large?latest=1',{method:'POST',body:JSON.stringify({note:'x'.repeat(70000)})}).then(r=>r.text());document.title='Budget ready';})()</script>".into(),

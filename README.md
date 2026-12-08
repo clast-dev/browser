@@ -1553,13 +1553,14 @@ session. Requesting a brief for a tab used by another caller returns
 ownership changes during the read, the brief returns `busy` and the caller
 can retry. Focusing a tab preserves its ownership.
 
-Redaction uses retained traffic across the session's sites, typed passwords
-from its open tabs, and workflow secrets that the asking caller supplied in
-any open tab. This includes tabs outside the eight-tab sample. A mixed tab
-contributes password evidence captured before handover. Closing a tab or
-ending the browser releases that evidence.
+Redaction uses retained traffic and page URL fragments across the session's
+sites, typed passwords from its open tabs, and workflow secrets that the
+asking caller supplied in any open tab. This includes tabs outside the
+eight-tab sample. A mixed tab contributes password evidence captured before
+handover. Closing a tab or ending the browser releases that evidence.
 
-The brief learns copies of credentials from retained traffic. A recognized
+The brief learns copies of credentials from retained traffic and page URL
+parameters, including fragments that have since been removed. A recognized
 credential name qualifies a value unless it is all lowercase ASCII letters and
 shorter than eight bytes. JSON numbers under credential names qualify when they
 have at least four digits. So do values in a list under such a name, and values

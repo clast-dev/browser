@@ -84,7 +84,7 @@ impl Values {
         }
     }
 
-    fn learn(&mut self, value: &str, named: bool) {
+    pub(super) fn learn(&mut self, value: &str, named: bool) {
         if self.credentials_overflow || !redact::hides(value) {
             return;
         }
@@ -183,6 +183,9 @@ impl Values {
                 self.learn(&value, true);
             }
         }
+        if let Some(fragment) = url.fragment() {
+            fragment_credentials(fragment, |value| self.learn(value, true));
+        }
     }
 
     fn parameter_credential(&mut self, name: &str, value: &str, oauth: bool) {
@@ -272,6 +275,27 @@ fn credential_candidate(value: &str, named: bool) -> bool {
 
 fn may_decode(value: &str) -> bool {
     value.contains(['%', '\\', '&'])
+}
+
+pub(super) fn fragment_credentials(fragment: &str, mut learn: impl FnMut(&str)) {
+    let pairs: Vec<_> = std::iter::once(fragment)
+        .chain(fragment.split_once('?').map(|(_, tail)| tail))
+        .flat_map(|params| url::form_urlencoded::parse(params.as_bytes()))
+        .collect();
+    let params = pairs.iter().map(|(name, value)| {
+        (
+            name.rsplit(['/', '?', '!']).next().unwrap_or_default(),
+            value,
+        )
+    });
+    let oauth = redact::is_oauth(params.clone().map(|(name, _)| name));
+    for (name, value) in params {
+        if redact::is_secret_parameter(name, oauth)
+            && (may_decode(value) || credential_candidate(value, true))
+        {
+            learn(value);
+        }
+    }
 }
 
 pub(super) struct Names<'a> {

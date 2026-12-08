@@ -613,6 +613,7 @@ struct Stream {
     tab_secrets: secrets::Tabs,
     journal: journal::Session,
     brief: std::sync::Mutex<site_brief::Observations>,
+    tracks_brief: bool,
     brief_transition: tokio::sync::Mutex<()>,
     /// Who each of its commits belongs to, for the history (#97).
     history: Arc<history::Tabs>,
@@ -622,6 +623,10 @@ struct Stream {
 
 impl Stream {
     fn new() -> Arc<Self> {
+        Self::with_brief(false)
+    }
+
+    fn with_brief(tracks_brief: bool) -> Arc<Self> {
         Arc::new(Self {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             feeding: std::sync::Mutex::new(None),
@@ -634,6 +639,7 @@ impl Stream {
             tab_secrets: secrets::Tabs::default(),
             journal: journal::Session::default(),
             brief: std::sync::Mutex::default(),
+            tracks_brief,
             brief_transition: tokio::sync::Mutex::default(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
@@ -646,7 +652,9 @@ impl Stream {
 
     /// Sends `event`; `person`: a host said the person started this commit.
     fn send_marked(&self, mut event: Event, person: bool) {
-        lock(&self.brief).event(&event, person);
+        if self.tracks_brief {
+            lock(&self.brief).event(&event, person);
+        }
         self.secrets.event(&mut event);
         self.history.event(&event, person);
         if let Event::TabOpened { identity, .. } = &mut event
@@ -4919,7 +4927,9 @@ impl<E: Engine> Service<E> {
             }
             keyed = Some(grants);
         }
-        let events = Stream::new();
+        let events = Stream::with_brief(
+            engine == WorkspaceEngine::Chromium && self.capabilities.contains(&Capability::Traffic),
+        );
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
             // Its context is made by its first call that needs the browser
