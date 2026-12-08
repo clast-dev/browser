@@ -931,6 +931,8 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Dialogs,
         Capability::Console,
         Capability::Network,
+        Capability::RequestDetails,
+        Capability::Traffic,
     ];
     let advertised = engine.capabilities();
     assert!(

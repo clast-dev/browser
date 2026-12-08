@@ -4,33 +4,83 @@
 //! WebKit without it, reading the requests is unsupported.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
 
-use clast_browser_engine::NetworkRequest;
+use clast_browser_engine::{
+    BriefRequest, BriefTraffic, EngineError, NetworkRequest, Recorded, RequestDetails, RequestStep,
+    Result, SentBody, Traffic, TrafficPoint,
+};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_foundation::{NSError, NSHTTPURLResponse, NSString, NSURL, NSURLRequest, NSURLResponse};
+use objc2_foundation::{
+    NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLRequest, NSURLResponse,
+};
 use objc2_web_kit::WKWebView;
 
 use crate::RECORDS_KEPT;
 use crate::dialog::bounded;
 
 /// The newest requests since the tab opened, whichever document made them.
-#[derive(Default)]
 pub(super) struct Log {
-    requests: VecDeque<NetworkRequest>,
+    requests: VecDeque<Entry>,
     /// The loads sent and not ended, listed or not. One the page cancelled
     /// never ends, so only the newest [`MAX_RUNNING`] are kept.
     running: BTreeSet<u64>,
+    log: u32,
+    recorded: u64,
+    kept_bytes: usize,
 }
 
 const MAX_RUNNING: usize = 10 * RECORDS_KEPT;
+const MAX_DETAILS: usize = 8 << 20;
+const MAX_HEADERS: usize = 8 << 10;
+const MAX_SENT_BODY: usize = 64 << 10;
+const MAX_INLINE_BODY: usize = 1 << 20;
+
+type Headers = Vec<(String, String)>;
+
+struct Entry {
+    request: NetworkRequest,
+    number: u64,
+    main_frame: bool,
+    document_url: Option<String>,
+    redirected: bool,
+    observed_start: bool,
+    details: Option<Detail>,
+}
+
+#[derive(Default)]
+struct Detail {
+    request_headers: Headers,
+    response_headers: Headers,
+    body: Option<SentBody>,
+    started: Option<f64>,
+    response: Option<f64>,
+    finished: Option<f64>,
+    incomplete: bool,
+}
+
+impl Detail {
+    fn size(&self) -> usize {
+        let body = self.body.as_ref().and_then(|b| b.bytes.as_ref());
+        self.request_headers
+            .iter()
+            .chain(&self.response_headers)
+            .map(|(name, value)| name.len() + value.len())
+            .sum::<usize>()
+            + body.map_or(0, Vec::len)
+    }
+}
 
 /// What a response says of itself.
 struct Answer {
     status: Option<u16>,
     mime_type: Option<String>,
+    headers: Headers,
+    incomplete: bool,
+    at: Option<f64>,
 }
 
 /// What every callback says of its load.
@@ -39,12 +89,38 @@ struct Load {
     method: String,
     url: String,
     resource_type: &'static str,
+    main_frame: bool,
+    document_url: Option<String>,
+    details: Detail,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            requests: VecDeque::new(),
+            running: BTreeSet::new(),
+            log: RandomState::new().hash_one(0) as u32,
+            recorded: 0,
+            kept_bytes: 0,
+        }
+    }
 }
 
 impl Log {
-    fn latest(&mut self, id: u64) -> Option<&mut NetworkRequest> {
+    fn latest(&mut self, id: u64) -> Option<&mut Entry> {
         let id = id.to_string();
-        self.requests.iter_mut().rev().find(|r| r.id == id)
+        self.requests.iter_mut().rev().find(|r| r.request.id == id)
+    }
+
+    fn trim_details(&mut self) {
+        for entry in &mut self.requests {
+            if self.kept_bytes <= MAX_DETAILS {
+                break;
+            }
+            if let Some(detail) = entry.details.take() {
+                self.kept_bytes -= detail.size();
+            }
+        }
     }
 
     fn sent(&mut self, load: Load) {
@@ -52,35 +128,63 @@ impl Log {
         if self.running.len() > MAX_RUNNING {
             self.running.pop_first();
         }
-        if self.requests.len() == RECORDS_KEPT {
-            self.requests.pop_front();
+        if self.requests.len() == RECORDS_KEPT
+            && let Some(details) = self.requests.pop_front().and_then(|entry| entry.details)
+        {
+            self.kept_bytes -= details.size();
         }
-        self.requests.push_back(NetworkRequest {
-            id: load.id.to_string(),
-            method: bounded(&load.method),
-            url: bounded(&load.url),
-            resource_type: load.resource_type.into(),
-            status: None,
-            mime_type: None,
-            failure: None,
-            script: None,
-            messages: None,
+        self.recorded += 1;
+        self.kept_bytes += load.details.size();
+        self.requests.push_back(Entry {
+            request: NetworkRequest {
+                id: load.id.to_string(),
+                method: bounded(&load.method),
+                url: bounded(&load.url),
+                resource_type: load.resource_type.into(),
+                status: None,
+                mime_type: None,
+                failure: None,
+                script: None,
+                messages: None,
+            },
+            number: self.recorded,
+            main_frame: load.main_frame,
+            document_url: load.document_url,
+            redirected: false,
+            observed_start: true,
+            details: Some(load.details),
         });
+        self.trim_details();
     }
 
     /// A redirect keeps the id: the hop so far ends with its status, and the
     /// next one is a new entry.
     fn redirected(&mut self, next: Load, answer: Answer) {
-        if let Some(hop) = self.latest(next.id) {
-            hop.status = answer.status;
-        }
+        let finished = answer.at;
+        self.answered(next.id, answer, finished);
         self.sent(next);
+        if let Some(entry) = self.requests.back_mut() {
+            entry.redirected = true;
+        }
     }
 
-    fn answered(&mut self, id: u64, answer: Answer) {
-        if let Some(request) = self.latest(id) {
-            request.status = answer.status;
-            request.mime_type = answer.mime_type.map(|mime| bounded(&mime));
+    fn answered(&mut self, id: u64, answer: Answer, finished: Option<f64>) {
+        let Some(entry) = self.latest(id) else {
+            return;
+        };
+        entry.request.status = answer.status;
+        entry.request.mime_type = answer.mime_type.map(|mime| bounded(&mime));
+        if let Some(details) = &mut entry.details {
+            let before = details.size();
+            details.response_headers = answer.headers;
+            details.incomplete |= answer.incomplete;
+            details.response = details
+                .response
+                .or(answer.at.filter(|_| finished.is_none()));
+            details.finished = finished;
+            let after = details.size();
+            self.kept_bytes = self.kept_bytes - before + after;
+            self.trim_details();
         }
     }
 
@@ -88,19 +192,90 @@ impl Log {
     /// answer was not announced (a synchronous XHR) is all WebKit reports.
     fn ended(&mut self, load: Load, answer: Option<Answer>, failure: Option<String>) {
         let id = load.id;
+        let finished = load.details.started;
         if !self.running.contains(&id) {
-            self.sent(load);
+            self.sent(Load {
+                details: Detail {
+                    incomplete: true,
+                    ..Detail::default()
+                },
+                ..load
+            });
+            if let Some(entry) = self.requests.back_mut() {
+                entry.observed_start = false;
+            }
         }
         self.running.remove(&id);
         // None for one that the list dropped while it ran.
-        let Some(request) = self.latest(id) else {
+        let Some(entry) = self.latest(id) else {
             return;
         };
         if let Some(failure) = failure {
-            request.failure = Some(bounded(&failure));
-        } else if let (None, Some(answer)) = (request.status, answer) {
-            self.answered(id, answer);
+            entry.request.failure = Some(bounded(&failure));
         }
+        if let Some(details) = &mut entry.details {
+            details.finished = finished;
+        }
+        if let Some(answer) = answer {
+            self.answered(id, answer, finished);
+        }
+    }
+
+    fn point(&self, documents: u64) -> TrafficPoint {
+        TrafficPoint {
+            log: self.log,
+            documents,
+            requests: self.recorded,
+            messages: 0,
+        }
+    }
+
+    fn details(&self, id: &str) -> Result<RequestDetails> {
+        let mut matching = self.requests.iter().filter(|entry| entry.request.id == id);
+        let last = matching
+            .next_back()
+            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
+        let detail = |entry: &Entry| entry.details.as_ref().is_some_and(|d| d.incomplete);
+        let last_detail = last
+            .details
+            .as_ref()
+            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
+        let first = matching.clone().next().unwrap_or(last);
+        let started_at_ms = first.details.as_ref().and_then(|detail| detail.started);
+        let elapsed = |at: Option<f64>| {
+            at.zip(started_at_ms)
+                .map(|(at, start)| (at - start).max(0.0))
+        };
+        let mut incomplete = detail(last) || first.redirected;
+        let steps = matching
+            .chain([last])
+            .map(|entry| {
+                let details = entry
+                    .details
+                    .as_ref()
+                    .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
+                incomplete |= details.incomplete;
+                Ok(RequestStep {
+                    method: entry.request.method.clone(),
+                    url: entry.request.url.clone(),
+                    request_headers: details.request_headers.clone(),
+                    response_headers: details.response_headers.clone(),
+                    body: details.body.clone(),
+                    status: entry.request.status,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RequestDetails {
+            steps,
+            resource_type: last.request.resource_type.clone(),
+            mime_type: last.request.mime_type.clone(),
+            failure: last.request.failure.clone(),
+            script: None,
+            started_at_ms,
+            response_ms: elapsed(last_detail.response),
+            finished_ms: elapsed(last_detail.finished),
+            missed_events: incomplete,
+        })
     }
 }
 
@@ -124,8 +299,8 @@ fn resource_type(kind: isize) -> &'static str {
 
 /// Reads a `_WKResourceLoadInfo`.
 fn load(info: &NSObject) -> Load {
-    // SAFETY: WebKit passes its delegate a `_WKResourceLoadInfo`, which has
-    // these properties with these types.
+    // SAFETY: WebKit passes its delegate a `_WKResourceLoadInfo`. Installation
+    // checks these selectors on that class before registering the delegate.
     let (id, kind, url, method): (
         u64,
         isize,
@@ -139,12 +314,35 @@ fn load(info: &NSObject) -> Load {
             msg_send![info, originalHTTPMethod],
         )
     };
+    let main_frame = kind == 3
+        && info.respondsToSelector(sel!(frame))
+        && info.respondsToSelector(sel!(parentFrame))
+        && unsafe {
+            let frame: Option<Retained<NSObject>> = msg_send![info, frame];
+            let parent: Option<Retained<NSObject>> = msg_send![info, parentFrame];
+            frame.is_some() && parent.is_none()
+        };
     Load {
         id,
         method: method.map_or_else(|| "GET".into(), |m| m.to_string()),
         url: address(url.as_deref()),
         resource_type: resource_type(kind),
+        main_frame,
+        document_url: None,
+        details: Detail {
+            started: event_time(info),
+            ..Detail::default()
+        },
     }
+}
+
+fn event_time(info: &NSObject) -> Option<f64> {
+    if !info.respondsToSelector(sel!(eventTimestamp)) {
+        return None;
+    }
+    // SAFETY: _WKResourceLoadInfo's eventTimestamp is an NSDate.
+    let time: Option<Retained<NSDate>> = unsafe { msg_send![info, eventTimestamp] };
+    time.map(|time| time.timeIntervalSince1970() * 1000.0)
 }
 
 fn address(url: Option<&NSURL>) -> String {
@@ -156,21 +354,93 @@ fn address(url: Option<&NSURL>) -> String {
 /// The load as `request` now asks for it: a redirect changes its address
 /// and can change its method.
 fn load_of(info: &NSObject, request: &NSURLRequest) -> Load {
-    Load {
+    let mut load = Load {
         url: address(request.URL().as_deref()),
         method: request
             .HTTPMethod()
             .map_or_else(|| "GET".into(), |m| m.to_string()),
         ..load(info)
-    }
+    };
+    let referer = request.valueForHTTPHeaderField(&NSString::from_str("Referer"));
+    let origin = request.valueForHTTPHeaderField(&NSString::from_str("Origin"));
+    load.document_url = referer.or(origin).map(|value| bounded(&value.to_string()));
+    let headers = request.allHTTPHeaderFields();
+    let (headers, incomplete) = headers.as_deref().map_or_else(
+        || (Vec::new(), false),
+        |headers| {
+            let (names, values) = headers.to_vecs();
+            keep_headers(names.iter().zip(&values).map(|(n, v)| (&**n, &**v)))
+        },
+    );
+    load.details.body = sent_body(request);
+    load.details.request_headers = headers;
+    load.details.incomplete = incomplete;
+    load
 }
 
-fn answer(response: &NSURLResponse) -> Answer {
+fn keep_headers<'a>(
+    headers: impl Iterator<Item = (&'a NSString, &'a NSString)>,
+) -> (Headers, bool) {
+    let mut kept = Vec::new();
+    let mut remaining = MAX_HEADERS;
+    let mut incomplete = false;
+    for (name, value) in headers {
+        let bytes = name.len() + value.len();
+        if bytes > remaining {
+            incomplete = true;
+            continue;
+        }
+        remaining -= bytes;
+        kept.push((name.to_string(), value.to_string()));
+    }
+    (kept, incomplete)
+}
+
+fn sent_body(request: &NSURLRequest) -> Option<SentBody> {
+    let data = request.HTTPBody();
+    if let Some(data) = data {
+        // SAFETY: NSURLRequest supplies immutable NSData on this thread.
+        let bytes = unsafe { data.as_bytes_unchecked() };
+        let size = bytes.len();
+        return Some(SentBody {
+            bytes: (size <= MAX_INLINE_BODY).then(|| bytes[..size.min(MAX_SENT_BODY)].to_vec()),
+            size: Some(size as u64),
+            truncated: size > MAX_SENT_BODY,
+        });
+    }
+    // A stream can name a file and consuming it would change the request.
+    let stream: Option<Retained<NSObject>> = unsafe { msg_send![request, HTTPBodyStream] };
+    let size = request
+        .valueForHTTPHeaderField(&NSString::from_str("Content-Length"))
+        .and_then(|length| length.to_string().parse::<u64>().ok());
+    (stream.is_some() || size.is_some_and(|size| size > 0)).then_some(SentBody {
+        bytes: None,
+        size,
+        truncated: true,
+    })
+}
+
+fn answer(info: &NSObject, response: &NSURLResponse) -> Answer {
+    let http = response.downcast_ref::<NSHTTPURLResponse>();
+    let (headers, incomplete) = http.map_or_else(
+        || (Vec::new(), false),
+        |http| {
+            let headers: Retained<NSDictionary> = http.allHeaderFields();
+            let (names, values) = headers.to_vecs();
+            keep_headers(names.iter().zip(&values).filter_map(|(name, value)| {
+                Some((
+                    name.downcast_ref::<NSString>()?,
+                    value.downcast_ref::<NSString>()?,
+                ))
+            }))
+        },
+    );
     Answer {
-        status: response
-            .downcast_ref::<NSHTTPURLResponse>()
-            .and_then(|http| u16::try_from(http.statusCode()).ok()),
+        status: http.and_then(|http| u16::try_from(http.statusCode()).ok()),
         mime_type: response.MIMEType().map(|mime| mime.to_string()),
+        headers,
+        incomplete,
+        at: event_time(info),
     }
 }
 
@@ -187,7 +457,10 @@ define_class!(
     impl NetworkDelegate {
         #[unsafe(method(webView:resourceLoad:didSendRequest:))]
         fn did_send(&self, _: &WKWebView, info: &NSObject, request: &NSURLRequest) {
-            self.ivars().borrow_mut().sent(load_of(info, request));
+            let load = load_of(info, request);
+            if load.id != 0 {
+                self.ivars().borrow_mut().sent(load);
+            }
         }
 
         #[unsafe(method(webView:resourceLoad:didPerformHTTPRedirection:newRequest:))]
@@ -199,13 +472,15 @@ define_class!(
             request: &NSURLRequest,
         ) {
             let next = load_of(info, request);
-            self.ivars().borrow_mut().redirected(next, answer(response));
+            if next.id != 0 {
+                self.ivars().borrow_mut().redirected(next, answer(info, response));
+            }
         }
 
         #[unsafe(method(webView:resourceLoad:didReceiveResponse:))]
         fn did_receive(&self, _: &WKWebView, info: &NSObject, response: &NSURLResponse) {
             let mut log = self.ivars().borrow_mut();
-            log.answered(load(info).id, answer(response));
+            log.answered(load(info).id, answer(info, response), None);
         }
 
         #[unsafe(method(webView:resourceLoad:didCompleteWithError:response:))]
@@ -216,9 +491,11 @@ define_class!(
             error: Option<&NSError>,
             response: Option<&NSURLResponse>,
         ) {
-            let failure = error.map(|e| e.localizedDescription().to_string());
-            let mut log = self.ivars().borrow_mut();
-            log.ended(load(info), response.map(answer), failure);
+            let load = load(info);
+            if load.id != 0 {
+                let failure = error.map(|e| e.localizedDescription().to_string());
+                self.ivars().borrow_mut().ended(load, response.map(|r| answer(info, r)), failure);
+            }
         }
     }
 );
@@ -228,6 +505,18 @@ impl NetworkDelegate {
     /// `None` when this WebKit has no resource load delegate.
     pub(super) fn install(mtm: MainThreadMarker, view: &WKWebView) -> Option<Retained<Self>> {
         if !view.respondsToSelector(sel!(_setResourceLoadDelegate:)) {
+            return None;
+        }
+        let info = AnyClass::get(c"_WKResourceLoadInfo")?;
+        if [
+            sel!(resourceLoadID),
+            sel!(resourceType),
+            sel!(originalURL),
+            sel!(originalHTTPMethod),
+        ]
+        .into_iter()
+        .any(|selector| info.instance_method(selector).is_none())
+        {
             return None;
         }
         let this = Self::alloc(mtm).set_ivars(RefCell::default());
@@ -241,7 +530,94 @@ impl NetworkDelegate {
     }
 
     pub(super) fn requests(&self) -> Vec<NetworkRequest> {
-        self.ivars().borrow().requests.iter().cloned().collect()
+        self.ivars()
+            .borrow()
+            .requests
+            .iter()
+            .map(|entry| entry.request.clone())
+            .collect()
+    }
+
+    pub(super) fn details(&self, request: &str) -> Result<RequestDetails> {
+        self.ivars().borrow().details(request)
+    }
+
+    pub(super) fn point(&self, documents: u64) -> TrafficPoint {
+        self.ivars().borrow().point(documents)
+    }
+
+    pub(super) fn since(&self, documents: u64, since: Option<TrafficPoint>) -> Result<Traffic> {
+        let log = self.ivars().borrow();
+        let now = log.point(documents);
+        if since.is_some_and(|point| {
+            point.log != now.log
+                || point.requests > now.requests
+                || point.documents > now.documents
+                || point.messages != 0
+        }) {
+            return Err(EngineError::UnknownCursor);
+        }
+        let after = since.map_or(0, |point| point.requests);
+        let newer = log.requests.iter().filter(|entry| entry.number > after);
+        let missed_events = since.is_some() && newer.clone().any(|entry| !entry.observed_start);
+        let entries = newer
+            .filter(|entry| since.is_none() || entry.observed_start)
+            .map(|entry| entry.request.clone())
+            .collect();
+        Ok(Traffic {
+            recorded: Recorded {
+                entries,
+                missed_events,
+            },
+            now: Some(now),
+            dropped: (now.requests - log.requests.len() as u64).saturating_sub(after),
+            navigated: since.is_some_and(|point| point.documents != now.documents),
+        })
+    }
+
+    pub(super) fn brief(
+        &self,
+        documents: u64,
+        credential_header: fn(&str) -> bool,
+    ) -> BriefTraffic {
+        let log = self.ivars().borrow();
+        let mut credential_headers = std::collections::HashMap::<_, Headers>::new();
+        let entries = log
+            .requests
+            .iter()
+            .map(|entry| {
+                if let Some(details) = &entry.details {
+                    for (name, value) in details
+                        .request_headers
+                        .iter()
+                        .chain(&details.response_headers)
+                    {
+                        if credential_header(name) {
+                            credential_headers
+                                .entry(entry.request.id.clone())
+                                .or_default()
+                                .push((name.clone(), value.clone()));
+                        }
+                    }
+                }
+                BriefRequest {
+                    request: entry.request.clone(),
+                    number: entry.number,
+                    document_url: entry.document_url.clone(),
+                    main_frame: entry.main_frame,
+                }
+            })
+            .collect();
+        BriefTraffic {
+            now: log.point(documents),
+            dropped: log.recorded - log.requests.len() as u64,
+            missed_events: log
+                .requests
+                .iter()
+                .any(|entry| entry.details.as_ref().is_none_or(|d| d.incomplete)),
+            entries,
+            credential_headers,
+        }
     }
 }
 
@@ -255,6 +631,9 @@ mod tests {
             method: "GET".into(),
             url: url.into(),
             resource_type: "Fetch",
+            main_frame: false,
+            document_url: None,
+            details: Detail::default(),
         }
     }
 
@@ -262,6 +641,9 @@ mod tests {
         Answer {
             status: Some(status),
             mime_type: Some("text/html".into()),
+            headers: Vec::new(),
+            incomplete: false,
+            at: None,
         }
     }
 
@@ -271,14 +653,18 @@ mod tests {
         log.sent(load(1, "http://a/old"));
         log.sent(load(2, "http://b/"));
         log.redirected(load(1, "http://a/new"), answer(301));
-        log.answered(1, answer(404));
+        log.answered(1, answer(404), None);
         log.ended(load(1, "http://a/old"), Some(answer(404)), None);
         log.ended(load(2, "http://b/"), None, Some("refused".into()));
-        log.answered(9, answer(200));
+        log.answered(9, answer(200), None);
         // A synchronous XHR's answer comes only with its end.
         log.sent(load(3, "http://a/sync"));
         log.ended(load(3, "http://a/sync"), Some(answer(404)), None);
-        let seen: Vec<_> = log.requests.iter().map(|r| (&*r.url, r.status)).collect();
+        let seen: Vec<_> = log
+            .requests
+            .iter()
+            .map(|r| (&*r.request.url, r.request.status))
+            .collect();
         assert_eq!(
             seen,
             [
@@ -288,8 +674,11 @@ mod tests {
                 ("http://a/sync", Some(404)),
             ]
         );
-        assert_eq!(log.requests[1].failure.as_deref(), Some("refused"));
-        assert_eq!(log.requests[2].mime_type.as_deref(), Some("text/html"));
+        assert_eq!(log.requests[1].request.failure.as_deref(), Some("refused"));
+        assert_eq!(
+            log.requests[2].request.mime_type.as_deref(),
+            Some("text/html")
+        );
     }
 
     #[test]
@@ -304,20 +693,66 @@ mod tests {
         for id in kept + 1..2 * kept {
             log.sent(load(id, "http://a/"));
         }
-        assert_eq!(log.requests[0].url, "http://a/moved");
+        assert_eq!(log.requests[0].request.url, "http://a/moved");
         // One that ends after the list dropped it does not come back.
         log.ended(load(2, "http://a/slow"), Some(answer(200)), None);
-        assert_eq!(log.requests[0].url, "http://a/moved");
+        assert_eq!(log.requests[0].request.url, "http://a/moved");
         // The disk cache's are listed, also with an id that was used before.
         for id in [2 * kept, 2] {
             log.ended(load(id, "http://a/cached"), Some(answer(200)), None);
             let last = log.requests.back().unwrap();
-            assert_eq!((&*last.url, last.status), ("http://a/cached", Some(200)));
+            assert_eq!(
+                (&*last.request.url, last.request.status),
+                ("http://a/cached", Some(200))
+            );
         }
         assert_eq!(log.requests.len(), RECORDS_KEPT);
         for id in 0..2 * MAX_RUNNING as u64 {
             log.sent(load(id, "http://a/cancelled"));
         }
         assert_eq!(log.running.len(), MAX_RUNNING);
+    }
+
+    #[test]
+    fn request_details_keep_redirects_and_drop_old_payloads_before_rows() {
+        let mut log = Log::default();
+        let mut first = load(1, "http://a/");
+        first.details.body = Some(SentBody {
+            bytes: Some(vec![1, 2, 3]),
+            size: Some(3),
+            truncated: false,
+        });
+        log.sent(first);
+        log.redirected(
+            load(1, "http://a/moved"),
+            Answer {
+                headers: vec![("Location".into(), "/moved".into())],
+                ..answer(302)
+            },
+        );
+        log.answered(1, answer(200), None);
+        let details = log.details("1").unwrap();
+        assert_eq!(details.steps.len(), 2);
+        assert_eq!(
+            details.steps[0].body.as_ref().unwrap().bytes.as_deref(),
+            Some(&[1, 2, 3][..])
+        );
+        assert_eq!(details.steps[0].response_headers[0].1, "/moved");
+        assert_eq!(details.steps[1].status, Some(200));
+        for id in 2..=(MAX_DETAILS / MAX_SENT_BODY + 2) as u64 {
+            let mut large = load(id, "http://a/large");
+            large.details.body = Some(SentBody {
+                bytes: Some(vec![b'a'; MAX_SENT_BODY]),
+                size: Some(MAX_SENT_BODY as u64),
+                truncated: false,
+            });
+            log.sent(large);
+        }
+        assert!(log.kept_bytes <= MAX_DETAILS);
+        assert_eq!(log.requests[0].request.id, "1");
+        assert!(matches!(
+            log.details("1"),
+            Err(EngineError::UnknownRequest(_))
+        ));
     }
 }

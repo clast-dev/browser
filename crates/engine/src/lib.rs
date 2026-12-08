@@ -146,9 +146,8 @@ pub enum Capability {
     /// Read what one request sent and got back besides the response body
     /// ([`Context::request_details`]).
     RequestDetails,
-    /// Read a tab's requests since a point ([`Context::network_since`]) and
-    /// the messages of its WebSockets and event streams
-    /// ([`Context::network_messages`]).
+    /// Read a tab's requests since a point ([`Context::network_since`]).
+    /// Some engines also report messages ([`Context::network_messages`]).
     Traffic,
     /// List a page's scripts and read their source ([`Context::scripts`]),
     /// with the same limit as [`Capability::Console`].
@@ -1313,6 +1312,8 @@ pub enum EngineError {
     NotInteractable(String, String),
     #[error("unknown request {0}, or its body is no longer kept")]
     UnknownRequest(String),
+    #[error("since is from another tab or an earlier traffic log; call network for a new cursor")]
+    UnknownCursor,
     #[error("navigation failed: {0}")]
     NavigationFailed(String),
     #[error("timed out: {0}")]
