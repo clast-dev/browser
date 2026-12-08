@@ -199,11 +199,12 @@ type Headers = Vec<(String, String)>;
 struct Exchange {
     id: String,
     steps: Vec<RequestStep>,
-    /// Headers as they were on the wire, cookies included, per step. They
-    /// come in step order but not in order with the steps themselves, and a
-    /// step the network did not serve (a cache) has none.
-    wire_sent: Vec<Option<Headers>>,
-    wire_received: Vec<Option<Headers>>,
+    /// Headers as they were on the wire, cookies included. They come in step
+    /// order, but before or after the steps they belong to.
+    wire_sent: Vec<Headers>,
+    wire_received: Vec<Headers>,
+    /// Steps the network did not serve (a cache): they have no wire headers.
+    off_wire: Vec<usize>,
     resource_type: String,
     mime_type: Option<String>,
     failure: Option<String>,
@@ -247,12 +248,12 @@ impl Exchange {
             "Network.requestWillBeSentExtraInfo" => {
                 let headers = headers(p.get("headers"));
                 self.size += size_of(&headers);
-                self.wire_sent.push(Some(headers));
+                self.wire_sent.push(headers);
             }
             "Network.responseReceivedExtraInfo" => {
                 let headers = headers(p.get("headers"));
                 self.size += size_of(&headers);
-                self.wire_received.push(Some(headers));
+                self.wire_received.push(headers);
             }
             "Network.responseReceived" => {
                 self.responded = time;
@@ -283,11 +284,7 @@ impl Exchange {
         step.response_headers = headers(response.get("headers"));
         self.size += size_of(&step.response_headers);
         if on_wire == Some(&Value::Bool(false)) {
-            for wire in [&mut self.wire_sent, &mut self.wire_received] {
-                if wire.len() >= last {
-                    wire.insert(last, None);
-                }
-            }
+            self.off_wire.push(last);
         }
     }
 
@@ -296,12 +293,15 @@ impl Exchange {
             return None;
         }
         let mut steps = self.steps.clone();
+        let (mut sent, mut received) = (self.wire_sent.iter(), self.wire_received.iter());
         for (i, step) in steps.iter_mut().enumerate() {
-            if let Some(Some(sent)) = self.wire_sent.get(i) {
-                step.request_headers.clone_from(sent);
-            }
-            if let Some(Some(received)) = self.wire_received.get(i) {
-                step.response_headers.clone_from(received);
+            if !self.off_wire.contains(&i) {
+                if let Some(headers) = sent.next() {
+                    step.request_headers.clone_from(headers);
+                }
+                if let Some(headers) = received.next() {
+                    step.response_headers.clone_from(headers);
+                }
             }
             if let Some(body) = &mut step.body
                 && body.size.is_none()
@@ -547,10 +547,13 @@ mod tests {
             &json!({"requestId": "1", "timestamp": 10.25, "hasExtraInfo": true,
                 "response": {"status": 200, "mimeType": "text/plain", "headers": {}}}),
         );
-        log.record(
-            "Network.responseReceivedExtraInfo",
-            &json!({"requestId": "1", "headers": {"Set-Cookie": "x=1\ny=2"}}),
-        );
+        // Both answers on the wire come last, after the step without one.
+        for cookies in ["hop=1", "x=1\ny=2"] {
+            log.record(
+                "Network.responseReceivedExtraInfo",
+                &json!({"requestId": "1", "headers": {"Set-Cookie": cookies}}),
+            );
+        }
         log.record(
             "Network.loadingFinished",
             &json!({"requestId": "1", "timestamp": 10.5}),
@@ -574,6 +577,15 @@ mod tests {
             "not on the wire"
         );
         assert_eq!(d.steps[2].request_headers, [pair("Cookie", "c=3")]);
+        let received = d.steps.iter().map(|s| s.response_headers.clone());
+        assert_eq!(
+            received.collect::<Vec<_>>(),
+            [
+                vec![pair("Set-Cookie", "hop=1")],
+                vec![pair("Location", "http://a/three")],
+                vec![pair("Set-Cookie", "x=1"), pair("Set-Cookie", "y=2")],
+            ]
+        );
         let sent = d.steps[0].body.as_ref().unwrap();
         assert_eq!(sent.bytes.as_deref(), Some(&b"hello"[..]));
         assert!(d.steps[1].body.is_none());
