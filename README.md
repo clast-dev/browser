@@ -1913,7 +1913,8 @@ is not taken and each window keeps its own store.
 
 #### Site sign-in for a headless workspace
 
-A headless workspace starts signed out. An agent asks for the person's sign-in
+A headless workspace starts signed out, and so does a [project's own
+space](#a-projects-own-space). An agent asks for the person's sign-in
 to one site with `request_site_signin{site, project?}` (SDK:
 `Client::request_site_signin`, MCP tool `request_site_signin{site}`, CLI
 `clast-browser request-site-signin SITE`), where `site` is a registrable
@@ -1938,15 +1939,16 @@ tells it when a request ends. Scopes:
 
 A later request an approval covers comes with `approved` set to its scope:
 the profile host exports with no prompt. The service writes the cookies into
-the workspace's Chromium context and reads them back. The reply,
-`site_signin{scope, copied, refused}`, counts the cookies the context now
+the workspace's Chromium context, or has the app write them into a WebKit
+workspace's own store, and reads them back. The reply,
+`site_signin{scope, copied, refused}`, counts the cookies the workspace now
 holds as the profile does and names the rest, a cookie of another site
-included. A cookie whose exported expiry is over 400 days away is written
-with Chromium's 400-day cap and counts as copied when it holds that capped
+included. In Chromium, a cookie whose exported expiry is over 400 days away is
+written with its 400-day cap and counts as copied when it holds that capped
 expiry. Otherwise it answers `host_unavailable` (no profile host),
 `host_gone`, `signin_denied`, `signin_timeout` (60 s), `nothing_to_copy` (an
-empty export) or `cookies_refused` (every cookie refused). Only Chromium
-workspaces copy; others answer `unsupported`.
+empty export) or `cookies_refused` (every cookie refused). Firefox workspaces,
+WebKit ones before macOS 14 and the person's own windows answer `unsupported`.
 
 A copy owns the cookies it confirmed; a later confirming copy takes them
 over. The owner token lists approvals with `list_site_signins` and ends one
@@ -1958,6 +1960,17 @@ the workspace's next copy or approval end. A copy that has not written yet
 writes nothing once its requester, the profile host or its approval is gone,
 and one whose requester hangs up or whose write fails takes back what it
 wrote. Copying never syncs anything back.
+
+A WebKit workspace's store outlives the app. When an approval ends while no
+app hosts the workspace, its cookies stay on disk until the next app hosts it,
+which deletes them before any tab loads. An app that cannot delete them is
+disconnected and gets none of the workspace's tabs. Approvals end with the service, so a
+project's space loses its copied sign-ins the same way after a service
+restart, and the agent asks again. For this, `spaces.json` lists the copied
+cookies' names, domains and paths, never their values. Any other WebKit
+workspace ends with the service or its session. If no app runs at that moment,
+or the service restarts, its store stays on disk with the copied cookies in it.
+No later workspace opens that store.
 
 #### Saved-login fill for a joined agent
 

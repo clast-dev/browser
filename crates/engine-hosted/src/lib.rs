@@ -19,17 +19,20 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Described, Dialog,
-    DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError, InspectOptions, InspectTarget,
-    Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result, Screenshot, SelectedOption,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    UploadFile, Usage, from_page_json,
+    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Cookie, CookieCopy,
+    CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError,
+    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
+    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+mod cookies;
 mod pointer;
+
+pub use cookies::{key_of_wire, wire_key};
 
 /// Hosted capabilities. The context owns events, budgets, stats and
 /// takeover.
@@ -59,6 +62,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Describe,
     Capability::Inspect,
     Capability::SelectTab,
+    Capability::SiteCookies,
     Capability::Budget,
     Capability::Stats,
     Capability::Takeover,
@@ -96,6 +100,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Describe,
     Capability::Inspect,
     Capability::SelectTab,
+    Capability::SiteCookies,
 ];
 
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
@@ -412,6 +417,8 @@ enum Waiter {
     Caller(oneshot::Sender<Answered>),
     /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
     Reopen,
+    /// An attach's delete of these cookies, ahead of its reopens.
+    Forget(Vec<CookieKey>),
 }
 
 /// A host's answer as the waiting call gets it: the revision and ref epoch
@@ -466,6 +473,9 @@ struct State {
     engine: Option<String>,
     host: Option<Host>,
     pending: HashMap<u64, Pending>,
+    /// Cookies to delete from the workspace's store that no host confirmed
+    /// gone yet.
+    doomed: Vec<CookieKey>,
 }
 
 impl State {
@@ -483,6 +493,8 @@ struct Shared {
     events: broadcast::Sender<TabEvent>,
     lifecycle: TabLifecycle,
     timing: Timing,
+    /// Woken when an attach's cookie delete ended, or its host went.
+    forgot: Notify,
 }
 
 impl Shared {
@@ -541,6 +553,7 @@ impl Shared {
                 .filter_map(|id| st.pending.remove(&id))
                 .collect()
         };
+        self.forgot.notify_waiters();
         for p in dropped {
             // An open that never left has no view behind it, whether this
             // cancelled it or its caller already had.
@@ -578,6 +591,7 @@ impl HostedContext {
                 events: broadcast::channel(EVENT_BUFFER).0,
                 lifecycle: TabLifecycle::default(),
                 timing,
+                forgot: Notify::new(),
             }),
             waking: tokio::sync::Mutex::default(),
         }
@@ -671,7 +685,9 @@ impl HostedContext {
             tab.release_owed = false;
             reopen.push((id.clone(), tab.url.clone(), tab.pointer_press.is_some()));
         }
-        let reopened = !reopen.is_empty();
+        // First of all: no page loads with a cookie that was to be gone.
+        let forgets = self.forget_first(&mut st);
+        let owes_answers = !st.doomed.is_empty() || !reopen.is_empty();
         // Cleanup is safe before the replacement has opened any tabs. It
         // must precede even the reopens, which can execute page handlers.
         if pointer_hold {
@@ -714,6 +730,10 @@ impl HostedContext {
             );
             let _ = calls.send(id);
         }
+        // An older app that cannot delete them gets no tab either.
+        if forgets.is_err() {
+            self.shared.drop_host(&mut st, generation);
+        }
         // A host that stays on one line past the deadline and the grace period
         // is not reading: it is dropped, whatever else it sends.
         let shared = self.shared.clone();
@@ -735,18 +755,18 @@ impl HostedContext {
                 }
             }
         });
-        if reopened {
-            // A host that has not answered its reopens by the deadline and the
-            // grace period after it is dropped, whatever else it says: its
-            // tabs are not known to be open there.
+        if owes_answers {
+            // A host that has not answered its cookie delete and reopens by the
+            // deadline and the grace period after it is dropped, whatever else
+            // it says: its tabs are not known to be open there.
             let shared = self.shared.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(shared.timing.deadline + shared.timing.grace).await;
                 let mut st = shared.lock();
-                let unanswered = st
-                    .pending
-                    .values()
-                    .any(|p| p.generation == generation && matches!(p.waiter, Waiter::Reopen));
+                let unanswered = st.pending.values().any(|p| {
+                    p.generation == generation
+                        && matches!(p.waiter, Waiter::Reopen | Waiter::Forget(_))
+                });
                 if unanswered {
                     shared.drop_host(&mut st, generation);
                 }
@@ -1274,6 +1294,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Inspect { .. } => Capability::Inspect,
         O::SelectTab => Capability::SelectTab,
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
+        O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
     }
 }
 
@@ -1369,6 +1390,7 @@ async fn next_live(
     generation: u64,
 ) -> Option<OutgoingCall> {
     loop {
+        cookies::first_delete_done(shared, generation).await;
         let id = queue.recv().await?;
         let call = {
             let mut st = shared.lock();
@@ -1531,6 +1553,15 @@ impl HostSession {
             // Sent under the lock, so events keep the order the state changed in.
             self.shared.emit(&tab, TabEventKind::DialogClosed);
             self.shared.dialog_gone(&mut st, &tab);
+        }
+        if let Waiter::Forget(keys) = &p.waiter {
+            if matches!(outcome, wire::HostOutcome::Result(wire::HostResult::Done)) {
+                st.doomed.retain(|key| !keys.contains(key));
+            } else {
+                // Its tabs would load with them.
+                self.shared.drop_host(&mut st, self.generation);
+            }
+            self.shared.forgot.notify_waiters();
         }
         drop(st);
         if let Waiter::Caller(tx) = p.waiter {
@@ -2272,6 +2303,17 @@ impl Context for HostedContext {
             }
             other => Err(unexpected(&other)),
         }
+    }
+
+    async fn copy_cookies(&self, cookies: &[Cookie]) -> Result<CookieCopy> {
+        self.copy(cookies).await
+    }
+
+    /// Never fails: what no host confirmed deleted, the next one deletes
+    /// before it opens any tab.
+    async fn delete_cookies(&self, keys: &[CookieKey]) -> Result<()> {
+        self.delete(keys).await;
+        Ok(())
     }
 
     /// Hosted tabs count here, but only the host can unload them: asleep
