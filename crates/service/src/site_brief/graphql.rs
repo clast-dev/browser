@@ -108,31 +108,30 @@ fn envelope(
 ) -> Option<Operation> {
     let hash = hash.or_else(|| query.filter(|query| has_companion && hash_like(query)));
     let document = query.and_then(document);
-    if let Some(name) = named
+    let name = named
         .filter(|v| {
             (has_companion || document.is_some()) && !v.is_empty() && name_end(v) == v.len()
         })
-        .or_else(|| document.as_ref().and_then(|(_, name)| *name))
-    {
-        return Some(keyed(
-            b"name\0",
-            name,
-            (name.len() <= 40).then(|| name.to_owned()),
-        ));
+        .or_else(|| document.as_ref().and_then(|(_, name)| *name));
+    let mut digest = Sha256::new();
+    if let Some(name) = name {
+        digest.update(b"name\0");
+        digest.update(name);
+        digest.update(b"\0");
     }
     if let Some(hash) = hash {
-        return Some(keyed(b"persisted\0", hash, None));
+        digest.update(b"persisted\0");
+        digest.update(hash);
+    } else if let Some((key, _)) = document {
+        digest.update(b"structure\0");
+        digest.update(key);
+    } else if name.is_none() {
+        return None;
     }
-    document.map(|(key, _)| Operation { key, name: None })
-}
-
-fn keyed(prefix: &[u8], value: &str, name: Option<String>) -> Operation {
-    let mut digest = Sha256::new_with_prefix(prefix);
-    digest.update(value);
-    Operation {
+    Some(Operation {
         key: digest.finalize().into(),
-        name,
-    }
+        name: name.filter(|name| name.len() <= 40).map(str::to_owned),
+    })
 }
 
 fn name_start(c: char) -> bool {

@@ -27,6 +27,7 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
         let source = match endpoint.source {
             BriefSource::Traffic => "observed in traffic",
             BriefSource::Script => "only found in a script",
+            BriefSource::Unknown => "unknown source",
         };
         let method = endpoint.method.as_deref().unwrap_or("unknown method");
         let origin = endpoint.origin.as_deref().unwrap_or_default();
@@ -103,7 +104,7 @@ pub fn describe_site_brief(brief: &SiteBrief) -> String {
         text.push('\n');
     }
     Untrusted {
-        origin: "selected-tab-origin".into(),
+        origin: brief.origin.clone().unwrap_or_else(|| "unknown".into()),
         nonce: brief.nonce.clone(),
         text,
     }

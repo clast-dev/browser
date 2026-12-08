@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 
 /// Bounded, untrusted structural evidence for the current origin of an agent's
 /// tab. Cross-origin endpoints carry their origin separately from their path.
@@ -8,10 +8,14 @@ use serde::{Deserialize, Serialize};
 pub struct SiteBrief {
     pub untrusted: bool,
     pub nonce: String,
+    /// The selected tab's origin, redacted when it contains a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub pages: Vec<String>,
     pub endpoints: Vec<BriefEndpoint>,
     pub actions: Vec<BriefAction>,
     pub elements: Vec<BriefElement>,
+    #[serde(deserialize_with = "gap_counts")]
     pub gaps: BTreeMap<BriefGap, u64>,
 }
 
@@ -38,6 +42,9 @@ pub struct BriefEndpoint {
 pub enum BriefSource {
     Traffic,
     Script,
+    /// A source this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +65,9 @@ pub enum BriefType {
     Array,
     Object,
     File,
+    /// A type this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,4 +123,56 @@ pub enum BriefGap {
     SelectorsUnavailable,
     SelectorsOmitted,
     NoObservedSelectors,
+    /// The combined count of gaps this client does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+fn gap_counts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<BriefGap, u64>, D::Error> {
+    let mut counts = BTreeMap::<BriefGap, u64>::new();
+    for (name, count) in BTreeMap::<String, u64>::deserialize(deserializer)? {
+        let gap = BriefGap::deserialize(name.into_deserializer())?;
+        let total = counts.entry(gap).or_default();
+        *total = total.saturating_add(count);
+    }
+    Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Reply;
+    use serde_json::json;
+
+    #[test]
+    fn site_brief_decodes_newer_reply_variants() {
+        let reply: Reply = serde_json::from_value(json!({
+            "kind": "site_brief",
+            "untrusted": true,
+            "nonce": "fixture",
+            "pages": [],
+            "endpoints": [{
+                "method": "GET",
+                "path": "/items",
+                "source": "new_source",
+                "parameters": [],
+                "statuses": [],
+                "request": [],
+                "response": [{"field": "item", "types": ["string", "new_type"]}]
+            }],
+            "actions": [],
+            "elements": [],
+            "gaps": {"future_first": 2, "future_second": 3, "tabs_omitted": 7}
+        }))
+        .unwrap();
+        let json = serde_json::to_value(reply).unwrap();
+        assert!(json.get("origin").is_none());
+        assert_eq!(json["gaps"], json!({"unknown": 5, "tabs_omitted": 7}));
+        assert_eq!(json["endpoints"][0]["source"], "unknown");
+        assert_eq!(
+            json["endpoints"][0]["response"][0]["types"],
+            json!(["string", "unknown"])
+        );
+    }
 }

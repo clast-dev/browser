@@ -4,7 +4,7 @@
 mod graphql;
 mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{borrow::Cow, cmp::Reverse};
@@ -27,6 +27,7 @@ use crate::{
 use shape::{Fields, MAX_BODY, MAX_CREDENTIAL_TEXT, MAX_FIELDS, Names, Payload, Values};
 
 const TABS_HELD: usize = 64;
+const MAX_WORKFLOW_EVIDENCE: usize = 64;
 const MAX_TABS: usize = 8;
 const MAX_TAB_PAGES: usize = 24;
 const MAX_REQUESTS: usize = 96;
@@ -47,6 +48,8 @@ const SHORT_READ: Duration = Duration::from_millis(300);
 pub(crate) struct Observations {
     tabs: VecDeque<ObservedTab>,
     scopes: HashMap<String, TabScope>,
+    /// Secret workflows are tied to the caller and the tab they ran in.
+    workflows: HashMap<(String, Option<String>), RedactionEvidence>,
     /// An input reached a registered tab before any open call named its
     /// owner. That tab's first traffic may already mix callers.
     unconfirmed: HashSet<String>,
@@ -70,10 +73,10 @@ struct ObservedTab {
 struct TabScope {
     actor: Option<String>,
     /// Once mixed, only password evidence from before the transition may be used.
-    before_mix: Option<Result<Option<Arc<Redactor>>, ()>>,
-    /// Workflow secrets supplied by this tab's owner, even after handover.
-    workflows: Result<Option<Arc<Redactor>>, ()>,
+    before_mix: Option<RedactionEvidence>,
 }
+
+type RedactionEvidence = Result<Option<Arc<Redactor>>, ()>;
 
 #[derive(Clone)]
 struct ActionPoint {
@@ -111,35 +114,36 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
         Op::HandBack { .. } => "hand_back",
         Op::Drive { .. } => "drive",
         Op::DriveEnd { .. } => "drive_end",
-        Op::SelectTab { .. } => "select_tab",
         _ => return None,
     })
 }
 
+/// An agent grant, or the workspace's own agent (including resumed sessions).
+fn brief_actor(access: &Access) -> Option<Option<&str>> {
+    match access {
+        Access::Agent | Access::Resumed => Some(None),
+        Access::Paired(grant) => Some(Some(grant)),
+        Access::Host | Access::Owner => None,
+    }
+}
+
 impl TabScope {
     fn belongs_to(&self, access: &Access) -> bool {
-        match access {
-            Access::Agent | Access::Resumed => self.actor.is_none(),
-            Access::Paired(grant) => self.actor.as_ref() == Some(grant),
-            Access::Host | Access::Owner => false,
-        }
+        brief_actor(access) == Some(self.actor.as_deref())
     }
 }
 
 impl Observations {
     pub(crate) fn opened(&mut self, access: &Access, client: String, origin: Option<Origin>) {
         let mixed = self.unconfirmed.remove(&client);
-        let actor = match access {
-            Access::Agent | Access::Resumed => None,
-            Access::Paired(grant) => Some(grant.clone()),
-            Access::Host | Access::Owner => return,
+        let Some(actor) = brief_actor(access) else {
+            return;
         };
         self.scopes.insert(
             client.clone(),
             TabScope {
-                actor,
+                actor: actor.map(str::to_owned),
                 before_mix: mixed.then_some(Ok(None)),
-                workflows: Ok(None),
             },
         );
         if self.tabs.len() == TABS_HELD {
@@ -191,12 +195,7 @@ impl Observations {
             .is_some_and(|scope| scope.before_mix.is_none() && !scope.belongs_to(access))
     }
 
-    fn changed(
-        &mut self,
-        access: &Access,
-        client: &str,
-        before_mix: Result<Option<Arc<Redactor>>, ()>,
-    ) {
+    fn changed(&mut self, access: &Access, client: &str, before_mix: RedactionEvidence) {
         if let Some(scope) = self.scopes.get_mut(client) {
             if scope.before_mix.is_none() && !scope.belongs_to(access) {
                 scope.before_mix = Some(before_mix);
@@ -249,11 +248,13 @@ impl Observations {
         self.dropped += self.tabs.len() as u64;
         self.tabs.clear();
         self.scopes.clear();
+        self.workflows.clear();
         self.unconfirmed.clear();
         self.scope_changed += 1;
     }
 
     pub(crate) fn closed(&mut self, client: &str) {
+        self.workflows.retain(|(tab, _), _| tab != client);
         self.unconfirmed.remove(client);
         if self.scopes.remove(client).is_some() {
             self.scope_changed += 1;
@@ -264,11 +265,40 @@ impl Observations {
         }
     }
 
-    pub(super) fn secret_workflow(&mut self, access: &Access, client: &str, redactor: &Redactor) {
-        if let Some(scope) = self.scopes.get_mut(client).filter(|s| s.belongs_to(access))
-            && let Ok(known) = &scope.workflows
-        {
-            scope.workflows = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
+    pub(super) fn secret_workflow<T>(
+        &mut self,
+        access: &Access,
+        client: &str,
+        redactor: &Redactor,
+        start: impl FnOnce() -> Result<T, ErrorBody>,
+    ) -> Result<T, ErrorBody> {
+        let Some(actor) = brief_actor(access) else {
+            return start();
+        };
+        let full = self.workflows.len() >= MAX_WORKFLOW_EVIDENCE;
+        let entry = self
+            .workflows
+            .entry((client.into(), actor.map(str::to_owned)));
+        if full && matches!(&entry, Entry::Vacant(_)) {
+            return Err(err(
+                ErrorCode::Busy,
+                "site brief workflow evidence is full; close a tab with a secret workflow first",
+            ));
+        }
+        let running = start()?;
+        let evidence = entry.or_insert(Ok(None));
+        if let Ok(known) = evidence {
+            *evidence = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
+        }
+        Ok(running)
+    }
+
+    fn redact_workflows(&self, access: &Access, read: &mut Read<'_>) {
+        let actor = brief_actor(access);
+        for ((_, caller), evidence) in &self.workflows {
+            if actor == Some(caller.as_deref()) {
+                read.redact_with(evidence);
+            }
         }
     }
 
@@ -441,21 +471,32 @@ impl<E: Engine> Service<E> {
                 .collect::<Vec<_>>();
             (tabs, password_tabs, observed.scope_changed, omitted)
         };
+        let scope_changed = || lock(&entry.events.brief).scope_changed != scope;
+        let retry = || {
+            err(
+                ErrorCode::Busy,
+                "tab ownership changed during the brief; retry",
+            )
+        };
         let mut read = Read::new(caps);
         read.gap(Gap::TabsOmitted, omitted);
         let Some((ws, anchor)) = crate::live_tab(entry, &client).await else {
+            if scope_changed() {
+                return Err(retry());
+            }
             read.gap(Gap::TabUnavailable, 1);
             return Ok(Reply::SiteBrief(Box::new(read.finish(self.nonce.clone()))));
         };
-        let anchor_info = read
-            .get(ws.tab_info(&anchor), SHORT_READ)
-            .await
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::UnknownTab,
-                    "the selected tab's current URL is unavailable",
-                )
-            })?;
+        let anchor_info = read.get(ws.tab_info(&anchor), SHORT_READ).await;
+        if scope_changed() {
+            return Err(retry());
+        }
+        let anchor_info = anchor_info.ok_or_else(|| {
+            err(
+                ErrorCode::UnknownTab,
+                "the selected tab's current URL is unavailable",
+            )
+        })?;
         let anchor_url = parse_url(&anchor_info.url).ok_or_else(|| {
             err(
                 ErrorCode::BadRequest,
@@ -463,7 +504,8 @@ impl<E: Engine> Service<E> {
             )
         })?;
         let origin = anchor_url.origin();
-        read.site = Some(origin.clone());
+        read.values.url_credentials(&anchor_url);
+        read.site = Some(anchor_url.clone());
         let epoch = entry.binding.lock().await.epoch;
         for (client, before_mix) in &password_tabs {
             if let Some(known) = before_mix {
@@ -559,19 +601,7 @@ impl<E: Engine> Service<E> {
                 read.current(&*ws, &tab, &observed, &origin).await;
             }
         }
-        {
-            let observed = lock(&entry.events.brief);
-            for scope in observed.scopes.values().filter(|s| s.belongs_to(access)) {
-                read.redact_with(&scope.workflows);
-            }
-        }
-        let scope_changed = || lock(&entry.events.brief).scope_changed != scope;
-        let retry = || {
-            err(
-                ErrorCode::Busy,
-                "tab ownership changed during the brief; retry",
-            )
-        };
+        lock(&entry.events.brief).redact_workflows(access, &mut read);
         if scope_changed() {
             return Err(retry());
         }
@@ -613,7 +643,7 @@ struct Read<'a> {
     elements: Vec<BriefElement>,
     values: Values,
     known: Vec<Arc<Redactor>>,
-    site: Option<Origin>,
+    site: Option<Url>,
 }
 
 impl<'a> Read<'a> {
@@ -678,7 +708,7 @@ impl<'a> Read<'a> {
         }
     }
 
-    fn redact_with(&mut self, evidence: &Result<Option<Arc<Redactor>>, ()>) {
+    fn redact_with(&mut self, evidence: &RedactionEvidence) {
         match evidence {
             Ok(known) => self.known.extend(known.iter().cloned()),
             Err(()) => self.redaction_unavailable(),
@@ -1014,18 +1044,24 @@ impl<'a> Read<'a> {
             Gap::TimeLimitReached,
             u64::from(Instant::now() >= self.until - FINISH_TIME),
         );
+        let names = Names {
+            values: &self.values,
+            known: known.as_deref(),
+        };
+        let mut withheld = 0;
+        let site = self.site.as_ref().map(Url::origin);
         let mut out = SiteBrief {
             untrusted: true,
             nonce,
+            origin: self
+                .site
+                .as_ref()
+                .map(|url| brief_origin(url, &names, host_known.as_deref(), &mut withheld)),
             pages: Vec::new(),
             endpoints: Vec::new(),
             actions: Vec::new(),
             elements: Vec::new(),
             gaps: self.gaps,
-        };
-        let names = Names {
-            values: &self.values,
-            known: known.as_deref(),
         };
         let paths: BTreeSet<_> = self.pages.iter().map(|url| names.path(url, 0)).collect();
         out.pages.extend(paths);
@@ -1033,7 +1069,6 @@ impl<'a> Read<'a> {
         let mut grouped = Vec::<Endpoint>::new();
         let mut indexes = HashMap::new();
         let mut action_requests = vec![Vec::new(); self.actions.len()];
-        let mut withheld = 0;
         let mut fields_omitted = 0;
         let mut endpoints_omitted = 0;
         let mut unattributed = 0;
@@ -1069,17 +1104,13 @@ impl<'a> Read<'a> {
                     let index = grouped.len();
                     let mut endpoint =
                         Endpoint::new(key.1.clone(), key.2.clone(), BriefSource::Traffic);
-                    if self.site.as_ref().is_some_and(|site| site != &key.0) {
-                        let origin = key.0.ascii_serialization();
-                        let show = exchange.url.host_str().is_some_and(|host| {
-                            host.len() <= MAX_CREDENTIAL_TEXT
-                                && names.safe_with(host, host_known.as_deref())
-                        }) && exchange
-                            .url
-                            .port()
-                            .is_none_or(|port| names.safe(&port.to_string()));
-                        withheld += u64::from(!show);
-                        endpoint.origin = Some(if show { origin } else { "[redacted]".into() });
+                    if site.as_ref().is_some_and(|site| site != &key.0) {
+                        endpoint.origin = Some(brief_origin(
+                            &exchange.url,
+                            &names,
+                            host_known.as_deref(),
+                            &mut withheld,
+                        ));
                     }
                     if let Some(operation) = operation {
                         operation_count += 1;
@@ -1163,7 +1194,7 @@ impl<'a> Read<'a> {
             out.endpoints.push(endpoint.finish());
         }
         for (action, requests) in self.actions.drain(..).zip(action_requests) {
-            if requests.is_empty() && action.origin != self.site {
+            if requests.is_empty() && action.origin != site {
                 continue;
             }
             if out.actions.len() == MAX_ACTIONS {
@@ -1206,6 +1237,24 @@ impl<'a> Read<'a> {
             }
         }
         out
+    }
+}
+
+fn brief_origin(
+    url: &Url,
+    names: &Names<'_>,
+    host_known: Option<&Redactor>,
+    withheld: &mut u64,
+) -> String {
+    let show = url
+        .host_str()
+        .is_some_and(|host| host.len() <= MAX_CREDENTIAL_TEXT && names.safe_with(host, host_known))
+        && url.port().is_none_or(|port| names.safe(&port.to_string()));
+    if show {
+        url.origin().ascii_serialization()
+    } else {
+        *withheld += 1;
+        "[redacted]".into()
     }
 }
 
@@ -1968,7 +2017,7 @@ mod tests {
         for kind in ["documentId", "id", "query"] {
             for in_url in [false, true] {
                 let mut read = Read::new(&[]);
-                read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+                read.site = Some(Url::parse("https://shop.test").unwrap());
                 let hashes = ["a".repeat(64), "b".repeat(64)];
                 for (name, hash) in ["Prices", "Stock"].into_iter().zip(&hashes) {
                     let mut fields = serde_json::Map::new();
@@ -2026,13 +2075,45 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_distinguishes_same_named_graphql_operations() {
+        let mut read = Read::new(&[]);
+        for (index, request) in [
+            json!({"query": "query Search($limit: Int) { products(limit: $limit, page: 1) { id } }", "variables": {"limit": 1}}),
+            json!({"query": "query Search($limit: Int) { products(limit: $limit, page: 2) { id } }", "variables": {"limit": 2}}),
+            json!({"query": "query Search { users { email } }"}),
+            json!({"operationName": "Search", "extensions": {"persistedQuery": {"sha256Hash": "first-hash"}}}),
+            json!({"operationName": "Search", "extensions": {"persistedQuery": {"sha256Hash": "second-hash"}}}),
+            json!({"operationName": "Search", "variables": {}, "documentId": "a".repeat(32)}),
+            json!({"operationName": "Search", "variables": {}, "documentId": "b".repeat(32)}),
+        ].into_iter().enumerate() {
+            push(
+                &mut read,
+                "POST",
+                "https://shop.test/graphql",
+                Some(request),
+                None,
+            );
+            if index == 1 {
+                read.exchanges.last_mut().unwrap().status = Some(201);
+            }
+        }
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints.len(), 6, "{brief:?}");
+        assert_eq!(brief.endpoints[0].statuses, [200, 201]);
+        for (index, endpoint) in brief.endpoints.iter().enumerate() {
+            assert_eq!(endpoint.operation, Some(index as u32 + 1));
+            assert_eq!(endpoint.operation_name.as_deref(), Some("Search"));
+        }
+    }
+
+    #[test]
     fn site_brief_hides_hosts_containing_credentials_ignoring_dns_case() {
         let mut read = Read::new(&[]);
-        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        read.site = Some(Url::parse("https://quietcanary.shop.test").unwrap());
         read.values.header("cookie", "sid=QuietCanary");
         read.known
             .push(Redactor::from_values(["TypedCanary"].into_iter()).unwrap());
-        for host in ["quietcanary.shop.test", "cdn-typedcanary.shop.test"] {
+        for host in ["cdn-quietcanary.shop.test", "cdn-typedcanary.shop.test"] {
             push(
                 &mut read,
                 "GET",
@@ -2049,12 +2130,20 @@ mod tests {
                 .all(|e| e.origin.as_deref() == Some("[redacted]")),
             "{brief:?}"
         );
+        assert_eq!(
+            serde_json::to_value(&brief).unwrap()["origin"],
+            "[redacted]"
+        );
+        assert!(
+            describe_site_brief(&brief)
+                .starts_with("<<<untrusted-page-content nonce=fixture origin=[redacted]>>>")
+        );
     }
 
     #[test]
     fn site_brief_keeps_cross_origin_host_also_seen_as_a_value() {
         let mut read = Read::new(&[]);
-        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        read.site = Some(Url::parse("https://shop.test").unwrap());
         push(
             &mut read,
             "GET",
@@ -2075,7 +2164,7 @@ mod tests {
     #[test]
     fn site_brief_learns_no_credentials_from_ordinary_parameters_and_fields() {
         let mut read = Read::new(&[]);
-        read.site = Some(Url::parse("https://shop.test").unwrap().origin());
+        read.site = Some(Url::parse("https://shop.test").unwrap());
         let rows: Vec<_> = (0..5_000).map(|i| format!("2026-01-01T{i}Z")).collect();
         push(
             &mut read,
@@ -2171,6 +2260,64 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_redacts_numeric_credentials() {
+        let mut read = Read::new(&[]);
+        push(
+            &mut read,
+            "POST",
+            "https://shop.test/login",
+            Some(json!({
+                "pin": 12345678, "key": 31415926, "password_count": 24681357,
+                "token_expiry": 13572468, "proof": {"otp": 4321, "pin": 1}
+            })),
+            Some(json!({"address1": "street"})),
+        );
+        let paths = [
+            "/api/v12345678",
+            "/form/v31415926",
+            "/api/v24681357",
+            "/api/v13572468",
+            "/api/v4321",
+            "/api/v.4321",
+            "/api/v1",
+            "/api/v.1",
+        ];
+        for path in paths {
+            push(
+                &mut read,
+                "GET",
+                &format!("https://shop.test{path}"),
+                None,
+                None,
+            );
+        }
+        let brief = read.finish("fixture".into());
+        assert_eq!(
+            brief
+                .endpoints
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/login",
+                "/api/{id}",
+                "/form/{id}",
+                paths[2],
+                paths[3],
+                paths[4],
+                paths[6],
+                paths[7],
+            ]
+        );
+        assert!(
+            brief.endpoints[0]
+                .response
+                .iter()
+                .any(|f| f.field == "address1")
+        );
+    }
+
+    #[test]
     fn site_brief_names_graphql_operations() {
         let mut read = Read::new(&[Capability::Traffic]);
         let body =
@@ -2224,21 +2371,62 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_tab_selection_is_not_a_page_action() {
+        // The dispatcher checks ownership only for operations classified here.
+        assert_eq!(action_kind(&Op::SelectTab { tab: "t1".into() }), None);
+    }
+
+    #[test]
     fn site_brief_workflow_secret_overflow_hides_names_until_close() {
         let mut observed = Observations::default();
         let large = "x".repeat((2 << 20) + 1);
         let redactor = Redactor::from_values([large.as_str()].into_iter()).unwrap();
         observed.opened(&Access::Agent, "t1".into(), None);
-        observed.secret_workflow(&Access::Host, "t1", &redactor);
-        assert!(matches!(observed.scopes["t1"].workflows, Ok(None)));
+        observed
+            .secret_workflow(&Access::Host, "t1", &redactor, || Ok(()))
+            .unwrap();
+        assert!(observed.workflows.is_empty());
 
-        observed.secret_workflow(&Access::Agent, "t1", &redactor);
+        observed
+            .secret_workflow(&Access::Agent, "t1", &redactor, || Ok(()))
+            .unwrap();
         let mut read = Read::new(&[]);
-        read.redact_with(&observed.scopes["t1"].workflows);
+        observed.redact_workflows(&Access::Agent, &mut read);
         assert!(read.values.redaction_incomplete);
 
         observed.closed("t1");
         assert!(!observed.scopes.contains_key("t1"));
+        let mut read = Read::new(&[]);
+        observed.redact_workflows(&Access::Agent, &mut read);
+        assert!(!read.values.redaction_incomplete);
+    }
+
+    #[test]
+    fn site_brief_workflow_evidence_capacity_releases_on_close_and_exit() {
+        let mut observed = Observations::default();
+        let caller = Access::Paired("fixture-grant".into());
+        let redactor = Redactor::from_values(["fixturesecret"].into_iter()).unwrap();
+        for index in 0..MAX_WORKFLOW_EVIDENCE {
+            observed
+                .secret_workflow(&caller, &format!("t{index}"), &redactor, || Ok(()))
+                .unwrap();
+        }
+        let error = observed
+            .secret_workflow::<()>(&Access::Agent, "t0", &redactor, || {
+                panic!("workflow started")
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        let mut read = Read::new(&[]);
+        observed.redact_workflows(&Access::Agent, &mut read);
+        assert!(read.known.is_empty() && !read.values.redaction_incomplete);
+
+        observed.closed("t0");
+        observed
+            .secret_workflow(&Access::Agent, "t0", &redactor, || Ok(()))
+            .unwrap();
+        observed.browser_ended();
+        assert!(observed.workflows.is_empty());
     }
 
     #[test]

@@ -45,6 +45,7 @@ document.querySelector('#search').onclick = async () => {
     });
   }
   const key = input.value;
+  input.value = '';
   const fields = {
     ['reader@example.test']: 1,
     ['fixture-shop-cookie']: 2,

@@ -123,9 +123,13 @@ async fn json_output_keeps_its_bytes() {
 async fn site_brief_prints_marked_text_and_saves_json() {
     let state = tempfile::tempdir().unwrap();
     serve(&state.path().join("browser.sock"), |op| {
+        if op == "report_context" {
+            return json!({"ok": {"kind": "done"}});
+        }
         assert_eq!(op, "site_brief");
         json!({"ok": {
             "kind": "site_brief", "nonce": "n1", "untrusted": true,
+            "origin": "https://shop.test:8443",
             "pages": ["/item/{id}"], "endpoints": [], "actions": [], "elements": [],
             "gaps": {"no_recorded_actions": 1}
         }})
@@ -137,10 +141,15 @@ async fn site_brief_prints_marked_text_and_saves_json() {
     )
     .await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("<<<untrusted-page-content nonce=n1"), "{out}");
+    assert_eq!(
+        out.lines().next(),
+        Some("<<<untrusted-page-content nonce=n1 origin=https://shop.test:8443>>>")
+    );
     assert!(out.contains("Pages: /item/{id}"), "{out}");
-    let json: clast_browser_sdk::SiteBrief =
-        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let saved = std::fs::read(file).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(value["origin"], "https://shop.test:8443");
+    let json: clast_browser_sdk::SiteBrief = serde_json::from_slice(&saved).unwrap();
     assert_eq!(json.pages, ["/item/{id}"]);
     assert!(json.untrusted);
     assert_eq!(

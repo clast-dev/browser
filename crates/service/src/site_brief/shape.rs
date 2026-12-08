@@ -211,6 +211,14 @@ impl Values {
                     {
                         self.learn(value, true);
                     }
+                    if let Value::Number(number) = value
+                        && redact::is_secret_parameter(key, oauth)
+                    {
+                        let number = number.to_string();
+                        if number.bytes().filter(u8::is_ascii_digit).take(4).count() == 4 {
+                            self.learn(&number, true);
+                        }
+                    }
                     if key == "extensions"
                         && let Some(hash) = graphql::persisted_hash(value)
                     {

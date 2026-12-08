@@ -1485,7 +1485,8 @@ answer `unsupported`. The list leaves out:
 `site_brief` (SDK `Client::site_brief`, CLI `clast-browser site-brief TAB`)
 summarizes the current HTTP or HTTPS origin of a tab opened by this session.
 Use `clast-browser site-brief TAB --json brief.json` to print the same summary
-and save its structured evidence to a file.
+and save its structured evidence to a file. Both forms show the origin with
+the same credential redaction as cross-origin destinations.
 
 - Paths keep route words and replace IDs with `{id}` when their shape,
   observed values or repeated requests provide evidence. A word-like slug
@@ -1512,17 +1513,24 @@ and save its structured evidence to a file.
   values such as titles, link targets and input values are withheld.
 
 The brief reads recent evidence from up to eight tabs opened by the asking
-session. A tab used by another caller is excluded. Redaction uses retained
-traffic across the session's sites, plus workflow secrets and typed passwords
-from its open tabs, including tabs outside the eight-tab sample. A mixed tab
-contributes password evidence captured before handover and any workflow
-secrets supplied by the session that opened it. Closing the tab or ending
-the browser releases that evidence.
+session. Requesting a brief for a tab used by another caller returns
+`forbidden`. The brief excludes other tabs used by another caller. If
+ownership changes during the read, the brief returns `busy` and the caller
+can retry. Focusing a tab preserves its ownership.
+
+Redaction uses retained traffic across the session's sites, typed passwords
+from its open tabs, and workflow secrets that the asking caller supplied in
+any open tab. This includes tabs outside the eight-tab sample. A mixed tab
+contributes password evidence captured before handover. Closing a tab or
+ending the browser releases that evidence. If workflow evidence storage is
+full, a workflow that needs a new entry returns `busy` before it enters any
+secrets.
 
 The brief learns copies of credentials from retained traffic. A recognized
 credential name qualifies a value unless it is all lowercase ASCII letters
-and shorter than eight bytes. A cookie with an ordinary name also qualifies
-if its value has eight bytes or more and mixes letters and digits, or mixes
+and shorter than eight bytes. JSON numbers under credential names qualify
+when they have at least four digits. A cookie with an ordinary name also
+qualifies if its value has eight bytes or more and mixes letters and digits, or mixes
 upper and lowercase letters and punctuation with at least eight distinct
 bytes. Full URLs and paths starting with `/`,
 `./` or `../` are ignored. Basic uses the password when present and the

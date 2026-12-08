@@ -1944,13 +1944,15 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     sdk.navigate(&detail, &shop.peer_url("/elsewhere"))
         .await
         .unwrap();
-    until(
-        &mut mcp,
-        "network",
-        json!({"tab": &detail.0, "url_contains": "/api/foreigncanary"}),
-        &["/api/foreigncanary"],
-    )
-    .await;
+    replies.push(
+        until(
+            &mut mcp,
+            "network",
+            json!({"tab": &detail.0, "url_contains": "/api/foreigncanary"}),
+            &["/api/foreigncanary"],
+        )
+        .await,
+    );
     replies.push(
         mcp.ok(
             "workflow",
@@ -2000,9 +2002,12 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
 
     let snapshot = mcp.ok("snapshot", args.clone()).await;
     let refresh = ref_of(&snapshot, "Refresh availability");
-    mcp.ok("click", json!({"tab": &tab.0, "ref": refresh}))
-        .await;
-    until(&mut mcp, "snapshot", args.clone(), &["Refreshed"]).await;
+    replies.push(snapshot);
+    replies.push(
+        mcp.ok("click", json!({"tab": &tab.0, "ref": refresh}))
+            .await,
+    );
+    replies.push(until(&mut mcp, "snapshot", args.clone(), &["Refreshed"]).await);
 
     let n = shop.request_count();
     let brief = sdk.site_brief(&tab).await.unwrap();
@@ -2140,9 +2145,18 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         "{brief:?}"
     );
 
-    // Use only MCP's text to learn the path, parameter and field names, and
-    // selector. The independent script below uses the learned API directly.
+    // Learn the origin, path, names and selector from MCP's text.
     let mut lines = text.lines();
+    let origin = lines
+        .next()
+        .unwrap()
+        .split_once(" origin=")
+        .unwrap()
+        .1
+        .strip_suffix(">>>")
+        .unwrap();
+    assert_eq!(format!("{origin}/"), shop.url("/"));
+    assert_eq!(brief.origin.as_deref(), Some(origin));
     let endpoint = lines
         .find(|line| line.contains("GET /api/search [observed in traffic]"))
         .unwrap();
@@ -2178,7 +2192,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
             }),
         )
         .await;
-    let replayed = shop.search(path, query, limit, sort).await;
+    let replayed = shop::search(origin, path, query, limit, sort).await;
     assert_eq!(replayed["total"], 2, "{replayed}");
     let first_extract = page
         .lines()
@@ -2199,10 +2213,15 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     replies.push(page);
     replies.push(text.clone());
     for reply in &replies {
-        assert!(
-            !reply.contains(shop::COOKIE) && !reply.contains(shop::BEARER),
-            "{reply}"
-        );
+        for secret in [
+            shop::COOKIE,
+            shop::BEARER,
+            shop::SECRET,
+            "workflow%2Fsecret",
+            "workflow%252Fsecret",
+        ] {
+            assert!(!reply.contains(secret), "{reply}");
+        }
     }
     let serialized = serde_json::to_string(&brief).unwrap();
     for value in [
@@ -2466,6 +2485,61 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
             .pages
             .iter()
             .any(|page| page == "/item/{id}/feed/quietsecret/quietpass/fixturehost")
+    );
+}
+
+#[tokio::test]
+async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let socket = browser.state.path().join("browser.sock");
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let shared = host
+        .open_tab(Some(&shop.url("/redaction-fixture")))
+        .await
+        .unwrap();
+    for (client, value) in [(&mut host, "fixturehost"), (&mut sdk, "fixtureagent")] {
+        let report = client
+            .workflow_with_secrets(
+                &shared,
+                serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
+                    {"step":"fill","selector":"#private-input","secret":"key"}
+                ]))
+                .unwrap(),
+                serde_json::from_value(json!({"key": value})).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(report.failed.is_none(), "{report:?}");
+    }
+
+    let tab = sdk
+        .open_tab(Some(&shop.url("/item/7/feed/fixtureagent/fixturehost")))
+        .await
+        .unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let json = serde_json::to_string(&brief).unwrap();
+    let text = clast_browser_sdk::describe_site_brief(&brief);
+    for reply in [&json, &text] {
+        assert!(
+            reply.contains("/item/{id}/feed/{id}/fixturehost"),
+            "{reply}"
+        );
+        assert!(!reply.contains("fixtureagent"), "{reply}");
+    }
+
+    host.close_tab(&shared).await.unwrap();
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .pages
+            .iter()
+            .any(|page| page == "/item/{id}/feed/fixtureagent/fixturehost"),
+        "{brief:?}"
     );
 }
 

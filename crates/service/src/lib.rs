@@ -3276,14 +3276,25 @@ impl<E: Engine> Service<E> {
         // moment after, are redacted too.
         let _redacting = redactor.clone().map(|r| entry.events.secrets.hold(r));
         let client = client_tab(tab.clone(), epoch);
+        let caps = self.caps(entry);
         // Not while the tab is recorded, nor while a recording starts
         // or stops; and its logs stay redacted.
         let _running = match &redactor {
             None => None,
             Some(r) => {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
-                let running = entry.events.tab_secrets.run(&client, r)?;
-                lock(&entry.events.brief).secret_workflow(access, &client, r);
+                let start = || entry.events.tab_secrets.run(&client, r);
+                let running = if caps.contains(&Capability::Traffic) {
+                    let mut brief = lock(&entry.events.brief);
+                    if !lock(&entry.tabs).is_open(&client) {
+                        return Err(
+                            err(ErrorCode::UnknownTab, "workflow tab is no longer open").into()
+                        );
+                    }
+                    brief.secret_workflow(access, &client, r, start)?
+                } else {
+                    start()?
+                };
                 Some(running)
             }
         };
@@ -3301,7 +3312,6 @@ impl<E: Engine> Service<E> {
             Ok(())
         };
         let tab = TabId(tab);
-        let caps = self.caps(entry);
         let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
             if self.journal.recording() {
                 entry.events.journal.snapshot(&client, snap, false);

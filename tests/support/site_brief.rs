@@ -88,22 +88,22 @@ impl Shop {
     pub fn request_count(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }
+}
 
-    /// What an independent script can do with the endpoint, parameter
-    /// names and item fields learned from the browser's replies.
-    pub async fn search(&self, path: &str, query: &str, limit: &str, sort: &str) -> Value {
-        let mut stream = TcpStream::connect(self.address).await.unwrap();
-        let request = format!(
-            "GET {path}?{query}=lamp&{limit}=2&{sort}=price HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.address
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut raw = String::new();
-        stream.read_to_string(&mut raw).await.unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        serde_json::from_str(body).unwrap()
-    }
+/// An independent script using the origin, endpoint and parameter names
+/// learned from the browser's replies.
+pub async fn search(origin: &str, path: &str, query: &str, limit: &str, sort: &str) -> Value {
+    let authority = origin.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(authority).await.unwrap();
+    let request = format!(
+        "GET {path}?{query}=lamp&{limit}=2&{sort}=price HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    serde_json::from_str(body).unwrap()
 }
 
 fn answer(
