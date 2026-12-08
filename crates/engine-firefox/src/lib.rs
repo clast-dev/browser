@@ -382,6 +382,8 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                     status: None,
                     mime_type: None,
                     failure: None,
+                    script: None,
+                    messages: None,
                 },
             );
         }

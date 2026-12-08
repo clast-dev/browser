@@ -1,20 +1,122 @@
-//! Replies about a tab's traffic: the request list, one request's details
-//! and response bodies. [`details`] shapes what the engine recorded;
-//! [`show`] hides credentials in all three and only then filters and cuts,
-//! so that neither a search nor a size can be used to guess a hidden value.
+//! Replies about a tab's traffic: the request list, one connection's
+//! messages, one request's details and response bodies. [`list`],
+//! [`messages`] and [`details`] shape what the engine recorded; [`show`]
+//! hides credentials in all of them and only then filters and cuts, so that
+//! neither a search nor a size can be used to guess a hidden value.
 
-use clast_browser_engine as engine;
+use clast_browser_engine::{self as engine, TrafficPoint};
 use clast_browser_protocol::{
-    FormField, FormFile, NamedValue, NetworkRequest, Reply, RequestBody, RequestDetails,
-    RequestStep, RequestTiming, ScriptPosition,
+    FormField, FormFile, NamedValue, NetworkLog, NetworkMessage, NetworkMessages, NetworkRequest,
+    Reply, RequestBody, RequestDetails, RequestStep, RequestTiming, ScriptPosition,
 };
 
 use crate::{redact, secrets};
 
 /// What the request asked of the reply that [`finish`] applies.
+#[derive(Default)]
 pub(crate) struct Asked {
     pub url_contains: Option<String>,
+    /// For bodies and messages.
     pub max_bytes: usize,
+}
+
+/// A point as clients hold it. Its dots tell it from an action id, which
+/// has none.
+pub(crate) fn cursor(p: TrafficPoint) -> String {
+    let TrafficPoint {
+        log,
+        documents,
+        requests,
+        messages,
+    } = p;
+    format!("{log:x}.{documents}.{requests}.{messages}")
+}
+
+/// The point of a [`cursor`]; `None` for any other text.
+pub(crate) fn point(cursor: &str) -> Option<TrafficPoint> {
+    let mut parts = cursor.split('.');
+    let log = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let mut count = || parts.next()?.parse::<u64>().ok();
+    let point = TrafficPoint {
+        log,
+        documents: count()?,
+        requests: count()?,
+        messages: count()?,
+    };
+    parts.next().is_none().then_some(point)
+}
+
+pub(crate) fn list(traffic: engine::Traffic, failed_only: bool) -> NetworkLog {
+    let requests = traffic.recorded.entries.into_iter();
+    let failed = |r: &engine::NetworkRequest| {
+        r.failure.is_some() || r.status.is_some_and(|status| status >= 400)
+    };
+    NetworkLog {
+        requests: requests
+            .filter(|r| !failed_only || failed(r))
+            .map(|r| NetworkRequest {
+                id: r.id,
+                method: r.method,
+                url: r.url,
+                resource_type: r.resource_type,
+                status: r.status,
+                mime_type: r.mime_type,
+                failure: r.failure,
+                script: r.script.map(position),
+                messages: r.messages,
+            })
+            .collect(),
+        missed_events: traffic.recorded.missed_events,
+        cursor: traffic.now.map(cursor),
+        dropped: traffic.dropped,
+        navigated: traffic.navigated,
+    }
+}
+
+/// The newest `limit` of them, and no more than [`crate::MAX_BODY`] bytes of
+/// text: hiding credentials costs time for each byte.
+pub(crate) fn messages(
+    request: String,
+    nonce: String,
+    mut m: engine::Messages,
+    limit: usize,
+) -> NetworkMessages {
+    let mut bytes = 0;
+    let fits = m.entries.iter().rev().take(limit).take_while(|m| {
+        bytes += m.text.as_ref().map_or(0, String::len);
+        bytes <= crate::MAX_BODY as usize
+    });
+    let left_out = m.entries.len() - fits.count();
+    let shown = m.entries.drain(left_out..);
+    NetworkMessages {
+        request,
+        origin: String::new(),
+        nonce,
+        messages: shown
+            .map(|m| NetworkMessage {
+                sent: m.sent,
+                event: m.event,
+                truncated: m.text.as_ref().is_some_and(|t| (t.len() as u64) < m.size),
+                text: m.text,
+                size: m.size,
+            })
+            .collect(),
+        url: m.url,
+        open: m.open,
+        left_out: left_out as u64,
+        dropped: m.dropped,
+        cursor: cursor(m.now),
+        missed_events: m.missed_events,
+    }
+}
+
+fn position(s: engine::ScriptPosition) -> ScriptPosition {
+    ScriptPosition {
+        url: s.url,
+        function: s.function,
+        line: s.line,
+        column: s.column,
+    }
 }
 
 pub(crate) fn details(id: String, nonce: String, d: engine::RequestDetails) -> RequestDetails {
@@ -50,12 +152,7 @@ pub(crate) fn details(id: String, nonce: String, d: engine::RequestDetails) -> R
         resource_type: d.resource_type,
         mime_type: d.mime_type,
         failure: d.failure,
-        script: d.script.map(|s| ScriptPosition {
-            url: s.url,
-            function: s.function,
-            line: s.line,
-            column: s.column,
-        }),
+        script: d.script.map(position),
         timing: RequestTiming {
             started_at_ms: d.started_at_ms,
             response_ms: d.response_ms,
@@ -200,7 +297,19 @@ pub(crate) fn each_listed(r: &mut NetworkRequest, f: &mut dyn FnMut(&mut String)
     for s in [&mut r.method, &mut r.url, &mut r.resource_type] {
         f(s);
     }
+    if let Some(s) = &mut r.script {
+        f(&mut s.url);
+        f(&mut s.function);
+    }
     r.mime_type.iter_mut().chain(&mut r.failure).for_each(f);
+}
+
+/// The same for a connection's messages.
+pub(crate) fn each_message(m: &mut NetworkMessages, f: &mut dyn FnMut(&mut String)) {
+    f(&mut m.url);
+    for m in &mut m.messages {
+        m.event.iter_mut().chain(&mut m.text).for_each(&mut *f);
+    }
 }
 
 /// Every string of `d` the page or the server chose, names included.
@@ -265,6 +374,11 @@ fn finish(reply: &mut Reply, asked: &Asked) {
                 log.requests.retain(|r| r.url.contains(text));
             }
         }
+        Reply::NetworkMessages(m) => {
+            each_message(m, &mut redact::text);
+            m.origin = crate::origin(&m.url);
+            cut_messages(m, asked.max_bytes);
+        }
         Reply::ResponseBody(body) => {
             if let Some(text) = &mut body.text {
                 redact::text(&mut text.text);
@@ -328,6 +442,31 @@ fn cut(body: &mut RequestBody, max: usize) {
     }
 }
 
+/// Keeps the newest messages whose names and texts fit in `max` together;
+/// the newest text is cut if it does not fit alone.
+fn cut_messages(m: &mut NetworkMessages, max: usize) {
+    let mut left = max;
+    let mut kept = 0;
+    for message in m.messages.iter_mut().rev() {
+        let event = message.event.as_ref().map_or(0, String::len);
+        let text = message.text.as_ref().map_or(0, String::len);
+        if event + text > left {
+            if kept == 0
+                && let Some(room) = left.checked_sub(event)
+            {
+                message.truncated |= message.text.as_mut().is_some_and(|t| cut_text(t, room));
+                kept = 1;
+            }
+            break;
+        }
+        left -= event + text;
+        kept += 1;
+    }
+    let cut = m.messages.len() - kept;
+    m.messages.drain(..cut);
+    m.left_out += cut as u64;
+}
+
 fn cut_text(text: &mut String, max: usize) -> bool {
     let longer = text.len() > max;
     if longer {
@@ -376,8 +515,8 @@ mod tests {
         };
         let reply = Reply::RequestDetails(Box::new(details("1".into(), "n".into(), d)));
         let asked = Asked {
-            url_contains: None,
             max_bytes: max_bytes.unwrap_or(usize::MAX),
+            ..Default::default()
         };
         let tabs = secrets::Tabs::default();
         let reply = show(reply, (&tabs, "t1"), passwords.to_vec(), &asked);
@@ -388,6 +527,122 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    const POINT: TrafficPoint = TrafficPoint {
+        log: 0xbeef,
+        documents: 1,
+        requests: 20,
+        messages: 3,
+    };
+
+    #[test]
+    fn a_cursor_is_no_action_id_and_names_its_point() {
+        assert_eq!(cursor(POINT), "beef.1.20.3");
+        assert_eq!(point("beef.1.20.3"), Some(POINT));
+        for other in [
+            "",
+            "beef",
+            "beef.1.20",
+            "beef.1.20.3.4",
+            "beef.1.-2.3",
+            "x.1.2.3",
+        ] {
+            assert_eq!(point(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_newest_messages_fit_and_the_rest_is_counted() {
+        let read = |texts: &[&str], limit, max_bytes| {
+            let message = |text: &&str| engine::Message {
+                sent: false,
+                event: None,
+                text: Some(text.to_string()),
+                size: text.len() as u64,
+            };
+            let all = engine::Messages {
+                url: "ws://a.example/?token=abc".into(),
+                entries: texts.iter().map(message).collect(),
+                dropped: 0,
+                open: true,
+                now: POINT,
+                missed_events: false,
+            };
+            let mut reply = Reply::NetworkMessages(messages("1".into(), "n".into(), all, limit));
+            let asked = Asked {
+                max_bytes,
+                ..Default::default()
+            };
+            finish(&mut reply, &asked);
+            let Reply::NetworkMessages(m) = reply else {
+                unreachable!()
+            };
+            assert_eq!(m.url, "ws://a.example/?token=[redacted]");
+            assert_eq!(m.origin, "ws://a.example");
+            let text = |m: NetworkMessage| (m.text.unwrap(), m.truncated);
+            let shown: Vec<_> = m.messages.into_iter().map(text).collect();
+            (shown, m.left_out)
+        };
+        let whole = |t: &str| (t.to_owned(), false);
+        let texts = ["one", "two", "three"];
+        assert_eq!(
+            read(&texts, 2, 100),
+            (vec![whole("two"), whole("three")], 1)
+        );
+        assert_eq!(read(&texts, 9, 8), (vec![whole("two"), whole("three")], 1));
+        assert_eq!(read(&texts, 9, 2), (vec![("th".into(), true)], 2));
+        assert_eq!(read(&texts, 0, 100), (vec![], 3));
+        let long = "- ".repeat(32 << 10);
+        let (shown, left_out) = read(&[&*long; 20], 20, usize::MAX);
+        assert_eq!((shown.len(), left_out), (16, 4));
+    }
+
+    #[test]
+    fn an_event_name_counts_and_is_never_cut() {
+        for (max, shown, left_out) in [(10, 1, 0), (6, 1, 0), (4, 0, 1)] {
+            let event = NetworkMessage {
+                sent: false,
+                event: Some("price".into()),
+                text: Some("12345".into()),
+                size: 5,
+                truncated: false,
+            };
+            let mut m = NetworkMessages {
+                request: "1".into(),
+                origin: String::new(),
+                nonce: String::new(),
+                url: String::new(),
+                open: true,
+                messages: vec![event],
+                left_out: 0,
+                dropped: 0,
+                cursor: String::new(),
+                missed_events: false,
+            };
+            cut_messages(&mut m, max);
+            assert_eq!((m.messages.len(), m.left_out), (shown, left_out), "{max}");
+            let text = m.messages.first().and_then(|m| m.text.as_deref());
+            assert_eq!(text.map(str::len), m.messages.first().map(|_| max - 5));
+        }
+    }
+
+    #[test]
+    fn a_list_passes_on_what_it_lacks() {
+        let log = list(
+            engine::Traffic {
+                recorded: engine::Recorded {
+                    entries: Vec::new(),
+                    missed_events: true,
+                },
+                now: Some(POINT),
+                dropped: 7,
+                navigated: true,
+            },
+            false,
+        );
+        assert_eq!((log.dropped, log.navigated), (7, true));
+        assert!(log.missed_events && log.cursor == Some(cursor(POINT)));
     }
 
     fn fields(step: &RequestStep) -> Vec<(&str, &str)> {

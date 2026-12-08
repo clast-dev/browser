@@ -133,6 +133,9 @@ async fn operations_the_engine_lacks_are_unsupported() {
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.request_details(&tab, "r1", None).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
+    let all = clast_browser_sdk::MessageFilter::default();
+    let err = ws.network_messages(&tab, "r1", all).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.scripts(&tab, Default::default()).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     // An engine-specific (`chromium.*`) operation on another engine.

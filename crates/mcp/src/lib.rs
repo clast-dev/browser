@@ -32,11 +32,11 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
+use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
-use clast_browser_sdk::{describe_network, describe_request};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -561,6 +561,16 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             TAB,
             ("url_contains", Kind::Str, false),
             ("failed_only", Kind::Bool, false),
+            ("since", Kind::Str, false),
+            ("type", Kind::Str, false),
+            ("method", Kind::Str, false),
+        ],
+        "network_messages" => &[
+            TAB,
+            ("request", Kind::Str, true),
+            ("since", Kind::Str, false),
+            ("limit", Kind::Count, false),
+            ("max_bytes", Kind::Count, false),
         ],
         "request" | "response_body" => &[
             TAB,
@@ -1527,13 +1537,27 @@ impl Session {
                 vec![text_item(console_text(&log?))]
             }
             "network" => {
+                let text = |key: &str| args.get(key).and_then(Value::as_str);
                 let filter = NetworkFilter {
-                    url_contains: args.get("url_contains").and_then(Value::as_str),
+                    url_contains: text("url_contains"),
                     failed_only: args.get("failed_only") == Some(&Value::Bool(true)),
+                    since: text("since"),
+                    resource_type: text("type"),
+                    method: text("method"),
                 };
                 let log = c.network(&tab, filter).await;
                 main.capture(c);
                 vec![text_item(describe_network(&log?))]
+            }
+            "network_messages" => {
+                let filter = MessageFilter {
+                    since: args.get("since").and_then(Value::as_str),
+                    limit: args.get("limit").and_then(Value::as_u64),
+                    max_bytes: args.get("max_bytes").and_then(Value::as_u64),
+                };
+                let read = c.network_messages(&tab, arg("request"), filter).await;
+                main.capture(c);
+                vec![text_item(describe_messages(&read?))]
             }
             "request" => {
                 let max = args.get("max_bytes").and_then(Value::as_u64);
@@ -2149,9 +2173,10 @@ const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
-/// `request` (#200), 14 KiB since `scripts` (#203).
+/// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
+/// `network_messages` (#202).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 14 * 1024;
+const TOOLS_BUDGET: usize = 15 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2171,7 +2196,7 @@ fn help(topic: &str) -> Option<String> {
         "notes" => format!(
             "notes lists the notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload or navigate the tab, then note_answer: the service captures the note's element at the tab's current revision, found again by its role and name, for the person to check; if the element is gone, the answer says so and captures the viewport. On another page than the note's, note_answer fails with wrong_page and the note's URL: navigate back first. note_image returns the element as pinned (pinned) or your answer's capture (answer).\n\nclaim takes a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a {NOTE_CHANGED} notification (note id, tab, status), so you need not poll notes. In Claude Code with channels on, a note the person sends also starts your turn. One agent holds a tab at a time; a held tab answers claimed with the holder's name. A claim ends with release or when this server stops. {UNTRUSTED_NOTE}"
         ),
-        "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.".to_owned(),
+        "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),
         _ => return None,
     })
 }
@@ -2233,7 +2258,8 @@ fn tools() -> Value {
         { "name": "tabs", "description": "This session's tabs with URL and title.", "inputSchema": schema(json!({}), &[]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
-        { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" } }), &["tab"]) },
+        { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },
+        { "name": "network_messages", "description": "The newest messages of a WebSocket or event stream, by its network id. For those after a change, pass the since you gave network, not the cursor it returned: that is later. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "since": string, "limit": { "type": "integer", "minimum": 0 }, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "scripts", "description": "The page's scripts: id, size, URL. search finds exact text in them and shows excerpts; script (an id) reads its source from line and column. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "search": string, "script": string, "line": count, "column": count, "max_bytes": count, "limit": count }), &["tab"]) },
