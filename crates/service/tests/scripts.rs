@@ -225,6 +225,9 @@ async fn scripts_are_listed_searched_and_read() {
     let before = asked.lock().unwrap().len();
     let late = ask(c, &tab, find("/api/late")).await;
     assert_eq!(late.matches.len(), 1, "{late:?}");
+    let relisted = ask(c, &tab, Default::default()).await;
+    assert!(named(&relisted, "/late.js").module);
+    assert_eq!(named(&relisted, "/module.js"), named(&list, "/module.js"));
 
     // Nothing was loaded for any of it, and `debugger` stopped nothing.
     let targets = asked.lock().unwrap().clone();
@@ -236,7 +239,7 @@ async fn scripts_are_listed_searched_and_read() {
     assert_eq!(once("/bundle.js.map"), 0, "{targets:?}");
 
     let gone = ScriptsQuery {
-        script: Some("000000000000".into()),
+        script: Some("s0".into()),
         ..Default::default()
     };
     let err = c.scripts(&tab, gone).await.unwrap_err();

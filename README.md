@@ -1299,7 +1299,8 @@ code a page runs. It has three forms:
 
 Lines and columns count as in the script position that `request` names, so that
 position can be read directly. For an inline script they count from the top of
-its document.
+its document, or from 1:1 when the browser had freed it before the first read.
+An id holds until the page loads another document.
 
 A reply lists 100 scripts or shows 20 matches unless `limit` asks for up to 1000
 or 100, and `omitted` counts the rest. A read ends after about 8 seconds or 64 Mi
@@ -1337,7 +1338,8 @@ JSON-encoded. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
 parameter.
 `url_contains` matches the URL as shown, and `search` skips a match that touches a
-hidden value, so neither can be used to guess one.
+hidden value, so neither can be used to guess one. Sizes and positions stay those
+of the original, so they can tell how long a hidden value is.
 
 It cannot recognise:
 

@@ -4110,8 +4110,8 @@ pub struct PageScripts {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Script {
-    /// Names the script's source: it stays the same while the page is
-    /// loaded, and scripts with the same source are listed once.
+    /// Stays the same until the page loads another document, and never names
+    /// another script after that.
     pub id: String,
     /// The document's for an inline script.
     pub url: String,

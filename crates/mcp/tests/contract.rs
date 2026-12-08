@@ -1898,6 +1898,22 @@ async fn console_network_and_a_response_body() {
             && found.contains("\n  | "),
         "{found}"
     );
+    // What it printed is enough to read the source there, and to read on.
+    let place = found.lines().nth(2).unwrap();
+    let id = place.split(' ').next().unwrap();
+    let mut numbers = place.rsplit(':').map(|n| n.parse::<u32>().unwrap());
+    let (column, line) = (numbers.next().unwrap(), numbers.next().unwrap());
+    let at = |line: u32, column: u32| json!({ "tab": "t1", "script": id, "line": line, "column": column, "max_bytes": 4 });
+    let source = mcp.ok("scripts", at(line, column)).await;
+    assert!(
+        source.starts_with(&format!("script {id} from {line}:{column}\n"))
+            && source.contains("\nboom\n"),
+        "{source}"
+    );
+    let next = format!("truncated: read on from line {line}, column {}", column + 4);
+    assert!(source.ends_with(&next), "{source}");
+    let source = mcp.ok("scripts", at(line, column + 4)).await;
+    assert!(source.contains("\n fro\n"), "{source}");
 }
 
 /// Width and height from a PNG's header.

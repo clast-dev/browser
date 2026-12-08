@@ -9,9 +9,10 @@
 //!
 //! [`Context::scripts`]: clast_browser_engine::Context::scripts
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use clast_browser_engine::{EngineError, PageScripts, Result, Script, ScriptQuery};
@@ -25,30 +26,35 @@ use crate::{Shared, Tab, engine, from_page_json, str_field};
 
 /// Most characters of source one read takes from the browser.
 const MAX_READ: u64 = 64 << 20;
+/// Longest source map URL kept, in bytes. A longer one is not cut: that could
+/// take off what shows that its start is a credential.
+const MAX_MAP_URL: usize = 2 << 10;
 
 /// Every JavaScript `<script>` of the main document, in an isolated world.
 /// A form or image named like a property of `document` would hide it there.
 const TAGS: &str = r"(() => {
     const script = /^$|^module$|^(text|application)\/(x-)?(java|ecma)script/i;
     const all = Document.prototype.querySelectorAll.call(document, 'script');
-    let left = 8 << 20;
+    let left = 8 << 20, skipped = 0;
     const tags = [];
     for (const s of all) {
         if (!script.test(s.type.trim()) || s.noModule) continue;
         const module = s.type.trim().toLowerCase() === 'module';
         if (s.src) tags.push({ module, src: s.src });
-        else if ((left -= s.textContent.length) >= 0) tags.push({ module, text: s.textContent });
-        else break;
+        else if (s.textContent.length > left) skipped++;
+        else if (s.textContent.trim()) {
+            left -= s.textContent.length;
+            tags.push({ module, text: s.textContent });
+        }
     }
-    return JSON.stringify({ url: location.href, tags, all: left >= 0 });
+    return JSON.stringify({ url: location.href, tags, skipped });
 })()";
 
 #[derive(Deserialize)]
 struct Tags {
     url: String,
     tags: Vec<Tag>,
-    /// Every tag is in `tags`.
-    all: bool,
+    skipped: usize,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +62,44 @@ struct Tag {
     module: bool,
     src: Option<String>,
     text: Option<String>,
+}
+
+/// The scripts reads found in the tab's current document, so that one V8
+/// frees later keeps its id and its place.
+#[derive(Default)]
+pub(crate) struct Seen {
+    revision: u64,
+    scripts: Vec<Known>,
+}
+
+impl Seen {
+    /// How many of them V8 no longer has.
+    #[cfg(test)]
+    pub(crate) fn freed(&self) -> usize {
+        self.scripts.iter().filter(|k| k.live.is_none()).count()
+    }
+}
+
+struct Known {
+    script: Script,
+    /// SHA-256 of the source, as V8 reports it.
+    hash: String,
+    /// In the main document, not a frame.
+    main: bool,
+    /// V8's id, while it has the script.
+    live: Option<String>,
+}
+
+/// Ids are serial, never reused: one from an earlier page names nothing, and
+/// none says anything about the source.
+fn next_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("s{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn hash_of(source: &str) -> String {
+    let digest = Sha256::digest(source.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Turns the Debugger domain off when the read ends or is dropped.
@@ -72,30 +116,27 @@ impl Drop for Debugging<'_> {
     }
 }
 
-/// A script and where its source is.
-struct Found {
-    script: Script,
-    /// V8's id, while it has the script.
-    live: Option<String>,
-}
-
-/// A name for `source` that stays the same when V8 frees the script.
-fn id_of(source: &str) -> String {
-    let digest = Sha256::digest(source.as_bytes());
-    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub(crate) async fn read(
     shared: &Shared,
     tab: &Tab,
     query: &ScriptQuery,
     until: Instant,
 ) -> Result<PageScripts> {
-    let _reading = tab.scripts.lock().await;
+    let mut seen = in_time(until, async { Ok(tab.scripts.lock().await) }).await?;
     let revision = tab.revision.get();
+    if seen.revision != revision {
+        *seen = Seen {
+            revision,
+            scripts: Vec::new(),
+        };
+    }
+    let seen = &mut seen.scripts;
     // Off the broadcast: a page can have thousands, which would push out the
     // events other tabs record.
     let mut parsed = shared.cdp.route(&tab.session, "Debugger.scriptParsed");
+    let _failed = shared
+        .cdp
+        .route(&tab.session, "Debugger.scriptFailedToParse");
     let _debugging = Debugging {
         cdp: &shared.cdp,
         session: &tab.session,
@@ -104,77 +145,73 @@ pub(crate) async fn read(
     call(shared, tab, "Debugger.setSkipAllPauses", skip, until).await?;
     // Every script there is comes as an event before the reply.
     call(shared, tab, "Debugger.enable", json!({}), until).await?;
-    let mut found = Vec::new();
-    let mut ids = HashSet::new();
+    let mut events = Vec::new();
     while let Ok(p) = parsed.rx.try_recv() {
-        if let Some(f) = live(&p)
-            && ids.insert(f.script.id.clone())
-        {
-            found.push(f);
+        events.push(p);
+    }
+    let in_v8 = |p: &Value| Some(p.get("scriptId")?.as_str()?.to_owned());
+    let now: HashSet<_> = events.iter().filter_map(in_v8).collect();
+    for known in seen.iter_mut() {
+        known.live.take_if(|id| !now.contains(id));
+    }
+    let had: HashSet<_> = seen.iter().filter_map(|k| k.live.clone()).collect();
+    for p in events {
+        if in_v8(&p).is_none_or(|id| had.contains(&id)) {
+            continue;
+        }
+        if let Some(mut known) = live(&p, &tab.target) {
+            known.script.inline |= is_document(tab, &known.script.url);
+            seen.push(known);
         }
     }
-
     let tags = in_time(until, shared.in_world(tab, TAGS)).await;
     let tags: Option<Tags> = match tags {
         Ok(v) => v.as_str().and_then(|s| from_page_json(s).ok()),
         Err(EngineError::Timeout(_)) => None,
         Err(e) => return Err(e),
     };
-    let mut unread = usize::from(tags.as_ref().is_none_or(|t| !t.all));
-    let tags = tags.unwrap_or(Tags {
-        url: String::new(),
-        tags: Vec::new(),
-        all: false,
-    });
-    for f in &mut found {
-        f.script.inline |= f.script.url == tags.url || is_document(tab, &f.script.url);
-    }
-    let urls: HashSet<_> = found.iter().map(|f| f.script.url.clone()).collect();
-    for tag in tags.tags {
-        let script = match (tag.src, tag.text) {
-            (Some(src), _) if urls.contains(&src) => continue,
-            (Some(src), _) => match freed(shared, tab, src, until).await? {
-                Some(script) => script,
-                None => continue,
-            },
-            (None, Some(text)) if !text.trim().is_empty() => Script {
-                inline: true,
-                ..of_source(tags.url.clone(), text)
-            },
-            _ => continue,
-        };
-        if ids.insert(script.id.clone()) {
-            let module = tag.module;
-            let script = Script { module, ..script };
-            found.push(Found { script, live: None });
+    let mut unread = tags.as_ref().map_or(1, |t| t.skipped);
+    let url = tags.as_ref().map_or(String::new(), |t| t.url.clone());
+    // Sources that did not come from V8, by script id.
+    let mut sources = HashMap::new();
+    if let Some(tags) = tags {
+        // Also where the page changed its URL without loading one.
+        let document = bounded(&tags.url);
+        for known in seen.iter_mut() {
+            known.script.inline |= known.script.url == document;
         }
+        add_tags(shared, tab, seen, tags, &mut sources, until).await?;
     }
 
-    if let Some(id) = &query.id {
-        found.retain(|f| f.script.id == *id);
-    }
     let mut scripts = Vec::new();
     let mut left = MAX_READ;
-    for Found { mut script, live } in found {
+    for known in seen.iter() {
+        let mut script = known.script.clone();
+        if query.id.as_ref().is_some_and(|id| *id != script.id) {
+            continue;
+        }
         if query.id.is_none() && query.contains.is_none() {
-            script.source = None;
             scripts.push(script);
             continue;
         }
-        if let Some(live) = live {
-            let size = script.size.unwrap_or(0);
-            if size <= left && Instant::now() < until {
-                left -= size;
-                script.source = source(shared, tab, &live, until).await?;
-            }
+        let size = script.size.unwrap_or(0);
+        if size <= left && Instant::now() < until {
+            left -= size;
+            script.source = match (&known.live, sources.remove(&script.id)) {
+                (Some(live), _) => source(shared, tab, live, until).await?,
+                (None, Some(source)) => Some(source),
+                (None, None) if script.inline => None,
+                (None, None) => match loaded(shared, tab, &script.url, until).await? {
+                    Loaded::Source(source) => Some(source),
+                    Loaded::Gone | Loaded::Failed => None,
+                },
+            };
         }
         match (&script.source, &query.contains) {
-            (None, _) => unread += 1,
-            (Some(source), Some(text)) if !source.contains(text) => continue,
-            _ => {}
-        }
-        if script.source.is_some() || query.contains.is_none() {
-            scripts.push(script);
+            (Some(source), Some(text)) if source.contains(text) => scripts.push(script),
+            (Some(_), Some(_)) => {}
+            (None, Some(_)) => unread += 1,
+            (_, None) => scripts.push(script),
         }
     }
     if tab.revision.get() != revision {
@@ -183,10 +220,85 @@ pub(crate) async fn read(
         ));
     }
     Ok(PageScripts {
-        url: tags.url,
+        url,
         scripts,
         unread,
     })
+}
+
+/// Adds what the main document's tags have and V8 does not, and drops what
+/// neither has any more.
+async fn add_tags(
+    shared: &Shared,
+    tab: &Tab,
+    seen: &mut Vec<Known>,
+    tags: Tags,
+    sources: &mut HashMap<String, String>,
+    until: Instant,
+) -> Result<()> {
+    let mut srcs = HashSet::new();
+    let mut external = Vec::new();
+    // Two tags can have the same text: each stands for one script.
+    let mut inline = Vec::new();
+    for tag in tags.tags {
+        match (tag.src, tag.text) {
+            (Some(src), _) => {
+                let src = bounded(&src);
+                if srcs.insert(src.clone()) {
+                    external.push((src, tag.module));
+                }
+            }
+            (None, Some(text)) => inline.push((hash_of(&text), text, tag.module)),
+            (None, None) => {}
+        }
+    }
+    seen.retain(|k| {
+        if !k.script.inline {
+            return k.live.is_some() || srcs.contains(&k.script.url);
+        }
+        let tag = inline
+            .iter()
+            .position(|(hash, ..)| k.main && *hash == k.hash);
+        let text = tag.map(|at| inline.remove(at).1);
+        let kept = k.live.is_some() || text.is_some();
+        if let (None, Some(text)) = (&k.live, text) {
+            sources.insert(k.script.id.clone(), text);
+        }
+        kept
+    });
+    let document = bounded(&tags.url);
+    for (hash, text, module) in inline {
+        let mut script = of_source(document.clone(), Some(&text), module);
+        script.inline = true;
+        sources.insert(script.id.clone(), text);
+        seen.push(Known {
+            script,
+            hash,
+            main: true,
+            live: None,
+        });
+    }
+    for (src, module) in external {
+        if seen.iter().any(|k| k.script.url == src) {
+            continue;
+        }
+        let source = match loaded(shared, tab, &src, until).await? {
+            Loaded::Source(source) => Some(source),
+            Loaded::Gone => None,
+            Loaded::Failed => continue,
+        };
+        let script = of_source(src, source.as_deref(), module);
+        if let Some(source) = source {
+            sources.insert(script.id.clone(), source);
+        }
+        seen.push(Known {
+            script,
+            hash: String::new(),
+            main: true,
+            live: None,
+        });
+    }
+    Ok(())
 }
 
 async fn call(
@@ -208,13 +320,13 @@ async fn call(
 async fn in_time<T>(until: Instant, work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout_at(until.into(), work)
         .await
-        .unwrap_or_else(|_| Err(EngineError::Timeout("the page's script tags".into())))
+        .unwrap_or_else(|_| Err(EngineError::Timeout("the page's scripts".into())))
 }
 
 /// A `Debugger.scriptParsed` event of one of the page's own scripts. Those
 /// in isolated worlds are this engine's, and one without a name is code the
 /// page or this engine evaluated.
-fn live(p: &Value) -> Option<Found> {
+fn live(p: &Value, main_frame: &str) -> Option<Known> {
     let own = p.pointer("/executionContextAuxData/isDefault") == Some(&Value::Bool(true));
     let url = p.get("url")?.as_str().filter(|u| !u.is_empty())?;
     let wasm = p.get("scriptLanguage").and_then(Value::as_str) == Some("WebAssembly");
@@ -224,29 +336,33 @@ fn live(p: &Value) -> Option<Found> {
     let place = |key| p.get(key).and_then(Value::as_u64).unwrap_or(0) as u32 + 1;
     let (line, column) = (place("startLine"), place("startColumn"));
     let map = p.get("sourceMapURL").and_then(Value::as_str);
-    Some(Found {
+    let frame = p.pointer("/executionContextAuxData/frameId");
+    Some(Known {
         script: Script {
-            // The SHA-256 of its source, as in `id_of`.
-            id: p.get("hash")?.as_str()?.get(..12)?.to_owned(),
+            id: next_id(),
             url: bounded(url),
             inline: (line, column) != (1, 1),
             module: p.get("isModule") == Some(&Value::Bool(true)),
             line,
             column,
             size: p.get("length").and_then(Value::as_u64),
-            source_map: map.filter(|m| !m.is_empty()).map(source_map),
+            source_map: map.and_then(source_map),
             source: None,
         },
+        hash: p.get("hash")?.as_str()?.to_owned(),
+        main: frame.and_then(Value::as_str) == Some(main_frame),
         live: Some(p.get("scriptId")?.as_str()?.to_owned()),
     })
 }
 
 /// A map inside the script is named by its type only: it can be larger than
 /// the script.
-fn source_map(url: &str) -> String {
+fn source_map(url: &str) -> Option<String> {
     match url.split_once(',') {
-        Some((head, _)) if head.starts_with("data:") => bounded(head),
-        _ => bounded(url),
+        _ if url.is_empty() => None,
+        Some((head, _)) if head.starts_with("data:") => Some(bounded(head)),
+        _ if url.len() > MAX_MAP_URL => Some("(long URL)".into()),
+        _ => Some(url.to_owned()),
     }
 }
 
@@ -257,48 +373,49 @@ fn is_document(tab: &Tab, url: &str) -> bool {
         .is_some_and(|r| r.resource_type == "Document")
 }
 
-fn of_source(url: String, source: String) -> Script {
+/// A script V8 does not have.
+fn of_source(url: String, source: Option<&str>, module: bool) -> Script {
+    let map = source.and_then(|s| s.rsplit_once("//# sourceMappingURL="));
+    let map = map.and_then(|(_, rest)| rest.split_whitespace().next());
     Script {
-        id: id_of(&source),
-        url: bounded(&url),
+        id: next_id(),
+        url,
         inline: false,
-        module: false,
+        module,
         line: 1,
         column: 1,
-        size: Some(source.encode_utf16().count() as u64),
-        source_map: None,
-        source: Some(source),
+        size: source.map(|s| s.encode_utf16().count() as u64),
+        source_map: map.and_then(source_map),
+        source: None,
     }
 }
 
-/// The script behind a tag's `src` that V8 does not have: freed, or not run.
-/// `None` when it did not load.
-async fn freed(shared: &Shared, tab: &Tab, src: String, until: Instant) -> Result<Option<Script>> {
+enum Loaded {
+    Source(String),
+    /// Chromium no longer keeps it.
+    Gone,
+    /// The script did not load, or not yet.
+    Failed,
+}
+
+/// The source behind a tag's `src` that V8 does not have: freed, or not run.
+async fn loaded(shared: &Shared, tab: &Tab, src: &str, until: Instant) -> Result<Loaded> {
     let request = {
         let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-        log.latest_to(&src).cloned()
+        log.latest_to(src).cloned()
     };
-    let kept = match request {
-        Some(r) if r.failure.is_some() || r.status.is_none_or(|s| s >= 400) => return Ok(None),
-        Some(r) => {
-            let params = json!({ "requestId": r.id });
-            optional(call(shared, tab, "Network.getResponseBody", params, until).await)?
-        }
-        // The request list no longer has it.
-        None => None,
+    let Some(request) = request else {
+        return Ok(Loaded::Gone);
     };
-    let text = kept
+    if request.failure.is_some() || request.status.is_none_or(|s| s >= 400) {
+        return Ok(Loaded::Failed);
+    }
+    let params = json!({ "requestId": request.id });
+    let body = call(shared, tab, "Network.getResponseBody", params, until).await;
+    let text = optional(body)?
         .filter(|b| b.get("base64Encoded") != Some(&Value::Bool(true)))
         .and_then(|b| str_field(&b, "body").ok());
-    Ok(Some(match text {
-        Some(text) => of_source(src, text),
-        None => Script {
-            id: id_of(&src),
-            size: None,
-            source: None,
-            ..of_source(src, String::new())
-        },
-    }))
+    Ok(text.map_or(Loaded::Gone, Loaded::Source))
 }
 
 async fn source(shared: &Shared, tab: &Tab, live: &str, until: Instant) -> Result<Option<String>> {
@@ -328,21 +445,20 @@ mod tests {
         let event = |change: Value| {
             let mut p = json!({
                 "scriptId": "7", "url": "http://a/app.js", "startLine": 0, "startColumn": 0,
-                "hash": id_of("x").repeat(5), "length": 1, "isModule": true,
+                "hash": hash_of("x"), "length": 1, "isModule": true,
                 "sourceMapURL": "data:application/json;base64,AAAA",
-                "executionContextAuxData": { "isDefault": true },
+                "executionContextAuxData": { "isDefault": true, "frameId": "F" },
             });
             for (key, value) in change.as_object().unwrap() {
                 p[key] = value.clone();
             }
-            live(&p)
+            live(&p, "F")
         };
-        let script = event(json!({})).unwrap().script;
-        assert_eq!(script.id, id_of("x"));
-        assert!(script.module && !script.inline);
-        assert_eq!((script.line, script.column), (1, 1));
+        let known = event(json!({})).unwrap();
+        assert!(known.main && known.script.module && !known.script.inline);
+        assert_eq!((known.script.line, known.script.column), (1, 1));
         assert_eq!(
-            script.source_map.as_deref(),
+            known.script.source_map.as_deref(),
             Some("data:application/json;base64")
         );
         let inline = event(json!({ "startLine": 4, "startColumn": 8 })).unwrap();
@@ -356,5 +472,15 @@ mod tests {
         ] {
             assert!(event(skipped.clone()).is_none(), "{skipped}");
         }
+    }
+
+    #[test]
+    fn a_script_v8_does_not_have_still_names_its_source_map() {
+        let map = |source| of_source(String::new(), Some(source), false).source_map;
+        assert_eq!(
+            map("a()\n//# sourceMappingURL=a.js.map\n").as_deref(),
+            Some("a.js.map")
+        );
+        assert_eq!(map("a()"), None);
     }
 }

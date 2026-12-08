@@ -952,7 +952,7 @@ pub struct PageScripts {
 
 #[derive(Clone)]
 pub struct Script {
-    /// Names the source: the same on every read while the page is loaded.
+    /// The same on every read of the document, and never another script's.
     pub id: String,
     /// The document's for an inline script.
     pub url: String,

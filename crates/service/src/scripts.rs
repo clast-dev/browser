@@ -1,10 +1,12 @@
 //! Replies about a page's scripts: the list, places that match a search, and
 //! part of one script's source.
 //!
-//! Bundles are megabytes on one line, so credentials are looked for only
-//! around what a reply shows. A match that touches a hidden value is neither
-//! shown nor counted: a search cannot be used to guess one. Positions are
-//! those of the source as it is, like the one `request` names.
+//! Bundles are megabytes on one line, so credentials are looked for in the
+//! [`BLOCK`]s a reply shows something of, not in all of them. Only the text
+//! between hidden values is searched: a search cannot be used to guess one.
+//! Positions are those of the source as it is, so that the one `request`
+//! names can be read. They tell how long a hidden value is, as a response's
+//! `content-length` does.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -34,10 +36,11 @@ const MATCHES: (u32, u32) = (20, 100);
 /// The same for the bytes of source.
 const SOURCE: (u64, u64) = (16 << 10, 1 << 20);
 
-/// Source searched between two looks at the clock.
-const BLOCK: usize = 256 << 10;
-/// Source around a part that decides what is hidden in it: the name before a
-/// value, the rest of a token.
+/// Source that credentials are looked for in together: as much as a response
+/// body shows. A search looks at the clock once per block.
+const BLOCK: usize = 1 << 20;
+/// Source around a block that belongs to what is at its edges: the name
+/// before a value, the rest of a token.
 const MARGIN: usize = 64 << 10;
 
 /// What was asked, or why it makes no sense.
@@ -72,7 +75,7 @@ pub(crate) fn reply(
     known: Option<&Redactor>,
 ) -> Result<PageScripts, String> {
     let mut reply = PageScripts {
-        origin: crate::origin(&found.url),
+        origin: shown(crate::origin(&found.url), known),
         nonce,
         scripts: Vec::new(),
         matches: Vec::new(),
@@ -109,25 +112,28 @@ pub(crate) fn reply(
     Ok(reply)
 }
 
+/// A short text of the page's, such as a URL.
+fn shown(text: String, known: Option<&Redactor>) -> String {
+    let mut marks = Marks::new(&text, known);
+    marks.cover(0..text.len());
+    let end = floor(&text, MAX_URL);
+    let mut out = marks.show(0..end);
+    if end < text.len() {
+        out += " …";
+    }
+    out
+}
+
 fn listed(s: engine::Script, known: Option<&Redactor>) -> Script {
-    let shown = |text: String| {
-        let hidden = hidden(&text, 0..text.len(), known);
-        let end = text.floor_char_boundary(MAX_URL);
-        let mut out = show(&text, 0..end, &hidden);
-        if end < text.len() {
-            out += " …";
-        }
-        out
-    };
     Script {
         id: s.id,
-        url: shown(s.url),
+        url: shown(s.url, known),
         inline: s.inline,
         module: s.module,
         line: s.line,
         column: s.column,
         size: s.size,
-        source_map: s.source_map.map(shown),
+        source_map: s.source_map.map(|map| shown(map, known)),
     }
 }
 
@@ -139,43 +145,43 @@ fn search(
     until: Instant,
     known: Option<&Redactor>,
 ) {
-    for script in scripts {
-        let Some(source) = script.source.as_deref() else {
+    for mut script in scripts {
+        let Some(source) = script.source.take() else {
             continue;
         };
         let mut place = Place::start(&script);
-        let mut block = 0..0;
-        let mut marks = Vec::new();
-        let shown = reply.matches.len();
-        for (at, _) in source.match_indices(text) {
-            if at >= block.end {
+        let mut marks = Marks::new(&source, known);
+        let before = reply.matches.len();
+        let mut from = 0;
+        while let Some(at) = source[from..].find(text).map(|at| from + at) {
+            let end = at + text.len();
+            let around = floor(&source, at.saturating_sub(CONTEXT))..ceil(&source, end + CONTEXT);
+            if !marks.covers(&around) {
                 if Instant::now() >= until {
                     reply.unread += 1;
                     break;
                 }
-                block = at..source.ceil_char_boundary(at + BLOCK);
-                marks = hidden(source, block.clone(), known);
+                marks.cover(around.clone());
             }
-            let end = at + text.len();
-            let next = marks.partition_point(|m: &Span| m.at.end <= at);
-            if marks.get(next).is_some_and(|m| m.at.start < end) {
+            if let Some(mark) = marks.touching(&(at..end)) {
+                // On with the text after it: what it hides decides nothing.
+                from = mark.at.end;
                 continue;
             }
+            from = end;
             if reply.matches.len() == limit {
                 reply.omitted += 1;
                 continue;
             }
-            place.advance(source, at);
-            let around = source.floor_char_boundary(at.saturating_sub(CONTEXT))
-                ..source.ceil_char_boundary(end + CONTEXT);
+            place.advance(&source, at);
             reply.matches.push(ScriptMatch {
                 script: script.id.clone(),
                 line: place.line,
                 column: place.column,
-                excerpt: show(source, around, &marks),
+                excerpt: marks.show(around),
             });
         }
-        if reply.matches.len() > shown {
+        if reply.matches.len() > before {
             reply.scripts.push(listed(script, known));
         }
     }
@@ -195,50 +201,151 @@ fn part(
             return Err(format!("the script ends at {line}:{column}"));
         }
     }
-    let (line, column) = (place.line, place.column);
+    let (line, column, start) = (place.line, place.column, place.at);
     let max = q.max_bytes.unwrap_or(SOURCE.0).min(SOURCE.1) as usize;
-    let start = place.at;
-    let end = source.floor_char_boundary(start.saturating_add(max));
-    let marks = hidden(source, start..end, known);
-    let text = show(source, start..end, &marks);
-    place.advance(source, end);
+    // At least a character, so that reading on always gets further.
+    let end = floor(source, start + max).max(ceil(source, start + 1));
+    let mut marks = Marks::new(source, known);
+    marks.cover(start..end);
+    let text = marks.show(start..end);
+    let cut = marks.touching(&(end.saturating_sub(1)..end));
+    place.advance(source, cut.map_or(end, |mark| mark.at.end));
+    let more = place.at < source.len();
     Ok(ScriptSource {
         line,
         column,
         text,
-        next_line: (end < source.len()).then_some(place.line),
-        next_column: (end < source.len()).then_some(place.column),
+        next_line: more.then_some(place.line),
+        next_column: more.then_some(place.column),
     })
 }
 
-/// What must not show in `part` of `source` and near it, in order and
-/// without overlaps.
-fn hidden(source: &str, part: Range<usize>, known: Option<&Redactor>) -> Vec<Span> {
-    let start = source.floor_char_boundary(part.start.saturating_sub(MARGIN));
-    let end = source.ceil_char_boundary(part.end + MARGIN);
-    let text = &source[start..end];
-    let mut spans = redact::spans(text);
-    if let Some(known) = known {
-        let secret = |at| Span {
-            at,
-            with: SECRET_MARK.to_owned(),
-        };
-        // Too many near matches to tell them apart: none of it shows.
-        let found = known.spans(text).unwrap_or_else(|| vec![0..text.len()]);
-        spans.extend(found.into_iter().map(secret));
+/// The next character boundary at or before `at`, and at or after it.
+fn floor(s: &str, at: usize) -> usize {
+    let at = at.min(s.len());
+    (0..=at).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
+}
+
+fn ceil(s: &str, at: usize) -> usize {
+    (at..s.len())
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(s.len())
+}
+
+/// What must not show in a source, found block by block.
+struct Marks<'a> {
+    source: &'a str,
+    known: Option<&'a Redactor>,
+    /// In order, without overlaps.
+    spans: Vec<Span>,
+    covered: Range<usize>,
+}
+
+impl<'a> Marks<'a> {
+    fn new(source: &'a str, known: Option<&'a Redactor>) -> Self {
+        Self {
+            source,
+            known,
+            spans: Vec::new(),
+            covered: 0..0,
+        }
     }
-    spans.sort_by_key(|s| s.at.start);
-    let mut merged: Vec<Span> = Vec::new();
-    for mut span in spans {
-        span.at = span.at.start + start..span.at.end + start;
-        match merged.last_mut() {
+
+    fn covers(&self, range: &Range<usize>) -> bool {
+        self.covered.start <= range.start && range.end <= self.covered.end
+    }
+
+    /// Finds what is hidden in the blocks of `range`. Blocks start at fixed
+    /// places, so what shows does not depend on what was asked.
+    fn cover(&mut self, range: Range<usize>) {
+        if !self.covered.contains(&range.start) {
+            let start = range.start - range.start % BLOCK;
+            self.covered = start..start;
+            self.spans.clear();
+        }
+        while self.covered.end < range.end {
+            let end = (self.covered.end + BLOCK).min(self.source.len());
+            let found = hidden(self.source, self.covered.end..end, self.known);
+            merge(&mut self.spans, found);
+            self.covered.end = end;
+        }
+    }
+
+    /// The first hidden part that has any of `range`.
+    fn touching(&self, range: &Range<usize>) -> Option<&Span> {
+        let next = self.spans.partition_point(|m| m.at.end <= range.start);
+        self.spans.get(next).filter(|m| m.at.start < range.end)
+    }
+
+    fn show(&self, range: Range<usize>) -> String {
+        show(self.source, range, &self.spans)
+    }
+}
+
+/// Adds `spans`, sorted here, to the ordered `to`; overlapping ones become
+/// one, with the mark of the one that starts first.
+fn merge(to: &mut Vec<Span>, mut spans: Vec<Span>) {
+    spans.sort_by_key(|s| (s.at.start, std::cmp::Reverse(s.at.end)));
+    for span in spans {
+        match to.last_mut() {
             Some(last) if span.at.start < last.at.end => {
                 last.at.end = last.at.end.max(span.at.end);
             }
-            _ => merged.push(span),
+            _ => to.push(span),
         }
     }
-    merged
+}
+
+/// What must not show in `block` of `source`. As in every reply about the
+/// tab's traffic, known values are replaced first and the rules look at the
+/// result.
+fn hidden(source: &str, block: Range<usize>, known: Option<&Redactor>) -> Vec<Span> {
+    let start = floor(source, block.start.saturating_sub(MARGIN));
+    let text = &source[start..ceil(source, block.end + MARGIN)];
+    let mut secret = Vec::new();
+    if let Some(known) = known {
+        // Too many near matches to tell them apart: none of it shows.
+        let found = known.spans(text).unwrap_or_else(|| {
+            let all = 0..text.len();
+            std::iter::once(all).collect()
+        });
+        let with = || SECRET_MARK.to_owned();
+        let found = found.into_iter().map(|at| Span { at, with: with() });
+        merge(&mut secret, found.collect());
+    }
+    let replaced = show(text, 0..text.len(), &secret);
+    // Where each mark is in `replaced`, and the part of `text` it hides.
+    let (mut from, mut to) = (0, 0);
+    let mut marks = Vec::new();
+    for Span { at, with } in &secret {
+        let start = to + (at.start - from);
+        (from, to) = (at.end, start + with.len());
+        marks.push((start..to, at.clone()));
+    }
+    let original = |at: usize, end: bool| {
+        let next = marks.partition_point(|(mark, _)| mark.end <= at);
+        match (marks.get(next), next.checked_sub(1).map(|i| &marks[i])) {
+            (Some((mark, hides)), _) if mark.start < at && end => hides.end,
+            (Some((mark, hides)), _) if mark.start < at => hides.start,
+            (_, Some((mark, hides))) => hides.end + (at - mark.end),
+            _ => at,
+        }
+    };
+    let rules: Vec<_> = redact::spans(&replaced)
+        .into_iter()
+        .map(|s| Span {
+            at: original(s.at.start, false)..original(s.at.end, true),
+            with: s.with,
+        })
+        .collect();
+    secret.extend(rules);
+    let mut all = Vec::new();
+    merge(&mut all, secret);
+    for span in &mut all {
+        span.at = span.at.start + start..span.at.end + start;
+    }
+    all.retain(|s| s.at.end > block.start && s.at.start < block.end);
+    all
 }
 
 /// `range` of `source` with the marks in place of what they hide, whole ones
@@ -411,7 +518,7 @@ mod tests {
                 script: Some("s1".into()),
                 line: next.map(|(line, _)| line),
                 column: next.map(|(_, column)| column),
-                max_bytes: Some(4),
+                max_bytes: Some(1),
                 ..Default::default()
             };
             let part = ask(q, vec![inline.clone()]).unwrap().source.unwrap();
@@ -423,7 +530,7 @@ mod tests {
             }
         }
         assert_eq!(read, text);
-        assert_eq!(places[..3], [(5, 9), (5, 13), (5, 17)]);
+        assert_eq!(places[..3], [(5, 9), (5, 10), (5, 11)]);
         let found = ask(
             ScriptsQuery {
                 search: Some("()".into()),
@@ -445,6 +552,52 @@ mod tests {
             ask(past, vec![inline]).unwrap_err(),
             "the script ends at 8:4"
         );
+    }
+
+    /// Context far from a value, a known value beside a token, and a login
+    /// in the page's own URL, as in a response body's reply.
+    #[test]
+    fn credentials_hide_as_they_do_in_a_response_body() {
+        let filler = "a();".repeat(90_000);
+        let source = format!(
+            "r={{code:\"fixture-code\"}};{filler}b={{\"grant_type\":\"authorization_code\"}};\
+             id=\"hunter2hunter2{TOKEN}\";end()"
+        );
+        assert!(find("fixture-code", &source).matches.is_empty());
+        assert_eq!(
+            find("r={", &source).matches[0].excerpt[..25],
+            *"r={code:\"[redacted]\"};a()"
+        );
+        let excerpt = &find("end()", &source).matches[0].excerpt;
+        assert!(excerpt.ends_with("[secret][redacted]\";end()"), "{excerpt}");
+
+        let found = engine::PageScripts {
+            url: "https://user:fixture-password@shop.test/".into(),
+            scripts: Vec::new(),
+            unread: 0,
+        };
+        let reply = reply(&ScriptsQuery::default(), found, "n".into(), None).unwrap();
+        assert_eq!(reply.origin, "https://[redacted]@shop.test");
+    }
+
+    /// The same values in a block's margin and in the next block.
+    #[test]
+    fn a_value_at_the_edge_of_a_block_is_hidden() {
+        for before in [BLOCK - 60, BLOCK - 20, BLOCK - 5, BLOCK] {
+            let source = format!("{}t='{TOKEN}';go()", " ".repeat(before));
+            let found = find("go()", &source);
+            let excerpt = found.matches[0].excerpt.trim_start();
+            assert_eq!(excerpt, "t='[redacted]';go()", "{before}");
+        }
+    }
+
+    /// Whatever a hidden value is, the same visible text is found.
+    #[test]
+    fn a_hidden_match_takes_nothing_from_a_visible_one() {
+        for hidden in ["a", "b"] {
+            let source = format!("// password:\"fixture\\\"{hidden}\"a\"");
+            assert_eq!(find("\"a\"", &source).matches.len(), 1, "{source}");
+        }
     }
 
     #[test]
