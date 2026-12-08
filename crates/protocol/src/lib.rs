@@ -1568,6 +1568,15 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+    /// The scripts of the tab's page: their list, places that match a
+    /// search, or part of one's source, as `query` asks. The page is not
+    /// paused and nothing is loaded for it. Credentials read [`REDACTED`].
+    /// Chromium only: other engines answer [`ErrorCode::Unsupported`].
+    Scripts {
+        tab: String,
+        #[serde(default)]
+        query: ScriptsQuery,
+    },
     /// Starts a performance trace of the tab. One trace runs in the whole
     /// browser at a time; another start answers [`ErrorCode::Busy`] until it
     /// stops or its tab closes. Chromium only: other engines answer
@@ -2728,7 +2737,8 @@ impl std::fmt::Debug for SecretValue {
 /// secrets returns or emits.
 pub const SECRET_MARK: &str = "[secret]";
 /// What a credential becomes in replies about a tab's traffic
-/// ([`Op::Network`], [`Op::RequestDetails`], [`Op::ResponseBody`]).
+/// ([`Op::Network`], [`Op::RequestDetails`], [`Op::ResponseBody`]) and its
+/// scripts ([`Op::Scripts`]).
 pub const REDACTED: &str = "[redacted]";
 /// Most secrets one workflow names, and the longest value of one, in bytes.
 pub const MAX_SECRETS: usize = 16;
@@ -3669,6 +3679,7 @@ pub enum Reply {
     Network(NetworkLog),
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
+    Scripts(Box<PageScripts>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
@@ -4047,6 +4058,104 @@ pub struct ResponseBody {
     pub base64: Option<String>,
     /// The body was longer than the size asked for.
     pub truncated: bool,
+}
+
+/// What [`Op::Scripts`] returns: the list of scripts when neither `search`
+/// nor `script` is set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptsQuery {
+    /// Finds this exact text (1 to 256 bytes) in every script, or in
+    /// `script`. A redacted value cannot be searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    /// A [`Script::id`]. Without `search`, the reply has its source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Where the source starts, as [`ScriptMatch`] and [`ScriptPosition`]
+    /// name places; the script's start when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// Most bytes of source (default 16 KiB, at most 1 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Most scripts listed (default 100, at most 1000) or matches shown
+    /// (default 20, at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The scripts of a page, as [`ScriptsQuery`] asked. The page chooses every
+/// string but ids, `origin` and `nonce`: show them as [`Untrusted`] text with
+/// that origin and nonce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageScripts {
+    pub origin: String,
+    pub nonce: String,
+    /// The list, the scripts `matches` are in, or the one `source` is of.
+    pub scripts: Vec<Script>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<ScriptMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ScriptSource>,
+    /// Scripts, or matches of a search, over the limit.
+    #[serde(default)]
+    pub omitted: u64,
+    /// Scripts that were not read, or not to their end: the time limit came
+    /// first, or the browser no longer keeps their source.
+    #[serde(default)]
+    pub unread: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Script {
+    /// Names the script's source: it stays the same while the page is
+    /// loaded, and scripts with the same source are listed once.
+    pub id: String,
+    /// The document's for an inline script.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module: bool,
+    /// Where the script starts in what `url` names, from 1. 1:1 also for an
+    /// inline script whose place is not known.
+    pub line: u32,
+    pub column: u32,
+    /// Characters of source, in UTF-16 units. Absent when the browser no
+    /// longer keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The source map the script names, which is never loaded; for one
+    /// inside the script, only its type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<String>,
+}
+
+/// A place a search found. Lines and columns (UTF-16 units) count from 1 in
+/// what the script's URL names, as in [`ScriptPosition`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptMatch {
+    /// A [`Script::id`].
+    pub script: String,
+    pub line: u32,
+    pub column: u32,
+    /// The match with a little source around it.
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptSource {
+    /// Where `text` starts.
+    pub line: u32,
+    pub column: u32,
+    pub text: String,
+    /// Where to read on; absent at the script's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_column: Option<u32>,
 }
 
 /// One request, its redirects and their answers. The page and the server

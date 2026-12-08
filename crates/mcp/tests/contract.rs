@@ -836,6 +836,7 @@ async fn lists_the_tools() {
             "network",
             "request",
             "response_body",
+            "scripts",
             "workflow",
             "run_saved",
             "evidence",
@@ -1877,6 +1878,26 @@ async fn console_network_and_a_response_body() {
         cut.ends_with("truncated: the body is longer than max_bytes"),
         "{cut}"
     );
+
+    let scripts = mcp.ok("scripts", json!({ "tab": "t1" })).await;
+    let (head, rest) = scripts.split_once('\n').unwrap();
+    assert!(head.ends_with(" scripts"), "{scripts}");
+    assert!(
+        rest.starts_with("<<<untrusted-page-content nonce=") && rest.contains(" inline at "),
+        "{scripts}"
+    );
+    let found = mcp
+        .ok(
+            "scripts",
+            json!({ "tab": "t1", "search": "boom from evidence" }),
+        )
+        .await;
+    assert!(
+        found.starts_with("1 matches\n<<<untrusted-page-content nonce=")
+            && found.contains(&format!("{base}/evidence.html:"))
+            && found.contains("\n  | "),
+        "{found}"
+    );
 }
 
 /// Width and height from a PNG's header.
@@ -1986,6 +2007,8 @@ async fn evidence_arguments_are_checked_before_the_service() {
         ("network", json!({ "tab": "t1", "failed_only": 1 })),
         ("request", json!({ "tab": "t1" })),
         ("response_body", json!({ "tab": "t1" })),
+        ("scripts", json!({ "tab": "t1", "line": -1 })),
+        ("scripts", json!({ "tab": "t1", "search": 1 })),
         (
             "response_body",
             json!({ "tab": "t1", "request": "r1", "max_bytes": -1 }),

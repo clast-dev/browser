@@ -1,0 +1,19 @@
+<!doctype html>
+<title>Scripts</title>
+<script>window.shopConfig = { endpoint: '/api/once', accessToken: 'fixture-inline-token' };</script>
+<script src="/once.js"></script>
+<script src="/bundle.js?token=fixture-url-token"></script>
+<script type="module" src="/module.js"></script>
+<button onclick="import('/late.js').then((m) => m.show())">Load more</button>
+<p id="late">not loaded</p>
+<p id="ticks">0</p>
+<script>
+	let ticks = 0;
+	setInterval(() => {
+		debugger;
+		document.getElementById('ticks').textContent = `${++ticks}`;
+	}, 20);
+	const added = document.createElement('script');
+	added.textContent = "window.added = () => fetch('/api/added');";
+	document.head.append(added);
+</script>

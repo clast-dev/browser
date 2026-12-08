@@ -48,6 +48,8 @@ fn bad_commands_print_usage_without_touching_the_service() {
         &["network", "t1", "--url"],
         &["request", "t1"],
         &["request", "t1", "r1", "--max-bytes", "x"],
+        &["scripts", "t1", "--search"],
+        &["scripts", "t1", "--line", "x"],
         &["snapshot", "t1", "--depth"],
         &["snapshot", "t1", "--depth", "x"],
         &["snapshot", "t1", "--ref", "e1", "--selector", "form"],
