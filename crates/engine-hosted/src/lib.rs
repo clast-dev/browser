@@ -1324,6 +1324,17 @@ fn host_error(
     use wire::ErrorCode as C;
     let subject = reference.unwrap_or(tab).to_owned();
     match e.code {
+        // The host declared screenshots, so it refused this one.
+        C::Unsupported if capability == Capability::Screenshot => {
+            let why = e.message.strip_prefix("cannot take this screenshot: ");
+            EngineError::CannotCapture(match why.unwrap_or(&e.message) {
+                // An older host gives no reason.
+                "this engine does not support Screenshot" => {
+                    "the area does not fit inside the view, or the page is zoomed".into()
+                }
+                why => why.to_owned(),
+            })
+        }
         C::Unsupported => EngineError::Unsupported(capability),
         C::UnknownTab => EngineError::UnknownTab(tab.to_owned()),
         C::StaleRef => EngineError::StaleRef(subject),
@@ -1353,7 +1364,11 @@ fn host_error(
         C::GeometryChanged => {
             EngineError::PointRefused(subject, Refusal::GeometryChanged, e.message)
         }
-        _ => EngineError::Engine(e.message),
+        // An older host's message has the prefix already.
+        _ => {
+            let message = e.message.strip_prefix("engine: ").unwrap_or(&e.message);
+            EngineError::Engine(message.to_owned())
+        }
     }
 }
 
