@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_sdk::{
@@ -152,6 +152,18 @@ pub(super) fn run() {
         &runtime,
         embedded_tab_history_works_through_the_sdk(&mut clients),
     );
+    // A sweep that found the tab idle before the agent's input leaves it;
+    // one that did so after puts the parked view to sleep.
+    let found_idle = Instant::now();
+    let tab = drive(&runtime, input_reaches_an_unmounted_view(&mut clients));
+    let slept = |found_idle| {
+        let sleep = host.sleep_if_idle(&tab, found_idle, |_| true);
+        drive(&runtime, sleep).unwrap()
+    };
+    assert!(!slept(found_idle), "an agent acted since");
+    assert!(slept(Instant::now()));
+    drive(&runtime, clients.app.close_tab(&tab)).unwrap();
+    println!("idle_sleep_spares_a_tab_an_agent_just_used passed");
     let tab = drive(&runtime, input_reaches_an_unmounted_view(&mut clients));
     host.mount(&tab, &parent, FRAME).unwrap();
     drive(

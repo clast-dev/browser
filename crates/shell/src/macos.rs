@@ -708,7 +708,7 @@ async fn drive(
                     let candidates = idle.candidates(session.frame().tabs(), now, pressure);
                     idle.attempted(&candidates, now);
                     let person = endpoint.host_token.as_deref().unwrap_or_default();
-                    sweep = Sweep::start(&endpoint, person, &host, candidates);
+                    sweep = Sweep::start(&endpoint, person, &host, candidates, now);
                     continue;
                 },
             };

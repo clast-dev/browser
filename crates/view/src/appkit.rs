@@ -230,15 +230,23 @@ impl AppKitHost {
         }
     }
 
-    /// Put an idle view to sleep if it is still detached, stable and quiet,
-    /// and the app still considers its committed URL eligible.
+    /// Put an idle view to sleep if it is still off screen, stable and quiet,
+    /// no agent acted in it since `found_idle`, and the app still considers
+    /// its committed URL eligible. The sleep waits behind the tab's running
+    /// calls, so all of that is checked as the view would close.
     pub async fn sleep_if_idle(
         &self,
         tab: &Tab,
+        found_idle: std::time::Instant,
         eligible: impl FnOnce(&str) -> bool + Send + 'static,
     ) -> Result<bool> {
+        let (views, id) = (self.views.clone(), tab.0.clone());
+        let unused = move |url: &str| {
+            let acted = views.upgrade().and_then(|views| views.actions.last(&id));
+            acted.is_none_or(|at| at < found_idle) && eligible(url)
+        };
         Ok(self
-            .request_sleep(tab, Some(Box::new(eligible)))
+            .request_sleep(tab, Some(Box::new(unused)))
             .await?
             .is_some())
     }
