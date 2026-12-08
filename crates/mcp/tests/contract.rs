@@ -2499,6 +2499,8 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/service_state.rs"]
+mod service_state;
 
 /// #925: with no service running, the first tool call starts
 /// `clast-browserd` and succeeds; a call that needs no browser starts no
@@ -2506,10 +2508,7 @@ mod build;
 #[tokio::test]
 async fn the_first_call_starts_the_service() {
     let daemon = build::build_daemon();
-    let state = tempfile::Builder::new()
-        .prefix("cb925")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let state = service_state::StateDir::new("cb925");
     let socket = state.path().join("browser.sock");
     let mut mcp = Mcp::start_with(|cmd| {
         cmd.env_clear()
