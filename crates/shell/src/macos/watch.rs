@@ -1056,9 +1056,20 @@ impl Shell {
             return;
         }
         self.stop_showing();
+        self.sessions.waking = None;
         if let Some(host) = super::engine_host::backstaged(cx, &session) {
             self.watching = None;
             self.showing = Some(Showing::new(session, tab, banner, host, cx));
+            cx.notify();
+            return;
+        }
+        // A space no app hosts now, after the app or the service restarted:
+        // shown once the service handed it to this app.
+        if self.is_space(&session) {
+            self.watching = None;
+            if self.revive(&session, cx) {
+                self.sessions.waking = Some((session, tab, banner));
+            }
             cx.notify();
             return;
         }
@@ -1089,8 +1100,19 @@ impl Shell {
 
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
-        if self.watching.take().is_some() | self.stop_showing() {
+        let waking = self.sessions.waking.take().is_some();
+        if waking | self.watching.take().is_some() | self.stop_showing() {
             cx.notify();
+        }
+    }
+
+    /// Shows the space's tab the person picked once this app hosts it.
+    pub(super) fn show_woken(&mut self, cx: &mut Context<Self>) {
+        if let Some((session, ..)) = &self.sessions.waking
+            && super::engine_host::backstaged(cx, session).is_some()
+            && let Some((session, tab, banner)) = self.sessions.waking.take()
+        {
+            self.watch_tab(session, tab, banner, cx);
         }
     }
 
@@ -1127,6 +1149,7 @@ impl Shell {
         groups
             .active
             .iter()
+            .chain(&groups.settled)
             .find(|row| row.id == session && row.watchable.contains(&tab.0))
             .map(crate::sessions::watch_banner)
     }

@@ -184,6 +184,12 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
+    /// The service answered this session's revive, with why it failed.
+    Revived(String, Option<String>),
+    /// The service did not delete this space, and why.
+    DeleteFailed(String, String),
+    /// The service did not take this session's end back, and why.
+    UndoFailed(String, String),
     /// The history for the History view's search, or why the change or the
     /// read failed.
     History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
@@ -482,11 +488,30 @@ async fn drive(
                                 SessionCommand::End(id) => {
                                     let _ = endpoint.end_session(&id).await;
                                 }
-                                SessionCommand::CancelEnd(id) => {
-                                    let _ = endpoint.cancel_end(&id).await;
+                                SessionCommand::DeleteSpace(id) => {
+                                    if let Err(error) = endpoint.delete_space(&id).await {
+                                        let failed = Update::DeleteFailed(id, error.to_string());
+                                        let _ = updates.send(failed).await;
+                                    }
                                 }
+                                SessionCommand::CancelEnd(id) => {
+                                    if let Err(error) = endpoint.cancel_end(&id).await {
+                                        let failed = Update::UndoFailed(id, error.to_string());
+                                        let _ = updates.send(failed).await;
+                                    }
+                                }
+                                // In a task of its own: a space's answer
+                                // waits until this app hosts it.
                                 SessionCommand::Revive(id) => {
-                                    let _ = endpoint.revive_session(&id).await;
+                                    let (endpoint, updates) = (endpoint.clone(), updates.clone());
+                                    tokio::spawn(async move {
+                                        let revived = endpoint.revive_session(&id).await;
+                                        let error = revived.err().map(|e| e.to_string());
+                                        let _ = updates.send(Update::Revived(id, error)).await;
+                                        let sessions = endpoint.list_sessions().await.ok();
+                                        let _ = updates.send(Update::Sessions(sessions)).await;
+                                    });
+                                    continue;
                                 }
                             }
                             let sessions = endpoint.list_sessions().await.ok();
@@ -560,14 +585,14 @@ async fn drive(
                         }
                     }
                     match event {
-                        SessionEvent::Browser(Event::JoinRequested { request, name, project, .. }) => {
-                            Update::Pairing(PairingUpdate::Requested { request, name, project })
+                        SessionEvent::Browser(Event::JoinRequested { request, name, project, own_space }) => {
+                            Update::Pairing(PairingUpdate::Requested { request, name, project, own_space })
                         }
                         SessionEvent::Browser(Event::JoinEnded { request, .. }) => {
                             Update::Pairing(PairingUpdate::Ended(request))
                         }
-                        SessionEvent::Browser(Event::Joined { name, project, .. }) => {
-                            Update::Pairing(PairingUpdate::Joined { name, project })
+                        SessionEvent::Browser(Event::Joined { name, project, own_space, .. }) => {
+                            Update::Pairing(PairingUpdate::Joined { name, project, own_space })
                         }
                         SessionEvent::Browser(Event::PairedTabOpened { tab, grant, name }) => {
                             Update::PairedTabOpened { tab: Tab(tab), grant, name }
@@ -865,6 +890,7 @@ impl Shell {
             }
         });
         let backstage_hosts = cx.observe_global::<engine_host::Backstaged>(|shell, cx| {
+            shell.show_woken(cx);
             if shell
                 .showing
                 .as_ref()
@@ -1048,6 +1074,15 @@ impl Shell {
         }
     }
 
+    /// Picks the project's own space or this window in the shown join
+    /// request, for native checks.
+    #[doc(hidden)]
+    pub fn choose_join_space(&mut self, own_space: bool, cx: &mut Context<Self>) {
+        if let Some(request) = self.shown_join_id() {
+            self.pick_space(request, own_space, cx);
+        }
+    }
+
     /// The site sign-in request the prompt shows: the agent's workspace, the
     /// site and the project it reported.
     pub fn signin_request(&self) -> Option<(String, String, Option<String>)> {
@@ -1175,6 +1210,8 @@ impl Shell {
             }
         }
         self.connected = false;
+        self.sessions.waking = None;
+        self.sessions.reviving.clear();
         // The next workspace reuses tab ids; an offer must not follow one.
         self.save_offer = None;
         self.fill_offers.clear();
@@ -1508,6 +1545,18 @@ impl Shell {
             }
             Update::Sessions(list) => {
                 self.set_sessions(list, cx);
+                return;
+            }
+            Update::Revived(id, error) => {
+                self.revived(&id, error, cx);
+                return;
+            }
+            Update::DeleteFailed(id, error) => {
+                self.delete_failed(&id, &error, cx);
+                return;
+            }
+            Update::UndoFailed(id, error) => {
+                self.undo_failed(&id, &error, cx);
                 return;
             }
             Update::Stats(stats) => {
@@ -2663,6 +2712,7 @@ mod tests {
                 SessionCommand::Refresh => "refresh".to_owned(),
                 SessionCommand::Stats => "stats".to_owned(),
                 SessionCommand::End(id) => format!("end {id}"),
+                SessionCommand::DeleteSpace(id) => format!("delete {id}"),
                 SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
                 SessionCommand::Revive(id) => format!("revive {id}"),
             });
@@ -2675,6 +2725,91 @@ mod tests {
         relaunched
             .update(cx, |shell, _, _| {
                 assert!(shell.sessions.open, "the section stays open");
+            })
+            .unwrap();
+    }
+
+    /// #21: a space is deleted only after the person confirmed it, and its
+    /// tab is asked for from the service while no app hosts it.
+    #[gpui::test]
+    fn a_space_asks_before_it_is_deleted_and_wakes_to_show_a_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let mut sent = || {
+            let mut sent = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    Command::Sessions(SessionCommand::End(id)) => sent.push(format!("end {id}")),
+                    Command::Sessions(SessionCommand::DeleteSpace(id)) => {
+                        sent.push(format!("delete {id}"));
+                    }
+                    Command::Sessions(SessionCommand::Revive(id)) => {
+                        sent.push(format!("revive {id}"));
+                    }
+                    Command::Watch(_) => sent.push("watch".to_owned()),
+                    _ => {}
+                }
+            }
+            sent
+        };
+        let space = serde_json::json!([{
+            "id": "w9", "created_ms": 1, "agents": 0, "tabs": 1, "provenance": "explicit",
+            "state": "settled", "mode": "visible", "open_tabs": ["t1"], "space": "/work/shop",
+        }]);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let listed = serde_json::from_value(space).unwrap();
+                shell.update(Update::Sessions(Some(listed)), window, cx);
+                shell.end_session("w9".into(), cx);
+                assert_eq!(shell.deleting_space(), Some("w9"));
+                shell.delete_space(false, cx);
+                assert_eq!(shell.deleting_space(), None);
+            })
+            .unwrap();
+        assert!(sent().is_empty(), "kept");
+        window
+            .update(cx, |shell, window, cx| {
+                let tab = Tab("t1".into());
+                let banner = shell.watch_offer("w9", &tab, cx).expect("offered");
+                shell.watch_tab("w9".into(), tab.clone(), banner.clone(), cx);
+                // A second pick waits for the same revive.
+                let other = Tab("t2".into());
+                shell.watch_tab("w9".into(), other.clone(), banner.clone(), cx);
+                let waking = shell.sessions.waking.as_ref();
+                assert!(waking.is_some_and(|(_, tab, _)| *tab == other));
+                let failed = Update::Revived("w9".into(), Some("no app".into()));
+                shell.update(failed, window, cx);
+                assert!(shell.sessions.waking.is_none());
+                assert!(shell.error.as_deref().unwrap().contains("no app"));
+
+                // Deleted while it wakes: it does not show up afterwards.
+                shell.watch_tab("w9".into(), tab, banner, cx);
+                shell.end_session("w9".into(), cx);
+                shell.delete_space(true, cx);
+                assert!(shell.sessions.waking.is_none());
+                assert_eq!(shell.session_counts(), (0, 0));
+            })
+            .unwrap();
+        assert_eq!(sent(), ["revive w9", "revive w9", "delete w9"]);
+        window
+            .update(cx, |shell, window, cx| {
+                // Undo refused: the space still ends, and Undo stays.
+                shell.undo_end(cx);
+                assert_eq!(shell.session_counts(), (0, 1));
+                let failed = Update::UndoFailed("w9".into(), "busy".into());
+                shell.update(failed, window, cx);
+                assert_eq!(shell.session_counts(), (0, 0));
+                assert!(shell.error.as_deref().unwrap().contains("busy"));
+                // The delete itself refused: the row is back.
+                let failed = Update::DeleteFailed("w9".into(), "offline".into());
+                shell.update(failed, window, cx);
+                assert_eq!(shell.session_counts(), (0, 1));
+                assert!(shell.error.as_deref().unwrap().contains("offline"));
             })
             .unwrap();
     }
@@ -3153,6 +3288,7 @@ mod tests {
                         request: 7,
                         name: "MCP agent".into(),
                         project: None,
+                        own_space: false,
                     }),
                     window,
                     cx,
@@ -3170,6 +3306,7 @@ mod tests {
                 request: 7,
                 allow: true,
                 scope: None,
+                own_space: false,
             }))
         ));
         cx.update(|window, cx| {
@@ -3267,12 +3404,22 @@ mod tests {
                     request: 8,
                     name: "MCP agent".into(),
                     project: Some("/work/app".into()),
+                    own_space: false,
                 };
                 shell.update(Update::Pairing(requested), window, cx);
             });
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("join-project").is_some());
+        // #21: the person puts the agent in its project's own space, which
+        // needs macOS 14.
+        let space = cx.debug_bounds("join-space");
+        let offered = space.is_some();
+        assert_eq!(offered, profile::available());
+        if let Some(space) = space {
+            cx.simulate_click(space.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        }
         let always = cx
             .debug_bounds("allow-join-project")
             .expect("a request with a project can be approved for it");
@@ -3283,7 +3430,8 @@ mod tests {
                 request: 8,
                 allow: true,
                 scope: Some(JoinScope::Project),
-            }))
+                own_space,
+            })) if own_space == offered
         ));
     }
 
@@ -3374,6 +3522,7 @@ mod tests {
                 let joined = PairingUpdate::Joined {
                     name: "MCP agent".into(),
                     project: None,
+                    own_space: false,
                 };
                 shell.update(Update::Pairing(joined), window, cx);
             });

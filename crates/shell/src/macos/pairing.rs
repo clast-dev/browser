@@ -6,7 +6,7 @@ use clast_browser_sdk::{
 };
 use gpui::{AnyElement, App, Context, Div, SharedString, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -24,6 +24,8 @@ pub(super) enum PairingCommand {
         request: u64,
         allow: bool,
         scope: Option<JoinScope>,
+        /// The project's own space, not this window.
+        own_space: bool,
     },
     ListGrants,
     Revoke(String),
@@ -53,10 +55,11 @@ impl PairingCommand {
                 request,
                 allow,
                 scope,
+                own_space,
             } => {
-                let answered = match scope.filter(|_| allow) {
-                    Some(scope) => client.allow_join(request, scope).await,
-                    None => client.answer_join(request, allow).await,
+                let answered = match allow {
+                    true => client.allow_join_in(request, scope, own_space).await,
+                    false => client.answer_join(request, false).await,
                 };
                 match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {
@@ -114,6 +117,7 @@ pub(super) enum PairingUpdate {
         request: u64,
         name: String,
         project: Option<String>,
+        own_space: bool,
     },
     Ended(u64),
     AnswerFailed {
@@ -131,6 +135,7 @@ pub(super) enum PairingUpdate {
     Joined {
         name: String,
         project: Option<String>,
+        own_space: bool,
     },
     /// Whether this window is on the person's profile, where an approval
     /// lasts "this time" unless the person picks the project.
@@ -144,6 +149,9 @@ struct Request {
     id: u64,
     name: String,
     project: Option<String>,
+    /// Where an approval puts the agent: its project's own space, or this
+    /// window. What it asked for until the person picks.
+    own_space: bool,
     answering: bool,
 }
 
@@ -171,10 +179,12 @@ impl PairingUi {
                 request,
                 name,
                 project,
+                own_space,
             } => self.pending.push_back(Request {
                 id: request,
                 name,
                 project,
+                own_space,
                 answering: false,
             }),
             PairingUpdate::Ended(request) => self.pending.retain(|entry| entry.id != request),
@@ -192,9 +202,16 @@ impl PairingUi {
                 self.signins = Some(Vec::new());
                 return Some(message);
             }
-            PairingUpdate::Joined { name, project } => {
+            PairingUpdate::Joined {
+                name,
+                project,
+                own_space,
+            } => {
                 self.notices += 1;
                 let notice = match project {
+                    Some(project) if own_space => {
+                        format!("{name} works in its own space for {project}")
+                    }
                     Some(project) => format!("{name} joined this browser for {project}"),
                     None => format!("{name} joined this browser"),
                 };
@@ -281,22 +298,33 @@ impl Shell {
         scope: Option<JoinScope>,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .pairing
-            .pending
-            .front()
-            .is_some_and(|current| current.id == request && !current.answering)
+        if let Some(current) = self.pairing.pending.front()
+            && current.id == request
+            && !current.answering
             && self.send(
                 PairingCommand::Answer {
                     request,
                     allow,
                     scope,
+                    own_space: current.own_space,
                 },
                 cx,
             )
             && let Some(current) = self.pairing.pending.front_mut()
         {
             current.answering = true;
+        }
+    }
+
+    /// Picks where approving `request` puts the agent, while the prompt
+    /// shows it: its project's own space, or this window.
+    pub(super) fn pick_space(&mut self, request: u64, own_space: bool, cx: &mut Context<Self>) {
+        if let Some(current) = self.pairing.pending.front_mut()
+            && current.id == request
+            && current.project.is_some()
+        {
+            current.own_space = own_space;
+            cx.notify();
         }
     }
 
@@ -318,13 +346,55 @@ impl Shell {
                     shell.answer_join_prompt(request, allow, scope, cx);
                 }))
         };
-        Some(
-            prompt_bar(
-                cx,
-                format!("{} wants to use this browser", joining.name),
-                joining.project.clone(),
-                "join-project",
-            )
+        let place = |selector: &'static str, label, own_space| {
+            let picked = joining.own_space == own_space;
+            let button = Button::new((selector, request))
+                .xsmall()
+                .label(label)
+                .selected(picked)
+                .toggled(picked)
+                .disabled(joining.answering)
+                // As wide with the check as without, so neither moves.
+                .min_w(px(108.))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.pick_space(request, own_space, cx);
+                }));
+            div()
+                .debug_selector(move || selector.to_owned())
+                .flex_shrink_0()
+                .child(button.when(picked, |button| button.icon(IconName::Check)))
+        };
+        // A space belongs to a project and keeps its logins only where a
+        // profile does: otherwise there is no choice.
+        let places = (joining.project.is_some() && super::profile::available()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_4()
+                .pb_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(div().flex_shrink_0().mr_1().child("Works in"))
+                .child(place("join-window", "Your window", false))
+                .child(place("join-space", "Its own space", true))
+                .child(
+                    div()
+                        .ml_1()
+                        .min_w_0()
+                        .line_clamp(2)
+                        .text_color(cx.theme().foreground)
+                        .child(place_note(joining.own_space)),
+                )
+        });
+        let bar = prompt_bar(
+            cx,
+            format!("{} wants to use this browser", joining.name),
+            joining.project.clone(),
+            "join-project",
+        )
+        .when(places.is_some(), |bar| bar.border_b_0());
+        let bar = bar
             .child(button("deny-join", "Deny", false, None))
             .when(joining.project.is_some(), |prompt| {
                 prompt.child(
@@ -347,7 +417,18 @@ impl Shell {
                         button("allow-join", allow_label(self.pairing.profile), true, None)
                             .primary(),
                     ),
-            ),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .bg(cx.theme().muted)
+                .when(places.is_some(), |prompt| {
+                    prompt.border_b_1().border_color(cx.theme().border)
+                })
+                .child(bar)
+                .children(places),
         )
     }
 
@@ -677,13 +758,28 @@ fn allow_label(profile: bool) -> &'static str {
     if profile { "Allow this time" } else { "Allow" }
 }
 
-/// How long an approved agent may stay, for the approved-agents list.
+/// What an agent reaches in this window or in its project's own space.
+fn place_note(own_space: bool) -> &'static str {
+    if own_space {
+        "It cannot use yours. The project keeps its own tabs and logins."
+    } else {
+        "It can use your tabs and the sites you are signed in to."
+    }
+}
+
+/// How long an approved agent may stay, and in which place, for the
+/// approved-agents list.
 fn grant_lasts(entry: &GrantEntry) -> String {
-    match (entry.scope, entry.project.as_deref()) {
+    let lasts = match (entry.scope, entry.project.as_deref()) {
         (Some(JoinScope::Project), Some(project)) => format!("Always for {project}"),
         (Some(JoinScope::ThisTime), Some(project)) => format!("This time, for {project}"),
         (Some(JoinScope::ThisTime), None) => "This time".into(),
         _ => "Until revoked".into(),
+    };
+    if entry.own_space {
+        format!("{lasts} · Own space")
+    } else {
+        lasts
     }
 }
 
@@ -722,6 +818,7 @@ mod tests {
             request: 3,
             name: "agent".into(),
             project: None,
+            own_space: false,
         });
         ui.pending[0].answering = true;
         let shown = ui.update(PairingUpdate::AnswerFailed {
@@ -738,6 +835,7 @@ mod tests {
         let joined = |name: &str, project: Option<&str>| PairingUpdate::Joined {
             name: name.into(),
             project: project.map(str::to_owned),
+            own_space: false,
         };
         ui.update(joined("first", None));
         let first = ui.joined_notice().unwrap();
@@ -769,6 +867,11 @@ mod tests {
             "This time, for /p"
         );
         assert_eq!(grant_lasts(&entry(None, Some("/p"))), "Until revoked");
+        let own_space = GrantEntry {
+            own_space: true,
+            ..entry(project, Some("/p"))
+        };
+        assert_eq!(grant_lasts(&own_space), "Always for /p · Own space");
         assert_eq!(allow_label(true), "Allow this time");
     }
 
