@@ -95,6 +95,15 @@ async fn site() -> (String, Arc<Mutex<Vec<String>>>) {
                         "text/javascript",
                         "window.flags = { endpoint: '/api/flags' };".into(),
                     ),
+                    "/target.js" => (
+                        "text/javascript",
+                        "window.moved = () => fetch('/api/moved');".into(),
+                    ),
+                    "/named.js" => (
+                        "text/javascript",
+                        "window.named = () => fetch('/api/named');\n//# sourceURL=other-name.js"
+                            .into(),
+                    ),
                     "/bundle.js" => ("text/javascript", bundle()),
                     "/module.js" => (
                         "text/javascript",
@@ -109,8 +118,12 @@ async fn site() -> (String, Arc<Mutex<Vec<String>>>) {
                     _ => ("text/plain", String::new()),
                 };
                 let length = body.len();
+                let status = match target {
+                    "/moved.js" => "302 Found\r\nlocation: /target.js",
+                    _ => "200 OK",
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             });
@@ -158,7 +171,9 @@ async fn scripts_are_listed_searched_and_read() {
     assert!(named(&list, "/module.js").module);
     named(&list, "/once.js");
     let inline: Vec<_> = list.scripts.iter().filter(|s| s.inline).collect();
-    assert_eq!(inline.len(), 3, "two in the page, one added: {list:?}");
+    assert_eq!(inline.len(), 4, "two in the page, two it made: {list:?}");
+    let external = list.scripts.iter().filter(|s| !s.inline).count();
+    assert_eq!(external, 6, "each script once: {list:?}");
     assert_eq!((inline[0].line, inline[0].column), (3, 9));
 
     // One line of 400 KB: an excerpt, and the place in it.
@@ -200,7 +215,16 @@ async fn scripts_are_listed_searched_and_read() {
         let line = found.matches.first().map(|m| m.line);
         assert_eq!(line, place, "{text}: {found:?}");
     }
-    assert_eq!(ask(c, &tab, find("/api/added")).await.matches.len(), 2);
+    // Once where it is written, once in the script made from that.
+    for text in ["/api/added", "/api/removed"] {
+        assert_eq!(ask(c, &tab, find(text)).await.matches.len(), 2, "{text}");
+    }
+    // Scripts the browser names in another way than their tags.
+    for text in ["/api/moved", "/api/named", "/api/flags"] {
+        let found = ask(c, &tab, find(text)).await;
+        let times = if text == "/api/flags" { 2 } else { 1 };
+        assert_eq!((found.matches.len(), found.unread), (times, 0), "{text}");
+    }
     assert!(ask(c, &tab, find("fixture-")).await.matches.is_empty());
 
     // Capped, with the rest counted.
@@ -232,8 +256,8 @@ async fn scripts_are_listed_searched_and_read() {
     // Nothing was loaded for any of it, and `debugger` stopped nothing.
     let targets = asked.lock().unwrap().clone();
     assert_eq!(targets.len(), before);
-    let once = |end: &str| targets.iter().filter(|t| t.starts_with(end)).count();
-    for script in ["/once.js", "/bundle.js", "/module.js", "/late.js"] {
+    let once = |end: &str| targets.iter().filter(|t| **t == *end).count();
+    for script in ["/once.js", "/module.js", "/late.js", "/target.js"] {
         assert_eq!(once(script), 1, "{targets:?}");
     }
     assert_eq!(once("/bundle.js.map"), 0, "{targets:?}");

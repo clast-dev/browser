@@ -1299,7 +1299,8 @@ code a page runs. It has three forms:
 
 Lines and columns count as in the script position that `request` names, so that
 position can be read directly. For an inline script they count from the top of
-its document, or from 1:1 when the browser had freed it before the first read.
+its document, or from 1:1 when its place there is not known: the page made it
+(an added tag, `eval`), or the browser had freed it before the first read.
 An id holds until the page loads another document.
 
 A reply lists 100 scripts or shows 20 matches unless `limit` asks for up to 1000
@@ -1311,7 +1312,7 @@ skipped, and a source map is named, not loaded. Chromium only; other engines
 answer `unsupported`. The list leaves out:
 
 - scripts of workers and out-of-process iframes;
-- code from `eval` without a `sourceURL`, and WebAssembly;
+- WebAssembly;
 - a script that ran once, whose code the browser freed, and that is no longer in
   a `<script>` tag of the main document.
 

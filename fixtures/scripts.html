@@ -7,6 +7,11 @@
 <button onclick="import('/late.js').then((m) => m.show())">Load more</button>
 <p id="late">not loaded</p>
 <p id="ticks">0</p>
+<div id="markup"></div>
+<!-- V8 names none of these as the tag does. -->
+<script src="/once.js?fragment#part"></script>
+<script type="module" src="/moved.js"></script>
+<script src="/named.js"></script>
 <script>
 	let ticks = 0;
 	setInterval(() => {
@@ -16,4 +21,11 @@
 	const added = document.createElement('script');
 	added.textContent = "window.added = () => fetch('/api/added');";
 	document.head.append(added);
+	// Runs, and leaves neither a URL nor a tag.
+	const removed = document.createElement('script');
+	removed.textContent = "window.removed = () => fetch('/api/removed');";
+	document.head.append(removed);
+	removed.remove();
+	// Never runs or loads.
+	document.getElementById('markup').innerHTML = '<script src="/never.js"><\/script>';
 </script>

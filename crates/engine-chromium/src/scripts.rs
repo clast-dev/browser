@@ -35,13 +35,14 @@ const MAX_MAP_URL: usize = 2 << 10;
 const TAGS: &str = r"(() => {
     const script = /^$|^module$|^(text|application)\/(x-)?(java|ecma)script/i;
     const all = Document.prototype.querySelectorAll.call(document, 'script');
-    let left = 8 << 20, skipped = 0;
+    let left = 8 << 20;
+    const skipped = [];
     const tags = [];
     for (const s of all) {
         if (!script.test(s.type.trim()) || s.noModule) continue;
         const module = s.type.trim().toLowerCase() === 'module';
         if (s.src) tags.push({ module, src: s.src });
-        else if (s.textContent.length > left) skipped++;
+        else if (s.textContent.length > left) skipped.push(s.textContent.length);
         else if (s.textContent.trim()) {
             left -= s.textContent.length;
             tags.push({ module, text: s.textContent });
@@ -54,7 +55,8 @@ const TAGS: &str = r"(() => {
 struct Tags {
     url: String,
     tags: Vec<Tag>,
-    skipped: usize,
+    /// Characters of each inline script that was too large to send.
+    skipped: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +88,9 @@ struct Known {
     hash: String,
     /// In the main document, not a frame.
     main: bool,
+    /// Its tag's `src`, where that is not the script's URL: a redirected
+    /// module, or a `sourceURL` in the file.
+    src: Option<String>,
     /// V8's id, while it has the script.
     live: Option<String>,
 }
@@ -145,6 +150,9 @@ pub(crate) async fn read(
     call(shared, tab, "Debugger.setSkipAllPauses", skip, until).await?;
     // Every script there is comes as an event before the reply.
     call(shared, tab, "Debugger.enable", json!({}), until).await?;
+    let tree = call(shared, tab, "Page.getFrameTree", json!({}), until).await?;
+    let mut frames = HashMap::new();
+    add_frames(&tree["frameTree"], &mut frames);
     let mut events = Vec::new();
     while let Ok(p) = parsed.rx.try_recv() {
         events.push(p);
@@ -159,7 +167,7 @@ pub(crate) async fn read(
         if in_v8(&p).is_none_or(|id| had.contains(&id)) {
             continue;
         }
-        if let Some(mut known) = live(&p, &tab.target) {
+        if let Some(mut known) = live(&p, &tab.target, &frames) {
             known.script.inline |= is_document(tab, &known.script.url);
             seen.push(known);
         }
@@ -170,7 +178,14 @@ pub(crate) async fn read(
         Err(EngineError::Timeout(_)) => None,
         Err(e) => return Err(e),
     };
-    let mut unread = tags.as_ref().map_or(1, |t| t.skipped);
+    // V8 can have a script whose tag was too large to send.
+    let in_v8 = |size: &u64| {
+        let mut live = seen.iter().filter(|k| k.live.is_some() && k.main);
+        live.any(|k| k.script.inline && k.script.size == Some(*size))
+    };
+    let mut unread = tags
+        .as_ref()
+        .map_or(1, |t| t.skipped.iter().filter(|size| !in_v8(size)).count());
     let url = tags.as_ref().map_or(String::new(), |t| t.url.clone());
     // Sources that did not come from V8, by script id.
     let mut sources = HashMap::new();
@@ -180,7 +195,7 @@ pub(crate) async fn read(
         for known in seen.iter_mut() {
             known.script.inline |= known.script.url == document;
         }
-        add_tags(shared, tab, seen, tags, &mut sources, until).await?;
+        unread += add_tags(shared, tab, seen, tags, &mut sources, until).await?;
     }
 
     let mut scripts = Vec::new();
@@ -201,9 +216,9 @@ pub(crate) async fn read(
                 (Some(live), _) => source(shared, tab, live, until).await?,
                 (None, Some(source)) => Some(source),
                 (None, None) if script.inline => None,
-                (None, None) => match loaded(shared, tab, &script.url, until).await? {
+                (None, None) => match loaded(shared, tab, known.tag_src(), until).await? {
                     Loaded::Source(source) => Some(source),
-                    Loaded::Gone | Loaded::Failed => None,
+                    Loaded::Gone | Loaded::Late | Loaded::Failed => None,
                 },
             };
         }
@@ -226,8 +241,27 @@ pub(crate) async fn read(
     })
 }
 
+impl Known {
+    fn tag_src(&self) -> &str {
+        self.src.as_ref().unwrap_or(&self.script.url)
+    }
+}
+
+/// The URL of each frame, by its id.
+fn add_frames(tree: &Value, frames: &mut HashMap<String, String>) {
+    if let (Ok(id), Ok(url)) = (
+        str_field(&tree["frame"], "id"),
+        str_field(&tree["frame"], "url"),
+    ) {
+        frames.insert(id, bounded(&url));
+    }
+    for child in tree["childFrames"].as_array().into_iter().flatten() {
+        add_frames(child, frames);
+    }
+}
+
 /// Adds what the main document's tags have and V8 does not, and drops what
-/// neither has any more.
+/// neither has any more. Returns how many there was no time for.
 async fn add_tags(
     shared: &Shared,
     tab: &Tab,
@@ -235,7 +269,7 @@ async fn add_tags(
     tags: Tags,
     sources: &mut HashMap<String, String>,
     until: Instant,
-) -> Result<()> {
+) -> Result<usize> {
     let mut srcs = HashSet::new();
     let mut external = Vec::new();
     // Two tags can have the same text: each stands for one script.
@@ -243,7 +277,8 @@ async fn add_tags(
     for tag in tags.tags {
         match (tag.src, tag.text) {
             (Some(src), _) => {
-                let src = bounded(&src);
+                // Neither V8 nor the request has the fragment.
+                let src = bounded(src.split('#').next().unwrap_or_default());
                 if srcs.insert(src.clone()) {
                     external.push((src, tag.module));
                 }
@@ -254,7 +289,7 @@ async fn add_tags(
     }
     seen.retain(|k| {
         if !k.script.inline {
-            return k.live.is_some() || srcs.contains(&k.script.url);
+            return k.live.is_some() || srcs.contains(k.tag_src());
         }
         let tag = inline
             .iter()
@@ -275,30 +310,49 @@ async fn add_tags(
             script,
             hash,
             main: true,
+            src: None,
             live: None,
         });
     }
+    let mut late = 0;
     for (src, module) in external {
-        if seen.iter().any(|k| k.script.url == src) {
+        let mut external = seen.iter().filter(|k| !k.script.inline);
+        if external.any(|k| k.script.url == src || k.tag_src() == src) {
             continue;
         }
         let source = match loaded(shared, tab, &src, until).await? {
             Loaded::Source(source) => Some(source),
             Loaded::Gone => None,
+            // The next read tries again.
+            Loaded::Late => {
+                late += 1;
+                continue;
+            }
             Loaded::Failed => continue,
         };
+        // V8 has it under another name, unless that is another tag's.
+        let hash = source.as_deref().map(hash_of).unwrap_or_default();
+        let same = seen.iter_mut().find(|k| {
+            let named = !k.script.inline && k.live.is_some() && k.src.is_none();
+            named && k.main && k.hash == hash && !srcs.contains(&k.script.url)
+        });
+        if let Some(known) = same {
+            known.src = Some(src);
+            continue;
+        }
         let script = of_source(src, source.as_deref(), module);
         if let Some(source) = source {
             sources.insert(script.id.clone(), source);
         }
         seen.push(Known {
             script,
-            hash: String::new(),
+            hash,
             main: true,
+            src: None,
             live: None,
         });
     }
-    Ok(())
+    Ok(late)
 }
 
 async fn call(
@@ -324,11 +378,17 @@ async fn in_time<T>(until: Instant, work: impl Future<Output = Result<T>>) -> Re
 }
 
 /// A `Debugger.scriptParsed` event of one of the page's own scripts. Those
-/// in isolated worlds are this engine's, and one without a name is code the
-/// page or this engine evaluated.
-fn live(p: &Value, main_frame: &str) -> Option<Known> {
+/// in isolated worlds are this engine's. One without a URL is a script the
+/// page made, with an added tag or `eval`: it counts as its document's.
+fn live(p: &Value, main_frame: &str, frames: &HashMap<String, String>) -> Option<Known> {
     let own = p.pointer("/executionContextAuxData/isDefault") == Some(&Value::Bool(true));
-    let url = p.get("url")?.as_str().filter(|u| !u.is_empty())?;
+    let frame = p.pointer("/executionContextAuxData/frameId");
+    let frame = frame.and_then(Value::as_str).unwrap_or_default();
+    let document = frames.get(frame).map_or("", String::as_str);
+    let url = match p.get("url")?.as_str()? {
+        "" => document.to_owned(),
+        url => bounded(url),
+    };
     let wasm = p.get("scriptLanguage").and_then(Value::as_str) == Some("WebAssembly");
     if !own || wasm {
         return None;
@@ -336,12 +396,11 @@ fn live(p: &Value, main_frame: &str) -> Option<Known> {
     let place = |key| p.get(key).and_then(Value::as_u64).unwrap_or(0) as u32 + 1;
     let (line, column) = (place("startLine"), place("startColumn"));
     let map = p.get("sourceMapURL").and_then(Value::as_str);
-    let frame = p.pointer("/executionContextAuxData/frameId");
     Some(Known {
         script: Script {
             id: next_id(),
-            url: bounded(url),
-            inline: (line, column) != (1, 1),
+            inline: (line, column) != (1, 1) || url == document,
+            url,
             module: p.get("isModule") == Some(&Value::Bool(true)),
             line,
             column,
@@ -350,7 +409,8 @@ fn live(p: &Value, main_frame: &str) -> Option<Known> {
             source: None,
         },
         hash: p.get("hash")?.as_str()?.to_owned(),
-        main: frame.and_then(Value::as_str) == Some(main_frame),
+        main: frame == main_frame,
+        src: None,
         live: Some(p.get("scriptId")?.as_str()?.to_owned()),
     })
 }
@@ -366,7 +426,7 @@ fn source_map(url: &str) -> Option<String> {
     }
 }
 
-/// An inline script a page adds has the document's URL and no position.
+/// Whether `url` was loaded as a document, also if the page changed it since.
 fn is_document(tab: &Tab, url: &str) -> bool {
     let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
     log.latest_to(url)
@@ -394,46 +454,78 @@ enum Loaded {
     Source(String),
     /// Chromium no longer keeps it.
     Gone,
+    /// It did not come in time.
+    Late,
     /// The script did not load, or not yet.
     Failed,
 }
 
 /// The source behind a tag's `src` that V8 does not have: freed, or not run.
 async fn loaded(shared: &Shared, tab: &Tab, src: &str, until: Instant) -> Result<Loaded> {
-    let request = {
+    let (request, complete) = {
         let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-        log.latest_to(src).cloned()
+        (log.latest_to(src).cloned(), log.has_all_requests())
     };
     let Some(request) = request else {
-        return Ok(Loaded::Gone);
+        // Markup set as HTML has tags that never load.
+        let never = if complete {
+            Loaded::Failed
+        } else {
+            Loaded::Gone
+        };
+        return Ok(never);
     };
     if request.failure.is_some() || request.status.is_none_or(|s| s >= 400) {
         return Ok(Loaded::Failed);
     }
     let params = json!({ "requestId": request.id });
-    let body = call(shared, tab, "Network.getResponseBody", params, until).await;
-    let text = optional(body)?
-        .filter(|b| b.get("base64Encoded") != Some(&Value::Bool(true)))
-        .and_then(|b| str_field(&b, "body").ok());
-    Ok(text.map_or(Loaded::Gone, Loaded::Source))
+    let body = match kept(shared, tab, "Network.getResponseBody", params, until).await? {
+        Kept::Value(body) => body,
+        Kept::Gone => return Ok(Loaded::Gone),
+        Kept::Late => return Ok(Loaded::Late),
+    };
+    if body.get("base64Encoded") == Some(&Value::Bool(true)) {
+        return Ok(Loaded::Gone);
+    }
+    str_field(&body, "body").map(Loaded::Source)
 }
 
 async fn source(shared: &Shared, tab: &Tab, live: &str, until: Instant) -> Result<Option<String>> {
     let params = json!({ "scriptId": live });
-    let reply = call(shared, tab, "Debugger.getScriptSource", params, until).await;
-    optional(reply)?
-        .map(|r| str_field(&r, "scriptSource"))
-        .transpose()
+    match kept(shared, tab, "Debugger.getScriptSource", params, until).await? {
+        Kept::Value(reply) => str_field(&reply, "scriptSource").map(Some),
+        Kept::Gone | Kept::Late => Ok(None),
+    }
 }
 
-/// What is gone or did not come in time is left out of the read; a dialog
-/// or the browser's exit ends it.
-fn optional(reply: Result<Value>) -> Result<Option<Value>> {
-    match reply {
-        Ok(v) => Ok(Some(v)),
-        Err(EngineError::Engine(_) | EngineError::Timeout(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+enum Kept {
+    Value(Value),
+    Gone,
+    Late,
+}
+
+/// A read that goes on without what is gone or did not come in time. A
+/// dialog, a closed tab or the browser's exit ends it.
+async fn kept(
+    shared: &Shared,
+    tab: &Tab,
+    method: &str,
+    params: Value,
+    until: Instant,
+) -> Result<Kept> {
+    let left = until.saturating_duration_since(Instant::now());
+    let sent = shared
+        .cdp
+        .call_within(Some(&tab.session), method, params, left);
+    let reply = async {
+        match sent.await {
+            Ok(v) => Ok(Kept::Value(v)),
+            Err(e) if e.timed_out => Ok(Kept::Late),
+            Err(e) if e.exited || e.detached => Err(engine(e)),
+            Err(_) => Ok(Kept::Gone),
+        }
+    };
+    shared.unless_dialog(tab, reply).await
 }
 
 #[cfg(test)]
@@ -441,7 +533,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_pages_named_scripts_are_listed() {
+    fn only_the_pages_own_scripts_are_listed() {
         let event = |change: Value| {
             let mut p = json!({
                 "scriptId": "7", "url": "http://a/app.js", "startLine": 0, "startColumn": 0,
@@ -452,7 +544,8 @@ mod tests {
             for (key, value) in change.as_object().unwrap() {
                 p[key] = value.clone();
             }
-            live(&p, "F")
+            let frames = [("F".to_owned(), "http://a/".to_owned())];
+            live(&p, "F", &frames.into())
         };
         let known = event(json!({})).unwrap();
         assert!(known.main && known.script.module && !known.script.inline);
@@ -465,8 +558,10 @@ mod tests {
         assert!(inline.script.inline);
         assert_eq!((inline.script.line, inline.script.column), (5, 9));
 
+        let made = event(json!({ "url": "" })).unwrap().script;
+        assert!(made.inline && made.url == "http://a/");
+
         for skipped in [
-            json!({ "url": "" }),
             json!({ "executionContextAuxData": { "isDefault": false } }),
             json!({ "scriptLanguage": "WebAssembly" }),
         ] {
