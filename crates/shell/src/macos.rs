@@ -38,10 +38,10 @@ use clast_browser_view::{
     ViewEvent,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction, Render,
-    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, canvas, div, point, prelude::*, px, size,
+    ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction,
+    Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
@@ -58,10 +58,10 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-use crate::alerts::{AgentTabs, Alert, FirstTab, WindowVisibility};
+use crate::alerts::{AgentOpen, AgentTabs, Alert, FirstTab, WindowVisibility};
 
 pub use self::engine_host::host as host_workspace;
-pub use self::menu_bar::{EndpointSource, open_browser, open_settings, run_app};
+pub use self::menu_bar::{EndpointSource, StatusMenu, open_browser, open_settings, run_app};
 pub use self::passwords::{Authenticate, LoginStore};
 #[doc(hidden)]
 pub use self::site_signin::export as export_site_cookies;
@@ -1444,9 +1444,13 @@ impl Shell {
         let visibility = native
             .as_deref()
             .map_or(WindowVisibility::Unavailable, window_visibility);
-        let Some(first) = self.agent_tabs.opened(grant, visibility) else {
+        let setting = AgentOpen::read(self.preferences.as_deref());
+        let Some(first) = self.agent_tabs.opened(grant, setting, visibility) else {
             return;
         };
+        if first == FirstTab::Quiet {
+            return;
+        }
 
         menu_bar::post_alert(cx, Alert::visible_tab(workspace, tab.0.clone(), name));
         if first == FirstTab::Notify {
@@ -1479,7 +1483,7 @@ impl Shell {
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
-                self.page.host = Some(host);
+                self.page.attach(host);
                 self.workspace_token = token;
                 self.workspace = workspace;
                 self.refresh_sessions();
@@ -1517,9 +1521,14 @@ impl Shell {
             }
             Update::Pairing(update) => {
                 let joined = matches!(update, PairingUpdate::Joined { .. });
+                let requested = match &update {
+                    PairingUpdate::Requested { request, .. } => Some(*request),
+                    _ => None,
+                };
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
                 }
+                self.sync_joins(requested, window, cx);
                 if joined && let Some(notice) = self.pairing.joined_notice() {
                     cx.spawn(async move |shell, cx| {
                         cx.background_executor().timer(JOINED_NOTICE_FOR).await;
@@ -1617,11 +1626,13 @@ impl Shell {
             }
             Update::Restarting => {
                 self.disconnect(None);
+                self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
             }
             Update::Disconnected(error) => {
                 self.disconnect(Some(error));
+                self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
             }
@@ -1715,6 +1726,8 @@ impl Shell {
             && let Some(native) = chrome_view(window).and_then(|view| view.window())
             && window_visibility(&native) == WindowVisibility::Hidden
         {
+            // A window opened out of sight kept the app in the menu bar.
+            cx.set_activation_policy(ActivationPolicy::Regular);
             show_inactive(&native);
         }
         cx.notify();
@@ -2540,6 +2553,16 @@ pub fn open_shell(
     open_shell_with_idle_timeout(cx, runtime, endpoint, idle::timeout(), focus)
 }
 
+/// Opens the shell's window without putting it on screen: agents can join
+/// and work in it.
+fn open_shell_hidden(
+    cx: &mut gpui::App,
+    runtime: &tokio::runtime::Handle,
+    endpoint: Result<Endpoint, Error>,
+) {
+    open_window(cx, runtime, endpoint, idle::timeout(), false, false);
+}
+
 /// Open the native shell with a specific background tab idle timeout.
 pub fn open_shell_with_idle_timeout(
     cx: &mut gpui::App,
@@ -2547,6 +2570,17 @@ pub fn open_shell_with_idle_timeout(
     endpoint: Result<Endpoint, Error>,
     timeout: Duration,
     focus: bool,
+) -> gpui::WindowHandle<Root> {
+    open_window(cx, runtime, endpoint, timeout, focus, true)
+}
+
+fn open_window(
+    cx: &mut gpui::App,
+    runtime: &tokio::runtime::Handle,
+    endpoint: Result<Endpoint, Error>,
+    timeout: Duration,
+    focus: bool,
+    show: bool,
 ) -> gpui::WindowHandle<Root> {
     let (actions, commands) = mpsc::channel(32);
     let (updates, changes) = mpsc::channel(32);
@@ -2599,6 +2633,7 @@ pub fn open_shell_with_idle_timeout(
     cx.open_window(
         WindowOptions {
             focus,
+            show,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(960.), px(640.)),
@@ -3592,9 +3627,11 @@ mod tests {
                 assert_eq!(shell.frame.tabs().len(), 3);
                 assert_eq!(shell.frame.active().unwrap().tab.0, "original");
                 assert_eq!(
-                    shell
-                        .agent_tabs
-                        .opened("grant".into(), WindowVisibility::Hidden),
+                    shell.agent_tabs.opened(
+                        "grant".into(),
+                        AgentOpen::ShowInactive,
+                        WindowVisibility::Hidden
+                    ),
                     None
                 );
             });

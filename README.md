@@ -233,6 +233,7 @@ exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXI
 cursor_ref_actions = "on" # "off" shows the cursor only for pointer input
 watch_fps = 5             # frames a second a watched tab sends at most; 1 to 30
 drive_fps = 60            # the same while the person drives it; 1 to 60
+agent_open = "show_inactive" # "notify" or "none": an agent's first visible tab opens no window
 
 [journal]
 record = "all"            # --journal-record, CLAST_BROWSER_JOURNAL_RECORD; "off" disables recording
@@ -286,7 +287,8 @@ it started with. With no daemon running they show the file and the defaults.
 keys and comments. A bad value leaves the file as it was. Startup settings
 take effect when the daemon next starts. The shell reads
 `view.cursor_ref_actions` before each ref action and the service reads
-`view.watch_fps` and `view.drive_fps` at each watch, so `list` and `get`
+`view.watch_fps` and `view.drive_fps` at each watch. The shell reads
+`view.agent_open` when an agent joins or opens its first tab. So `list` and `get`
 show their current file values, as they do for the `search` and `history`
 keys, which have no flag or variable. See [Agent cursor](docs/agent-cursor.md).
 
@@ -625,6 +627,20 @@ After an agent joins, its first new tab is selected and the window appears if
 needed, without taking keyboard focus. The app posts an “opened a visible
 tab” notification you can click to show that tab. If you are in a fullscreen
 app or the window is on another Space, the app only notifies you.
+
+`view.agent_open` changes that for agents that ask for a visible browser:
+
+| Value                     | Window                      | “Opened a visible tab” notification |
+| ------------------------- | --------------------------- | ----------------------------------- |
+| `show_inactive` (default) | appears, without taking focus | yes                               |
+| `notify`                  | stays as it is, or off screen | yes                               |
+| `none`                    | stays as it is, or off screen | no                                |
+
+With `notify` and `none` you approve a joining agent in a notification with
+**Allow** and **Deny**, or in the menu-bar item, which shows how many agents
+wait. That question is asked with `none` too. Deny, or no answer within 60
+seconds, leaves the agent headless. Choose **Open Browser** in the menu-bar
+item to see the agent's tabs.
 
 `--engine` takes `auto`, `chromium`, `webkit`, or `firefox`. The flag wins over
 `CLAST_BROWSER_ENGINE`. For a new workspace, `auto` uses WebKit on macOS and

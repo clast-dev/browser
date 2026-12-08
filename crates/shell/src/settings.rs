@@ -97,6 +97,7 @@ impl Section {
             Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
             Section::Agents => &[
                 Key::AutoAllowJoin,
+                Key::AgentOpen,
                 Key::CursorRefActions,
                 Key::WatchFps,
                 Key::DriveFps,
@@ -220,6 +221,7 @@ pub fn key_label(key: Key) -> &'static str {
         Key::SettleAfter => "Settle unattended sessions after",
         Key::KeepSettled => "End settled sessions after",
         Key::AutoAllowJoin => "Let agents join without asking",
+        Key::AgentOpen => "When an agent opens a visible tab",
         Key::CursorRefActions => "Show the cursor for clicks, typing and fills",
         Key::WatchFps => "Frames a second for a watched tab",
         Key::DriveFps => "Frames a second for a tab you drive",
@@ -251,6 +253,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::MaxLoaded => "A whole number, or off",
         Key::WatchFps => "From 1 to 30",
         Key::DriveFps => "From 1 to 60",
+        Key::AgentOpen => "show_inactive, notify or none",
         Key::AutoAllowJoin
         | Key::CursorRefActions
         | Key::JournalFullUrls
@@ -281,11 +284,11 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 /// The service reads `settings.toml` at start; the hosted view reads
 /// `view.cursor_ref_actions` for each ref action, the service
 /// `view.watch_fps` and `view.drive_fps` for each watch, and the shell
-/// `search.engine` for each search.
+/// `search.engine` for each search and `view.agent_open` for each agent.
 pub fn applies_live(key: Key) -> bool {
     matches!(
         key,
-        Key::CursorRefActions | Key::WatchFps | Key::DriveFps | Key::SearchEngine
+        Key::CursorRefActions | Key::WatchFps | Key::DriveFps | Key::AgentOpen | Key::SearchEngine
     )
 }
 
@@ -464,6 +467,7 @@ mod tests {
         assert_eq!(
             live,
             [
+                Key::AgentOpen,
                 Key::CursorRefActions,
                 Key::WatchFps,
                 Key::DriveFps,

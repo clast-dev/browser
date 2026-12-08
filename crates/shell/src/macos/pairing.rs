@@ -4,17 +4,19 @@ use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, LoginField, Result, SigninEntry,
     SigninKind, SigninScope,
 };
-use gpui::{AnyElement, App, Context, Div, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
 use super::{
-    Shell,
+    Shell, menu_bar,
+    page_slot::chrome_view,
     sessions::{AGENT_CHIP, agent_chip},
     site_signin::{self, LoginFillAsk, SigninRequest},
 };
+use crate::alerts::{AgentOpen, Alert};
 
 #[derive(Clone)]
 pub(super) enum PairingCommand {
@@ -154,6 +156,9 @@ struct Request {
     /// window. What it asked for until the person picks.
     own_space: bool,
     answering: bool,
+    /// The question asked outside the window too, where the person does not
+    /// see its prompt: for the place the agent asked for.
+    outside: Option<bool>,
 }
 
 #[derive(Default)]
@@ -187,6 +192,7 @@ impl PairingUi {
                 project,
                 own_space,
                 answering: false,
+                outside: None,
             }),
             PairingUpdate::Ended(request) => self.pending.retain(|entry| entry.id != request),
             PairingUpdate::AnswerFailed { request, message } => {
@@ -221,6 +227,30 @@ impl PairingUi {
             PairingUpdate::Profile(profile) => self.profile = profile,
         }
         None
+    }
+
+    /// Asks request `id` outside the window too.
+    pub(super) fn ask_outside(&mut self, id: u64) {
+        if let Some(request) = self.pending.iter_mut().find(|request| request.id == id) {
+            request.outside = Some(request.own_space);
+        }
+    }
+
+    /// The requests asked outside the window of `workspace`.
+    pub(super) fn asked_outside(&self, workspace: &str) -> Vec<Alert> {
+        self.pending
+            .iter()
+            .filter_map(|request| {
+                let (own_space, project) = (request.outside?, request.project.clone());
+                let join = (request.id, own_space);
+                Some(Alert::join(
+                    workspace.to_owned(),
+                    join,
+                    &request.name,
+                    project,
+                ))
+            })
+            .collect()
     }
 
     /// The number of the notice now shown, to clear only that one later.
@@ -290,8 +320,7 @@ impl PairingUi {
 }
 
 impl Shell {
-    /// Answers `request` if the prompt still shows it and no answer is in
-    /// flight.
+    /// Answers `request` if it still waits and no answer is in flight.
     pub(super) fn answer_join_prompt(
         &mut self,
         request: u64,
@@ -299,22 +328,57 @@ impl Shell {
         scope: Option<JoinScope>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(current) = self.pairing.pending.front()
-            && current.id == request
-            && !current.answering
-            && self.send(
-                PairingCommand::Answer {
-                    request,
-                    allow,
-                    scope,
-                    own_space: current.own_space,
-                },
-                cx,
-            )
-            && let Some(current) = self.pairing.pending.front_mut()
-        {
-            current.answering = true;
+        let waits = |entry: &Request| entry.id == request && !entry.answering;
+        let Some(at) = self.pairing.pending.iter().position(waits) else {
+            return;
+        };
+        let answer = PairingCommand::Answer {
+            request,
+            allow,
+            scope,
+            own_space: self.pairing.pending[at].own_space,
+        };
+        if self.send(answer, cx) {
+            self.pairing.pending[at].answering = true;
         }
+    }
+
+    /// Allow (the default scope) or Deny from a notification or the menu,
+    /// which may be about a workspace this window no longer has. Allow puts
+    /// the agent where the question said, whatever the window's prompt has
+    /// picked since.
+    pub(super) fn answer_join_outside(
+        &mut self,
+        workspace: &str,
+        (request, own_space): (u64, bool),
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.as_deref() != Some(workspace) {
+            return;
+        }
+        let mut pending = self.pairing.pending.iter_mut();
+        if let Some(entry) = pending.find(|entry| entry.id == request && !entry.answering) {
+            entry.own_space = own_space;
+            self.answer_join_prompt(request, allow, None, cx);
+        }
+    }
+
+    /// Tells the menu bar which join requests it asks about. A new one
+    /// (`request`) is asked there when `view.agent_open` shows no window, or
+    /// the window is not on screen to show its prompt.
+    pub(super) fn sync_joins(&mut self, request: Option<u64>, window: &Window, cx: &App) {
+        if let Some(request) = request {
+            let seen = chrome_view(window)
+                .and_then(|view| view.window())
+                .is_some_and(|native| native.isVisible());
+            let setting = AgentOpen::read(self.preferences.as_deref());
+            if setting != AgentOpen::ShowInactive || !seen {
+                self.pairing.ask_outside(request);
+            }
+        }
+        let workspace = self.workspace.as_deref().unwrap_or_default();
+        menu_bar::set_joins(cx, self.pairing.asked_outside(workspace));
     }
 
     /// Picks where approving `request` puts the agent, while the prompt

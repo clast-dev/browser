@@ -145,9 +145,7 @@ impl Shell {
             .try_global::<Banners>()?
             .0
             .iter()
-            .filter(|alert| {
-                alert.request.is_some() || self.workspace.as_ref() == Some(&alert.session)
-            })
+            .filter(|alert| !alert.one_off() || self.workspace.as_ref() == Some(&alert.session))
             .cloned()
             .collect();
         if alerts.is_empty() {
@@ -160,9 +158,9 @@ impl Shell {
                 .flex_col()
                 .flex_shrink_0()
                 .children(alerts.into_iter().map(|alert| {
-                    let (session, tab) = (alert.session.clone(), alert.tab.clone());
-                    let id = alert.id();
-                    let one_off = alert.request.is_none();
+                    let (id, one_off) = (alert.id(), alert.one_off());
+                    let target = alerts::notification_target(&id)
+                        .map(|(session, target)| (session.to_owned(), target));
                     div()
                         .flex()
                         .items_center()
@@ -191,11 +189,9 @@ impl Shell {
                                             .retain(|alert| alert.id() != id);
                                         cx.notify();
                                     }
-                                    shell.reveal_request(
-                                        session.clone(),
-                                        Target::Tab(tab.clone()),
-                                        cx,
-                                    );
+                                    if let Some((session, target)) = target.clone() {
+                                        shell.reveal_request(session, target, cx);
+                                    }
                                 })),
                         )
                 })),

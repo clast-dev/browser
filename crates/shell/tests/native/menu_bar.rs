@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, ErrorCode, Tab};
+use clast_browser_sdk::{Client, Endpoint, ErrorCode, Tab, settings};
 use clast_browser_shell::instance::{Claim, Request, claim};
-use clast_browser_shell::{EndpointSource, Shell, ShellAssets, open_settings, run_app};
+use clast_browser_shell::{EndpointSource, Shell, ShellAssets, StatusMenu, open_settings, run_app};
 use gpui::{AnyWindowHandle, AsyncApp};
 use gpui_component::Root;
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow, NSWorkspace};
 use objc2_foundation::NSString;
 
 fn policy() -> NSApplicationActivationPolicy {
@@ -95,6 +95,123 @@ async fn profile_host_is_registered(runtime: &tokio::runtime::Handle, endpoint: 
         .expect("the app registers as the profile host with no window open");
 }
 
+/// An agent asks to join the window, once it takes agents.
+fn join_window(
+    runtime: &tokio::runtime::Handle,
+    endpoint: &Endpoint,
+) -> tokio::task::JoinHandle<clast_browser_sdk::Result<clast_browser_sdk::JoinGrant>> {
+    let socket = endpoint.socket.clone();
+    runtime.spawn(async move {
+        let mut pairing = Client::pair(&socket).await.unwrap();
+        let workspace = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let joinable = pairing.list_joinable().await.unwrap().workspaces;
+                if let Some(workspace) = joinable.into_iter().next() {
+                    break workspace;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the new shell window is joinable");
+        pairing
+            .request_join(&workspace.workspace, "Example MCP agent")
+            .await
+    })
+}
+
+/// Chooses `answer` under the agent's join request in the menu-bar menu.
+async fn answer_in_menu(cx: &mut AsyncApp, answer: &str) {
+    let menu = cx.update(|cx| cx.global::<StatusMenu>().0.clone());
+    wait_for(cx, "the join request in the menu", |_| {
+        let title = |at| Some(menu.itemAtIndex(at)?.title().to_string());
+        if title(0)? != "Example MCP agent wants to use this browser" {
+            return None;
+        }
+        let at = (1..3).find(|at| title(*at).as_deref() == Some(answer))?;
+        menu.performActionForItemAtIndex(at);
+        Some(())
+    })
+    .await;
+    wait_for(cx, "the answered request to leave the menu", |_| {
+        (menu.indexOfItemWithTitle(&NSString::from_str("Allow")) == -1).then_some(())
+    })
+    .await;
+}
+
+/// #18: with `view.agent_open` at `notify` or `none`, an agent joins and
+/// works with no window on screen; the person answers outside it.
+async fn agents_join_and_work_without_a_window(
+    cx: &mut AsyncApp,
+    runtime: &tokio::runtime::Handle,
+    dir: &Path,
+    endpoint: &Endpoint,
+) {
+    const PAGE: &str = "data:text/html,<button onclick=\"out.textContent=\
+        `clicked at ${innerWidth}`\">Go</button><p id=out></p>";
+    let state = endpoint.state_dir.as_deref().unwrap();
+    let frontmost = frontmost_pid();
+    for setting in ["notify", "none"] {
+        settings::set(state, "view.agent_open", setting).unwrap();
+        // As the service asks for a window an agent can join.
+        launch_again(runtime, dir, Request::Open { activate: false }).await;
+        let window = wait_for(cx, "the window out of sight", first_window).await;
+        let native = browser_window();
+        let unseen = || {
+            assert!(!native.isVisible(), "{setting} shows no window");
+            assert_eq!(policy(), NSApplicationActivationPolicy::Accessory);
+            assert_eq!(frontmost_pid(), frontmost);
+        };
+        let denied = join_window(runtime, endpoint);
+        answer_in_menu(cx, "Deny").await;
+        assert!(denied.await.unwrap().is_err());
+        let joining = join_window(runtime, endpoint);
+        answer_in_menu(cx, "Allow").await;
+        let grant = joining.await.unwrap().unwrap();
+        unseen();
+
+        let socket = endpoint.socket.clone();
+        let text = runtime
+            .spawn(async move {
+                let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
+                let tab = agent.open_tab(Some(PAGE)).await.unwrap();
+                let page = agent.snapshot(&tab).await.unwrap().content.text;
+                let (_, go) = page.split_once("button \"Go\" [ref=").unwrap();
+                let go = go.split_once(']').unwrap().0;
+                agent.click(&tab, go).await.unwrap();
+                agent.snapshot(&tab).await.unwrap().content.text
+            })
+            .await
+            .unwrap();
+        // The sidebar and the page's margins leave 744 of 960 points.
+        assert!(
+            text.contains("clicked at 7"),
+            "the page area's size: {text}"
+        );
+        // Let the shell consume the first tab's event, which shows nothing.
+        delay(cx, Duration::from_millis(300)).await;
+        unseen();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        wait_for(cx, "the window to close", |cx| {
+            first_window(cx).is_none().then_some(())
+        })
+        .await;
+        println!("ok an agent joins and works without a window ({setting})");
+    }
+    settings::set(state, "view.agent_open", "show_inactive").unwrap();
+}
+
+fn browser_window() -> Retained<NSWindow> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let title = NSString::from_str("Clast Browser");
+    let mut windows = app.windows().to_vec().into_iter();
+    windows
+        .find(|window| window.title() == title)
+        .expect("the browser NSWindow")
+}
+
 async fn first_agent_tab_keeps_keyboard_focus(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
@@ -103,40 +220,8 @@ async fn first_agent_tab_keeps_keyboard_focus(
 ) {
     let window = window.downcast::<Root>().unwrap();
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let title = NSString::from_str("Clast Browser");
-    let native = app
-        .windows()
-        .to_vec()
-        .into_iter()
-        .find(|window| window.title() == title)
-        .expect("the browser NSWindow");
-    let join = || {
-        let socket = endpoint.socket.clone();
-        runtime.spawn(async move {
-            let mut pairing = Client::pair(&socket).await.unwrap();
-            let workspace = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Some(workspace) = pairing
-                        .list_joinable()
-                        .await
-                        .unwrap()
-                        .workspaces
-                        .into_iter()
-                        .next()
-                    {
-                        break workspace;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .expect("the new shell window is joinable");
-            pairing
-                .request_join(&workspace.workspace, "Example MCP agent")
-                .await
-                .unwrap()
-        })
-    };
+    let native = browser_window();
+    let join = || join_window(runtime, endpoint);
     // A profile window always asks (#105); the person allows each join.
     let allow = async |cx: &mut AsyncApp| {
         wait_for(cx, "the join prompt", |cx| {
@@ -153,7 +238,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
     };
     let joining = join();
     allow(cx).await;
-    let grant = joining.await.unwrap();
+    let grant = joining.await.unwrap().unwrap();
     let frontmost = frontmost_pid();
     assert!(frontmost.is_some_and(|pid| pid != std::process::id() as i32));
     let key = app.keyWindow();
@@ -218,7 +303,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
 
     let joining = join();
     allow(cx).await;
-    let other_grant = joining.await.unwrap();
+    let other_grant = joining.await.unwrap().unwrap();
     native.orderFrontRegardless();
     native.miniaturize(None);
     wait_for(cx, "the browser window to minimize", |_| {
@@ -266,6 +351,8 @@ async fn background_app_lives_in_the_menu_bar(
         first_window(cx).is_none(),
         "a second background launch adds no window"
     );
+
+    agents_join_and_work_without_a_window(cx, runtime, dir, endpoint).await;
 
     launch_again(runtime, dir, Request::Open { activate: false }).await;
     let window = wait_for(cx, "the handed-over window", first_window).await;
