@@ -3,6 +3,8 @@
 //! pasteboard stay as they were.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::geometry::interpolate;
 use clast_browser_engine::{Context, Engine, EngineError, Result, TabId};
@@ -10,14 +12,17 @@ use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
-use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSView, NSWindow};
-use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardNameDrag, NSView,
+    NSWindow,
+};
+use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 
 use super::keys::{ANY_INPUT, assert_no_desktop_input_apis, desktop, since_input};
 use super::picker::eval;
-use super::pointer::eval_until;
+use super::pointer::{PERSON_BUTTONS, eval_until};
 use super::{fixture_url, run_on_worker, test_window, wait_for_occlusion};
 
 const LOG: &str = "log.textContent.trim()";
@@ -106,6 +111,63 @@ fn window_with(mtm: MainThreadMarker, view: &WKWebView) -> (Retained<NSWindow>, 
     window.center();
     window.orderFrontRegardless();
     (window, parent)
+}
+
+/// While the person holds their button in another page, where they may
+/// start a drag, the agent's held move waits and the drag pasteboard is
+/// theirs. Then the agent's drag runs.
+fn the_persons_press_goes_first(page: &Page, mtm: MainThreadMarker) {
+    let context = page.context.clone();
+    let other = run_on_worker(page.runtime, page.run_loop, async move {
+        let url = fixture_url("drag.html");
+        context.open_tab(Some(&url)).await.unwrap()
+    });
+    page.clear();
+    page.send(vec![Mouse::Down(A)]).unwrap();
+    PERSON_BUTTONS.store(1, Ordering::SeqCst);
+    let press = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(500.0, 20.0),
+        NSEventModifierFlags::empty(),
+        NSProcessInfo::processInfo().systemUptime(),
+        0,
+        None,
+        7,
+        1,
+        1.0,
+    )
+    .unwrap();
+    page.context.view(mtm, &other).unwrap().mouseDown(&press);
+
+    let (context, tab) = (page.context.clone(), page.tab.clone());
+    let drag = page.runtime.spawn(async move {
+        for at in [[A[0] + 30.0, A[1]], B] {
+            context.mouse(&tab, Mouse::Move { at, held: true }).await?;
+        }
+        context.mouse(&tab, Mouse::Up(B)).await
+    });
+    let waiting = Instant::now();
+    while waiting.elapsed() < Duration::from_millis(300) {
+        super::pump(page.run_loop);
+    }
+    assert!(!drag.is_finished(), "the agent's move waits");
+    assert_eq!(page.eval(LOG), "mousedown:a");
+    // SAFETY: AppKit initializes this immutable constant.
+    let name = unsafe { NSPasteboardNameDrag };
+    assert_eq!(&*NSPasteboard::pasteboardWithName(name).name(), name);
+
+    PERSON_BUTTONS.store(0, Ordering::SeqCst);
+    while !drag.is_finished() {
+        super::pump(page.run_loop);
+    }
+    page.runtime.block_on(drag).unwrap().unwrap();
+    page.logged(
+        "mousedown:a dragstart:a dragenter:a dragenter:b dragleave:a drop:b=card dragend:a=move",
+    );
+    let context = page.context.clone();
+    run_on_worker(page.runtime, page.run_loop, async move {
+        context.close_tab(&other).await.unwrap();
+    });
 }
 
 pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop) {
@@ -237,29 +299,28 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     assert!(log.contains(want) && !log.contains("dragend:none"), "{log}");
     page.eval("f.remove(); ''");
 
-    // A drag ends with its document: the next one gets no drop. Between the
-    // agent's moves, the drag pasteboard is the person's.
-    page.press_and_move(B);
-    // SAFETY: AppKit initializes this immutable constant.
-    let name = unsafe { NSPasteboardNameDrag };
-    assert_eq!(&*NSPasteboard::pasteboardWithName(name).name(), name);
-    let (shared, id) = (context.clone(), tab.clone());
-    run_on_worker(runtime, run_loop, async move {
-        shared
-            .navigate(&id, &fixture_url("drag.html"))
-            .await
-            .unwrap();
-    });
-    let stopped = page.send(vec![moved(B)]);
-    assert!(
-        matches!(stopped, Err(EngineError::Interrupted(_))),
-        "{stopped:?}"
-    );
-    page.send(vec![Mouse::Up(B)]).unwrap();
-    page.logged("");
+    the_persons_press_goes_first(&page, mtm);
 
-    // A drag WebKit started without handing it over fails, and leaves the
-    // button up.
+    // A drag ends with its document: the next one gets no drop, and the
+    // release or move that was to go on with the drag fails once.
+    for next in [Mouse::Up(B), moved(B)] {
+        page.press_and_move(B);
+        let (shared, id) = (context.clone(), tab.clone());
+        run_on_worker(runtime, run_loop, async move {
+            let url = fixture_url("drag.html");
+            shared.navigate(&id, &url).await.unwrap();
+        });
+        let stopped = page.send(vec![next]);
+        assert!(
+            matches!(stopped, Err(EngineError::Interrupted(_))),
+            "{next:?}: {stopped:?}"
+        );
+        page.send(vec![Mouse::Up(B)]).unwrap();
+        page.logged("");
+    }
+
+    // A drag WebKit started without handing it over fails, and the button
+    // goes up on the page too.
     page.send(vec![Mouse::Down(A)]).unwrap();
     let lost = without(sel!(beginDraggingSessionWithItems:event:source:), || {
         page.send(vec![moved([A[0] + 30.0, A[1]]), moved(B)])
@@ -270,6 +331,7 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     );
     let held = page.send(vec![moved(B)]);
     assert!(matches!(held, Err(EngineError::Interrupted(_))), "{held:?}");
+    page.logged("mousedown:a dragstart:a mouseup:a");
 
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");

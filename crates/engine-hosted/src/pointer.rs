@@ -180,9 +180,11 @@ impl HostedContext {
                 Pointer::Hover(_) | Pointer::Move(_) => return Ok(()),
                 Pointer::Up(_) => {
                     let [x, y] = first;
-                    self.input_call(tab, mouse(MouseEvent::Up { x, y })).await?;
-                    self.shared.lock().tab(tab)?.pointer_held = false;
-                    return Ok(());
+                    let up = self.input_call(tab, mouse(MouseEvent::Up { x, y })).await;
+                    if matches!(up, Ok(_) | Err(EngineError::Interrupted(_))) {
+                        self.shared.lock().tab(tab)?.pointer_held = false;
+                    }
+                    return up.map(drop);
                 }
                 _ => {}
             }
@@ -620,11 +622,39 @@ mod tests {
     async fn a_drag_dropped_part_way_is_let_go_by_the_host() {
         let (ctx, mut session, tab, r) = with_tab().await;
         let drag = drag_to_first_move(&ctx, &mut session, &tab, &r).await;
-        answer(&mut session, done()).await; // first step's move
+        // The first step's move is in flight: the release comes after it.
+        let step = session.next_call().await.unwrap();
+        assert_eq!(step.call, moved([18.0, 10.0], true));
+        let writing = step.begin().unwrap();
         drag.abort();
         let _ = drag.await;
+        drop(writing);
+        session.reply(step.id, 1, done());
         let release = answer(&mut session, done()).await;
         assert_eq!(release, wire::HostOp::ReleasePointer);
+    }
+
+    /// The host let the button go: the next press is not a second one.
+    #[tokio::test]
+    async fn an_interrupted_up_ends_the_hold() {
+        let (ctx, mut session, tab, r) = with_tab().await;
+        hold_at(&ctx, &mut session, &tab, &r).await;
+        let up = tokio::spawn({
+            let (ctx, tab, r) = (ctx.clone(), tab.clone(), r.clone());
+            async move {
+                ctx.pointer(&tab, &r, &Pointer::Up([80.0, 70.0]), PointFrame::default())
+                    .await
+            }
+        });
+        answer(&mut session, placed(vec![[90.0, 80.0]])).await;
+        answer(&mut session, done()).await; // the held move
+        let gone = error(wire::ErrorCode::Interrupted, "its drag ended");
+        answer(&mut session, gone).await;
+        assert!(matches!(
+            up.await.unwrap(),
+            Err(EngineError::Interrupted(_))
+        ));
+        assert!(!ctx.shared.lock().tab(&tab).unwrap().pointer_held);
     }
 
     #[tokio::test]

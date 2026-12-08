@@ -1418,6 +1418,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
+        EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
         EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
         _ => ErrorCode::Engine,
     };

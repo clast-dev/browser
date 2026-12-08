@@ -5,7 +5,7 @@
 //! app and key window stay as they are.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use clast_browser_engine::geometry::{Answer, Frame, GEOMETRY, answer_error, script};
@@ -205,7 +205,10 @@ pub(crate) const SETTLE: &str = "'settled'";
 /// coalesces mouse moves, so a script round trip can return before the
 /// move is delivered. Past this, the call returns as after a round trip:
 /// the document never reports what a frame or a scrollbar takes.
-pub(crate) const DELIVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const DELIVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a held move waits for the person's button ([`after_person`]). A
+/// takeover waits for the move.
+const PERSON: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Adds the mouse listener to every main-frame document of views made
 /// with `config`, in the native client's isolated world.
@@ -234,10 +237,17 @@ pub(crate) fn send(
     mouse: Mouse,
     done: impl FnOnce(Result<()>) + 'static,
 ) {
-    match (mouse, held_at(&view)) {
-        (Mouse::Up(_), None) => return done(Ok(())),
-        (Mouse::Move { held: true, .. }, None) => return done(Err(let_go())),
-        _ => {}
+    let held_move = matches!(mouse, Mouse::Move { held: true, .. });
+    if (held_move || matches!(mouse, Mouse::Up(_))) && held_at(&view).is_none() {
+        let stopped = held().iter().any(|h| h.view == address(&view));
+        clear_held(&view);
+        // A release with nothing held has nothing to do, unless the drag it
+        // was to drop is gone.
+        return done(if held_move || stopped {
+            Err(let_go())
+        } else {
+            Ok(())
+        });
     }
     if drag::active(&view) {
         match mouse {
@@ -252,9 +262,13 @@ pub(crate) fn send(
             Mouse::Down(_) | Mouse::Wheel(..) => {}
         }
     }
+    if held_move && person_presses() {
+        let deadline = std::time::Instant::now() + PERSON;
+        return after_person(view, mouse, deadline, done);
+    }
     let press_seen = press_seen(&view);
     // The page may start a drag with a held move.
-    let starting = matches!(mouse, Mouse::Move { held: true, .. }).then(drag::Starting::new);
+    let starting = held_move.then(drag::Starting::new);
     if let Err(e) = dispatch(&view, mouse) {
         if matches!(mouse, Mouse::Up(_)) {
             clear_held(&view);
@@ -272,10 +286,35 @@ pub(crate) fn send(
         }
     };
     let deadline = std::time::Instant::now() + DELIVERY;
-    let held = starting.is_some();
-    delivered(view, expected, held, press_seen, deadline, move |r| {
+    delivered(view, expected, held_move, press_seen, deadline, move |r| {
         drop(starting);
         done(r);
+    });
+}
+
+/// Sends the held move `mouse` once the person let go of the button they
+/// hold in a page: both could start a drag, and there is one drag
+/// pasteboard, which is theirs. Past `deadline` the gesture stops.
+fn after_person(
+    view: Retained<WKWebView>,
+    mouse: Mouse,
+    deadline: std::time::Instant,
+    done: impl FnOnce(Result<()>) + 'static,
+) {
+    const PAUSE: &str = "return await new Promise((r) => setTimeout(() => r('waited'), 20));";
+    if !person_presses() {
+        return send(view, mouse, done);
+    }
+    if std::time::Instant::now() >= deadline {
+        release_now(&view);
+        return done(Err(EngineError::Interrupted(format!(
+            "the person kept the mouse button down in a page; the agent's was released \
+             (input: {INPUT})"
+        ))));
+    }
+    evaluate_async_script(&view.clone(), PAUSE, move |waited| match waited {
+        Ok(_) => after_person(view, mouse, deadline, done),
+        Err(e) => done(Err(e)),
     });
 }
 
@@ -310,6 +349,7 @@ fn delivered(
             return drag::step(&view, at, done);
         }
         if held && held_at(&view).is_none() {
+            clear_held(&view);
             return done(Err(let_go()));
         }
         let last = from_page_json::<Option<(String, f64, f64, u64, String, bool)>>(&seen)
@@ -363,6 +403,9 @@ struct Hold {
     at: [f64; 2],
     /// The main frame's document reported the press.
     seen: bool,
+    /// The button is up: its drag ended without the caller, whose next held
+    /// move or release must fail.
+    stopped: bool,
 }
 
 /// One per view: a press adds its view, a release or the view going removes
@@ -381,8 +424,15 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Hold>> {
 fn held_at(view: &WKWebView) -> Option<[f64; 2]> {
     held()
         .iter()
-        .find(|h| h.view == address(view))
+        .find(|h| h.view == address(view) && !h.stopped)
         .map(|h| h.at)
+}
+
+/// The drag held in `view` ended without the caller.
+fn stop_held(view: &WKWebView) {
+    if let Some(hold) = held().iter_mut().find(|h| h.view == address(view)) {
+        hold.stopped = true;
+    }
 }
 
 fn press_seen(view: &WKWebView) -> bool {
@@ -408,6 +458,7 @@ pub(crate) fn release(view: Retained<WKWebView>, done: impl FnOnce(Result<()>) +
     } else if let Some(at) = held_at(&view) {
         send(view, Mouse::Up(at), done);
     } else {
+        clear_held(&view);
         done(Ok(()));
     }
 }
@@ -415,19 +466,44 @@ pub(crate) fn release(view: Retained<WKWebView>, done: impl FnOnce(Result<()>) +
 /// AppKit is about to detach the view. Send the release while its old
 /// window still supplies the coordinate transform.
 pub(crate) fn release_now(view: &WKWebView) {
-    if !drag::cancel(view)
-        && let Some(at) = held_at(view)
-    {
+    if drag::cancel(view) {
+        stop_held(view);
+    } else if let Some(at) = held_at(view) {
         let _ = dispatch(view, Mouse::Up(at));
+        clear_held(view);
     }
-    clear_held(view);
 }
 
 /// The view's document is gone, and a drag that began in it with it.
 pub(crate) fn document_gone(view: &WKWebView) {
     if drag::cancel(view) {
-        clear_held(view);
+        stop_held(view);
     }
+}
+
+/// The person pressed the left button in a page and has not released it.
+static PERSON_PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// A page's view got the press (`down`) or release `event`, from this module
+/// or the person.
+pub(crate) fn note_button(event: &NSEvent, down: bool) {
+    if event.eventNumber() != EVENT_NUMBER {
+        PERSON_PRESSED.store(down, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn person_released() {
+    PERSON_PRESSED.store(false, Ordering::SeqCst);
+}
+
+/// Whether the person holds the left button they pressed in a page. The
+/// hardware has the last word: a view that goes away gets no release.
+pub(crate) fn person_presses() -> bool {
+    report_held();
+    if hardware_buttons(NSEvent::class(), sel!(pressedMouseButtons)) & 1 == 0 {
+        person_released();
+    }
+    PERSON_PRESSED.load(Ordering::SeqCst)
 }
 
 /// Takes the drag WebKit starts in `view` from a press this module sent as
@@ -436,7 +512,7 @@ pub(crate) fn document_gone(view: &WKWebView) {
 pub(crate) fn begin_drag(view: &WKWebView, event: Option<&NSEvent>) -> bool {
     let ours = event.is_none_or(|e| e.eventNumber() == EVENT_NUMBER);
     if ours && !drag::begin(view, held_at(view)) {
-        clear_held(view);
+        stop_held(view);
     }
     ours
 }
@@ -465,7 +541,7 @@ fn report_held() {
     unsafe extern "C-unwind" fn pressed(class: &AnyClass, sel: Sel) -> usize {
         match RECEIVING.load(Ordering::SeqCst) {
             0 => hardware_buttons(class, sel),
-            receiving => usize::from(held().iter().any(|h| h.view == receiving)),
+            receiving => usize::from(held().iter().any(|h| h.view == receiving && !h.stopped)),
         }
     }
     PRESSED.get_or_init(|| {
@@ -558,6 +634,7 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
                 view: address(view),
                 at,
                 seen: false,
+                stopped: false,
             });
         }
         NSEventType::LeftMouseUp => clear_held(view),

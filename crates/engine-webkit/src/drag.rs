@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{EngineError, Result};
 use objc2::rc::Retained;
@@ -30,7 +30,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSInteger, NSPoint, NSString, NSUR
 use objc2_web_kit::WKWebView;
 
 use crate::page::evaluate_script;
-use crate::pointer::{DELIVERY, SETTLE, address, in_window};
+use crate::pointer::{SETTLE, address, in_window, person_presses};
 
 /// A pasteboard only this module names.
 struct Private(Retained<NSPasteboard>);
@@ -299,7 +299,8 @@ pub(crate) fn active(view: &WKWebView) -> bool {
 pub(crate) fn begin(view: &WKWebView, held_at: Option<[f64; 2]>) -> bool {
     let staged = STAGED.take();
     let at = held_at.and_then(|at| in_window(view, at).ok());
-    let keep = staged.is_some() && at.is_some();
+    // The person pressed meanwhile: the data went to their pasteboard.
+    let keep = staged.is_some() && at.is_some() && !person_presses();
     let sequence = SEQUENCE.get() + 1;
     SEQUENCE.set(sequence);
     let info = DragInfo::alloc(view.mtm()).set_ivars(InfoState {
@@ -387,7 +388,7 @@ pub(crate) fn release(
             performed(&view);
             info.exit();
         }
-        let deadline = Instant::now() + DELIVERY;
+        let deadline = Instant::now() + DROP;
         after_drop(view.clone(), deadline, move |settled| {
             info.end(if dropped {
                 operation
@@ -402,8 +403,11 @@ pub(crate) fn release(
     });
 }
 
-/// Answers once the page ran the drop, or at `deadline` for a WebKit that
-/// does not say so ([`performed`]).
+/// How long the page has to run a drop.
+const DROP: Duration = Duration::from_secs(5);
+
+/// Answers once WebKit says the page ran the drop ([`performed`]). Past
+/// `deadline` it may still run.
 fn after_drop(
     view: Retained<WKWebView>,
     deadline: Instant,
@@ -415,7 +419,12 @@ fn after_drop(
             return after_drop(view, deadline, done);
         }
         performed(&view);
-        done(settled.map(drop));
+        done(match settled {
+            Ok(_) if waiting => Err(EngineError::OutcomeUnknown(
+                "the page did not confirm the drop (input: native)".into(),
+            )),
+            settled => settled.map(drop),
+        });
     });
 }
 
@@ -437,8 +446,9 @@ static NAMED: OnceLock<Imp> = OnceLock::new();
 /// WebKit looks the drag pasteboard up by name in this process to write a
 /// drag's data, before it asks for the session, and does not say for which
 /// view. From the first press on, that name finds a pasteboard of the drag's
-/// own while a held move is on its way ([`Starting`], some milliseconds), as
-/// in WebKit's own test harness; at any other time it is the person's.
+/// own while a held move is on its way ([`Starting`]), as in WebKit's own
+/// test harness. At any other time it is the person's, and always while they
+/// hold the button in a page.
 pub(crate) fn keep_pasteboard() {
     type Named = unsafe extern "C-unwind" fn(&AnyClass, Sel, &NSString) -> *mut NSPasteboard;
     unsafe extern "C-unwind" fn named(
@@ -449,7 +459,7 @@ pub(crate) fn keep_pasteboard() {
         // SAFETY: AppKit initializes this immutable constant.
         let drag = unsafe { NSPasteboardNameDrag };
         // Other threads have no moves, so they always get the original.
-        if name == drag && STARTING.try_with(Cell::get).is_ok_and(|n| n > 0) {
+        if name == drag && STARTING.try_with(Cell::get).is_ok_and(|n| n > 0) && !person_presses() {
             let staged = STAGED.with_borrow_mut(|s| s.get_or_insert_with(Private::new).0.clone());
             return Retained::autorelease_return(staged);
         }

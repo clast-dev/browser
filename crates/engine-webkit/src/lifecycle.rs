@@ -11,7 +11,7 @@ use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSEvent, NSImage, NSPasteboard, NSView, NSWindow};
+use objc2_app_kit::{NSDragOperation, NSEvent, NSImage, NSPasteboard, NSView, NSWindow};
 use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
     WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
@@ -80,6 +80,34 @@ define_class!(
             crate::pointer::release_now(self);
             // SAFETY: forward AppKit's lifecycle callback to WebKit.
             unsafe { msg_send![super(self), viewWillMoveToWindow: window] }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            crate::pointer::note_button(event, true);
+            // SAFETY: forward the press to WebKit.
+            unsafe { msg_send![super(self), mouseDown: event] }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            crate::pointer::note_button(event, false);
+            // SAFETY: forward the release to WebKit.
+            unsafe { msg_send![super(self), mouseUp: event] }
+        }
+
+        /// A person's drag ends here, without a `mouseUp:`. The engine's own
+        /// have no session.
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn drag_ended(&self, session: Option<&AnyObject>, at: NSPoint, operation: NSDragOperation) {
+            if session.is_some() {
+                crate::pointer::person_released();
+            }
+            // SAFETY: forward AppKit's call to the dragging source.
+            unsafe {
+                msg_send![super(self), draggingSession: session, endedAtPoint: at,
+                    operation: operation]
+            }
         }
 
         /// How WebKit on older macOS starts a page's drag.

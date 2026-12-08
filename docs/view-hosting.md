@@ -336,10 +336,12 @@ engine's press, the view starts none: `engine-webkit/src/drag.rs` makes the
 dragging destination and source calls itself, at the points of the next
 pointer events. While a held move is on its way to a page, which may start a
 drag with it, the drag pasteboard's name finds a private pasteboard in this
-process: WebKit looks it up without saying for which view. After such a drag
-WebKit ignores left-button moves until the next press, so hovers go as
-right-button moves with no button held. The native drag fixture checks drops,
-refused drops, takeovers, detaching, navigation, a drag out of a frame and the
+process: WebKit looks it up without saying for which view. The person goes
+first: while they hold their button in any page, the name is their pasteboard
+and the engine's held moves wait. After such a drag WebKit ignores left-button
+moves until the next press, so hovers go as right-button moves with no button
+held. The native drag fixture checks drops, refused drops, takeovers,
+detaching, navigation, a drag out of a frame, the wait for the person and the
 error for a drag WebKit does not hand over on `drag.html`.
 
 Pointer coverage uses page zoom 1 and the left button. After a live host
