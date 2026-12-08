@@ -14,6 +14,7 @@ use objc2_foundation::{NSData, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::page::{Image, bitmap, capture, encode, engine, evaluate, parse};
 
@@ -21,6 +22,8 @@ use crate::page::{Image, bitmap, capture, encode, engine, evaluate, parse};
 /// PDF pages.
 const MAX_SIDE: f64 = 14_400.0;
 const MAX_AREA: f64 = 33_554_432.0;
+/// The largest drawing, which holds the page's images, copied out of WebKit.
+const MAX_PDF: usize = 128 << 20;
 
 /// Held while a page turns into pixels: a bitmap at the limit takes 128 MiB,
 /// so the app makes one at a time. A page WebKit still draws holds nothing,
@@ -89,6 +92,10 @@ fn draw(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 'static) {
         // SAFETY: WebKit supplies live objects for the duration of this block.
         finish(match unsafe { (data.as_ref(), error.as_ref()) } {
             (_, Some(error)) => Err(engine(error.localizedDescription().to_string())),
+            (Some(data), None) if data.len() > MAX_PDF => Err(EngineError::CannotCapture(format!(
+                "the page's drawing is larger than {} MiB. Take element or viewport screenshots",
+                MAX_PDF >> 20
+            ))),
             (Some(data), None) => Ok(Image::Pdf(data.to_vec())),
             (None, None) => Err(engine("WebKit returned no page drawing")),
         });
@@ -100,16 +107,22 @@ fn draw(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 'static) {
 }
 
 /// The PNG of a document WebKit drew, one pixel per point. A long page takes
-/// a while, so it runs off the AppKit thread.
-pub(crate) async fn png(pdf: Vec<u8>) -> Result<Vec<u8>> {
-    let permit = RASTERIZING.acquire().await.expect("never closed");
-    let work = tokio::task::spawn_blocking(move || {
-        // The work goes on when its caller stops waiting.
-        let _permit = permit;
-        rasterize(&pdf)
-    });
-    work.await
+/// a while, so it runs off the AppKit thread. The caller waits until `by`
+/// at most: the tab's later calls wait for it.
+pub(crate) async fn png(pdf: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
+    let work = async {
+        let permit = RASTERIZING.acquire().await.expect("never closed");
+        tokio::task::spawn_blocking(move || {
+            // The work goes on when its caller stops waiting.
+            let _permit = permit;
+            rasterize(&pdf)
+        })
+        .await
         .map_err(|e| engine(format!("draw the page: {e}")))?
+    };
+    tokio::time::timeout_at(by, work)
+        .await
+        .map_err(|_| EngineError::Timeout("screenshot".into()))?
 }
 
 fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
@@ -121,16 +134,18 @@ fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
         if page.pageCount() != 1 {
             return Err(too_large());
         }
-        check_size(size)?;
         let canvas = NSSize::new(size.width.ceil(), size.height.ceil());
+        check_size(canvas)?;
+        let mut drawn = false;
         let bitmap = bitmap(canvas, || {
             NSColor::whiteColor().set();
             NSRectFill(NSRect::new(NSPoint::ZERO, canvas));
-            page.drawInRect(NSRect::new(
-                NSPoint::new(0.0, canvas.height - size.height),
-                size,
-            ));
+            let top = NSPoint::new(0.0, canvas.height - size.height);
+            drawn = page.drawInRect(NSRect::new(top, size));
         })?;
+        if !drawn {
+            return Err(engine("could not draw the page"));
+        }
         encode(&bitmap)
     })
 }
@@ -147,4 +162,19 @@ fn too_large() -> EngineError {
         "the page is too large for one image; the limit is {MAX_SIDE} pixels a side and \
          {MAX_AREA} in all. Take element or viewport screenshots"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stuck_drawing_does_not_hold_the_next_caller() {
+        let _stuck = RASTERIZING.acquire().await.unwrap();
+        let by = Instant::now() + Duration::from_millis(20);
+        let late = png(Vec::new(), by).await;
+        assert!(matches!(late, Err(EngineError::Timeout(_))), "{late:?}");
+    }
 }

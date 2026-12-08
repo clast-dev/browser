@@ -77,6 +77,15 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
                 (colors[2], band),
             ],
         );
+        // The last band is wider than the window; its last column is the
+        // image's last.
+        let right = (900.0 * zoom) as usize;
+        let header = png::Decoder::new(Cursor::new(&shot.png)).read_info();
+        assert_eq!(header.unwrap().info().width as usize, right);
+        assert_runs(
+            &column(&shot.png, right - 1),
+            &[([255, 255, 255], 2 * band), (colors[2], band)],
+        );
     }
     // SAFETY: as above.
     unsafe { view.setPageZoom(1.0) };

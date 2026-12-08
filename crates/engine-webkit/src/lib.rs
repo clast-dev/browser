@@ -284,6 +284,7 @@ impl WebKitContext {
         area: Area,
         css_element: bool,
     ) -> Result<CapturedShot> {
+        let by = tokio::time::Instant::now() + lifecycle::TIMEOUT;
         let shot = self
             .on_page(tab, "screenshot", move |view, delegate, reply| {
                 page::screenshot(view, delegate.clone(), area, css_element, reply);
@@ -291,7 +292,7 @@ impl WebKitContext {
             .await?;
         let png = match shot.image {
             Image::Png(png) => png,
-            Image::Pdf(pdf) => full_page::png(pdf).await?,
+            Image::Pdf(pdf) => full_page::png(pdf, by).await?,
         };
         if png.len() > MAX_PNG {
             return Err(EngineError::CannotCapture(format!(

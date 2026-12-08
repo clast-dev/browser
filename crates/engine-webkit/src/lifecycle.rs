@@ -32,7 +32,7 @@ use crate::{
     sign_in::{LoginEvent, SignInHandler},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 /// How often, and how far apart, a refused store removal is tried.
 const REMOVE_TRIES: u32 = 20;
 const REMOVE_RETRY: Duration = Duration::from_millis(250);
