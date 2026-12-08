@@ -331,6 +331,8 @@ impl Log {
                     && let Some(prev) = self.latest(id)
                 {
                     prev.request.status = Some(status as u16);
+                    // Only the last hop of an event stream has messages.
+                    prev.stream = None;
                 }
                 let resource_type = bounded(str_at(p, "/type").unwrap_or("Other"));
                 let stream = (resource_type == "EventSource").then(Stream::new);
@@ -1091,6 +1093,35 @@ mod tests {
         assert!(log.messages("ws", None).is_none());
         assert_eq!(log.message_bytes, 0);
         assert_ne!(Log::default().now().log, log.now().log);
+    }
+
+    /// An event stream's redirects are no open connections, which would
+    /// stay listed before later requests.
+    #[test]
+    fn a_redirected_event_stream_is_one_connection() {
+        let mut log = Log::default();
+        let mut hop =
+            json!({"requestId": "es", "type": "EventSource", "request": {"url": "http://a/old"}});
+        log.record("Network.requestWillBeSent", &hop);
+        hop["request"]["url"] = "http://a/new".into();
+        hop["redirectResponse"] = json!({"status": 302});
+        log.record("Network.requestWillBeSent", &hop);
+        log.record(
+            "Network.eventSourceMessageReceived",
+            &json!({"requestId": "es", "eventName": "message", "data": "hi"}),
+        );
+        let listed = log.traffic(None).recorded.entries;
+        let messages = listed.iter().map(|r| (r.url.as_str(), r.messages));
+        assert_eq!(
+            messages.collect::<Vec<_>>(),
+            [("http://a/old", None), ("http://a/new", Some(1))]
+        );
+        for _ in 1..MAX_ENTRIES {
+            request(&mut log, "more");
+        }
+        assert_eq!(log.url_of("es").as_deref(), Some("http://a/new"));
+        let listed = log.traffic(None).recorded.entries;
+        assert!(listed.iter().all(|r| r.url != "http://a/old"));
     }
 
     /// A connection from before the point can be gone with messages from
