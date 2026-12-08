@@ -1,106 +1,57 @@
 //! Which checks a changed file needs, and which of them a host can run.
-//! A path no rule knows gets the wider set.
+//! Only a risky area's own files select window programs. Shared files and
+//! unknown paths get format, lint, tests and a run of the real app; the daily
+//! run of every window program covers what they break natively.
 
 use std::collections::BTreeSet;
 
-// The window programs that protect each risky area.
-const LOGINS: &[&str] = &["login_fill", "passwords"];
-const SEPARATION: &[&str] = &["engine_host", "profile_store", "sessions", "spaces"];
-const INPUT: &[&str] = &["embedded_view", "native_fixtures", "page_view"];
-const HOSTING: &[&str] = &[
-    "embedded_view",
-    "engine_host",
-    "hidden_host",
-    "native_fixtures",
-    "page_view",
-    "tab_sleep",
+/// A risky native area, the window programs that exercise it and its own
+/// source files, as `crate/path under src`. A file that many features edit
+/// (`lib.rs`, `shell/macos.rs`, `view/hosted.rs`) belongs to no row.
+const AREAS: &[(&str, &[&str], &str)] = &[
+    (
+        "logins and passwords: saved logins",
+        &["passwords"],
+        // `macos/settings.rs` owns the Passwords section's state.
+        "shell/logins.rs shell/macos/passwords.rs shell/macos/settings.rs \
+         shell/macos/settings/passwords.rs",
+    ),
+    (
+        "logins and passwords: save and fill offers",
+        &["native_fixtures", "page_view"],
+        "engine-webkit/sign_in.rs engine-webkit/sign_in_bridge.js shell/macos/fill_offer.rs \
+         shell/macos/save_offer.rs",
+    ),
+    (
+        "logins and passwords: an agent's fill",
+        &["login_fill"],
+        "engine/passwords.rs engine-webkit/passwords.rs service/signin.rs",
+    ),
+    (
+        "session and space separation: profile stores",
+        &["profile_store"],
+        "engine-hosted/cookies.rs engine-webkit/cookies.rs service/profile.rs service/signin.rs \
+         shell/macos/import_keychain.rs shell/macos/profile.rs shell/macos/settings/import.rs \
+         shell/macos/site_import.rs shell/macos/site_signin.rs",
+    ),
+    (
+        "session and space separation: sessions and spaces",
+        &["sessions", "spaces"],
+        "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/sessions.rs",
+    ),
+    (
+        "parallel input",
+        &["embedded_view", "native_fixtures"],
+        "engine/keys.rs engine-hosted/pointer.rs engine-webkit/drag.rs engine-webkit/keys.rs \
+         engine-webkit/pointer.rs service/holds.rs",
+    ),
+    (
+        "WebKit hosting",
+        &["engine_host", "hidden_host"],
+        "engine-webkit/backstage.rs engine-webkit/unthrottle.rs service/webkit_host.rs \
+         shell/macos/engine_host.rs shell/macos/show.rs",
+    ),
 ];
-const RISKY: &[&[&str]] = &[LOGINS, SEPARATION, INPUT, HOSTING];
-/// The window programs that read `fixtures/`.
-const FIXTURE_USERS: &[&str] = &[
-    "embedded_view",
-    "hidden_host",
-    "native_fixtures",
-    "page_view",
-    "settings_view",
-    "tab_sleep",
-];
-
-/// The source files, as `crate/path under src`, whose behavior each risky
-/// window program asserts. A file runs every area of every program naming it.
-const ASSERTS: &[(&str, &str)] = &[
-    (
-        "login_fill",
-        "engine/passwords.rs service/decoded.rs service/journal.rs service/pairing.rs \
-         service/profile.rs service/redact.rs service/secrets.rs shell/logins.rs \
-         shell/macos/pairing.rs shell/macos/passwords.rs shell/macos/profile.rs \
-         shell/macos/site_signin.rs",
-    ),
-    (
-        "passwords",
-        "shell/logins.rs shell/settings.rs shell/macos/import_keychain.rs \
-         shell/macos/passwords.rs shell/macos/settings.rs shell/macos/settings/import.rs \
-         shell/macos/settings/passwords.rs shell/macos/site_import.rs",
-    ),
-    (
-        "engine_host",
-        "engine-hosted/cookies.rs sdk/endpoint.rs service/hosted.rs service/signin.rs \
-         service/spaces.rs service/tab_lifecycle.rs service/webkit_host.rs \
-         shell/macos/engine_host.rs shell/macos/show.rs shell/macos/site_signin.rs",
-    ),
-    (
-        "profile_store",
-        "engine-hosted/cookies.rs service/pairing.rs service/profile.rs service/signin.rs \
-         shell/settings.rs shell/macos/import_keychain.rs shell/macos/pairing.rs \
-         shell/macos/passwords.rs shell/macos/profile.rs shell/macos/settings.rs \
-         shell/macos/settings/import.rs shell/macos/site_import.rs shell/macos/site_signin.rs",
-    ),
-    (
-        "sessions",
-        "service/holds.rs service/identity.rs service/lease.rs service/marks.rs \
-         service/pairing.rs service/sessions.rs shell/alerts.rs shell/drive.rs \
-         shell/sessions.rs shell/macos/menu_bar.rs shell/macos/notify.rs \
-         shell/macos/pairing.rs shell/macos/popup.rs shell/macos/sessions.rs \
-         shell/macos/show.rs shell/macos/watch.rs",
-    ),
-    (
-        "spaces",
-        "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/menu_bar.rs \
-         shell/macos/pairing.rs shell/macos/sessions.rs shell/macos/show.rs \
-         shell/macos/watch.rs",
-    ),
-    (
-        "page_view",
-        "engine/passwords.rs protocol/settings.rs service/claims.rs service/holds.rs \
-         service/journal.rs service/lease.rs service/receipts.rs shell/drive.rs \
-         shell/logins.rs shell/search.rs shell/settings.rs shell/macos/activity.rs \
-         shell/macos/fill_offer.rs shell/macos/page_slot.rs shell/macos/pairing.rs \
-         shell/macos/passwords.rs shell/macos/popup.rs shell/macos/save_offer.rs \
-         shell/macos/watch.rs",
-    ),
-    (
-        "embedded_view",
-        "engine/keys.rs engine-hosted/pointer.rs service/history.rs service/holds.rs \
-         service/hosted.rs service/inspect.rs service/scope.rs service/tab_lifecycle.rs",
-    ),
-    (
-        "tab_sleep",
-        "service/tab_lifecycle.rs shell/sleep.rs shell/macos/idle.rs \
-         shell/macos/last_look.rs shell/macos/page_slot.rs",
-    ),
-    // `engine-webkit` runs every area by its crate; these are what it builds on.
-    ("native_fixtures", "engine/keys.rs"),
-    ("hidden_host", "engine-webkit/unthrottle.rs"),
-];
-/// Files no risky window program asserts. A file in neither list runs all.
-const NO_AREA: &str = "\
-    engine/fake.rs engine/page_json.rs protocol/site_brief.rs sdk/site_brief.rs sdk/start.rs \
-    sdk/unit.rs service/activation.rs service/dev_servers.rs service/firefox_host.rs \
-    service/install.rs service/saved.rs service/scripts.rs service/site_brief.rs \
-    service/traffic.rs shell/agents.rs shell/history.rs shell/install.rs shell/login.rs \
-    shell/status.rs shell/suggest.rs shell/update.rs shell/macos/address_suggestions.rs \
-    shell/macos/history.rs shell/macos/login.rs shell/macos/settings/updates.rs \
-    shell/macos/theme.rs";
 
 /// A test program that opens real windows and takes the desktop lock.
 #[derive(Debug, Clone)]
@@ -120,217 +71,88 @@ pub struct Change {
     pub linux_gated: bool,
 }
 
-#[derive(Default)]
-struct Rule {
-    why: &'static str,
-    /// Lint and test on a Mac: Linux does not compile the code.
-    mac: bool,
-    /// Run the real app or service and try the change.
-    app: bool,
-    licenses: bool,
-    checker: bool,
-    windows: Vec<&'static [&'static str]>,
-    all_windows: bool,
-    /// The one window program whose own source changed.
-    program: Option<String>,
-}
+/// Lint and test on a Mac: Linux does not compile the code.
+const MAC: u8 = 1;
+/// Run the real app or service and try the change.
+const APP: u8 = 2;
+const LICENSES: u8 = 4;
+const CHECKER: u8 = 8;
 
-fn rule(path: &str, programs: &[Program]) -> Rule {
+/// Why `path` needs its checks, which of the flags above it needs, and the
+/// window programs it selects.
+fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
     let parts: Vec<&str> = path.split('/').collect();
-    match parts.as_slice() {
+    let mut windows = Vec::new();
+    let (why, needs) = match parts.as_slice() {
         _ if path.ends_with(".md")
             || matches!(parts[0], "docs" | "LICENSE" | "NOTICE" | ".gitignore") =>
         {
-            Rule {
-                why: "docs",
-                ..Rule::default()
+            ("docs", 0)
+        }
+        [".github", ..] => ("CI and templates", 0),
+        ["scripts", "check", ..] => ("the check command", CHECKER),
+        ["scripts", "licenses.sh"] | ["deny.toml" | "about.toml" | "about.hbs"] => {
+            ("licence policy", LICENSES)
+        }
+        ["scripts", "mac-app.sh" | "mac-app-install.sh"] => ("Mac app script", MAC | APP),
+        ["scripts", ..] => ("script", APP),
+        ["bench", ..] => ("bench", APP),
+        ["Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"] => {
+            ("dependencies or toolchain", MAC | APP | LICENSES)
+        }
+        // Support that several window programs share runs one that includes
+        // it: the smallest with the lock and the focus guard, the one that
+        // loads most test pages, and the one with both shell helpers.
+        ["tests", "support", "window_lock.rs" | "native_focus.rs"] => {
+            windows.push("hidden_host".to_owned());
+            ("window test support", MAC)
+        }
+        ["tests", "support", "inspect.rs" | "parity.rs"] | ["fixtures", ..] => {
+            windows.push("native_fixtures".to_owned());
+            ("test pages and engine test support", 0)
+        }
+        ["tests", "support", "build_daemon.rs"] | ["crates", "shell", "tests", "support", ..] => {
+            windows.push("engine_host".to_owned());
+            ("window test support", MAC)
+        }
+        ["tests", "support", ..] => ("test support", 0),
+        ["crates", krate, "tests", rest @ ..] => {
+            let own = programs.iter().find(|p| {
+                p.krate == *krate
+                    && match rest {
+                        ["native", file] => file.strip_suffix(".rs") == Some(&p.name),
+                        [first, ..] => first.strip_suffix(".rs").unwrap_or(first) == p.name,
+                        [] => false,
+                    }
+            });
+            windows.extend(own.map(|p| p.name.clone()));
+            match own {
+                Some(_) => ("window test", MAC),
+                None => ("test", 0),
             }
         }
-        [".github", ..] => Rule {
-            why: "CI and templates",
-            ..Rule::default()
-        },
-        ["scripts", "check", ..] => Rule {
-            why: "the check command",
-            checker: true,
-            ..Rule::default()
-        },
-        ["scripts", "licenses.sh"] | ["deny.toml" | "about.toml" | "about.hbs"] => Rule {
-            why: "licence policy",
-            licenses: true,
-            ..Rule::default()
-        },
-        ["scripts", "mac-app.sh" | "mac-app-install.sh"] => Rule {
-            why: "Mac app script",
-            mac: true,
-            app: true,
-            ..Rule::default()
-        },
-        ["scripts", ..] => Rule {
-            why: "script",
-            app: true,
-            ..Rule::default()
-        },
-        ["Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"] => Rule {
-            why: "dependencies or toolchain: all window tests",
-            mac: true,
-            app: true,
-            licenses: true,
-            all_windows: true,
-            ..Rule::default()
-        },
-        ["tests", "support", ..] | ["crates", "shell", "tests", "support", ..] => Rule {
-            why: "shared test support: all window tests",
-            mac: true,
-            all_windows: true,
-            ..Rule::default()
-        },
-        ["fixtures", ..] => Rule {
-            why: "test pages",
-            windows: vec![FIXTURE_USERS],
-            ..Rule::default()
-        },
-        ["crates", krate, "tests", rest @ ..] => test_rule(krate, rest, programs),
         ["crates", krate, rest @ ..] => {
-            let mut rule = crate_rule(krate, rest);
-            rule.licenses |= rest == ["Cargo.toml"];
-            rule
+            let source = match rest {
+                ["src", file @ ..] => format!("{krate}/{}", file.join("/")),
+                _ => String::new(),
+            };
+            let areas = AREAS
+                .iter()
+                .filter(|(_, _, files)| files.split_whitespace().any(|f| f == source));
+            let os = match *krate {
+                "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC,
+                "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
+                | "import" | "mcp" | "protocol" | "sdk" | "service" => 0,
+                _ => MAC | LICENSES,
+            };
+            let manifest = if rest == ["Cargo.toml"] { LICENSES } else { 0 };
+            let why = areas.clone().next().map_or("no risky area", |area| area.0);
+            windows.extend(areas.flat_map(|area| area.1).map(|p| (*p).to_owned()));
+            (why, APP | os | manifest)
         }
-        ["bench", ..] => Rule {
-            why: "bench",
-            app: true,
-            ..Rule::default()
-        },
-        _ => unknown(),
-    }
-}
-
-fn unknown() -> Rule {
-    Rule {
-        why: "unknown path: the wider set",
-        mac: true,
-        app: true,
-        licenses: true,
-        all_windows: true,
-        ..Rule::default()
-    }
-}
-
-fn test_rule(krate: &str, rest: &[&str], programs: &[Program]) -> Rule {
-    let own = programs.iter().find(|p| {
-        p.krate == krate
-            && match rest {
-                ["native", file] => file.strip_suffix(".rs") == Some(&p.name),
-                [first, ..] => first.strip_suffix(".rs").unwrap_or(first) == p.name,
-                [] => false,
-            }
-    });
-    match own {
-        Some(program) => Rule {
-            why: "window test",
-            mac: true,
-            program: Some(program.name.clone()),
-            ..Rule::default()
-        },
-        None if rest.first() == Some(&"native") => Rule {
-            why: "window test support: all window tests",
-            mac: true,
-            all_windows: true,
-            ..Rule::default()
-        },
-        None => Rule {
-            why: "test",
-            ..Rule::default()
-        },
-    }
-}
-
-fn crate_rule(krate: &str, rest: &[&str]) -> Rule {
-    let file = match rest {
-        ["src", file @ ..] => file.join("/"),
-        _ => String::new(),
+        _ => ("unknown path", MAC | APP | LICENSES),
     };
-    let app = Rule {
-        app: true,
-        ..Rule::default()
-    };
-    match krate {
-        "engine-webkit" | "view" => Rule {
-            why: "WebKit and native views: every risky area",
-            mac: true,
-            windows: RISKY.to_vec(),
-            ..app
-        },
-        "shell" => {
-            let windows = source_windows(&format!("shell/{file}"));
-            Rule {
-                why: if windows.is_empty() {
-                    "Mac app, no risky area"
-                } else {
-                    "Mac app, risky area"
-                },
-                mac: true,
-                windows,
-                ..app
-            }
-        }
-        // The view draws the cursor over the page, where input goes.
-        "cursor" => Rule {
-            why: "agent cursor: input and hosting",
-            mac: true,
-            windows: vec![INPUT, SEPARATION, HOSTING],
-            ..app
-        },
-        "avatar" => Rule {
-            why: "avatar, drawn by the Mac app",
-            mac: true,
-            ..app
-        },
-        "import" => Rule {
-            why: "browser import: logins",
-            windows: RISKY.to_vec(),
-            ..app
-        },
-        "engine-chromium" | "engine-firefox" | "mcp" | "cli" => Rule {
-            why: "no native area",
-            ..app
-        },
-        "engine" | "engine-hosted" | "protocol" | "sdk" | "service" => {
-            let windows = source_windows(&format!("{krate}/{file}"));
-            Rule {
-                why: if windows.is_empty() {
-                    "shared crate, no native area"
-                } else {
-                    "shared crate the Mac app builds on"
-                },
-                windows,
-                ..app
-            }
-        }
-        _ => unknown(),
-    }
-}
-
-fn source_windows(source: &str) -> Vec<&'static [&'static str]> {
-    if NO_AREA.split_whitespace().any(|f| f == source) || source.starts_with("service/site_brief/")
-    {
-        return Vec::new();
-    }
-    let asserting: Vec<&str> = ASSERTS
-        .iter()
-        .filter(|(_, files)| files.split_whitespace().any(|f| f == source))
-        .map(|(program, _)| *program)
-        .collect();
-    let areas: Vec<_> = RISKY
-        .iter()
-        .copied()
-        .filter(|area| area.iter().any(|p| asserting.contains(p)))
-        .collect();
-    if areas.is_empty() {
-        RISKY.to_vec()
-    } else {
-        areas
-    }
+    (why, needs, windows)
 }
 
 #[derive(Debug, Default)]
@@ -361,21 +183,16 @@ impl Plan {
 pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
     let mut plan = Plan::default();
     for change in changes {
-        let rule = rule(&change.path, programs);
-        plan.mac |= rule.mac || change.mac_gated;
+        let (why, needs, windows) = rule(&change.path, programs);
+        plan.mac |= needs & MAC != 0 || change.mac_gated;
         plan.linux |= change.linux_gated;
-        plan.app |= rule.app;
-        plan.licenses |= rule.licenses;
-        plan.checker |= rule.checker;
-        let listed: BTreeSet<&str> = rule.windows.concat().into_iter().collect();
-        plan.windows.extend(
-            programs
-                .iter()
-                .filter(|p| rule.all_windows || listed.contains(p.name.as_str()))
-                .map(|p| p.name.clone()),
-        );
-        plan.windows.extend(rule.program);
-        plan.files.push((change.path.clone(), rule.why));
+        plan.app |= needs & APP != 0;
+        plan.licenses |= needs & LICENSES != 0;
+        plan.checker |= needs & CHECKER != 0;
+        // A program that no longer exists is no `--test` to name.
+        let exists = |name: &String| programs.iter().any(|p| p.name == *name);
+        plan.windows.extend(windows.into_iter().filter(exists));
+        plan.files.push((change.path.clone(), why));
     }
     plan
 }
@@ -480,18 +297,11 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    const MAC: Host = Host {
-        os: "macos",
-        arch: "aarch64",
-    };
-    const LINUX: Host = Host {
-        os: "linux",
-        arch: "x86_64",
-    };
-    const WINDOWS: Host = Host {
-        os: "windows",
-        arch: "x86_64",
-    };
+    fn host(os: &'static str, arch: &'static str) -> Host {
+        Host { os, arch }
+    }
+    const MAC_HOST: (&str, &str) = ("macos", "aarch64");
+    const LINUX: (&str, &str) = ("linux", "x86_64");
 
     fn programs() -> Vec<Program> {
         crate::programs(&crate::repo(Path::new(".")).unwrap()).unwrap()
@@ -513,15 +323,12 @@ mod tests {
         plan_for(paths).windows.into_iter().collect()
     }
 
-    fn all() -> Vec<String> {
-        let mut names: Vec<String> = programs().into_iter().map(|p| p.name).collect();
-        names.sort();
-        names
-    }
-
     /// `id`s of the checks `host` runs and of those it must send elsewhere.
-    fn split(plan: &Plan, host: Host) -> (Vec<&'static str>, Vec<&'static str>) {
-        let (here, away): (Vec<_>, Vec<_>) = checks(plan, host)
+    fn split(
+        plan: &Plan,
+        on: (&'static str, &'static str),
+    ) -> (Vec<&'static str>, Vec<&'static str>) {
+        let (here, away): (Vec<_>, Vec<_>) = checks(plan, host(on.0, on.1))
             .into_iter()
             .partition(|c| c.elsewhere.is_none());
         (
@@ -534,79 +341,78 @@ mod tests {
     fn docs_need_only_the_checks_of_any_change() {
         let plan = plan_for(&["README.md", "docs/releases.md", "crates/shell/README.md"]);
         assert!(!plan.app && !plan.mac && !plan.licenses);
-        assert_eq!(split(&plan, MAC), (vec!["fmt", "lint", "test"], vec![]));
-    }
-
-    #[test]
-    fn a_chromium_change_runs_the_service_and_no_window_test() {
-        let plan = plan_for(&["crates/engine-chromium/src/lib.rs"]);
-        assert!(plan.app && plan.windows.is_empty());
-        assert_eq!(split(&plan, LINUX), (vec!["fmt", "lint", "test"], vec![]));
-    }
-
-    #[test]
-    fn a_shell_change_runs_its_areas_window_tests() {
         assert_eq!(
-            windows(&["crates/shell/src/macos/settings/passwords.rs"]),
-            ["login_fill", "passwords"]
+            split(&plan, MAC_HOST),
+            (vec!["fmt", "lint", "test"], vec![])
         );
-        assert!(windows(&["crates/shell/src/macos/theme.rs"]).is_empty());
-        let risky = windows(&["crates/shell/src/macos.rs"]);
-        assert_eq!(risky.len(), 11);
-        assert_eq!(windows(&["crates/shell/src/new_file.rs"]), risky);
-        assert_eq!(windows(&["crates/engine-webkit/src/page.rs"]), risky);
-        assert_eq!(windows(&["crates/protocol/src/lib.rs"]), risky);
-        assert!(plan_for(&["crates/shell/src/macos/theme.rs"]).mac);
     }
 
     #[test]
-    fn a_file_runs_every_program_that_asserts_it() {
-        for (path, program) in [
-            ("crates/shell/src/macos/settings.rs", "passwords"),
-            ("crates/shell/src/macos/settings.rs", "profile_store"),
-            ("crates/shell/src/settings.rs", "page_view"),
-            ("crates/shell/src/macos/save_offer.rs", "page_view"),
-            ("crates/shell/src/macos/pairing.rs", "login_fill"),
-            ("crates/shell/src/macos/watch.rs", "sessions"),
-            ("crates/shell/src/macos/menu_bar.rs", "spaces"),
-            ("crates/shell/src/macos/notify.rs", "sessions"),
-            ("crates/shell/src/macos/last_look.rs", "tab_sleep"),
-            ("crates/service/src/journal.rs", "login_fill"),
-            ("crates/service/src/history.rs", "embedded_view"),
-            ("crates/service/src/marks.rs", "sessions"),
-            ("crates/protocol/src/settings.rs", "page_view"),
-            ("crates/import/src/lib.rs", "profile_store"),
-            ("crates/cursor/src/lib.rs", "sessions"),
+    fn shared_files_and_unknown_paths_select_no_window_program() {
+        for path in [
+            "crates/service/src/lib.rs",
+            "crates/protocol/src/lib.rs",
+            "crates/shell/src/macos.rs",
+            "crates/shell/src/new_file.rs",
+            "crates/engine-webkit/src/lib.rs",
+            "crates/view/src/hosted.rs",
+            "crates/shell/Cargo.toml",
+            // They feed an area's program without being the area.
+            "crates/engine-chromium/src/site_data.rs",
+            "crates/shell/src/status.rs",
+            "crates/engine/src/page_json.rs",
+            "crates/service/src/traffic.rs",
         ] {
-            assert!(
-                windows(&[path]).iter().any(|p| p == program),
-                "{path} does not run {program}"
-            );
+            let plan = plan_for(&[path]);
+            assert!(plan.app && plan.windows.is_empty(), "{path}");
+            assert_eq!(plan.mac, split(&plan, LINUX).1 == ["macos"], "{path}");
         }
+        for path in [
+            "new-thing/file.txt",
+            "crates/new-crate/src/lib.rs",
+            "Cargo.lock",
+        ] {
+            let plan = plan_for(&[path]);
+            assert!(plan.mac && plan.app && plan.licenses, "{path}");
+            assert!(plan.windows.is_empty(), "{path}");
+        }
+        assert!(plan_for(&["crates/shell/src/macos.rs"]).mac);
+        assert!(!plan_for(&["crates/service/src/lib.rs"]).mac);
     }
 
     #[test]
-    fn the_mapping_names_real_files_and_every_risky_program() {
-        for program in RISKY.concat() {
-            assert!(ASSERTS.iter().any(|(p, _)| *p == program), "{program}");
-        }
+    fn an_areas_own_file_selects_the_programs_of_its_rows() {
+        let known = programs();
         let crates = crate::repo(Path::new(".")).unwrap().join("crates");
-        let asserted = ASSERTS.iter().flat_map(|(_, f)| f.split_whitespace());
-        for source in asserted.chain(NO_AREA.split_whitespace()) {
-            let (krate, file) = source.split_once('/').unwrap();
-            assert!(
-                crates.join(krate).join("src").join(file).is_file(),
-                "{source}"
-            );
-        }
-        for (program, files) in ASSERTS {
+        for (area, programs, files) in AREAS {
+            assert!((1..=3).contains(&programs.len()), "{area}");
+            for program in *programs {
+                assert!(known.iter().any(|p| p.name == *program), "{program}");
+            }
             for source in files.split_whitespace() {
                 let (krate, file) = source.split_once('/').unwrap();
-                let path = format!("crates/{krate}/src/{file}");
-                assert!(windows(&[&path]).iter().any(|p| p == program), "{path}");
-                assert!(!NO_AREA.split_whitespace().any(|f| f == source), "{source}");
+                assert!(
+                    crates.join(krate).join("src").join(file).is_file(),
+                    "{source}"
+                );
+                let mut expected: Vec<&str> = AREAS
+                    .iter()
+                    .filter(|row| row.2.split_whitespace().any(|f| f == source))
+                    .flat_map(|row| row.1.iter().copied())
+                    .collect();
+                expected.sort_unstable();
+                assert_eq!(windows(&[&format!("crates/{krate}/src/{file}")]), expected);
             }
         }
+        // Removing `ui.passwords = None` there breaks the Passwords section.
+        assert_eq!(
+            windows(&["crates/shell/src/macos/settings.rs"]),
+            ["passwords"]
+        );
+        assert_eq!(
+            windows(&["crates/service/src/signin.rs"]),
+            ["login_fill", "profile_store"]
+        );
     }
 
     #[test]
@@ -617,54 +423,36 @@ mod tests {
             linux_gated: true,
         };
         let plan = plan(&[change], &programs());
-        assert_eq!(split(&plan, MAC).1, ["linux"]);
+        assert_eq!(split(&plan, MAC_HOST).1, ["linux"]);
         assert_eq!(split(&plan, LINUX).1, ["macos"]);
         assert_eq!(plan.affected(), "on macOS and Linux");
     }
 
     #[test]
-    fn a_window_tests_own_source_runs_that_program() {
-        for path in [
-            "crates/shell/tests/menu_bar.rs",
-            "crates/shell/tests/native/menu_bar.rs",
+    fn a_window_test_and_its_support_run_one_program() {
+        for (path, program) in [
+            ("crates/shell/tests/menu_bar.rs", "menu_bar"),
+            ("crates/shell/tests/native/menu_bar.rs", "menu_bar"),
+            (
+                "crates/engine-webkit/tests/native_fixtures/drag.rs",
+                "native_fixtures",
+            ),
+            ("tests/support/window_lock.rs", "hidden_host"),
+            ("tests/support/parity.rs", "native_fixtures"),
+            ("fixtures/drag.html", "native_fixtures"),
+            ("crates/shell/tests/support/daemon.rs", "engine_host"),
         ] {
-            assert_eq!(windows(&[path]), ["menu_bar"]);
+            assert_eq!(windows(&[path]), [program], "{path}");
         }
-        assert_eq!(
-            windows(&["crates/engine-webkit/tests/native_fixtures/drag.rs"]),
-            ["native_fixtures"]
-        );
-        // The service's test of the same name needs no window.
-        assert!(windows(&["crates/service/tests/spaces.rs"]).is_empty());
-        assert_eq!(windows(&["tests/support/window_lock.rs"]), all());
-    }
-
-    #[test]
-    fn unknown_paths_and_dependencies_get_the_wider_set() {
+        // The service's test of the same name needs no window, and a deleted
+        // window program names no `--test` that no longer exists.
         for path in [
-            "new-thing/file.txt",
-            "crates/new-crate/src/lib.rs",
-            "Cargo.lock",
+            "crates/service/tests/spaces.rs",
+            "crates/shell/tests/gone.rs",
+            "tests/support/service_state.rs",
         ] {
-            let plan = plan_for(&[path]);
-            assert!(plan.mac && plan.app && plan.licenses, "{path}");
-            assert_eq!(windows(&[path]), all(), "{path}");
+            assert!(windows(&[path]).is_empty(), "{path}");
         }
-    }
-
-    #[test]
-    fn deletions_and_both_ends_of_a_rename_count() {
-        // A deleted file of a risky area, and a file renamed into the docs.
-        let plan = plan_for(&[
-            "crates/shell/src/macos/settings/passwords.rs",
-            "crates/shell/NOTES.md",
-        ]);
-        assert_eq!(
-            plan.windows.into_iter().collect::<Vec<_>>(),
-            ["login_fill", "passwords"]
-        );
-        // A deleted window program names no `--test` that no longer exists.
-        assert!(windows(&["crates/shell/tests/gone.rs"]).is_empty());
     }
 
     #[test]
@@ -679,14 +467,17 @@ mod tests {
             split(&plan, LINUX),
             (vec!["fmt", "lint", "test"], vec!["macos"])
         );
-        assert_eq!(split(&plan, MAC), (vec!["fmt", "lint", "test"], vec![]));
+        assert_eq!(
+            split(&plan, MAC_HOST),
+            (vec!["fmt", "lint", "test"], vec![])
+        );
     }
 
     #[test]
     fn each_host_names_what_it_cannot_run() {
-        let plan = plan_for(&["Cargo.lock"]);
+        let plan = plan_for(&["Cargo.lock", "crates/service/src/holds.rs"]);
         assert_eq!(
-            split(&plan, MAC),
+            split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test", "licences", "window"], vec![])
         );
         assert_eq!(
@@ -697,29 +488,17 @@ mod tests {
             )
         );
         assert_eq!(
-            split(&plan, WINDOWS),
+            split(&plan, ("windows", "x86_64")),
             (
                 vec!["fmt"],
                 vec!["lint", "test", "macos", "licences", "window"]
             )
         );
-        let intel = Host {
-            os: "macos",
-            arch: "x86_64",
-        };
-        assert_eq!(split(&plan, intel).1, ["licences"]);
+        assert_eq!(split(&plan, ("macos", "x86_64")).1, ["licences"]);
     }
 
     #[test]
     fn no_change_needs_no_check() {
-        assert!(checks(&plan_for(&[]), MAC).is_empty());
-    }
-
-    #[test]
-    fn every_area_names_a_program_that_exists() {
-        let all = all();
-        for name in RISKY.concat().iter().chain(FIXTURE_USERS) {
-            assert!(all.iter().any(|p| p == name), "{name}");
-        }
+        assert!(checks(&plan_for(&[]), host(MAC_HOST.0, MAC_HOST.1)).is_empty());
     }
 }

@@ -24,9 +24,12 @@ Options:
   --print       Print the checks and run nothing
   --help        Show this help
 
-window runs the native window tests, all of them or the named programs. They
-need a Mac and take the desktop in turns. A test of another crate with the
-same name as a program runs too.
+Only a risky area's own files select window tests (the table in
+scripts/check/src/rules.rs); a shared file or an unknown path does not, and
+the daily run of all of them covers it. window runs them, all or the named
+programs: name the ones for a risk you know that the paths miss. They need a
+Mac and take the desktop in turns. A test of another crate with the same name
+as a program runs too.
 
 Exit status:
   0  every automated check passed (or --print)
@@ -44,9 +47,17 @@ Examples:
   cargo run -q --manifest-path scripts/check/Cargo.toml -- window page_view
 ";
 
+/// Printed with every list of checks: the paths select window programs only
+/// for a risky area's own files.
+const MORE: &str = "  more       know a risk the paths miss? Add window programs by name on a Mac:
+             cargo run -q --manifest-path scripts/check/Cargo.toml -- window <program>...
+             The daily run of all window programs covers the rest.";
+
 /// The checkout `from` is in. The one this binary was built from may differ.
 fn repo(from: &Path) -> Result<PathBuf, String> {
-    let top = PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim_end());
+    // Only git's newline goes: a directory's name may end in a space.
+    let top = git(from, &["rev-parse", "--show-toplevel"])?;
+    let top = PathBuf::from(top.strip_suffix('\n').unwrap_or(&top));
     let manifest = std::fs::read_to_string(top.join("scripts/check/Cargo.toml"));
     if manifest.is_ok_and(|m| m.contains("name = \"clast-browser-check\"")) {
         Ok(top)
@@ -309,6 +320,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
              and attach captures or output to the PR"
         );
     }
+    println!("{MORE}");
     Ok(if args.print {
         ExitCode::SUCCESS
     } else {
@@ -458,7 +470,7 @@ mod tests {
     /// The checkout the command runs in, not the one it was built from.
     #[test]
     fn the_repository_comes_from_the_invocation_directory() {
-        let other = std::env::temp_dir().join(format!("clast-check-repo-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("clast-check-repo-{} ", std::process::id()));
         let _ = std::fs::remove_dir_all(&other);
         let inside = other.join("scripts/check");
         std::fs::create_dir_all(&inside).unwrap();

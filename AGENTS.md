@@ -32,15 +32,22 @@ and runs what this host can. A changed file with Linux-only code also lists
 - Every change: format, lint and the tests that need no window (plain
   `cargo test --locked`, which downloads the pinned Chromium on first run, see
   `docs/chromium.md`).
-- A risky native area (logins and passwords, session and space separation,
-  parallel input, WebKit hosting): also that area's window tests. Add programs
-  when you know a risk the paths miss.
+- A risky native area's own files (logins and passwords, session and space
+  separation, parallel input, WebKit hosting; the table is `AREAS` in
+  `scripts/check/src/rules.rs`): also that area's one to three window
+  programs. A changed window test runs itself. A shared file (`lib.rs`, a
+  manifest, a common crate) or an unknown path selects none; the daily run
+  covers it. Add programs by name (`-- window <program>...`) when you know a
+  risk the paths miss.
 - A visible or behaviour change (the `manual` line): run the real app or
   service on its OS and try the change. The PR names the OS, commit, steps and
   result, with a capture for anything visible and the command output
   otherwise. A passing test is not this evidence.
-- An `elsewhere` check is still required: run it on the host it names, or the
-  PR says it is open and does not merge.
+- Exit 3 means nothing failed but an `elsewhere` check is still required.
+  Open the PR and name each such check as open. Green CI on the PR's final
+  head satisfies a check whose line says CI runs it (`linux`, for one).
+  `macos` and `window` need a run on a Mac at that head. The PR does not
+  merge before.
 
 New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
 (`deny.toml`).
