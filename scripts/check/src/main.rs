@@ -70,8 +70,14 @@ fn repo(from: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// The test programs that take the desktop lock: each includes
-/// `support/window_lock.rs`.
+/// Whether a test's source names `window_lock::acquire`, called or passed on.
+/// `acquire_at` takes another lock file and needs no window.
+fn takes_desktop(source: &str) -> bool {
+    let mut after = source.split("window_lock::acquire").skip(1);
+    after.any(|rest| !rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+}
+
+/// The test programs that take the desktop lock.
 fn programs(repo: &Path) -> std::io::Result<Vec<Program>> {
     let mut programs = Vec::new();
     for krate in std::fs::read_dir(repo.join("crates"))? {
@@ -82,7 +88,7 @@ fn programs(repo: &Path) -> std::io::Result<Vec<Program>> {
         for test in tests {
             let path = test?.path();
             if path.extension().is_some_and(|e| e == "rs")
-                && std::fs::read_to_string(&path)?.contains("support/window_lock.rs")
+                && takes_desktop(&std::fs::read_to_string(&path)?)
             {
                 programs.push(Program {
                     krate: krate.file_name().to_string_lossy().into_owned(),
@@ -395,9 +401,28 @@ mod tests {
         }
     }
 
-    /// The lock reaches a test only through a program the rules find.
+    #[test]
+    fn only_the_real_desktop_lock_makes_a_window_program() {
+        for (source, takes) in [
+            ("let _desktop = window_lock::acquire();", true),
+            ("spawn_blocking(window_lock::acquire)", true),
+            ("window_lock::acquire_at(&path, LIMIT, sleep)", false),
+            ("use window_lock::acquire_at;", false),
+            (
+                "window_lock::acquire_at(p, l, w); window_lock::acquire()",
+                true,
+            ),
+            ("mod window_lock;", false),
+        ] {
+            assert_eq!(takes_desktop(source), takes, "{source}");
+        }
+    }
+
+    /// The lock reaches a test only through a program the rules find, except
+    /// the lock's own test, which opens no window.
     #[test]
     fn only_window_programs_include_the_desktop_lock() {
+        let own_test = root().join("crates/service/tests/window_lock.rs");
         let mut dirs = vec![root().join("crates"), root().join("bench")];
         let mut including = 0;
         while let Some(dir) = dirs.pop() {
@@ -405,7 +430,8 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
+                } else if path != own_test
+                    && path.extension().is_some_and(|e| e == "rs")
                     && std::fs::read_to_string(&path)
                         .unwrap()
                         .contains("support/window_lock.rs")

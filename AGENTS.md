@@ -63,8 +63,10 @@ Mac runs `-- window` once a day and before each release except a nightly,
 never as part of a PR or a queue run.
 
 Each window test waits for the desktop itself (`tests/support/window_lock.rs`),
-so checkouts can run tests at the same time. Never wrap a build or the whole
-suite in `lockf`: everyone else's native tests wait for it.
+so checkouts can run tests at the same time. A test that keeps the desktop for
+more than 10 minutes is stopped and fails; `CLAST_NATIVE_WINDOW_LIMIT_SECS`
+overrides that limit. Never wrap a build or the whole suite in `lockf`:
+everyone else's native tests wait for it.
 
 ## Scheduled queue
 

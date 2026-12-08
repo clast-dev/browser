@@ -122,7 +122,15 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
         // Support that several window programs share runs one that includes
         // it: the smallest with the lock and the focus guard, the one that
         // loads most test pages, and the one with both shell helpers.
-        ["tests", "support", "window_lock.rs" | "native_focus.rs"] => {
+        ["tests", "support", "window_lock.rs"] => {
+            windows.push("hidden_host".to_owned());
+            // Plain `cargo test` runs it: it opens no window.
+            (
+                "desktop lock, proved by the service's `window_lock` test",
+                MAC,
+            )
+        }
+        ["tests", "support", "native_focus.rs"] => {
             windows.push("hidden_host".to_owned());
             ("window test support", MAC)
         }
@@ -497,10 +505,12 @@ mod tests {
         ] {
             assert_eq!(windows(&[path]), [program], "{path}");
         }
-        // The service's test of the same name needs no window, and a deleted
-        // window program names no `--test` that no longer exists.
+        // The service's test of the same name and the lock's own test need no
+        // window, and a deleted window program names no `--test` that no
+        // longer exists.
         for path in [
             "crates/service/tests/spaces.rs",
+            "crates/service/tests/window_lock.rs",
             "crates/shell/tests/gone.rs",
             "tests/support/service_state.rs",
         ] {
