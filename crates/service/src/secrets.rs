@@ -623,7 +623,7 @@ impl Drop for Hold<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu_time;
+    use crate::cost_ratio;
 
     fn redactor(values: &[&str]) -> Arc<Redactor> {
         let secrets = values
@@ -724,11 +724,11 @@ mod tests {
             .collect();
         let r = redactor(&values.iter().map(String::as_str).collect::<Vec<_>>());
         let mut s = "a".repeat(64 << 10);
-        let started = cpu_time();
+        let plain = "b".repeat(s.len());
+        let ratio = cost_ratio(|| r.str(&mut s.clone()), || r.str(&mut plain.clone()));
+        assert!(ratio < 20.0, "{ratio:.1} times the cost");
         r.str(&mut s);
-        let took = cpu_time() - started;
         assert_eq!(s, "[secret]");
-        assert!(took < Duration::from_secs(1), "{took:?}");
         // Ordinary text stays within it.
         let mut s = "- link \"Next page\" /url: \"/next?a=1+2\"\n".repeat(1 << 14);
         let before = s.clone();
@@ -854,14 +854,14 @@ mod tests {
         let short: Vec<_> = pairs.collect();
         let twice: Vec<_> = short.iter().map(|v| v.repeat(3)).collect();
         let long: Vec<_> = (0..256).map(|i| format!("abc{i:03}-{i}")).collect();
+        let few = Redactor::passwords(&["correct horse".to_owned()]).unwrap();
         for held in [&short, &twice, &long] {
-            let r = Redactor::passwords(held).unwrap();
+            let many = Redactor::passwords(held).unwrap();
             for unit in ["\"\\/abcde\"", "%2525252541", "=25", "2525", "\"%2\""] {
-                let mut s = unit.repeat((1 << 20) / unit.len());
-                let started = cpu_time();
-                r.str(&mut s);
-                let took = cpu_time() - started;
-                assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+                let s = unit.repeat((1 << 18) / unit.len());
+                let ratio = cost_ratio(|| many.str(&mut s.clone()), || few.str(&mut s.clone()));
+                // Looking for each value at every byte costs 10 to 28 times as much.
+                assert!(ratio < 12.0, "{unit}: {ratio:.1} times the cost");
             }
         }
     }

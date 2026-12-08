@@ -514,7 +514,6 @@ fn tokens(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 mod tests {
     use super::*;
     use crate::secrets::percent_decode;
-    use std::time::Duration;
 
     fn shown(s: &str) -> String {
         let mut out = s.to_owned();
@@ -784,7 +783,9 @@ mod tests {
     /// A page chooses this text, so no shape of it may take long.
     #[test]
     fn hostile_text_is_matched_quickly() {
-        let mib = 1 << 20;
+        let size = 1 << 18;
+        let line = "- link \"Next page\" /url: \"/next?a=1+2\"\n";
+        let plain = line.repeat(size / line.len());
         let units = [
             "\"token\":{",
             "\"tokens\":{",
@@ -813,11 +814,9 @@ mod tests {
             ("?token=", "'a"),
         ];
         for (start, unit) in units.map(|unit| ("", unit)).into_iter().chain(after) {
-            let mut s = format!("{start}{}", unit.repeat(mib / unit.len()));
-            let started = crate::cpu_time();
-            text(&mut s);
-            let took = crate::cpu_time() - started;
-            assert!(took < Duration::from_secs(8), "{start}{unit}: {took:?}");
+            let s = format!("{start}{}", unit.repeat(size / unit.len()));
+            let ratio = crate::cost_ratio(|| text(&mut s.clone()), || text(&mut plain.clone()));
+            assert!(ratio < 20.0, "{start}{unit}: {ratio:.1} times the cost");
         }
     }
 }

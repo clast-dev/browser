@@ -7704,18 +7704,30 @@ pub(crate) fn origin(url: &str) -> String {
     }
 }
 
-/// The processor time this thread has used. Unlike the clock, it does not
-/// count the time a busy machine runs something else.
+/// How many times the processor time of `a` that of `b` is. They run in
+/// turns, and the best of three counts: a busy machine slows both, and on a
+/// virtual one even a thread's own time includes what other guests took.
 #[cfg(test)]
-fn cpu_time() -> std::time::Duration {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+fn cost_ratio(mut a: impl FnMut(), mut b: impl FnMut()) -> f64 {
+    let used = || {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is valid for the write.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(rc, 0);
+        t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
     };
-    // SAFETY: `t` is valid for the write.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-    assert_eq!(rc, 0);
-    std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..3 {
+        for (best, f) in best.iter_mut().zip([&mut a as &mut dyn FnMut(), &mut b]) {
+            let started = used();
+            f();
+            *best = best.min(used() - started);
+        }
+    }
+    best[0] / best[1]
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
