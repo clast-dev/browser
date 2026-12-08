@@ -43,7 +43,7 @@ use tokio::sync::{broadcast, oneshot};
 use navigation::Navigation;
 use page::Action;
 
-pub use backstage::Backstage;
+pub use backstage::{Backstage, off_screen};
 pub use cookies::{
     SameSite, StoreCookie, copy_cookies, delete_cookies, persistent_stores, read_cookies,
     write_cookies,
@@ -193,7 +193,7 @@ pub struct WebKitContext {
     saved: OnceLock<Arc<dyn SavedLogins>>,
     /// The password fields bound for a fill, by binding id.
     bindings: Mutex<Bindings>,
-    /// Input to a view outside any window fails with `ViewNotMounted`.
+    /// Input to a view outside any window first parks it in the backstage.
     input_needs_window: AtomicBool,
 }
 
@@ -270,14 +270,14 @@ impl Since {
     }
 }
 
-/// Fails input to a view that is in no window, when the context asks for
-/// one. Checked on AppKit right before the input, so no unmount comes
-/// between.
-fn require_window(windowed: bool, view: &WKWebView, tab: &TabId) -> Result<()> {
+/// Parks a view that is in no window in the backstage, when the context
+/// asks for one: WebKit throttles a page in no window. Runs on AppKit right
+/// before the input, and again after each page script it waited for, so a
+/// tab the person switched away from mid-call still gets the rest.
+fn ensure_window(windowed: bool, view: &WKWebView) {
     if windowed && view.window().is_none() {
-        return Err(EngineError::ViewNotMounted(tab.0.clone()));
+        backstage::park_for_input(view);
     }
-    Ok(())
 }
 
 impl WebKitContext {
@@ -295,11 +295,11 @@ impl WebKitContext {
         .await
     }
 
-    /// From now on, click, type, press and fill fail with
-    /// [`EngineError::ViewNotMounted`] on a view that is in no window.
-    /// A host app that shows one tab at a time asks for this: its other
-    /// views are detached.
-    pub fn require_window_for_input(&self) {
+    /// From now on, input to a view that is in no window first parks it in
+    /// a [`Backstage`] window, where it stays until the app mounts it, it
+    /// sleeps or it closes. A host app that shows one tab at a time asks for
+    /// this: its other views are detached.
+    pub fn park_for_input(&self) {
         self.input_needs_window.store(true, Ordering::Relaxed);
     }
 
@@ -412,12 +412,9 @@ impl WebKitContext {
         frac: bool,
         scroll: bool,
     ) -> Result<Placement> {
-        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        let (r, windowed) = (r.to_owned(), self.windowed());
         self.on_page(tab, "place points", move |view, delegate, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let delegate = delegate.clone();
             let revision = delegate.revision();
             let reference = r.clone();
@@ -451,17 +448,14 @@ impl WebKitContext {
     /// the event is dispatched, so a document that replaced it after any
     /// earlier check never gets the event ([`EngineError::StaleRevision`]).
     pub async fn mouse_in(&self, tab: &TabId, mouse: Mouse, revision: Option<u64>) -> Result<()> {
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         let work = move |view: &WKWebView,
                          delegate: &Retained<navigation::NavigationDelegate>,
                          reply: oneshot::Sender<Result<()>>| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                // A release the view cannot take still ends the hold.
-                if matches!(mouse, Mouse::Up(_)) {
-                    pointer::forget(view);
-                }
-                let _ = reply.send(Err(e));
-                return;
+            // A button is held only in a window: the rest of a drag whose view
+            // left its window ends in `pointer::send`.
+            if !matches!(mouse, Mouse::Up(_) | Mouse::Move { held: true, .. }) {
+                ensure_window(windowed, view);
             }
             if revision.is_some_and(|r| r != delegate.revision()) {
                 let _ = reply.send(Err(EngineError::StaleRevision(
@@ -505,12 +499,9 @@ impl WebKitContext {
         (count, file): (usize, usize),
         data: String,
     ) -> Result<()> {
-        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        let (r, windowed) = (r.to_owned(), self.windowed());
         self.on_page(tab, "send a file", move |view, _, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             upload::chunk(view, r, upload, (count, file), &data, move |r| {
                 let _ = reply.send(r);
             });
@@ -529,12 +520,9 @@ impl WebKitContext {
         upload: u64,
         files: Vec<UploadMeta>,
     ) -> Result<()> {
-        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        let (r, windowed) = (r.to_owned(), self.windowed());
         self.on_page(tab, "set files", move |view, _, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             upload::commit(view, r, upload, &files, move |r| {
                 let _ = reply.send(r);
             });
@@ -548,10 +536,21 @@ impl WebKitContext {
         lifecycle::on_view(self.id, tab, move |view| upload::discard(view, upload));
     }
 
-    /// Whether the tab's view is in a window.
+    /// The size of the views of tabs opened from now on: the app's page
+    /// area, so showing a tab for the first time does not resize its page.
+    pub fn set_page_size(
+        &self,
+        mtm: MainThreadMarker,
+        size: objc2_foundation::NSSize,
+    ) -> Result<()> {
+        lifecycle::set_page_size(self.id, mtm, size)
+    }
+
+    /// Whether the app has the tab's view in a window: not detached, and
+    /// not only parked for input ([`Self::park_for_input`]).
     pub async fn in_window(&self, tab: &TabId) -> Result<bool> {
         lifecycle::with_tab(self.id, tab, "read the view's window", |view, _, reply| {
-            let _ = reply.send(Ok(view.window().is_some()));
+            let _ = reply.send(Ok(!backstage::off_screen(view)));
         })
         .await
     }
@@ -720,22 +719,20 @@ impl Context for WebKitContext {
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
-        let (r, windowed, id) = (r.to_owned(), self.windowed(), tab.clone());
+        let (r, windowed) = (r.to_owned(), self.windowed());
         self.on_page(tab, "click", move |view, _, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (since, view) = (Since::now(view), view.retain());
             page::input(&view.clone(), r.clone(), Action::Reach, move |reached| {
                 // A focus handler's dialog ended the call: no click follows.
                 if since.dialog_opened() {
                     return;
                 }
-                if let Err(e) = reached.and_then(|()| require_window(windowed, &view, &id)) {
+                if let Err(e) = reached {
                     let _ = reply.send(Err(e));
                     return;
                 }
+                ensure_window(windowed, &view);
                 page::input(&view, r, Action::Click, move |r| {
                     let _ = reply.send(r);
                 });
@@ -746,22 +743,20 @@ impl Context for WebKitContext {
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         self.agent_input(tab, "type text", move |view, _, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (since, view) = (Since::now(view), view.retain());
             page::input(&view.clone(), r.clone(), Action::Focus, move |focused| {
                 // A focus handler's dialog ended the call: no text follows.
                 if since.dialog_opened() {
                     return;
                 }
-                if let Err(e) = focused.and_then(|()| require_window(windowed, &view, &id)) {
+                if let Err(e) = focused {
                     let _ = reply.send(Err(e));
                     return;
                 }
+                ensure_window(windowed, &view);
                 // The field already has focus, so no focus handler runs again.
                 page::input(&view, r, Action::Type(text), move |r| {
                     let _ = reply.send(r);
@@ -773,12 +768,9 @@ impl Context for WebKitContext {
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let (r, key) = (r.map(str::to_owned), key.clone());
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         self.agent_input(tab, "press", move |view, _, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (view, since) = (view.retain(), Since::now(view));
             let finish = move |r| {
                 let _ = reply.send(r);
@@ -792,7 +784,8 @@ impl Context for WebKitContext {
                     if since.dialog_opened() {
                         return Err(EngineError::Engine("a dialog ended the press".into()));
                     }
-                    require_window(windowed, view, &id)
+                    ensure_window(windowed, view);
+                    Ok(())
                 }
             };
             match r {
@@ -816,21 +809,19 @@ impl Context for WebKitContext {
     /// the page sees trusted `beforeinput` and `input` events.
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let (r, text) = (r.to_owned(), text.to_owned());
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         self.agent_input(tab, "fill", move |view, delegate, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
             let select = move |view: Retained<WKWebView>, r: String, selected: Result<()>| {
                 // Selecting runs script: the view may have left its window
                 // before the text goes.
-                if let Err(e) = selected.and_then(|()| require_window(windowed, &view, &id)) {
+                if let Err(e) = selected {
                     let _ = reply.send(Err(e));
                     return;
                 }
+                ensure_window(windowed, &view);
                 let read_back = move |view: Retained<WKWebView>, edited: Result<()>| {
                     if let Err(e) = edited {
                         let _ = reply.send(Err(e));
@@ -941,19 +932,13 @@ impl Context for WebKitContext {
                 String::new()
             }
         };
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         let (name, username) = (binding.to_owned(), username.to_owned());
         let filled = self
             .on_page(tab, "fill login", move |view, delegate, reply| {
-                let ready = require_window(windowed, view, &id).and_then(|()| {
-                    if delegate.revision() == held.revision {
-                        Ok(())
-                    } else {
-                        Err(EngineError::StaleRef(name.clone()))
-                    }
-                });
-                if let Err(e) = ready {
-                    let _ = reply.send(Err(e));
+                ensure_window(windowed, view);
+                if delegate.revision() != held.revision {
+                    let _ = reply.send(Err(EngineError::StaleRef(name.clone())));
                     return;
                 }
                 let origin = held.origin;
@@ -974,12 +959,9 @@ impl Context for WebKitContext {
     /// and `change` events, as the Chromium engine does.
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
         let (r, option) = (r.to_owned(), option.to_owned());
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         self.on_page(tab, "select option", move |view, delegate, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (delegate, revision) = (delegate.clone(), delegate.revision());
             let (since, view) = (Since::now(view), view.retain());
             page::input(
@@ -991,10 +973,11 @@ impl Context for WebKitContext {
                     if since.dialog_opened() {
                         return;
                     }
-                    if let Err(e) = focused.and_then(|()| require_window(windowed, &view, &id)) {
+                    if let Err(e) = focused {
                         let _ = reply.send(Err(e));
                         return;
                     }
+                    ensure_window(windowed, &view);
                     page::select_option(&view, r.clone(), &option, move |selected| {
                         // A change handler that replaced the document leaves no
                         // select to report.
@@ -1016,12 +999,9 @@ impl Context for WebKitContext {
     /// input unless the page cancelled it, as the Chromium engine does.
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let (r, text) = (r.map(str::to_owned), text.to_owned());
-        let (windowed, id) = (self.windowed(), tab.clone());
+        let windowed = self.windowed();
         self.agent_input(tab, "paste", move |view, delegate, reply| {
-            if let Err(e) = require_window(windowed, view, &id) {
-                let _ = reply.send(Err(e));
-                return;
-            }
+            ensure_window(windowed, view);
             let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
             let (target, focus) = (r.clone(), view.clone());
@@ -1031,16 +1011,16 @@ impl Context for WebKitContext {
                     return;
                 }
                 // Focusing ran page script: the event must not carry the
-                // text into a page the caller never saw, or out of the window.
+                // text into a page the caller never saw.
                 let focused = match focused {
                     Ok(()) if delegate.revision() != revision => Err(paste_page_changed(r.clone())),
-                    Ok(()) => require_window(windowed, &view, &id),
-                    Err(e) => Err(e),
+                    focused => focused,
                 };
                 if let Err(e) = focused {
                     let _ = reply.send(Err(e));
                     return;
                 }
+                ensure_window(windowed, &view);
                 let payload = text.clone();
                 page::paste_event(&view.clone(), &payload, move |insert| {
                     // A paste handler's dialog ended the call: no text follows.
@@ -1051,10 +1031,9 @@ impl Context for WebKitContext {
                     // would land in a page the caller never saw.
                     let insert = match insert {
                         Ok(_) if delegate.revision() != revision => Err(paste_page_changed(r)),
-                        // The handler may have moved the view out of its window.
-                        Ok(insert) => require_window(windowed, &view, &id).map(|()| insert),
-                        Err(e) => Err(e),
+                        insert => insert,
                     };
+                    ensure_window(windowed, &view);
                     match insert {
                         // A paste the page handled itself inserts nothing
                         // more, as in a browser; neither does an empty one.

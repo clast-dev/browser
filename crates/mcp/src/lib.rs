@@ -2261,7 +2261,7 @@ fn tools() -> Value {
         { "name": "press", "description": "Press a key or chord, such as Enter or Mod+A, in the focused element, focusing ref first if given. See browser_help keys.", "inputSchema": tab_ref(json!({ "key": string }), &["tab", "key"]) },
         { "name": "key_down", "description": "Hold one key down until key_up; meanwhile other sessions' input to the tab answers input_busy. See browser_help keys.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
         { "name": "key_up", "description": "Release a key held with key_down.", "inputSchema": schema(json!({ "tab": tab, "key": string }), &["tab", "key"]) },
-        { "name": "select_tab", "description": "Show a tab in the visible browser's window. Input to a tab not on screen answers view_not_mounted.", "inputSchema": on_tab.clone() },
+        { "name": "select_tab", "description": "Show a tab to the person in the visible browser's window. Input does not need it: you can act in a tab that is not on screen. If input answers view_not_mounted, the tab sleeps: take a snapshot to wake it, then retry with its refs.", "inputSchema": on_tab.clone() },
         {
             "name": "pointer",
             "description": "Mouse input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",

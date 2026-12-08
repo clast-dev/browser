@@ -108,6 +108,8 @@ impl PageSlot {
                 cursor.setFrame(frame);
             }
         }
+        // A tab opened in the background starts at the size it is shown at.
+        let _ = host.set_page_area(frame.size.width, frame.size.height);
         let bounds = Bounds {
             x: 0.,
             y: 0.,

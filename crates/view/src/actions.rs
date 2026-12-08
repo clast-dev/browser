@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use clast_browser_sdk::ErrorCode;
 use clast_browser_sdk::host::{HostOp, MouseEvent};
@@ -23,18 +24,31 @@ pub struct AgentAction {
     pub count: u32,
 }
 
-/// Each tab's recent agent actions, oldest first.
+/// A tab's recent agent actions, oldest first.
+#[derive(Default)]
+struct Log {
+    actions: VecDeque<AgentAction>,
+    last: Option<Instant>,
+}
+
+/// Each tab's recent agent actions.
 #[derive(Default)]
 pub(crate) struct ActionLog {
-    tabs: Mutex<HashMap<String, VecDeque<AgentAction>>>,
+    tabs: Mutex<HashMap<String, Log>>,
     recorded: AtomicU64,
 }
 
 impl ActionLog {
     /// Records `op`'s outcome in `tab`'s log; `false` when the log shows no
     /// such operation (reads the service makes for itself, tab lifecycle).
+    /// What an agent does in the tab counts as use of it, shown or not.
     pub(crate) fn record(&self, tab: &str, op: &HostOp, failure: Option<ErrorCode>) -> bool {
-        let Some(action) = describe(op) else {
+        let action = describe(op);
+        if action.is_some() || uses_unshown(op) {
+            let mut tabs = self.tabs.lock().unwrap();
+            tabs.entry(tab.to_owned()).or_default().last = Some(Instant::now());
+        }
+        let Some(action) = action else {
             return false;
         };
         // A file's chunks show only when one is refused: then no upload follows.
@@ -44,7 +58,7 @@ impl ActionLog {
         let failure = failure.map(failure_text);
         let mut tabs = self.tabs.lock().unwrap();
         self.recorded.fetch_add(1, Ordering::Relaxed);
-        let log = tabs.entry(tab.to_owned()).or_default();
+        let log = &mut tabs.entry(tab.to_owned()).or_default().actions;
         if let Some(last) = log.back_mut()
             && last.action == action
             && last.failure == failure
@@ -69,8 +83,13 @@ impl ActionLog {
             .lock()
             .unwrap()
             .get(tab)
-            .map(|log| log.iter().rev().cloned().collect())
+            .map(|log| log.actions.iter().rev().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// When an agent last acted on `tab`.
+    pub(crate) fn last(&self, tab: &str) -> Option<Instant> {
+        self.tabs.lock().unwrap().get(tab)?.last
     }
 
     /// How many actions were recorded in any tab so far.
@@ -81,6 +100,18 @@ impl ActionLog {
     pub(crate) fn forget(&self, tab: &str) {
         self.tabs.lock().unwrap().remove(tab);
     }
+}
+
+/// Agent operations the log does not name that still mean an agent works in
+/// the tab: a sleep would drop what they filled in, or the refs they read.
+fn uses_unshown(op: &HostOp) -> bool {
+    matches!(
+        op,
+        HostOp::Snapshot { .. }
+            | HostOp::Mouse { .. }
+            | HostOp::BindLogin { .. }
+            | HostOp::FillLogin { .. }
+    )
 }
 
 /// The log's name for an agent operation, or `None` for one it skips.
@@ -193,6 +224,44 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].action, "Upload 2 files");
         assert_eq!(recent[0].failure.as_deref(), Some("not interactable"));
+    }
+
+    #[test]
+    fn a_repeated_action_moves_the_tabs_last_use() {
+        let log = ActionLog::default();
+        assert_eq!(log.last("t1"), None);
+        log.record("t1", &click(), None);
+        let first = log.last("t1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        log.record("t1", &click(), None);
+        assert!(log.last("t1").unwrap() > first);
+        assert_eq!(log.last("t2"), None);
+        log.forget("t1");
+        assert_eq!(log.last("t1"), None);
+    }
+
+    #[test]
+    fn work_the_log_does_not_show_still_uses_the_tab() {
+        let chunk = HostOp::UploadChunk {
+            r#ref: "e1".into(),
+            upload: 1,
+            count: 1,
+            file: 0,
+            data: "YQ==".into(),
+        };
+        let fill = HostOp::FillLogin {
+            binding: "b1".into(),
+            username: "ada".into(),
+        };
+        for op in [chunk, fill, HostOp::Snapshot { root: None }] {
+            let log = ActionLog::default();
+            assert!(!log.record("t1", &op, None));
+            assert!(log.last("t1").is_some(), "{op:?}");
+            assert!(log.recent("t1").is_empty());
+        }
+        let log = ActionLog::default();
+        log.record("t1", &HostOp::Wake, None);
+        assert_eq!(log.last("t1"), None, "the service's own call");
     }
 
     #[test]

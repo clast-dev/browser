@@ -1449,8 +1449,7 @@ impl Client {
 
     /// Asks the app that hosts the workspace to show the tab, without
     /// activating the app, and returns once its view is on screen. Input
-    /// to a hosted tab that is not shown answers
-    /// [`ErrorCode::ViewNotMounted`].
+    /// does not need it.
     pub async fn select_tab(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::SelectTab { tab: tab.0.clone() }).await
     }
