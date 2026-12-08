@@ -258,7 +258,7 @@ impl Shell {
                     row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
                 })
                 .when(held, |row| {
-                    row.child(held_marker().absolute().bottom_0().right(px(3.)))
+                    row.child(held_marker().absolute().bottom_0().right(px(-4.)))
                 })
                 .when(claimant.is_some(), |row| {
                     row.child(claim_marker().absolute().bottom_0().left(px(-4.)))
