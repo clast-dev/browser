@@ -745,7 +745,7 @@ impl CancelDialog {
 }
 
 fn watch_console(run_loop: &NSRunLoop, view: &WKWebView) {
-    // WebKit has no Console capability. Record calls and exceptions where the picker runs.
+    // The engine records the page's console, not that of the picker's world.
     eval_in_world(
         run_loop,
         view,

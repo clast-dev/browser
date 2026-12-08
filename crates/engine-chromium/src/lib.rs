@@ -8,7 +8,6 @@ mod evidence;
 mod keys;
 mod movie;
 mod navigation;
-mod passwords;
 mod pick;
 mod pointer;
 mod popup;
@@ -27,6 +26,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::passwords;
 use clast_browser_engine::{
     Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,

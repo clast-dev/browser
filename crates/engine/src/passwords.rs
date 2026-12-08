@@ -1,10 +1,7 @@
 //! The values a tab's password fields held, kept in memory so that replies
 //! about the tab's traffic can hide them. [`WATCH`] runs in an isolated
 //! world of every document and reports through [`BINDING`], which the page's
-//! own scripts cannot reach. The pipe reader takes the reports off the event
-//! stream, so they are never buffered for a subscriber or lost to a lag.
-
-use serde_json::Value;
+//! own scripts cannot reach.
 
 /// The isolated world [`WATCH`] runs in; the binding exists only there.
 pub const WORLD: &str = "clast-passwords";
@@ -50,14 +47,10 @@ pub const WATCH: &str = "(() => {
     addEventListener('keydown', (e) => { if (e.key === 'Enter') settle(); }, true);
 })()";
 
-/// Whether a `Runtime.bindingCalled` event is a [`WATCH`] report.
-pub fn is_report(params: &Value) -> bool {
-    params.get("name").and_then(Value::as_str) == Some(BINDING)
-}
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Passwords(Vec<Held>);
 
+#[derive(Clone)]
 struct Held {
     field: String,
     value: String,
@@ -66,10 +59,9 @@ struct Held {
 }
 
 impl Passwords {
-    pub fn record(&mut self, params: &Value) {
-        let payload = params.get("payload").and_then(Value::as_str);
-        let Some((field, value, settled)) = payload
-            .and_then(|p| clast_browser_engine::from_page_json::<(String, String, bool)>(p).ok())
+    /// Takes what [`WATCH`] sent through [`BINDING`].
+    pub fn record(&mut self, report: &str) {
+        let Ok((field, value, settled)) = crate::from_page_json::<(String, String, bool)>(report)
         else {
             return;
         };
@@ -86,6 +78,16 @@ impl Passwords {
                 settled,
             }),
         }
+        self.trim();
+    }
+
+    /// Puts back what the tab's fields held before it was loaded again.
+    pub fn restore(&mut self, earlier: Self) {
+        self.0.splice(0..0, earlier.0);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
         let mut bytes: usize = self.0.iter().map(|h| h.value.len()).sum();
         while self.0.len() > MAX_VALUES || (bytes > MAX_BYTES && self.0.len() > 1) {
             bytes -= self.0.remove(0).value.len();
@@ -109,8 +111,7 @@ mod tests {
     fn typing_keeps_one_value_and_a_settled_one_stays() {
         let mut p = Passwords::default();
         let mut report = |field: &str, value: &str, settled: bool| {
-            let payload = json!([field, value, settled]).to_string();
-            p.record(&json!({"name": BINDING, "payload": payload}));
+            p.record(&json!([field, value, settled]).to_string());
             p.values()
         };
         report("f1", "h", false);
@@ -123,7 +124,15 @@ mod tests {
             report("f3", &format!("{i}-value"), true);
         }
         assert_eq!(p.values().len(), MAX_VALUES);
-        p.record(&json!({"name": BINDING, "payload": "garbled"}));
+        p.record("garbled");
         assert_eq!(p.values().len(), MAX_VALUES);
+        // After a reload the newer values stay when there are too many.
+        let mut reloaded = Passwords::default();
+        reloaded.record(&json!(["g1", "typed-later", true]).to_string());
+        reloaded.restore(p);
+        let values = reloaded.values();
+        assert_eq!(values.len(), MAX_VALUES);
+        assert!(values.contains(&"typed-later".to_owned()));
+        assert!(!values.contains(&"0-value".to_owned()));
     }
 }

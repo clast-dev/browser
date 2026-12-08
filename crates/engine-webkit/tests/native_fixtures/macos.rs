@@ -18,6 +18,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
 use tokio::runtime::Runtime;
 
+#[path = "console.rs"]
+mod console;
 #[path = "drag.rs"]
 mod drag;
 #[path = "keys.rs"]
@@ -73,6 +75,7 @@ pub(super) fn run() {
             select_option_chooses_by_value_or_label_with_change_events(&engine).await;
             upload::exercise_upload(&engine).await;
             dialogs_block_the_page_until_answered(&engine).await;
+            console::the_console_is_recorded_as_on_chromium(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
         });
         run_on_worker(
@@ -914,6 +917,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::Locate,
         Capability::Describe,
         Capability::Dialogs,
+        Capability::Console,
     ];
     let advertised = engine.capabilities();
     assert!(
@@ -1316,7 +1320,7 @@ async fn assert_locates(context: &impl Context, tab: &TabId, reference: &str) {
 }
 
 async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
-    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Console, Network};
+    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Network};
 
     let artifacts = tempfile::tempdir().expect("create disposable artifact directory");
     let trace = artifacts.path().join("trace.json");
@@ -1327,7 +1331,6 @@ async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
     assert_unsupported(ChromiumRecord, context.record_stop(tab).await);
     assert!(!trace.exists() && !recording.exists());
 
-    assert_unsupported(Console, context.console(tab).await);
     assert_unsupported(Network, context.network(tab).await);
     assert_unsupported(Network, context.response_body(tab, "request", 10).await);
     assert_unsupported(Budget, context.usage().await);
