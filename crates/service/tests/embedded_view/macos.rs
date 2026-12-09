@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_sdk::{
-    Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, Notice, Origin,
-    Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource, WorkspaceGrant,
+    Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, NetworkFilter,
+    Notice, Origin, Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource,
+    WorkspaceGrant, new_action_id,
 };
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
@@ -1502,6 +1503,8 @@ async fn sdk_stop_interrupts_a_hosted_load(daemon: &Daemon, token: &str, clients
     let before = clients.agent.tab_info(&tab).await.unwrap();
     let (held, navigation) = hold_navigation(daemon, token, &tab).await;
     assert!(!navigation.is_finished());
+    let action = new_action_id();
+    clients.agent.set_action(&action);
     let (stop, snapshot) = tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(clients.agent.stop(&tab), peer.snapshot(&other))
     })
@@ -1509,6 +1512,19 @@ async fn sdk_stop_interrupts_a_hosted_load(daemon: &Daemon, token: &str, clients
     .expect("stop or the other tab waited behind the held navigation");
     stop.unwrap();
     assert!(snapshot.unwrap().content.text.contains("Second document"));
+    let since = clients
+        .agent
+        .network(
+            &tab,
+            NetworkFilter {
+                since: Some(&action),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(since.cursor.is_some());
+    assert!(!since.navigated);
     let error = tokio::time::timeout(Duration::from_secs(4), navigation)
         .await
         .expect("the stopped navigation kept waiting")

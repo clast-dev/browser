@@ -200,12 +200,11 @@ async fn density_round_trips_keep_the_css_size_and_end_at_1x() {
 }
 
 /// The size in bytes of the stream's next frame that is scaled down to the
-/// 1920 cap and shows stripes (`busy`, over 60 kB; the flat top is 14 kB,
-/// and a scroll still under way shows some) or not.
+/// 1920 cap and has a `wanted` size.
 async fn capped_frame(
     stream: &mut clast_browser_engine::FrameStream,
     viewport: [f64; 2],
-    busy: bool,
+    wanted: impl Fn(usize) -> bool,
     deadline: Instant,
 ) -> usize {
     loop {
@@ -214,7 +213,7 @@ async fn capped_frame(
         let [width, height] = jpeg_size(&frame.jpeg);
         // Scaled down to fit 1920, not cropped.
         let capped = width.max(height) == 1920.0 && width > viewport[0] * 1.2;
-        if capped && (frame.jpeg.len() > 60_000) == busy {
+        if capped && wanted(frame.jpeg.len()) {
             return frame.jpeg.len();
         }
     }
@@ -247,13 +246,10 @@ async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
     context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let flat = capped_frame(&mut stream, viewport, false, deadline).await;
-    // Scrolled 3000 px: the viewport shows stripes only.
+    let flat = capped_frame(&mut stream, viewport, |size| size < 60_000, deadline).await;
+    // Scrolled 3000 px: the viewport shows stripes only. A frame from the
+    // middle of the scroll shows fewer and is passed over.
     let wheel = DriveInput::Wheel([100.0, 100.0], [0.0, 3000.0]);
     context.drive(&tab, &wheel).await.unwrap();
-    let busy = capped_frame(&mut stream, viewport, true, deadline).await;
-    assert!(
-        busy > flat * 5,
-        "{busy} bytes of stripes, {flat} of the top"
-    );
+    capped_frame(&mut stream, viewport, |size| size > flat * 5, deadline).await;
 }

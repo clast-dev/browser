@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use clast_browser_engine::passwords::Passwords;
-use clast_browser_engine::{Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo};
+use clast_browser_engine::{
+    Capability, Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo,
+};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -416,6 +418,24 @@ pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<Dialog>> {
 pub(super) async fn records(id: u64, tab: &TabId) -> Result<RawRecords> {
     with_native(id, tab, "read the tab's records", |tab, reply| {
         let _ = reply.send(Ok(tab.records()));
+    })
+    .await
+}
+
+pub(super) async fn network_record<T: Send + 'static>(
+    id: u64,
+    tab: &TabId,
+    capability: Capability,
+    read: impl FnOnce(&NetworkDelegate, u64) -> Result<T> + Send + 'static,
+) -> Result<(T, Passwords)> {
+    with_native(id, tab, "read the tab's traffic", move |tab, reply| {
+        let result = tab
+            .network
+            .as_ref()
+            .ok_or(EngineError::Unsupported(capability))
+            .and_then(|network| read(network, tab.delegate.revision()))
+            .map(|record| (record, tab.passwords.held()));
+        let _ = reply.send(result);
     })
     .await
 }

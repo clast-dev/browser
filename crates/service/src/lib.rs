@@ -7149,6 +7149,7 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::StaleRef(_) | EngineError::StaleBeforeInput(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
         EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
+        EngineError::UnknownCursor => ErrorCode::UnknownCursor,
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,

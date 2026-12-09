@@ -35,6 +35,9 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+#[path = "traffic_evidence.rs"]
+mod traffic_evidence;
+
 // Chrome geometry in points from the window's top-left corner, with the
 // sidebar expanded: a 44-point header beside a 200-point sidebar.
 const SIDEBAR_WIDTH: f64 = 200.;
@@ -2937,6 +2940,37 @@ async fn check_shell_page(
             shell.frame().active().unwrap().tab.clone(),
         )
     });
+    let traffic_socket = socket.clone();
+    let traffic_token = token.clone();
+    let (mut traffic_agent, traffic_tab) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(&traffic_socket, &traffic_token)
+                .await
+                .unwrap();
+            let tab = traffic_evidence::request_tab(&mut agent).await;
+            (agent, tab)
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the request fixture to be mounted", |cx| {
+        let page = mounted(cx, window)?;
+        // SAFETY: the retained view belongs to this AppKit thread.
+        (unsafe { page.title() }.as_deref() == Some(&NSString::from_str("Sent"))).then_some(())
+    })
+    .await;
+    let first = tab.clone();
+    runtime
+        .spawn(async move {
+            traffic_evidence::check(&mut traffic_agent, &traffic_tab).await;
+            traffic_agent.close_tab(&traffic_tab).await.unwrap();
+            traffic_agent.select_tab(&first).await.unwrap();
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the original view to be mounted again", |cx| {
+        (mounted(cx, window).as_ref() == Some(&page)).then_some(())
+    })
+    .await;
     check_join_prompt(cx, window, &page, &socket, &tab, runtime).await;
     ref_actions_show_the_agent_cursor(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     let original = tab.clone();

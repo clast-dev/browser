@@ -1,5 +1,5 @@
 use clast_browser_engine::passwords::Passwords;
-use clast_browser_engine::{ConsoleMessage, NetworkRequest};
+use clast_browser_engine::{ConsoleMessage, NetworkRequest, RequestDetails};
 
 use crate::passwords::hide;
 
@@ -31,13 +31,55 @@ impl RawRecords {
             }
         }
         for request in records.network.iter_mut().flatten() {
-            let answer = [&mut request.mime_type, &mut request.failure];
-            let sent = [&mut request.method, &mut request.url];
-            for text in sent.into_iter().chain(answer.into_iter().flatten()) {
-                *text = hide(text, &passwords);
-            }
+            hide_request(request, &passwords);
         }
         records
+    }
+}
+
+pub(super) fn hide_request(request: &mut NetworkRequest, passwords: &[String]) {
+    let answer = [&mut request.mime_type, &mut request.failure];
+    let sent = [&mut request.method, &mut request.url];
+    for text in sent.into_iter().chain(answer.into_iter().flatten()) {
+        *text = hide(text, passwords);
+    }
+}
+
+pub(super) fn hide_headers(headers: &mut [(String, String)], passwords: &[String]) {
+    for (name, value) in headers {
+        *name = hide(name, passwords);
+        *value = hide(value, passwords);
+    }
+}
+
+pub(super) fn hide_details(details: &mut RequestDetails, passwords: &[String]) {
+    if passwords.is_empty() {
+        return;
+    }
+    for text in [&mut details.mime_type, &mut details.failure]
+        .into_iter()
+        .flatten()
+    {
+        *text = hide(text, passwords);
+    }
+    for step in &mut details.steps {
+        step.url = hide(&step.url, passwords);
+        step.method = hide(&step.method, passwords);
+        hide_headers(&mut step.request_headers, passwords);
+        hide_headers(&mut step.response_headers, passwords);
+        if let Some(body) = &mut step.body
+            && let Some(bytes) = body.bytes.take()
+        {
+            // Text may end in half a UTF-8 character at the capture limit.
+            let len = match std::str::from_utf8(&bytes) {
+                Ok(_) => bytes.len(),
+                Err(error) if body.truncated && error.error_len().is_none() => error.valid_up_to(),
+                Err(_) => continue,
+            };
+            if let Ok(text) = std::str::from_utf8(&bytes[..len]) {
+                body.bytes = Some(hide(text, passwords).into_bytes());
+            }
+        }
     }
 }
 

@@ -43,19 +43,20 @@ this repository existed; its full history is in `git log`.
 - Evidence: console and network logs per tab (also in the Mac app's WebKit
   tabs), performance traces and video
   recording under `chromium.*`.
-- `request` shows what one request sent and got back (Chromium): query, headers,
-  body, redirects, timing and the script that started it. `network`, `request`
-  and `response_body` replace credentials with `[redacted]`.
-- `network` filters by type and method and, on Chromium, lists what came after an
-  action or a cursor, with the script that started each request.
+- `request` shows what one request sent and got back in Chromium and hosted
+  WebKit: query, headers, submitted body, redirects and timing when available.
+  Chromium also shows the initiating script. Traffic replies replace
+  credentials with `[redacted]`.
+- `network` filters by type and method and lists what came after an action or
+  a cursor in Chromium and hosted WebKit.
   `network_messages` reads WebSocket and server-sent event messages (Chromium).
 - `scripts` lists a page's scripts, searches them and reads part of one
   (Chromium), with credentials as `[redacted]`.
 - `inspect` shows an element's HTML and the CSS selectors that find it, the most
   stable first, with their match counts (Chromium and WebKit).
-- `site_brief` summarizes a Chromium session's pages, endpoint shapes,
-  action-linked requests and selector counts for one origin. The CLI can save
-  the structural evidence as JSON.
+- `site_brief` summarizes a Chromium or hosted WebKit session's pages,
+  endpoint shapes and action-linked requests for one origin. The CLI can save
+  the structural evidence as JSON. WebKit reports unavailable evidence in gaps.
 - A smaller MCP tool set that costs agents less context. Sessions survive an
   MCP server restart and can be listed, ended and revived; each gets its own
   color and glyph.
