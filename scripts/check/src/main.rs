@@ -33,7 +33,9 @@ as a program runs too.
 
 Exit status:
   0  every automated check passed (or --print)
-  1  a check failed
+  1  a check failed, or a test file is UNLISTED: a .rs file in a test
+     program directory (crates/<crate>/tests/<dir>/ with a main.rs) that
+     main.rs has no `mod` line for, which Cargo never compiles
   2  wrong arguments, not this repository, or git could not read the change
   3  nothing failed, but a required check could not run on this host
 
@@ -99,6 +101,58 @@ fn programs(repo: &Path) -> std::io::Result<Vec<Program>> {
     }
     programs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(programs)
+}
+
+/// The modules `main` declares with a plain `mod name;` line.
+fn declared_mods(main: &str) -> BTreeSet<&str> {
+    main.lines()
+        .filter_map(|line| {
+            // A trailing `// comment` does not change the declaration.
+            let line = line.split("//").next().unwrap_or("").trim();
+            let line = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            line.strip_prefix("mod ")?.strip_suffix(';').map(str::trim)
+        })
+        .collect()
+}
+
+/// Files of a test program directory (a `tests/<dir>/` with a `main.rs`)
+/// that its `main.rs` has no `mod` line for. Cargo neither builds nor runs
+/// them. Each entry is the file and the `main.rs` to edit.
+fn unlisted_test_files(repo: &Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut unlisted = Vec::new();
+    for krate in std::fs::read_dir(repo.join("crates"))? {
+        let Ok(tests) = std::fs::read_dir(krate?.path().join("tests")) else {
+            continue;
+        };
+        for dir in tests {
+            let dir = dir?.path();
+            let main = dir.join("main.rs");
+            let Ok(source) = std::fs::read_to_string(&main) else {
+                continue;
+            };
+            let declared = declared_mods(&source);
+            for file in std::fs::read_dir(&dir)? {
+                let path = file?.path();
+                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+                // A module is `name.rs` or `name/mod.rs`.
+                let module = if path.is_dir() {
+                    path.join("mod.rs").is_file()
+                } else {
+                    path.extension().is_some_and(|e| e == "rs") && stem != "main"
+                };
+                if module && !declared.contains(stem.as_str()) {
+                    let file = path.strip_prefix(repo).unwrap_or(&path).to_owned();
+                    let main = main.strip_prefix(repo).unwrap_or(&main).to_owned();
+                    unlisted.push((file, main));
+                }
+            }
+        }
+    }
+    unlisted.sort();
+    Ok(unlisted)
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -218,9 +272,13 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
 }
 
 /// Runs what this host can and reports the rest. `manual` is what stays open
-/// whatever the checks say.
-fn execute(repo: &Path, checks: &[Check], manual: Option<&str>) -> ExitCode {
+/// whatever the checks say; `unlisted` fails the run for test files no
+/// program compiles.
+fn execute(repo: &Path, checks: &[Check], manual: Option<&str>, unlisted: bool) -> ExitCode {
     let (mut passed, mut failed, mut not_run) = (Vec::new(), Vec::new(), Vec::new());
+    if unlisted {
+        failed.push("test-files (UNLISTED above)".to_owned());
+    }
     for check in checks {
         if let Some(place) = check.elsewhere {
             not_run.push(format!("{} (run on {place})", check.id));
@@ -298,6 +356,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
     };
+    let mut unlisted = Vec::new();
     let (checks, app) = if let Some(mut names) = args.window {
         let known: Vec<&String> = programs.iter().map(|p| &p.name).collect();
         if let Some(wrong) = names.iter().find(|n| !known.contains(n)) {
@@ -322,8 +381,17 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
             println!("  {path}  [{why}]");
         }
         let app = plan.app.then_some(plan.affected());
+        unlisted = unlisted_test_files(&repo).map_err(|e| format!("cannot read the tests: {e}"))?;
         (rules::checks(&plan, host), app)
     };
+    for (file, main) in &unlisted {
+        let name = file.file_stem().unwrap().to_string_lossy();
+        println!(
+            "  UNLISTED   {} is never compiled: add `mod {name};` to {}",
+            file.display(),
+            main.display()
+        );
+    }
     println!("Required on this host ({}):", host.os);
     print(&checks);
     let manual = app.map(|place| {
@@ -339,7 +407,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
     Ok(if args.print {
         ExitCode::SUCCESS
     } else {
-        execute(&repo, &checks, manual.as_deref())
+        execute(&repo, &checks, manual.as_deref(), !unlisted.is_empty())
     })
 }
 
@@ -399,6 +467,61 @@ mod tests {
                 .collect();
             assert_eq!(left_out, window, "crates/{name}/Cargo.toml: `test = false`");
         }
+    }
+
+    #[test]
+    fn a_test_file_without_a_mod_line_is_unlisted() {
+        let dir = std::env::temp_dir().join(format!("clast-check-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let program = dir.join("crates/one/tests/integration");
+        std::fs::create_dir_all(program.join("nested")).unwrap();
+        std::fs::create_dir_all(program.join("fixtures")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/two/tests")).unwrap();
+        let write = |path: PathBuf, text: &str| std::fs::write(path, text).unwrap();
+        write(
+            program.join("main.rs"),
+            "//! Tests.\n\nmod listed;\npub mod public;\n#[cfg(unix)]\nmod gated;\nmod noted; // why\n// mod forgotten;\n",
+        );
+        for name in ["listed", "public", "gated", "noted", "forgotten"] {
+            write(program.join(format!("{name}.rs")), "");
+        }
+        write(program.join("nested/mod.rs"), "");
+        write(program.join("fixtures/page.html"), "");
+        write(program.join("notes.txt"), "");
+        // A single-file test and a directory without main.rs are not programs.
+        write(dir.join("crates/two/tests/alone.rs"), "");
+        std::fs::create_dir_all(dir.join("crates/two/tests/support")).unwrap();
+        write(dir.join("crates/two/tests/support/lock.rs"), "");
+
+        let main = PathBuf::from("crates/one/tests/integration/main.rs");
+        let found = unlisted_test_files(&dir).unwrap();
+        assert_eq!(
+            found,
+            [
+                (
+                    program
+                        .join("forgotten.rs")
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_owned(),
+                    main.clone()
+                ),
+                (
+                    program
+                        .join("nested")
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_owned(),
+                    main
+                ),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_test_file_in_this_repository_is_listed() {
+        assert_eq!(unlisted_test_files(&root()).unwrap(), []);
     }
 
     #[test]

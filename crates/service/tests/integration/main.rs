@@ -1,4 +1,8 @@
 //! Service contracts that do not need a running browser.
+//!
+//! To add a test file, put it in this directory and add a `mod` line for it
+//! below. Cargo compiles only the files listed here; `scripts/check` fails on
+//! one without a line.
 
 mod deprecated;
 mod drive;
