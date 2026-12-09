@@ -26,6 +26,7 @@ ureq.workspace = true
 clast-browser-engine-chromium.workspace = true
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 png.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
@@ -50,6 +50,9 @@ const SANDBOX: &str = "clast";
 
 const CALL: Duration = Duration::from_secs(30);
 const LOAD: Duration = Duration::from_secs(60);
+/// How long Firefox gets from its start to its open session. It listens
+/// early and answers `session.new` only once its own startup is done, which
+/// is most of the time on a loaded machine.
 const START: Duration = Duration::from_secs(60);
 
 pub const CAPABILITIES: &[Capability] = &[
@@ -152,6 +155,7 @@ impl Firefox {
                 Ok(())
             });
         }
+        let started = Instant::now();
         let mut child = command
             .spawn()
             .map_err(|e| EngineError::Engine(format!("start {}: {e}", exe.display())))?;
@@ -206,7 +210,7 @@ impl Firefox {
         bidi.call(
             "session.new",
             json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": false } } }),
-            CALL,
+            START.saturating_sub(started.elapsed()),
         )
         .await?;
         bidi.call("session.subscribe", json!({ "events": EVENTS }), CALL)
@@ -1008,7 +1012,48 @@ impl Context for FirefoxContext {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
     use super::*;
+
+    /// On a loaded machine Firefox listens long before its startup is done,
+    /// and only then answers `session.new`.
+    #[tokio::test]
+    async fn a_session_may_take_longer_than_an_ordinary_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("firefox");
+        // Another process writes the script: a concurrent test's fork could
+        // hold this one's descriptor open, and the script would not start.
+        let script = format!(
+            "#!/bin/sh\necho 'WebDriver BiDi listening on ws://127.0.0.1:{port}' >&2\nexec sleep 600\n"
+        );
+        let written = std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$2" && chmod +x "$2""#, "sh"])
+            .arg(script)
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let call: Value = serde_json::from_str(&text).unwrap();
+                if call["method"] == "session.new" {
+                    tokio::time::pause();
+                    tokio::time::advance(CALL + Duration::from_secs(1)).await;
+                    tokio::time::resume();
+                }
+                let answer = json!({ "type": "success", "id": call["id"], "result": {} });
+                let _ = socket.send(Message::text(answer.to_string())).await;
+            }
+        });
+
+        Firefox::launch(&exe).await.unwrap();
+    }
 
     #[test]
     fn a_new_profile_removes_the_profiles_of_ended_processes() {
