@@ -23,6 +23,10 @@ mod shop;
 /// Longest wait for one reply. Navigations time out on their own well before.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Longest wait for a site brief fixture page to load. It only catches a page
+/// that never loads; a loaded Linux host has taken over 10 s.
+const FIXTURE_WAIT: Duration = Duration::from_secs(30);
+
 /// The test's handle on the one Chromium, shared with the service so the
 /// test can count its pages.
 struct Shared(Arc<Chromium>);
@@ -2316,7 +2320,7 @@ async fn brief_clients(browser: &Browser) -> (Client, Client) {
 }
 
 async fn wait_for_brief_tab(sdk: &mut Client, tab: &clast_browser_sdk::Tab, ready: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FIXTURE_WAIT, async {
         while !sdk.tab_info(tab).await.unwrap().url.contains(ready) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2790,7 +2794,7 @@ async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
     let shop = shop::Shop::start().await;
     let (mut sdk, _) = brief_clients(&browser).await;
     let tab = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FIXTURE_WAIT, async {
         while sdk.tab_info(&tab).await.unwrap().title.text != "Budget ready" {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2825,7 +2829,7 @@ async fn site_brief_leaves_a_tab_available_for_concurrent_eviction() {
     let a = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
     let b = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
     for tab in [&a, &b] {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(FIXTURE_WAIT, async {
             while sdk.tab_info(tab).await.unwrap().title.text != "Budget ready" {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

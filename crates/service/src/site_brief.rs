@@ -510,7 +510,9 @@ impl<E: Engine> Service<E> {
             read.gap(Gap::TabUnavailable, 1);
             return Ok(Reply::SiteBrief(Box::new(read.finish(self.nonce.clone()))));
         };
-        let anchor_info = read.get(ws.tab_info(&anchor), SHORT_READ).await;
+        // The brief needs this URL, so it may use the whole read budget; a
+        // just-opened tab on a busy host can take longer than a short read.
+        let anchor_info = read.get(ws.tab_info(&anchor), READ_TIME).await;
         if scope_changed() {
             return Err(retry());
         }
