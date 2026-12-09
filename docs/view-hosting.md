@@ -727,8 +727,8 @@ answers `forget` before the store is gone, so the service asks twice, the
 second time when an app registers again; a store that WebKit keeps both times
 stays on disk too.
 
-`crates/service/tests/webkit.rs` covers the handoff, the second handoff and
-`forget` with a stand-in app, and `crates/service/tests/spaces.rs` the stores
+`crates/service/tests/integration/webkit.rs` covers the handoff, the second handoff and
+`forget` with a stand-in app, and `crates/service/tests/integration/spaces.rs` the stores
 left for the next app; `crates/shell/tests/engine_host.rs` covers the real
 app, started by a real daemon, including a login kept across a killed app,
 the store gone after the workspace ends, and the one a killed service left.

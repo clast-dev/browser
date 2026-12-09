@@ -90,7 +90,7 @@ async fn site() -> String {
                 let n = stream.read(&mut head).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&head[..n]).into_owned();
                 let target = head.split_whitespace().nth(1).unwrap_or("/");
-                let page = include_str!("../../../fixtures/network-since.html");
+                let page = include_str!("../../../../fixtures/network-since.html");
                 let (kind, body) = match target.split('?').next().unwrap() {
                     "/" => ("text/html", page),
                     "/events" => {

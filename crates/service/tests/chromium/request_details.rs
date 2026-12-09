@@ -9,7 +9,7 @@ use clast_browser_sdk::{
     Client, ErrorCode, NetworkFilter, SecretValue, Step, Tab, Target, Text, describe_request,
 };
 
-#[path = "../../../tests/support/request_details.rs"]
+#[path = "../../../../tests/support/request_details.rs"]
 mod fixture;
 use fixture::{api, assert_json, body, details, until_title, value};
 
