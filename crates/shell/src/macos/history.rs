@@ -305,25 +305,30 @@ impl Shell {
 }
 
 #[cfg(test)]
+#[allow(dead_code, reason = "the tests use one of its starts")]
+#[path = "../../tests/support/daemon.rs"]
+mod daemon;
+
+#[cfg(test)]
 mod tests {
-    use clast_browser_engine::fake::FakeEngine;
     use clast_browser_sdk::Endpoint;
-    use clast_browser_service::{Config, Service};
     use gpui::{TestAppContext, WindowHandle};
     use tokio::sync::mpsc;
 
+    use super::daemon;
     use super::*;
     use crate::macos::Update;
 
     const MINUTE: u64 = 60_000;
     const DAY: u64 = 24 * 60 * MINUTE;
 
-    /// A service on the fake engine whose history file already holds
-    /// `entries`, and the owner's endpoint to it.
+    /// The service daemon whose history file already holds `entries`, and
+    /// the owner's endpoint to it. History needs no browser, so it starts
+    /// none.
     struct Running {
         runtime: tokio::runtime::Runtime,
         endpoint: Endpoint,
-        _state: tempfile::TempDir,
+        _daemon: daemon::Daemon,
     }
 
     fn start(entries: &[serde_json::Value]) -> Running {
@@ -335,29 +340,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let socket = state.path().join("browser.sock");
-        let _entered = runtime.enter();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let config = Config {
-            files_dir: state.path().to_owned(),
-            max_loaded_tabs: None,
-            relaunch: None,
-            settings: Vec::new(),
-        };
-        let (service, token) = Service::with_config(FakeEngine, config);
-        runtime.spawn(service.serve(listener));
-        std::fs::write(state.path().join("owner-token"), token).unwrap();
-        let endpoint = Endpoint {
-            socket,
-            state_dir: Some(state.path().to_owned()),
-            token: None,
-            host_token: None,
-        };
-        drop(_entered);
+        let (daemon, endpoint) = runtime.block_on(daemon::start_in(daemon::build_daemon(), state));
         Running {
             runtime,
             endpoint,
-            _state: state,
+            _daemon: daemon,
         }
     }
 
