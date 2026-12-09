@@ -3,11 +3,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, NetworkFilter,
     Notice, Origin, Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource,
     WorkspaceGrant, new_action_id,
 };
+use clast_browser_service::Service;
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -409,6 +411,7 @@ pub(super) fn run() {
         sdk_pointer_holds_release(&mut clients, &tab, daemon.socket(), &grant.token),
     );
     println!("sdk_pointer_holds_release passed");
+    pointer_hold_expires_in_the_native_view(mtm, &runtime);
     drive(&runtime, async {
         let board = pointer_board(&mut clients.agent, &tab).await;
         pointer_at(
@@ -1429,22 +1432,8 @@ async fn sdk_pointer_holds_release(
     assert_eq!(error.code(), Some(ErrorCode::PickerActive), "{error}");
     clients.app.pick_cancel(tab).await.unwrap();
 
-    let expiry_move = Gesture::Move { x: 70.0, y: 120.0 };
-    pointer_at(&mut clients.agent, tab, &board, down).await;
-    pointer_at(&mut clients.agent, tab, &board, expiry_move).await;
-    // The subprocess uses the production timeout. Check ownership before
-    // it expires and the page's release at the last position afterwards.
-    let error = clients
-        .app
-        .pointer(tab, &board, moved, Origin::Content, Unit::Px)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::InputBusy), "{error}");
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 70.0, 120.0]).await;
-
     let mut holder = Client::connect(socket, agent_token).await.unwrap();
-    pointer_at(&mut holder, tab, &board, Gesture::Down { x: 30.0, y: 40.0 }).await;
+    pointer_at(&mut holder, tab, &board, down).await;
     pointer_at(
         &mut holder,
         tab,
@@ -1454,6 +1443,64 @@ async fn sdk_pointer_holds_release(
     .await;
     drop(holder);
     wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 60.0, 110.0]).await;
+}
+
+fn pointer_hold_expires_in_the_native_view(
+    mtm: MainThreadMarker,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    service.set_hold_timeout(Duration::from_secs(2));
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::UnixListener::bind(&socket).unwrap()
+    };
+    let server = runtime.spawn(service.serve(listener));
+    let grant = drive(runtime, async {
+        Client::connect(&socket, &owner)
+            .await
+            .unwrap()
+            .create_hosted_workspace()
+            .await
+            .unwrap()
+    });
+    let host = drive(
+        runtime,
+        AppKitHost::connect(mtm, &socket, &grant.host_token),
+    )
+    .unwrap();
+    let (mut agent, mut app, tab) = drive(runtime, async {
+        let agent = Client::connect(&socket, &grant.token).await.unwrap();
+        let mut app = Client::connect(&socket, &grant.host_token).await.unwrap();
+        let tab = app.open_tab(Some(&pointer_page())).await.unwrap();
+        (agent, app, tab)
+    });
+    let window = test_window(mtm, NSWindowStyleMask::Titled);
+    host.mount(&tab, &window.contentView().unwrap(), FRAME)
+        .unwrap();
+    drive(runtime, async {
+        let board = pointer_board(&mut agent, &tab).await;
+        let down = Gesture::Down { x: 30.0, y: 40.0 };
+        let moved = Gesture::Move { x: 70.0, y: 120.0 };
+        pointer_at(&mut agent, &tab, &board, down.clone()).await;
+        pointer_at(&mut agent, &tab, &board, moved.clone()).await;
+        let error = app
+            .pointer(&tab, &board, moved, Origin::Content, Unit::Px)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::InputBusy), "{error}");
+        wait_for_rect(&mut agent, &tab, [30.0, 40.0, 70.0, 120.0]).await;
+
+        pointer_at(&mut app, &tab, &board, down).await;
+        pointer_at(&mut app, &tab, &board, Gesture::Up { x: 50.0, y: 100.0 }).await;
+        wait_for_rect(&mut agent, &tab, [30.0, 40.0, 50.0, 100.0]).await;
+        app.close_tab(&tab).await.unwrap();
+    });
+    drop(host);
+    server.abort();
+    println!("pointer_hold_expires_in_the_native_view passed");
 }
 
 async fn embedded_tab_history_works_through_the_sdk(clients: &mut Clients) {

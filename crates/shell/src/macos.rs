@@ -484,39 +484,7 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Sessions(command)) => {
-                            match command {
-                                SessionCommand::Refresh | SessionCommand::Stats => {}
-                                SessionCommand::End(id) => {
-                                    let _ = endpoint.end_session(&id).await;
-                                }
-                                SessionCommand::DeleteSpace(id) => {
-                                    if let Err(error) = endpoint.delete_space(&id).await {
-                                        let failed = Update::DeleteFailed(id, error.to_string());
-                                        let _ = updates.send(failed).await;
-                                    }
-                                }
-                                SessionCommand::CancelEnd(id) => {
-                                    if let Err(error) = endpoint.cancel_end(&id).await {
-                                        let failed = Update::UndoFailed(id, error.to_string());
-                                        let _ = updates.send(failed).await;
-                                    }
-                                }
-                                // In a task of its own: a space's answer
-                                // waits until this app hosts it.
-                                SessionCommand::Revive(id) => {
-                                    let (endpoint, updates) = (endpoint.clone(), updates.clone());
-                                    tokio::spawn(async move {
-                                        let revived = endpoint.revive_session(&id).await;
-                                        let error = revived.err().map(|e| e.to_string());
-                                        let _ = updates.send(Update::Revived(id, error)).await;
-                                        let sessions = endpoint.list_sessions().await.ok();
-                                        let _ = updates.send(Update::Sessions(sessions)).await;
-                                    });
-                                    continue;
-                                }
-                            }
-                            let sessions = endpoint.list_sessions().await.ok();
-                            if updates.send(Update::Sessions(sessions)).await.is_err() {
+                            if !command.run(&endpoint, updates).await {
                                 return Ok(None);
                             }
                             continue;
@@ -2685,6 +2653,33 @@ fn install(cx: &mut gpui::App) {
 }
 
 #[cfg(test)]
+fn start_test_service(
+    dir: &std::path::Path,
+) -> (
+    tokio::runtime::Runtime,
+    Arc<clast_browser_service::Service<clast_browser_engine::fake::FakeEngine>>,
+    Endpoint,
+) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = Endpoint {
+        socket: dir.join("browser.sock"),
+        state_dir: Some(dir.to_owned()),
+        token: None,
+        host_token: None,
+    };
+    let (service, owner) = clast_browser_service::Service::new(
+        clast_browser_engine::fake::FakeEngine,
+        dir.join("files"),
+    );
+    std::fs::write(dir.join("owner-token"), owner).unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&endpoint.socket).unwrap();
+        tokio::spawn(service.clone().serve(listener));
+    });
+    (runtime, service, endpoint)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use clast_browser_sdk::JoinScope;
@@ -2813,6 +2808,125 @@ mod tests {
         relaunched
             .update(cx, |shell, _, _| {
                 assert!(shell.sessions.open, "the section stays open");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_open_sessions_section_requests_and_displays_stats(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(Update::Sessions(Some(sessions_list())), window, cx);
+                shell.refresh_sessions();
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Sessions(SessionCommand::Refresh))
+                ));
+                assert!(
+                    commands.try_recv().is_err(),
+                    "closed section only refreshes sessions"
+                );
+                shell.toggle_sessions(cx);
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Sessions(SessionCommand::Refresh))
+                ));
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Sessions(SessionCommand::Stats))
+                ));
+                let stats = serde_json::from_value(serde_json::json!({
+                "sessions": [{"id": "w1", "tabs": [{"tab": "t1", "loaded": true,
+                    "js_heap_used_bytes": 1_048_576}]}],
+                "browser": {"engine": "chromium", "processes": [
+                    {"pid": 1, "kind": "browser", "cpu_percent": 2.4, "memory_bytes": 104_857_600}
+                ]},
+            })).unwrap();
+                shell.update(Update::Stats(Some(stats)), window, cx);
+                assert_eq!(
+                    shell.stats_totals().as_deref(),
+                    Some("CPU ≈2% · Memory ≈100 MB")
+                );
+                let card = shell.session_card("w1").unwrap();
+                assert!(
+                    card.iter().any(|line| line == "t1: ≈1 MB JS heap"),
+                    "{card:?}"
+                );
+                assert!(
+                    !shell
+                        .session_card("w2")
+                        .unwrap()
+                        .iter()
+                        .any(|line| line.contains("JS heap"))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_a_notification_uses_the_refreshed_sessions(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let listed = |tabs: &[&str]| -> Vec<clast_browser_sdk::SessionInfo> {
+            serde_json::from_value(serde_json::json!([{
+                "id": "w1", "created_ms": 1, "agents": 1, "tabs": tabs.len(),
+                "provenance": "explicit", "state": "active", "mode": "headless",
+                "engine": "chromium", "open_tabs": tabs,
+                "human_requests": [{"request": "h1", "tab": "t1",
+                    "reason": "login", "since_ms": 1}],
+            }]))
+            .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                use crate::alerts::{About, Alerts, Permission, Step, Target, notification_target};
+                shell.connected = true;
+                let first = listed(&["t1"]);
+                let alerts = Alerts::new(Permission::Granted).update(&first);
+                let [Step::Notify(alert)] = &alerts[..] else {
+                    panic!("expected a notification for the request: {alerts:?}");
+                };
+                assert!(matches!(&alert.about, About::Request { tab, .. } if tab == "t1"));
+                assert!(alert.text.ends_with("needs you: sign in"));
+                shell.update(Update::Sessions(Some(first)), window, cx);
+                let id = alert.id();
+                let (session, target) = notification_target(&id).unwrap();
+                shell.reveal_request(session.to_owned(), target, cx);
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Sessions(SessionCommand::Refresh))
+                ));
+                assert!(shell.watched().is_none(), "awaiting a fresh list");
+                shell.update(Update::Sessions(Some(listed(&["t1"]))), window, cx);
+                assert_eq!(shell.watched(), Some(("w1", &Tab("t1".into()))));
+                assert!(matches!(commands.try_recv(), Ok(Command::Watch(_))));
+
+                shell.reveal_request("w1".into(), Target::Tab("t2".into()), cx);
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Sessions(SessionCommand::Refresh))
+                ));
+                assert_eq!(shell.watched(), Some(("w1", &Tab("t1".into()))));
+                shell.update(Update::Sessions(Some(listed(&["t1", "t2"]))), window, cx);
+                assert_eq!(shell.watched(), Some(("w1", &Tab("t2".into()))));
+                assert!(matches!(commands.try_recv(), Ok(Command::Watch(_))));
+
+                shell.stop_watching(cx);
+                shell.reveal_request("w1".into(), Target::Tab("t2".into()), cx);
+                shell.update(Update::Sessions(Some(listed(&["t1"]))), window, cx);
+                assert!(shell.sessions_open(), "a gone tab opens its session's row");
+                assert!(shell.watched().is_none());
             })
             .unwrap();
     }
@@ -3708,44 +3822,83 @@ mod tests {
     /// and in the rail, and its tooltip names the agent.
     #[gpui::test]
     #[cfg(debug_assertions)]
-    fn a_tab_row_shows_the_joined_agent_that_used_it(cx: &mut gpui::TestAppContext) {
+    fn tab_rows_show_only_the_joined_agents_that_used_them(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (shell, cx) = cx.add_window_view(|window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, None)
         });
+        let mut frame = Frame::default();
+        frame.opened(Tab("yours".into()));
+        for (tab, grant, color, glyph) in [("t1", "g1", 6, "CC"), ("t2", "g2", 7, "CL")] {
+            frame.opened(Tab(tab.into()));
+            frame.apply(&Event::TabAgent {
+                tab: tab.into(),
+                agent: Some(clast_browser_sdk::TabAgent {
+                    grant: grant.into(),
+                    name: "Claude Code".into(),
+                    mark: clast_browser_sdk::AgentMark {
+                        color,
+                        glyph: glyph.into(),
+                    },
+                }),
+            });
+        }
         for collapsed in [false, true] {
-            cx.update(|_, cx| {
+            cx.update(|window, cx| {
                 shell.update(cx, |shell, cx| {
                     shell.sidebar_collapsed = collapsed;
-                    for tab in ["yours", "agents"] {
-                        shell.frame.opened(Tab(tab.into()));
-                    }
-                    shell.frame.apply(&Event::TabAgent {
-                        tab: "agents".into(),
-                        agent: Some(clast_browser_sdk::TabAgent {
-                            grant: "g1".into(),
-                            name: "Claude Code".into(),
-                            mark: clast_browser_sdk::AgentMark {
-                                color: 6,
-                                glyph: "CC".into(),
-                            },
-                        }),
-                    });
-                    cx.notify();
+                    shell.update(Update::Changed(frame.clone()), window, cx);
                 });
             });
             cx.run_until_parked();
-            assert!(cx.debug_bounds("tab-agent-agents").is_some());
+            assert!(cx.debug_bounds("tab-agent-t1").is_some());
+            assert!(cx.debug_bounds("tab-agent-t2").is_some());
             assert!(cx.debug_bounds("tab-agent-yours").is_none());
         }
         let tooltips = cx.read(|cx| {
             let tabs = shell.read(cx).frame.tabs();
+            let marks: Vec<_> = tabs
+                .iter()
+                .filter_map(|tab| tab.agent.as_ref())
+                .map(|agent| {
+                    (
+                        agent.grant.as_str(),
+                        agent.mark.color,
+                        agent.mark.glyph.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(marks, [("g1", 6, "CC"), ("g2", 7, "CL")]);
             let tooltip = |tab| sidebar::tab_tooltip(tab, &"Page".into(), false);
             tabs.iter().map(tooltip).collect::<Vec<_>>()
         });
-        assert_eq!(tooltips, ["Page", "Page (used by Claude Code [CC])"]);
+        assert_eq!(
+            tooltips,
+            [
+                "Page",
+                "Page (used by Claude Code [CC])",
+                "Page (used by Claude Code [CL])"
+            ]
+        );
+        for tab in ["t1", "t2"] {
+            frame.apply(&Event::TabClosed { tab: tab.into() });
+        }
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update(Update::Changed(frame), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tab-agent-t1").is_none());
+        assert!(cx.debug_bounds("tab-agent-t2").is_none());
+        cx.read(|cx| {
+            let tabs = shell.read(cx).frame.tabs();
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].tab.0, "yours");
+            assert!(tabs[0].agent.is_none());
+        });
     }
 
     /// #96: a query opens the results page of the engine `settings.toml`
