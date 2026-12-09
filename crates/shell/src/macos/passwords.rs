@@ -443,6 +443,15 @@ pub(super) fn fill_from(store: &LoginStore) {
     *FILLED_FROM.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.domain.to_string());
 }
 
+/// The security domain agents' fills read, when a check picked one.
+#[cfg(test)]
+pub(super) fn filled_from() -> Option<String> {
+    FILLED_FROM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The logins an agent may fill into the profile's pages, which the engine
 /// reads from the Keychain only at the moment it fills one.
 pub(super) struct FillableLogins;

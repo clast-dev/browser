@@ -550,10 +550,9 @@ mod tests {
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, preferences)
         });
-        // The section never reads the person's own logins.
-        act(cx, window, |shell, _, _| {
-            shell.use_login_store(store.clone())
-        });
+        // The section never reads the person's own logins. Only the shell's
+        // store: what agents' fills read is the whole process's.
+        act(cx, window, |shell, _, _| shell.logins = store.clone());
 
         let allow = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -724,6 +723,11 @@ mod tests {
         assert_eq!(allowed.error, None);
         assert!(!store.never_saves(&shop).unwrap());
         assert_eq!(store.list().unwrap(), vec![padded, renamed]);
+        assert_eq!(
+            crate::macos::passwords::filled_from(),
+            None,
+            "agents' fills still read the shell's own store"
+        );
         marked.close();
     }
 }

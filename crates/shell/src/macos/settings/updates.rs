@@ -408,6 +408,8 @@ impl Shell {
 mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead as _, BufReader, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use gpui::{TestAppContext, WindowHandle};
     use tokio::sync::mpsc;
@@ -435,10 +437,11 @@ mod tests {
 
     /// Serves a releases list at `/releases` whose alpha.2 has a Mac app (a
     /// signed fixture built in `dir`) and its `SHA256SUMS` under
-    /// `/assets/`, with a nightly and alpha.1 beside it. Returns its origin.
-    fn serve_release_feed(dir: &std::path::Path) -> String {
+    /// `/assets/`, with a nightly and alpha.1 beside it, until dropped.
+    fn serve_release_feed(dir: &std::path::Path) -> Feed {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://{address}");
         let name = update::mac_asset("0.1.0-alpha.2");
         let zip = install::fixture_zip(dir, "0.1.0-alpha.2+abc1234", &name);
         let sums = std::process::Command::new("/usr/bin/shasum")
@@ -468,8 +471,13 @@ mod tests {
             (format!("/assets/{name}"), std::fs::read(&zip).unwrap()),
             ("/assets/SHA256SUMS".to_owned(), sums.stdout),
         ]);
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let server = std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request = String::new();
                 let _ = reader.read_line(&mut request);
@@ -489,7 +497,31 @@ mod tests {
                 let _ = stream.write_all(body);
             }
         });
-        origin
+        Feed {
+            origin,
+            address,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// The release feed's server, which stops when dropped.
+    struct Feed {
+        origin: String,
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Feed {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wakes the waiting accept, which then sees the stop.
+            let _ = std::net::TcpStream::connect(self.address);
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
     }
 
     fn button(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<UpdateButton> {
@@ -506,7 +538,8 @@ mod tests {
     fn the_check_offers_the_newer_release_and_update_stages_it(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let fixtures = tempfile::tempdir().unwrap();
-        let origin = serve_release_feed(fixtures.path());
+        let server = serve_release_feed(fixtures.path());
+        let origin = &server.origin;
         let feed = format!("{origin}/releases");
         let state = tempfile::tempdir().unwrap();
         let preferences = Some(state.path().to_owned());

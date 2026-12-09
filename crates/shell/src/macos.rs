@@ -155,8 +155,14 @@ const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Dev
 
 enum Update {
     /// The agents' workspace token, when known, for Copy Workspace Token,
-    /// and the window's workspace id.
-    Ready(Frame, Arc<AppKitHost>, Option<String>, Option<String>),
+    /// and the window's workspace id. The connection always sends its
+    /// host; a test without views sends none.
+    Ready(
+        Frame,
+        Option<Arc<AppKitHost>>,
+        Option<String>,
+        Option<String>,
+    ),
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
@@ -358,7 +364,7 @@ async fn drive(
         if updates
             .send(Update::Ready(
                 session.frame().clone(),
-                host.clone(),
+                Some(host.clone()),
                 token.clone(),
                 workspace,
             ))
@@ -448,19 +454,8 @@ async fn drive(
                             continue;
                         }
                         Some(Command::History { op, text, reply }) => {
-                            if matches!(&reply, HistoryReply::Suggestions(reply) if reply.is_closed()) {
-                                continue;
-                            }
-                            let entries = history::run(&endpoint, op, text.as_deref()).await;
-                            match reply {
-                                HistoryReply::View => {
-                                    if updates.send(Update::History(entries)).await.is_err() {
-                                        return Ok(None);
-                                    }
-                                }
-                                HistoryReply::Suggestions(reply) => {
-                                    let _ = reply.send(entries.unwrap_or_default());
-                                }
+                            if !history::answer(&endpoint, op, text, reply, updates).await {
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -984,7 +979,12 @@ impl Shell {
             save_offer: None,
             fill_offers: Vec::new(),
             logins: LoginStore::shell(),
+            #[cfg(not(test))]
             agents_env: None,
+            // Settings reads the agents as it opens; a test never runs the
+            // person's CLIs.
+            #[cfg(test)]
+            agents_env: Some(crate::agents::Env::isolated()),
             guest,
             watch_view,
             page_keys,
@@ -1463,16 +1463,6 @@ impl Shell {
         }
     }
 
-    /// What a ready connection reads again: the sessions, open Settings and
-    /// History.
-    fn connection_ready(&mut self, cx: &mut Context<Self>) {
-        self.refresh_sessions();
-        self.reconnected(cx);
-        // A History view opened while connecting or restarting could not
-        // read yet; `reconnected` ends the restart first.
-        self.refresh_history(cx);
-    }
-
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
         let selected_by_agent = matches!(
@@ -1487,10 +1477,16 @@ impl Shell {
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
-                self.page.attach(host);
+                if let Some(host) = host {
+                    self.page.attach(host);
+                }
                 self.workspace_token = token;
                 self.workspace = workspace;
-                self.connection_ready(cx);
+                self.refresh_sessions();
+                self.reconnected(cx);
+                // A History view opened while connecting or restarting could
+                // not read yet; `reconnected` ends the restart first.
+                self.refresh_history(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {

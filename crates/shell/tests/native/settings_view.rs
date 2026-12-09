@@ -453,7 +453,7 @@ async fn check_as(
 
 /// With a newer build on the channel, the button beside the gear turns into
 /// Update; on the rail it opens the release page in a new tab, and in the
-/// sidebar of an installed app it starts the download. The check's states
+/// sidebar of an installed app it downloads the release. The check's states
 /// and the staged download are `macos::settings::updates`' tests.
 async fn update_button_follows_the_check(
     cx: &mut AsyncApp,
@@ -513,7 +513,7 @@ async fn update_button_follows_the_check(
     capture(cx, &native, "update-release-page").await;
     println!("ok update_button_follows_the_check");
 
-    // Run from an app bundle, the sidebar's Update starts the download.
+    // Run from an app bundle, the sidebar's Update downloads the release.
     let installed = tempfile::tempdir().unwrap();
     let bundle = installed.path().join(clast_browser_shell::install::APP);
     std::fs::create_dir_all(&bundle).unwrap();
@@ -525,17 +525,13 @@ async fn update_button_follows_the_check(
     mouse(chrome, NSEventType::MouseMoved, x, foot);
     delay(cx, Duration::from_millis(300)).await;
     click(chrome, x, foot);
-    wait_for(cx, "Update to start the download", |cx| {
+    // Waits for Restart: the download writes into `installed` until then.
+    wait_for(cx, "Update to download the release", |cx| {
         cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
-            .filter(|state| {
-                matches!(
-                    state,
-                    UpdateButton::Downloading { .. } | UpdateButton::Restart { .. }
-                )
-            })
+            .filter(|state| matches!(state, UpdateButton::Restart { .. }))
     })
     .await;
-    println!("ok update_in_the_sidebar_starts_the_download");
+    println!("ok update_in_the_sidebar_downloads_the_release");
 }
 
 /// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing

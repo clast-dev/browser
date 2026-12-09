@@ -7264,3 +7264,71 @@ async fn watching_an_animating_page_costs_little_cpu() {
     );
     assert!(core(watched) - core(baseline) < 15.0);
 }
+
+// #97, #140: the history keeps real Chromium's commits, each as its caller's.
+
+#[tokio::test]
+async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
+    // A call claims its tab's commits for a second after its reply, so the
+    // next one waits it out and each visit is its own caller's.
+    const SETTLE: Duration = Duration::from_millis(1500);
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        let state = cmd
+            .get_args()
+            .skip_while(|arg| *arg != "--state-dir")
+            .nth(1)
+            .map(PathBuf::from)
+            .unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("settings.toml"),
+            "[history]\nrecord_agents = \"on\"\n",
+        )
+        .unwrap();
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let (counter, form, editing) = (
+        format!("{base}/counter.html"),
+        format!("{base}/form.html"),
+        format!("{base}/editing.html"),
+    );
+    let tab = agent.open_tab(Some(&counter)).await.unwrap();
+    agent.navigate(&tab, &form).await.unwrap();
+    tokio::time::sleep(SETTLE).await;
+    // The person's app navigates the agent's tab: the person's visit.
+    let mut app = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    app.navigate(&tab, &editing).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let entries = loop {
+        let entries = owner.history(None, None).await.unwrap();
+        if entries.iter().any(|entry| entry.url == editing) {
+            break entries;
+        }
+        assert!(Instant::now() < deadline, "no {editing} in {entries:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let visits: Vec<_> = entries
+        .iter()
+        .map(|e| (e.url.as_str(), e.title.as_str(), e.agent.as_deref()))
+        .collect();
+    let ws = Some(grant.workspace.as_str());
+    assert_eq!(
+        visits,
+        [
+            (editing.as_str(), "Editing", None),
+            (form.as_str(), "Form", ws),
+            (counter.as_str(), "Counter", ws),
+        ]
+    );
+}
