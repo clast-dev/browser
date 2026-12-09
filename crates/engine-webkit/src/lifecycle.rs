@@ -456,7 +456,14 @@ pub(super) async fn answer_dialog(
     text: Option<String>,
 ) -> Result<()> {
     with_native(id, tab, "answer the dialog", move |tab, reply| {
-        let _ = reply.send(tab.dialogs.answer(accept, text.as_deref()));
+        let answered = tab.dialogs.answer(accept, text.as_deref());
+        if answered.is_err() {
+            return drop(reply.send(answered));
+        }
+        // The release a dialog blocked goes before the call returns.
+        crate::pointer::release_blocked(tab.view.clone(), move || {
+            let _ = reply.send(answered);
+        });
     })
     .await
 }

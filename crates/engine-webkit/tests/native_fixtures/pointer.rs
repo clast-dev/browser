@@ -550,6 +550,49 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let hovered = eval_until(run_loop, &view, log, |v| v.contains("hover 40,40"));
     assert!(hovered.contains("hover 40,40"), "{hovered}");
 
+    // A script that opens a second dialog as soon as the first is answered
+    // can have it open before the service's release arrives. That release
+    // is refused, and the page still gets its one `mouseup` after the
+    // second answer (#231).
+    eval(
+        run_loop,
+        &view,
+        "window.ups = 0; board.addEventListener('mouseup', () => { ups += 1; }); \
+         board.addEventListener('mousedown', () => { alert('first'); alert('second'); }, { once: true }); ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let at = [50.0, 50.0];
+        let pressed = shared.mouse(&tab_id, Mouse::Down(at)).await;
+        assert!(
+            matches!(pressed, Err(EngineError::DialogOpened(_))),
+            "{pressed:?}"
+        );
+        shared.answer_dialog(&tab_id, true, None).await.unwrap();
+        for _ in 0..500 {
+            if shared.dialog(&tab_id).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(shared.dialog(&tab_id).await.unwrap().is_some());
+        assert!(matches!(
+            shared.release_pointer(&tab_id).await,
+            Err(EngineError::DialogOpen(_))
+        ));
+        shared.answer_dialog(&tab_id, true, None).await.unwrap();
+    });
+    assert_eq!(eval(run_loop, &view, "String(ups)"), "1");
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let at = [50.0, 50.0];
+        shared.mouse(&tab_id, Mouse::Down(at)).await.unwrap();
+        shared.mouse(&tab_id, Mouse::Up(at)).await.unwrap();
+    });
+    assert_eq!(eval(run_loop, &view, "String(ups)"), "2");
+
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");
     assert!(!window.isKeyWindow());

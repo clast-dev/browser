@@ -419,8 +419,8 @@ impl WebKitContext {
     }
 
     /// [`Self::on_page`] for a button release: with a dialog open it does
-    /// not reach the blocked page, but the hold it ends still goes, so
-    /// input after the answer starts with the button up.
+    /// not reach the blocked page, so the hold stays until a dialog's answer
+    /// sends the release, and input after it starts with the button up.
     async fn on_page_releasing<T: Send + 'static>(
         &self,
         tab: &TabId,
@@ -433,16 +433,16 @@ impl WebKitContext {
         + 'static,
     ) -> Result<T> {
         let start = dialog::Start::default();
-        let forget = pointer::forget;
-        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), forget, work);
+        let block = pointer::block_release;
+        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), block, work);
         let released = dialog::until_opened(self.shown(tab), start, page).await;
         if matches!(
             released,
             Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_))
         ) {
             // The release may not have reached AppKit before the dialog
-            // ended it, so the hold goes on its own.
-            lifecycle::on_view(self.id, tab, pointer::forget);
+            // ended it: the hold waits for the answer, which sends it.
+            lifecycle::on_view(self.id, tab, pointer::block_release);
         }
         released
     }
