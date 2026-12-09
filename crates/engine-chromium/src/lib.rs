@@ -883,6 +883,9 @@ struct Tab {
     /// freeze or a wake is sent, so a call that wakes the tab never runs
     /// on a page a freeze reaches after it.
     frozen: Mutex<bool>,
+    /// Only one trace call may own this session's completion event and
+    /// stream, including when its client has gone away.
+    trace_call: Arc<Mutex<()>>,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
@@ -1752,6 +1755,7 @@ impl Shared {
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
             frozen: Mutex::default(),
+            trace_call: Default::default(),
             tracing: Default::default(),
             recording: Mutex::default(),
             streaming: AtomicBool::default(),
@@ -4274,6 +4278,10 @@ impl Context for ChromiumContext {
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {
         let tab = self.tab(tab).await?;
+        let _call = tab
+            .trace_call
+            .try_lock()
+            .map_err(|_| EngineError::Busy("a trace call is in progress on this tab".into()))?;
         // A trace is browser-wide: one that starts after its call was
         // dropped or timed out would block every other trace with no tab
         // marked as tracing. Only a start that succeeded is ended, and its
@@ -4315,13 +4323,21 @@ impl Context for ChromiumContext {
 
     async fn trace_stop(&self, tab: &TabId, out: &Path) -> Result<TraceSummary> {
         let tab = self.tab(tab).await?;
+        let call = tab
+            .trace_call
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| EngineError::Busy("a trace call is in progress on this tab".into()))?;
         let (this, out) = (self.0.clone(), out.to_owned());
         // Its own task: a dropped call still ends the trace, clears the
         // tab's tracing mark (or it could never be unloaded) and closes the
         // trace's data stream in the browser.
-        tokio::spawn(async move { this.collect_trace(&tab, &out).await })
-            .await
-            .map_err(|e| EngineError::Engine(format!("trace: {e}")))?
+        tokio::spawn(async move {
+            let _call = call;
+            this.collect_trace(&tab, &out).await
+        })
+        .await
+        .map_err(|e| EngineError::Engine(format!("trace: {e}")))?
     }
 
     async fn record_start(&self, tab: &TabId, out: &Path) -> Result<()> {
@@ -6097,6 +6113,37 @@ mod tests {
             assert!(Instant::now() < deadline, "the tab never unloaded");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Dropping the caller leaves its collection in flight. A second stop
+    /// must never consume the same Chromium trace stream.
+    #[tokio::test]
+    async fn a_second_stop_cannot_read_the_dropped_stops_stream() {
+        let (_chromium, context) = capped_context(1).await;
+        let tab = context.open_tab(None).await.unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let first = out.path().join("first.json");
+        let second = out.path().join("second.json");
+        context.trace_start(&tab).await.unwrap();
+        let mut stop = Box::pin(context.trace_stop(&tab, &first));
+        let waker = std::task::Waker::noop();
+        assert!(
+            stop.as_mut()
+                .poll(&mut std::task::Context::from_waker(waker))
+                .is_pending()
+        );
+        drop(stop);
+
+        let refused = context.trace_stop(&tab, &second).await;
+        assert!(matches!(refused, Err(EngineError::Busy(_))), "{refused:?}");
+        assert!(!second.exists());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !first.exists() {
+            assert!(Instant::now() < deadline, "the first trace was never saved");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let json: Value = serde_json::from_slice(&std::fs::read(first).unwrap()).unwrap();
+        assert!(!json["traceEvents"].as_array().unwrap().is_empty());
     }
 
     /// A trace start dropped before Chromium answered: the trace it
