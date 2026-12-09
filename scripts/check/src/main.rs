@@ -107,7 +107,8 @@ fn programs(repo: &Path) -> std::io::Result<Vec<Program>> {
 fn declared_mods(main: &str) -> BTreeSet<&str> {
     main.lines()
         .filter_map(|line| {
-            let line = line.trim();
+            // A trailing `// comment` does not change the declaration.
+            let line = line.split("//").next().unwrap_or("").trim();
             let line = line
                 .strip_prefix("pub(crate) ")
                 .or_else(|| line.strip_prefix("pub "))
@@ -479,9 +480,9 @@ mod tests {
         let write = |path: PathBuf, text: &str| std::fs::write(path, text).unwrap();
         write(
             program.join("main.rs"),
-            "//! Tests.\n\nmod listed;\npub mod public;\n#[cfg(unix)]\nmod gated;\n",
+            "//! Tests.\n\nmod listed;\npub mod public;\n#[cfg(unix)]\nmod gated;\nmod noted; // why\n// mod forgotten;\n",
         );
-        for name in ["listed", "public", "gated", "forgotten"] {
+        for name in ["listed", "public", "gated", "noted", "forgotten"] {
             write(program.join(format!("{name}.rs")), "");
         }
         write(program.join("nested/mod.rs"), "");
