@@ -58,8 +58,7 @@ impl Launcher {
         token: &str,
         exited: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<(HostProcess, ChildStdout)> {
-        let mut command = Command::new(&self.exe);
-        command
+        let mut child = Command::new(&self.exe)
             .arg("firefox-host")
             .arg("--socket")
             .arg(&self.socket)
@@ -67,25 +66,8 @@ impl Launcher {
             .arg(&self.cache_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(target_os = "linux")]
-        {
-            let parent = std::process::id() as libc::pid_t;
-            // SAFETY: only async-signal-safe calls run before exec. The
-            // daemon may exit while this child is blocked in installation.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let mut child = command.spawn()?;
+            .kill_on_drop(true)
+            .spawn()?;
         // The token goes over stdin, not argv or the environment, so no
         // process list shows it and Firefox does not inherit it.
         let mut stdin = child.stdin.take().expect("piped");
