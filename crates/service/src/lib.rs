@@ -1104,13 +1104,13 @@ impl<E: Engine> Service<E> {
         live
     }
 
-    /// A crashed browser taken out of `slot`: marked first, so a cancelled
-    /// call cannot leave it unmarked, then its process reaped, then every
-    /// workspace told.
+    /// A crashed browser taken out of `slot`: recorded as crashed, in the
+    /// slot and by `mark_crashed` before its first await, so a cancelled
+    /// call cannot leave it unrecorded; then its process reaped.
     async fn crashed_in(&self, slot: &mut Slot<E>, r: &Running<E>) {
         slot.crashed = true;
-        r.engine.close().await;
         self.mark_crashed(r.generation).await;
+        r.engine.close().await;
     }
 
     /// Ends every browser and starts none after, waiting for each process

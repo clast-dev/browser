@@ -1681,12 +1681,16 @@ impl Shared {
         (!items.is_empty()).then_some((origin, items))
     }
 
-    /// Has the next documents of `tab` write `storage` back before their own
-    /// scripts run: a top-level one of its origin whose sessionStorage is
-    /// still empty, so a document after the first keeps what that one
-    /// changed. Until [`Shared::restored_session_storage`], once the first
-    /// navigation is done.
-    async fn restore_session_storage(&self, tab: &Tab, storage: &SessionStorage) -> Result<()> {
+    /// Has the next top-level document of `tab` on the origin of `storage`
+    /// write its items back before its own scripts run. Once: the script
+    /// goes when that document commits, so a page that takes the items and
+    /// redirects within the origin does not get them back (Codex review on
+    /// #321), and at the latest with [`Shared::restored_session_storage`].
+    async fn restore_session_storage(
+        &self,
+        tab: &Arc<Tab>,
+        storage: &SessionStorage,
+    ) -> Result<()> {
         let (origin, items) = storage;
         let source = format!(
             "if (window === top && location.origin === {} && sessionStorage.length === 0) \
@@ -1694,6 +1698,7 @@ impl Shared {
             json!(origin),
             json!(items),
         );
+        let mut events = self.cdp.subscribe();
         let added = self
             .call_any(
                 tab,
@@ -1705,6 +1710,41 @@ impl Shared {
         *tab.restoring_storage
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(script);
+        let (cdp, origin, page) = (self.cdp.clone(), origin.clone(), Arc::downgrade(tab));
+        tokio::spawn(async move {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                let Some(tab) = page.upgrade() else { return };
+                let frame = &event.params["frame"];
+                if event.session.as_deref() != Some(&tab.session)
+                    || event.method != "Page.frameNavigated"
+                    || frame.get("parentId").is_some()
+                {
+                    continue;
+                }
+                let at = frame["url"].as_str().and_then(site_data::origin);
+                let mut restoring = tab
+                    .restoring_storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if restoring.is_some() && at.as_deref() != Some(origin.as_str()) {
+                    continue;
+                }
+                if let Some(script) = restoring.take() {
+                    let script = json!({ "identifier": script });
+                    cdp.send_and_forget(
+                        Some(&tab.session),
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        script,
+                    );
+                }
+                return;
+            }
+        });
         Ok(())
     }
 
@@ -5607,7 +5647,10 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let page = "<script>document.title = 'seen=' + sessionStorage.getItem('k')</script>";
+            // A page that finds `consume` takes the items and moves on.
+            let page = "<script>document.title = 'seen=' + sessionStorage.getItem('k'); \
+                if (sessionStorage.getItem('consume')) { sessionStorage.clear(); \
+                location.replace('/?after'); }</script>";
             while let Ok((mut stream, _)) = listener.accept().await {
                 let _ = stream.read(&mut [0; 4096]).await;
                 let response = format!(
@@ -5655,6 +5698,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(context.tab_info(&tab).await.unwrap().title, "seen=v");
+
+        // Written back once: a page that takes the items and redirects
+        // within the origin does not get them back there.
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let consume = json!({ "expression": "sessionStorage.setItem('consume', '1')" });
+        (context.cdp)
+            .call(Some(&session), "Runtime.evaluate", consume)
+            .await
+            .unwrap();
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        context.tab(&tab).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            let info = context.tab_info(&tab).await.unwrap();
+            if info.url.ends_with("?after") && info.title.starts_with("seen=") {
+                break info;
+            }
+            assert!(Instant::now() < deadline, "{info:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(info.title, "seen=null");
     }
 
     /// Time a call spends using a tab is not idle time: a call longer than
