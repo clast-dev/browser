@@ -480,12 +480,17 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
                     notifier.post(&alert);
                 }
             }
-            // The menu and the window's own prompt show a join; the
-            // window's prompt shows a sign-in.
+            // The menu and the window's own prompt show a join.
             Step::Banner(Alert {
-                about: About::Join { .. } | About::Signin(_),
+                about: About::Join { .. },
                 ..
             }) => {}
+            // Only the window's prompt shows a sign-in: without a
+            // notification, put it on screen, or the request times out.
+            Step::Banner(Alert {
+                about: About::Signin(_),
+                ..
+            }) => show_for_signin(cx),
             Step::Banner(alert) => {
                 if alert.one_off() && cx.windows().is_empty() {
                     continue;
