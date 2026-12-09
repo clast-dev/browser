@@ -7309,26 +7309,27 @@ async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
         .unwrap();
     app.navigate(&tab, &editing).await.unwrap();
 
+    // A visit is recorded at its commit and titled later, so wait for the
+    // whole history, not just the last URL.
+    let ws = Some(grant.workspace.clone());
+    let expected = [
+        (editing.clone(), "Editing".to_owned(), None),
+        (form.clone(), "Form".to_owned(), ws.clone()),
+        (counter.clone(), "Counter".to_owned(), ws),
+    ];
     let deadline = Instant::now() + Duration::from_secs(10);
-    let entries = loop {
-        let entries = owner.history(None, None).await.unwrap();
-        if entries.iter().any(|entry| entry.url == editing) {
-            break entries;
+    loop {
+        let visits: Vec<_> = owner
+            .history(None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.url, e.title, e.agent))
+            .collect();
+        if visits == expected || Instant::now() >= deadline {
+            assert_eq!(visits, expected, "history by url, title and owner");
+            break;
         }
-        assert!(Instant::now() < deadline, "no {editing} in {entries:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    let visits: Vec<_> = entries
-        .iter()
-        .map(|e| (e.url.as_str(), e.title.as_str(), e.agent.as_deref()))
-        .collect();
-    let ws = Some(grant.workspace.as_str());
-    assert_eq!(
-        visits,
-        [
-            (editing.as_str(), "Editing", None),
-            (form.as_str(), "Form", ws),
-            (counter.as_str(), "Counter", ws),
-        ]
-    );
+    }
 }
