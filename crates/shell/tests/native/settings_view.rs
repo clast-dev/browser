@@ -759,7 +759,7 @@ pub(crate) fn run() {
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
             let window = open_shell(cx, runtime.handle(), Ok(endpoint), focus_tests);
-            let shell = window
+            let shell: Entity<Shell> = window
                 .update(cx, |root, _, _| {
                     root.view().clone().downcast().ok().unwrap()
                 })
