@@ -46,7 +46,7 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
         "the app is built beside the daemon"
     );
 
-    let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
+    let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
 
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
@@ -163,7 +163,7 @@ async fn store_deleted(ours: &str) {
 /// Held by each test that creates a WebKit workspace, so one test's new
 /// store is the only one that appears while it runs, also from tests in
 /// other checkouts.
-async fn only_store_user() -> (Option<std::fs::File>, tokio::sync::MutexGuard<'static, ()>) {
+async fn only_store_user() -> (window_lock::Desktop, tokio::sync::MutexGuard<'static, ()>) {
     static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let here = STORES.lock().await;
     let everywhere = tokio::task::spawn_blocking(window_lock::acquire);
@@ -199,7 +199,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let _one = only_store_user().await;
     let (_daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
-    let _host = EngineHost(instance.clone());
+    let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let before = stores();
 
@@ -291,7 +291,7 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
     let _one = only_store_user().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
-    let _host = EngineHost(instance.clone());
+    let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let before = stores();
     let grant = owner(&endpoint).await.create_webkit_workspace().await;
@@ -388,7 +388,7 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
     let _one = only_store_user().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
-    let _host = EngineHost(instance.clone());
+    let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let read = format!("{base}/read");
     let before = stores();
@@ -545,7 +545,7 @@ async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
     let _one = only_store_user().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
-    let _host = EngineHost(instance.clone());
+    let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let at = |host: &str| format!("{}/read", base.replace("127.0.0.1", host));
     let before = stores();
@@ -634,7 +634,7 @@ async fn the_bundled_app_keeps_a_hidden_page_running_while_idle() {
         .unwrap_or(600);
     let (_daemon, endpoint) =
         daemon::start_from(app.join("Contents/MacOS/clast-browserd"), None).await;
-    let _host = EngineHost(endpoint.socket.with_extension("shell.sock"));
+    let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let grant = Client::connect(&endpoint.socket, &owner)

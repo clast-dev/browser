@@ -497,10 +497,12 @@ mod tests {
         ] {
             assert_eq!(windows(&[path]), [program], "{path}");
         }
-        // The service's test of the same name needs no window, and a deleted
-        // window program names no `--test` that no longer exists.
+        // The service's test of the same name and the lock's own test need no
+        // window, and a deleted window program names no `--test` that no
+        // longer exists.
         for path in [
             "crates/service/tests/spaces.rs",
+            "crates/service/tests/window_lock.rs",
             "crates/shell/tests/gone.rs",
             "tests/support/service_state.rs",
         ] {

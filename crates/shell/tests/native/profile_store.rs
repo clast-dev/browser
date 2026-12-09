@@ -528,7 +528,7 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     let state_dir = endpoint.state_dir.clone().unwrap();
     let socket = endpoint.socket.clone();
     let read = format!("{base}/read");
-    let _hidden = crate::hidden_app::EngineHost(endpoint.socket.with_extension("shell.sock"));
+    let _hidden = crate::hidden_app::EngineHost::new(endpoint.socket.with_extension("shell.sock"));
     let before = crate::hidden_app::stores();
     let (first, text) = on_runtime(runtime, async move {
         let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();

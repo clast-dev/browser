@@ -6,7 +6,17 @@
 /// id behind its instance socket in the test's own state directory: it runs
 /// in its own process group and outlives the daemon. Other sessions' apps
 /// are never touched. Looked up at drop, so a failed start is cleaned too.
-pub struct EngineHost(pub std::path::PathBuf);
+pub struct EngineHost(std::path::PathBuf);
+
+impl EngineHost {
+    /// For the app that listens on `instance`. A test that is stopped for
+    /// keeping the desktop too long never drops this: the limit then ends
+    /// the app, by the same socket.
+    pub fn new(instance: std::path::PathBuf) -> Self {
+        crate::window_lock::owns(&instance);
+        Self(instance)
+    }
+}
 
 impl Drop for EngineHost {
     fn drop(&mut self) {
