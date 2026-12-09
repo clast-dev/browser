@@ -891,22 +891,32 @@ pub struct Carried {
     pub site_data: SiteData,
 }
 
-/// A context's cookies and localStorage across an engine sleep, in the form
-/// of the engine that saved them; only that engine reads them. They hold
-/// credentials: kept in memory only, and `Debug` shows counts, not values.
+/// What a context's site data needs across an engine sleep beyond what the
+/// engine keeps on disk, in the form of the engine that saved it; only that
+/// engine reads it. It holds credentials: kept in memory only, and `Debug`
+/// shows counts, not values.
 #[derive(Clone, Default, PartialEq)]
 pub struct SiteData {
     /// Every cookie, session cookies included, as the engine reports it.
     pub cookies: Vec<serde_json::Value>,
-    /// Each origin's localStorage items, in no particular order.
-    pub local_storage: Vec<(String, Vec<(String, String)>)>,
+    /// Each unloaded tab's sessionStorage items, with the top-level origin
+    /// they belong to: closing a page erases them.
+    pub session_storage: Vec<(TabId, String, StorageItems)>,
+    /// Unpartitioned cookies taken out while the engine slept
+    /// ([`Engine::forget_cookies`]): the next engine deletes them from what
+    /// it kept on disk before any tab loads.
+    pub revoked: Vec<CookieKey>,
 }
+
+/// Web storage items, each key with its value.
+pub type StorageItems = Vec<(String, String)>;
 
 impl std::fmt::Debug for SiteData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SiteData")
             .field("cookies", &self.cookies.len())
-            .field("local_storage_origins", &self.local_storage.len())
+            .field("session_storage_tabs", &self.session_storage.len())
+            .field("revoked", &self.revoked.len())
             .finish()
     }
 }
@@ -1439,6 +1449,13 @@ pub trait Engine: Send + Sync + 'static {
     /// its contexts can do nothing more. The service then starts another.
     fn exited(&self) -> bool {
         false
+    }
+
+    /// Ends the browser and waits until its process is gone; an engine that
+    /// keeps site data on disk writes it out first. [`Engine::exited`] is
+    /// true after. Does nothing for an engine without a process of its own.
+    fn close(&self) -> impl Future<Output = ()> + Send {
+        async {}
     }
 
     /// Each of the browser's processes, with CPU sampled over about one

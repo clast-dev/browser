@@ -20,7 +20,7 @@ mod trace;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -466,6 +466,12 @@ pub struct LaunchOptions {
     /// Viewport of new tabs in CSS pixels; Chromium's default (800×600)
     /// when unset.
     pub window_size: Option<(u32, u32)>,
+    /// A profile directory the caller owns and keeps across launches (#48):
+    /// the browser then has one context, its default one, whose site data
+    /// stays there after [`Engine::close`]. Unset, the browser gets a
+    /// temporary profile that goes with it, and a fresh context for each
+    /// [`Engine::create_context`].
+    pub profile: Option<PathBuf>,
 }
 
 impl Default for LaunchOptions {
@@ -474,9 +480,14 @@ impl Default for LaunchOptions {
             no_sandbox: false,
             call_timeout: CALL_TIMEOUT,
             window_size: None,
+            profile: None,
         }
     }
 }
+
+/// How long a browser gets to write its profile and quit before it is
+/// killed ([`Engine::close`]).
+const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Longest side of a full-page or element capture in CSS pixels:
 /// Chromium's largest texture. A longer page (infinite scroll) or element is
@@ -509,6 +520,8 @@ const RECORDING_MAX_SIDE: u32 = 1920;
 
 pub struct Chromium {
     browser: Browser,
+    /// Launched with [`LaunchOptions::profile`]: contexts are its default one.
+    profiled: bool,
 }
 
 impl Chromium {
@@ -529,7 +542,20 @@ impl Chromium {
             )
             .await
             .map_err(engine)?;
-        Ok(Self { browser })
+        let chromium = Self {
+            browser,
+            profiled: opts.profile.is_some(),
+        };
+        if chromium.profiled {
+            // The blank page the browser starts with would sit in the one
+            // context, costing a renderer and showing as no tab.
+            for target in chromium.page_targets().await? {
+                let close = json!({ "targetId": target });
+                let closed = chromium.browser.cdp.call(None, "Target.closeTarget", close);
+                closed.await.map_err(engine)?;
+            }
+        }
+        Ok(chromium)
     }
 
     pub fn pid(&self) -> u32 {
@@ -539,6 +565,10 @@ impl Chromium {
     /// Open page targets in the whole browser. For tests and diagnostics;
     /// no client reaches this.
     pub async fn page_count(&self) -> Result<usize> {
+        Ok(self.page_targets().await?.len())
+    }
+
+    async fn page_targets(&self) -> Result<Vec<String>> {
         let reply = self
             .browser
             .cdp
@@ -548,10 +578,11 @@ impl Chromium {
         Ok(reply
             .get("targetInfos")
             .and_then(Value::as_array)
-            .map_or(0, |t| {
+            .map_or(Vec::new(), |t| {
                 t.iter()
                     .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                    .count()
+                    .filter_map(|t| t.get("targetId")?.as_str().map(str::to_owned))
+                    .collect()
             }))
     }
 }
@@ -568,11 +599,25 @@ impl Engine for Chromium {
     }
 
     async fn create_context(&self) -> Result<ChromiumContext> {
-        self.context_with(json!({ "disposeOnDetach": false })).await
+        if !self.profiled {
+            return self.context_with(json!({ "disposeOnDetach": false })).await;
+        }
+        // The default context keeps its site data in the profile; it is
+        // never disposed.
+        let reply = (self.browser.cdp)
+            .call(None, "Target.getBrowserContexts", json!({}))
+            .await
+            .map_err(engine)?;
+        let id = str_field(&reply, "defaultBrowserContextId")?;
+        Ok(self.context(id, false))
     }
 
     fn exited(&self) -> bool {
         self.browser.cdp.exited()
+    }
+
+    async fn close(&self) {
+        self.browser.close(CLOSE_WITHIN).await;
     }
 
     async fn process_stats(&self) -> Result<Vec<clast_browser_engine::ProcessStats>> {
@@ -604,20 +649,22 @@ impl Chromium {
             .call_creating(None, "Target.createBrowserContext", params, dispose_late)
             .await
             .map_err(engine)?;
-        let events = tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0;
-        let origins = Arc::new(site_data::Origins::default());
-        site_data::watch(events.subscribe(), Arc::downgrade(&origins));
-        Ok(ChromiumContext(Arc::new(Shared {
-            cdp,
-            context: str_field(&reply, "browserContextId")?,
+        Ok(self.context(str_field(&reply, "browserContextId")?, true))
+    }
+
+    /// A handle on browser context `id`, disposed with it when `dispose`.
+    fn context(&self, id: String, dispose: bool) -> ChromiumContext {
+        ChromiumContext(Arc::new(Shared {
+            cdp: self.browser.cdp.clone(),
+            context: id,
+            dispose,
             tabs: Mutex::default(),
             gone: std::sync::Mutex::default(),
             next_tab: AtomicU64::new(1),
             budget: std::sync::Mutex::default(),
-            events,
+            events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
-            origins,
-        })))
+        }))
     }
 }
 
@@ -645,6 +692,9 @@ mod shared {
     pub struct Shared {
         pub(crate) cdp: Arc<Cdp>,
         pub(crate) context: String,
+        /// A context this handle created, which goes with it; never a
+        /// browser's default one.
+        pub(crate) dispose: bool,
         pub(crate) tabs: Mutex<HashMap<String, Slot>>,
         /// The latest [`GONE_KEPT`] tabs the browser closed without a client
         /// asking, already sent as `Closed`: a client's close racing it
@@ -657,8 +707,6 @@ mod shared {
         /// Tab events for [`Context::events`], from each tab's watcher.
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
         pub(crate) lifecycle: TabLifecycle,
-        /// Where its tabs have been, for the localStorage a sleep carries.
-        pub(crate) origins: Arc<site_data::Origins>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -666,6 +714,9 @@ mod shared {
     /// browser until it exits (#905: ended sessions).
     impl Drop for Shared {
         fn drop(&mut self) {
+            if !self.dispose {
+                return;
+            }
             self.cdp.send_and_forget(
                 None,
                 "Target.disposeBrowserContext",
@@ -718,7 +769,17 @@ struct Parked {
     loading: Arc<navigation::Loading>,
     /// Its page is still being closed: until then it counts as loaded.
     closing: bool,
+    /// The sessionStorage its page had, which the close erased: written
+    /// back before the page's scripts run when it loads again.
+    session_storage: Option<SessionStorage>,
 }
+
+/// A page's sessionStorage items and the top-level origin they belong to.
+type SessionStorage = (String, Vec<(String, String)>);
+
+/// How long an unload waits for a page's sessionStorage; a page that does
+/// not answer unloads without it.
+const SESSION_STORAGE_WITHIN: Duration = Duration::from_secs(2);
 
 impl Slot {
     /// Whether a page in the browser belongs to it, for the budget.
@@ -951,6 +1012,9 @@ struct Tab {
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
+    /// The script writing back the sessionStorage of the unloaded tab this
+    /// page replaced, until its first navigation is done.
+    restoring_storage: std::sync::Mutex<Option<String>>,
 }
 
 /// A density override: `scale` pixels per CSS pixel for a viewport of
@@ -1265,10 +1329,15 @@ impl Shared {
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let _restoring = restoring.lock().await;
-        let (info, log, loading) = match self
+        let (info, log, loading, session_storage) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
-                Slot::Unloaded(p) => Ok((p.info.clone(), p.log.clone(), p.loading.clone())),
+                Slot::Unloaded(p) => Ok((
+                    p.info.clone(),
+                    p.log.clone(),
+                    p.loading.clone(),
+                    p.session_storage.clone(),
+                )),
             })
             .await?
         {
@@ -1298,6 +1367,11 @@ impl Shared {
         let fresh = Arc::new(fresh);
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
+        // Also for a blank load: the navigation the caller makes next may
+        // stay on the origin.
+        if let Some(storage) = &session_storage {
+            self.restore_session_storage(&fresh, storage).await?;
+        }
         if let Some(wait) = wait {
             {
                 let mut registry = self.tabs.lock().await;
@@ -1306,8 +1380,10 @@ impl Shared {
                 };
                 parked.restoring_page = Arc::downgrade(&fresh);
             }
+            let navigated = self.navigate_registered(&fresh, &url, wait).await;
+            self.restored_session_storage(&fresh).await;
             let mut dialog = false;
-            if let Err(e) = self.navigate_registered(&fresh, &url, wait).await {
+            if let Err(e) = navigated {
                 // A page that no longer loads (server gone) still comes back
                 // as the browser's error page. Unless a page is confirmed to
                 // have committed, fail: the tab stays unloaded for a retry.
@@ -1416,6 +1492,7 @@ impl Shared {
                 restoring_page: Weak::new(),
                 loading: Arc::default(),
                 closing: true,
+                session_storage: None,
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -1424,6 +1501,10 @@ impl Shared {
             .await;
         // Read while no call can change the page: what it shows now.
         let info = self.target_info(target).await;
+        let session_storage = match &info {
+            Ok((url, _)) => self.session_storage(&tab, url).await,
+            Err(_) => None,
+        };
         let closed = match &info {
             Ok(_) => self
                 .cdp
@@ -1453,6 +1534,7 @@ impl Shared {
                     p.info.title = title;
                     p.info.revision = tab.revision.get();
                     p.closing = false;
+                    p.session_storage = session_storage;
                 }
                 true
             }
@@ -1581,6 +1663,103 @@ impl Shared {
             .get("targetInfo")
             .ok_or_else(|| EngineError::Engine("CDP reply without targetInfo".into()))?;
         Ok((str_field(info, "url")?, str_field(info, "title")?))
+    }
+
+    /// The sessionStorage of the page's top-level origin, `url`'s, read
+    /// through the inspector so no page script can change what is read.
+    /// `None` when it is empty or not read within [`SESSION_STORAGE_WITHIN`].
+    async fn session_storage(&self, tab: &Tab, url: &str) -> Option<SessionStorage> {
+        let origin = site_data::origin(url)?;
+        let storage = json!({ "storageId": { "securityOrigin": origin, "isLocalStorage": false } });
+        let read = self.call_any(tab, "DOMStorage.getDOMStorageItems", storage);
+        let mut reply = tokio::time::timeout(SESSION_STORAGE_WITHIN, read)
+            .await
+            .ok()?
+            .ok()?;
+        let items: Vec<(String, String)> =
+            serde_json::from_value(reply.get_mut("entries")?.take()).ok()?;
+        (!items.is_empty()).then_some((origin, items))
+    }
+
+    /// Has the next top-level document of `tab` on the origin of `storage`
+    /// write its items back before its own scripts run. Once: the script
+    /// goes when that document commits, so a page that takes the items and
+    /// redirects within the origin does not get them back (Codex review on
+    /// #321), and at the latest with [`Shared::restored_session_storage`].
+    async fn restore_session_storage(
+        &self,
+        tab: &Arc<Tab>,
+        storage: &SessionStorage,
+    ) -> Result<()> {
+        let (origin, items) = storage;
+        let source = format!(
+            "if (window === top && location.origin === {} && sessionStorage.length === 0) \
+             for (const [k, v] of {}) sessionStorage.setItem(k, v);",
+            json!(origin),
+            json!(items),
+        );
+        let mut events = self.cdp.subscribe();
+        let added = self
+            .call_any(
+                tab,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": source }),
+            )
+            .await?;
+        let script = str_field(&added, "identifier")?;
+        *tab.restoring_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(script);
+        let (cdp, origin, page) = (self.cdp.clone(), origin.clone(), Arc::downgrade(tab));
+        tokio::spawn(async move {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                let Some(tab) = page.upgrade() else { return };
+                let frame = &event.params["frame"];
+                if event.session.as_deref() != Some(&tab.session)
+                    || event.method != "Page.frameNavigated"
+                    || frame.get("parentId").is_some()
+                {
+                    continue;
+                }
+                let at = frame["url"].as_str().and_then(site_data::origin);
+                let mut restoring = tab
+                    .restoring_storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if restoring.is_some() && at.as_deref() != Some(origin.as_str()) {
+                    continue;
+                }
+                if let Some(script) = restoring.take() {
+                    let script = json!({ "identifier": script });
+                    cdp.send_and_forget(
+                        Some(&tab.session),
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        script,
+                    );
+                }
+                return;
+            }
+        });
+        Ok(())
+    }
+
+    /// Ends [`Shared::restore_session_storage`] for `tab`, if it runs.
+    async fn restored_session_storage(&self, tab: &Tab) {
+        let script = tab
+            .restoring_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(script) = script {
+            let script = json!({ "identifier": script });
+            let removed = self.call_any(tab, "Page.removeScriptToEvaluateOnNewDocument", script);
+            let _ = removed.await;
+        }
     }
 
     /// A new blank page target in this context. If the reply only comes
@@ -1800,6 +1979,7 @@ impl Shared {
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
+            restoring_storage: std::sync::Mutex::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -3115,17 +3295,23 @@ impl Context for ChromiumContext {
         let listed = self.list_tabs().await?;
         let registry = self.tabs.lock().await;
         let mut tabs = Vec::with_capacity(listed.len());
+        let mut session_storage = Vec::new();
         for (id, info) in listed {
             let next_ref = match registry.get(&id.0) {
-                Some(Slot::Unloaded(p)) => p.refs.next,
+                Some(Slot::Unloaded(p)) => {
+                    if let Some((origin, items)) = &p.session_storage {
+                        session_storage.push((id.clone(), origin.clone(), items.clone()));
+                    }
+                    p.refs.next
+                }
                 Some(Slot::Live(t)) => t.refs.lock().await.next,
                 None => continue,
             };
             tabs.push((id, info, next_ref));
         }
         drop(registry);
-        let urls = tabs.iter().map(|(_, info, _)| info.url.as_str());
-        let site_data = site_data::save(&self.cdp, &self.context, &self.origins, urls).await?;
+        let mut site_data = site_data::save(&self.cdp, &self.context).await?;
+        site_data.session_storage = session_storage;
         Ok(Carried {
             tabs,
             next_tab: self.next_tab.load(Ordering::Relaxed),
@@ -3143,11 +3329,17 @@ impl Context for ChromiumContext {
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
         // Before any tab can load: its page finds its logins in place.
-        site_data::restore(&self.cdp, &self.context, &self.origins, &carried.site_data).await?;
+        site_data::restore(&self.cdp, &self.context, &carried.site_data).await?;
+        let mut session_storage: HashMap<TabId, SessionStorage> =
+            (carried.site_data.session_storage)
+                .into_iter()
+                .map(|(tab, origin, items)| (tab, (origin, items)))
+                .collect();
         let mut registry = self.tabs.lock().await;
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
+            let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
             let parked = Parked {
@@ -3166,6 +3358,7 @@ impl Context for ChromiumContext {
                 restoring_page: Weak::new(),
                 loading: Arc::default(),
                 closing: false,
+                session_storage,
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
         }
@@ -3420,7 +3613,9 @@ impl Context for ChromiumContext {
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         let (tab, restored) = self.loaded(tab, true).await?;
         let _busy = tab.busy.lock().await;
-        self.navigate_tab(&tab, url).await?;
+        let navigated = self.navigate_tab(&tab, url).await;
+        self.restored_session_storage(&tab).await;
+        navigated?;
         // A tab restored at about:blank must not go back to it either.
         if restored {
             self.forget_initial_blank(&tab).await?;
@@ -5444,6 +5639,91 @@ mod tests {
         assert_eq!(ids, [tab]);
     }
 
+    /// #48: closing a page erases its sessionStorage; a tab that loads again
+    /// finds it in place before its page's own scripts run.
+    #[tokio::test]
+    async fn an_unloaded_tab_gets_its_session_storage_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // A page that finds `consume` takes the items and moves on.
+            let page = "<script>document.title = 'seen=' + sessionStorage.getItem('k'); \
+                if (sessionStorage.getItem('consume')) { sessionStorage.clear(); \
+                location.replace('/?after'); }</script>";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let run = |expression: &str| {
+            let params = json!({ "expression": expression, "returnByValue": true });
+            context.cdp.call(Some(&session), "Runtime.evaluate", params)
+        };
+        // `length` is shadowed by a member of `Storage`; it is kept too.
+        run("sessionStorage.setItem('k', 'v'); sessionStorage.setItem('length', 'x')")
+            .await
+            .unwrap();
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "seen=v");
+        let read = json!({
+            "expression": "[sessionStorage.length, sessionStorage.getItem('length')].join()",
+            "returnByValue": true,
+        });
+        let reply = (context.cdp)
+            .call(Some(&session), "Runtime.evaluate", read)
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["value"], "2,x");
+
+        // A navigation of the unloaded tab within the origin keeps it too.
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        context
+            .navigate(&tab, &format!("{url}?again"))
+            .await
+            .unwrap();
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "seen=v");
+
+        // Written back once: a page that takes the items and redirects
+        // within the origin does not get them back there.
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let consume = json!({ "expression": "sessionStorage.setItem('consume', '1')" });
+        (context.cdp)
+            .call(Some(&session), "Runtime.evaluate", consume)
+            .await
+            .unwrap();
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        context.tab(&tab).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            let info = context.tab_info(&tab).await.unwrap();
+            if info.url.ends_with("?after") && info.title.starts_with("seen=") {
+                break info;
+            }
+            assert!(Instant::now() < deadline, "{info:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(info.title, "seen=null");
+    }
+
     /// Time a call spends using a tab is not idle time: a call longer than
     /// the idle limit leaves the tab loaded, and it unloads only after a
     /// full idle period from the end of that call (Codex review on #633).
@@ -5744,6 +6024,7 @@ mod tests {
                 restoring_page: Weak::new(),
                 loading: Arc::default(),
                 closing: true,
+                session_storage: None,
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -5860,29 +6141,8 @@ mod tests {
         assert_eq!(seeded, (&json!(false), &json!("Secure"), &json!(8443)));
         let part = before.iter().find(|c| c["name"] == "part").unwrap();
         assert_eq!(part["sourcePort"], 8444);
-        // Keys a `Storage` object shadows with its own members count too.
-        let items = vec![
-            ("length".to_owned(), "1".to_owned()),
-            ("getItem".to_owned(), "2".to_owned()),
-            ("user".to_owned(), "alice".to_owned()),
-        ];
-        let stored = clast_browser_engine::SiteData {
-            cookies: Vec::new(),
-            local_storage: vec![("https://a.test".to_owned(), items.clone())],
-        };
-        let (cdp, id) = (context.cdp.clone(), context.context.clone());
-        site_data::restore(&cdp, &id, &context.origins, &stored)
-            .await
-            .unwrap();
-        let mut carried = context.carry().await.unwrap();
+        let carried = context.carry().await.unwrap();
         drop((context, first));
-        let [(origin, got)] = &mut carried.site_data.local_storage[..] else {
-            panic!("{:?}", carried.site_data);
-        };
-        got.sort();
-        let mut want = items;
-        want.sort();
-        assert_eq!((origin.as_str(), &*got), ("https://a.test", &want));
 
         let (next, adopting) = capped_context(4).await;
         let other = next.create_context().await.unwrap();
@@ -5895,8 +6155,6 @@ mod tests {
                 .await
                 .is_empty()
         );
-        let again = adopting.carry().await.unwrap();
-        assert_eq!(again.site_data.local_storage.len(), 1);
 
         // A cookie the browser refuses costs only itself.
         let mut bad = carried;
@@ -6357,6 +6615,7 @@ mod tests {
                 restoring_page: Weak::new(),
                 loading: Arc::default(),
                 closing: true,
+                session_storage: None,
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()

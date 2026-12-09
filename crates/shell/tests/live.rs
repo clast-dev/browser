@@ -547,6 +547,29 @@ async fn shell_connects_after_its_workspace_browser_crashed() {
         .await
         .unwrap();
     let old_tab = peer.open_tab(None).await.unwrap();
+    let browsers = || {
+        let processes = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,comm="])
+            .output()
+            .unwrap();
+        assert!(processes.status.success());
+        String::from_utf8_lossy(&processes.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?;
+                let parent = fields.next()?.parse::<u32>().ok()?;
+                (parent == daemon.0.id() && fields.any(|name| name.contains("chrome-headless")))
+                    .then_some(pid.to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    let shells = browsers();
+    let [pid] = shells.as_slice() else {
+        panic!("expected one Chromium child of the test daemon, found {shells:?}");
+    };
+    // Another session runs a Chromium of its own (#48), which the crash
+    // leaves alone.
     let observer_token = Endpoint {
         token: None,
         ..endpoint.clone()
@@ -558,25 +581,7 @@ async fn shell_connects_after_its_workspace_browser_crashed() {
         .await
         .unwrap();
     observer.open_tab(None).await.unwrap();
-
-    let processes = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,comm="])
-        .output()
-        .unwrap();
-    assert!(processes.status.success());
-    let browsers: Vec<_> = String::from_utf8_lossy(&processes.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?;
-            let parent = fields.next()?.parse::<u32>().ok()?;
-            (parent == daemon.0.id() && fields.any(|name| name.contains("chrome-headless")))
-                .then_some(pid.to_owned())
-        })
-        .collect();
-    let [pid] = browsers.as_slice() else {
-        panic!("expected one Chromium child of the test daemon, found {browsers:?}");
-    };
+    assert_eq!(browsers().len(), 2);
     assert!(
         Command::new("kill")
             .args(["-9", pid])
@@ -585,10 +590,8 @@ async fn shell_connects_after_its_workspace_browser_crashed() {
             .success()
     );
 
-    // Discover the crash through a different workspace before the shell
-    // subscribes, leaving the shell workspace's crash receipt outstanding.
-    let receipt = observer.list_tabs().await.unwrap_err();
-    assert_eq!(receipt.code(), Some(ErrorCode::BrowserCrashed));
+    // The shell is the first to find its workspace's browser crashed.
+    assert_eq!(observer.list_tabs().await.unwrap().len(), 1);
     let mut session = Session::connect(&endpoint)
         .await
         .expect("the crash receipt must not disconnect the shell");

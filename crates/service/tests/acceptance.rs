@@ -280,7 +280,7 @@ async fn opens_a_fixture_page_and_reads_its_url_and_title() {
 }
 
 #[tokio::test]
-async fn a_second_client_shares_the_one_browser() {
+async fn a_second_client_gets_a_browser_of_its_own() {
     let (service, base) = (Service::start().await, fixtures().await);
     // No call needed the browser yet (#924).
     assert!(service.browsers().is_empty());
@@ -306,7 +306,8 @@ async fn a_second_client_shares_the_one_browser() {
     );
 
     assert_ne!(first.role(), second.role(), "separate workspaces");
-    assert_eq!(service.browsers().len(), 1);
+    // #48: each session in its own Chromium, on its own profile.
+    assert_eq!(service.browsers().len(), 2);
 }
 
 // #638
@@ -2692,10 +2693,9 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
         .unwrap();
 
     ws.chromium_trace_start(&tab).await.unwrap();
-    // One trace in the browser: another workspace waits for it.
-    let busy = other.open_tab(None).await.unwrap();
-    let err = other.chromium_trace_start(&busy).await.unwrap_err();
-    assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
+    // #48: another session traces at the same time, in its own browser.
+    let theirs = other.open_tab(None).await.unwrap();
+    other.chromium_trace_start(&theirs).await.unwrap();
     // A cross-site navigation moves the tab to a new renderer process.
     let base = base.replace("127.0.0.1", "localhost");
     let page = format!("{base}/longtask.html");
@@ -2755,11 +2755,12 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 
-    // A stop without a start fails; the other workspace can trace now.
+    // A stop without a start fails; the other session's trace ends apart.
     let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
-    other.chromium_trace_start(&busy).await.unwrap();
-    other.chromium_trace_stop(&busy).await.unwrap();
+    let theirs = other.chromium_trace_stop(&theirs).await.unwrap();
+    let raw = std::fs::read_to_string(&theirs.file).unwrap();
+    assert!(!raw.contains("deliberateLongTask"), "{}", theirs.file);
 }
 
 #[tokio::test]
@@ -3445,39 +3446,47 @@ async fn without_a_budget_usage_reports_no_cap() {
 }
 
 #[tokio::test]
-async fn a_crash_reaches_every_workspace_once_and_the_next_call_runs_in_a_new_browser() {
+async fn a_crash_reaches_its_session_once_and_the_next_call_runs_in_a_new_browser() {
     let (service, base) = (Service::start().await, fixtures().await);
     let (mut a, mut b) = (service.workspace().await, service.workspace().await);
     let url = format!("{base}/counter.html");
     let tab_a = a.open_tab(Some(&url)).await.unwrap();
-    let tab_b = b.open_tab(Some(&url)).await.unwrap();
     let [old] = service.browsers()[..] else {
         panic!("one browser: {:?}", service.browsers())
     };
+    let tab_b = b.open_tab(Some(&url)).await.unwrap();
+    let [b_browser] = (service.browsers().into_iter())
+        .filter(|pid| *pid != old)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("a browser of B's own: {:?}", service.browsers())
+    };
 
     kill(old);
-    // Each workspace hears of the crash once; that call does not run.
-    for (ws, tab) in [(&mut a, &tab_a), (&mut b, &tab_b)] {
-        let err = ws.snapshot(tab).await.unwrap_err();
-        assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
-    }
-    let [new] = service.browsers()[..] else {
-        panic!("one new browser: {:?}", service.browsers())
-    };
-    assert_ne!(new, old);
+    // A hears of the crash once; that call does not run.
+    let err = a.snapshot(&tab_a).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
+    // #48: B's browser is its own, and runs on.
+    b.snapshot(&tab_b).await.unwrap();
+    assert_eq!(b.take_notice(), None);
 
-    // The next call runs. Old tabs are gone, and new ids never alias them.
-    for (ws, tab) in [(&mut a, &tab_a), (&mut b, &tab_b)] {
-        assert!(ws.list_tabs().await.unwrap().is_empty());
-        let err = ws.snapshot(tab).await.unwrap_err();
-        assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
-        assert_eq!(ws.last_close_reason(), Some(CloseReason::BrowserExit));
-        let fresh = ws.open_tab(Some(&url)).await.unwrap();
-        assert_ne!(&fresh, tab);
-        let text = ws.snapshot(&fresh).await.unwrap().content.text;
-        assert!(text.contains(r#"heading "Count: 0""#), "{text}");
-        assert_eq!(ws.take_notice(), None);
-    }
+    // A's next call runs in a new browser. Its old tabs are gone, and new
+    // ids never alias them.
+    assert!(a.list_tabs().await.unwrap().is_empty());
+    let err = a.snapshot(&tab_a).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+    assert_eq!(a.last_close_reason(), Some(CloseReason::BrowserExit));
+    let fresh = a.open_tab(Some(&url)).await.unwrap();
+    assert_ne!(fresh, tab_a);
+    let text = a.snapshot(&fresh).await.unwrap().content.text;
+    assert!(text.contains(r#"heading "Count: 0""#), "{text}");
+    assert_eq!(a.take_notice(), None);
+    let mut now = service.browsers();
+    now.sort();
+    assert!(
+        now.len() == 2 && now.contains(&b_browser) && !now.contains(&old),
+        "{now:?}"
+    );
 }
 
 /// #12: a renderer stuck in a script leaves only its own tab's heap
@@ -3629,8 +3638,9 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
 }
 
 /// #25: two sessions signed in to the same site as different accounts are
-/// still signed in as before once the browser slept and woke: each keeps its
-/// own session cookie and localStorage, and only its own.
+/// still signed in as before once their browsers slept and woke: each keeps
+/// its own session cookie and localStorage, and only its own. Each session
+/// has a browser of its own (#48).
 #[tokio::test]
 async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
     let base = fixtures().await;
@@ -3650,9 +3660,10 @@ async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
         assert!(page.contains(&signed_in), "{page}");
     }
     let first = service.browsers();
+    assert_eq!(first.len(), 2, "one browser per session: {first:?}");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !service.browsers().is_empty() {
-        assert!(Instant::now() < deadline, "the idle browser never slept");
+        assert!(Instant::now() < deadline, "the idle browsers never slept");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -3668,7 +3679,7 @@ async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
     }
     let woken = service.browsers();
     assert!(
-        woken.len() == 1 && woken != first,
+        woken.len() == 2 && woken.iter().all(|pid| !first.contains(pid)),
         "{first:?} then {woken:?}"
     );
 }

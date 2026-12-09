@@ -385,22 +385,32 @@ impl Drop for Waiting<'_> {
 /// The browser process and the one CDP connection to it. Dropping it kills
 /// the process.
 pub struct Browser {
-    child: Child,
+    child: Mutex<Child>,
     pub cdp: Arc<Cdp>,
-    _profile: tempfile::TempDir,
+    /// The profile when the caller gave none ([`crate::LaunchOptions::profile`]).
+    _profile: Option<tempfile::TempDir>,
 }
 
 impl Browser {
     pub fn launch(executable: &Path, opts: &crate::LaunchOptions) -> io::Result<Self> {
-        let profile = tempfile::Builder::new()
-            .prefix("clast-browser-profile-")
-            .tempdir()?;
+        let temporary = match opts.profile {
+            Some(_) => None,
+            None => Some(
+                tempfile::Builder::new()
+                    .prefix("clast-browser-profile-")
+                    .tempdir()?,
+            ),
+        };
+        let profile = opts.profile.as_deref().unwrap_or_else(|| {
+            let made = temporary.as_ref();
+            made.expect("made when none is given").path()
+        });
         let (to_chrome_r, to_chrome_w) = io::pipe()?;
         let (from_chrome_r, from_chrome_w) = io::pipe()?;
 
         let mut cmd = Command::new(executable);
         cmd.arg("--remote-debugging-pipe")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg(format!("--user-data-dir={}", profile.display()))
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -475,7 +485,7 @@ impl Browser {
             })?;
 
         Ok(Self {
-            child,
+            child: Mutex::new(child),
             cdp: Arc::new(Cdp {
                 next_id: AtomicU64::new(1),
                 timeout: opts.call_timeout,
@@ -485,19 +495,36 @@ impl Browser {
                 routes,
                 revisions,
             }),
-            _profile: profile,
+            _profile: temporary,
         })
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        lock(&self.child).id()
+    }
+
+    /// Asks the browser to quit, so it writes its profile out, and kills it
+    /// if it is still running after `within`. Returns once it is gone.
+    pub async fn close(&self, within: Duration) {
+        let deadline = tokio::time::Instant::now() + within;
+        let quit = self.cdp.call(None, "Browser.close", json!({}));
+        let _ = tokio::time::timeout_at(deadline, quit).await;
+        while matches!(lock(&self.child).try_wait(), Ok(None))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

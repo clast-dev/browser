@@ -88,7 +88,8 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use crate::{Config, Installer, Service};
+use crate::{Config, Installer, Service, SessionBrowsers};
+use clast_browser_engine::EngineError;
 use clast_browser_engine_chromium::{
     CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
     default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, update_chrome,
@@ -471,23 +472,53 @@ async fn run(
             .and_then(|ms| ms.parse().ok())
             .map_or(CALL_TIMEOUT, Duration::from_millis),
         window_size: args.window_size,
+        profile: None,
     };
-    let relaunch = move || {
-        let (installer, opts) = (installer.clone(), opts.clone());
+    // Each session's Chromium keeps its site data in a profile of its own
+    // (#48). Profiles left by a daemon that did not end its browsers go
+    // first, under the state directory's lock.
+    let profiles = args.state_dir.join("chromium-profiles");
+    remove_profiles(&profiles)?;
+    let launch_profiles = profiles.clone();
+    let launch = move |session: &str| {
+        let (installer, mut opts) = (installer.clone(), opts.clone());
+        let profile = launch_profiles.join(session);
         Box::pin(async move {
             let held = installer.get().await?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&profile)
+                .map_err(|e| EngineError::Engine(format!("{}: {e}", profile.display())))?;
+            opts.profile = Some(profile);
             let engine = Chromium::launch(&held.exe, &opts).await?;
             eprintln!("clast-browserd: started chromium (pid {})", engine.pid());
             Ok(engine)
         }) as _
     };
+    let remove_profiles_of = profiles.clone();
+    let remove = move |session: &str| {
+        let profile = remove_profiles_of.join(session);
+        Box::pin(async move {
+            let removed = tokio::task::spawn_blocking(move || remove_profiles(&profile)).await;
+            let removed = removed.unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = &removed {
+                eprintln!("clast-browserd: {e}");
+            }
+            removed
+        }) as _
+    };
     let config = Config {
         files_dir: args.state_dir.clone(),
         max_loaded_tabs: args.settings.max_loaded_tabs,
-        relaunch: Some(Box::new(relaunch)),
+        relaunch: None,
         settings: args.settings.report,
     };
     let (service, owner_token) = Service::unstarted(NAME, CAPABILITIES, config);
+    service.set_session_browsers(SessionBrowsers {
+        launch: Box::new(launch),
+        remove: Box::new(remove),
+    });
     // Firefox workspaces run their host as this same binary.
     if let Ok(exe) = std::env::current_exe() {
         // WebKit workspaces go to the Mac app beside this binary
@@ -593,7 +624,23 @@ async fn run(
     };
     service.save_spaces().await;
     service.flush_journal().await;
+    // The sessions end with the daemon, and their logins leave the disk.
+    service.close_browsers().await;
+    if let Err(e) = remove_profiles(&profiles) {
+        eprintln!("clast-browserd: {e}");
+    }
     result
+}
+
+/// Deletes every session's Chromium profile; no browser of this state
+/// directory may run.
+fn remove_profiles(dir: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("removing {}: {e}", dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
