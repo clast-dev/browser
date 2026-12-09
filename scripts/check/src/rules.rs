@@ -501,7 +501,7 @@ mod tests {
         // window, and a deleted window program names no `--test` that no
         // longer exists.
         for path in [
-            "crates/service/tests/spaces.rs",
+            "crates/service/tests/integration/spaces.rs",
             "crates/service/tests/window_lock.rs",
             "crates/shell/tests/gone.rs",
             "tests/support/service_state.rs",

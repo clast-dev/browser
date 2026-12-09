@@ -5124,8 +5124,8 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Starts the process that hosts Firefox workspace `ws` and waits for it
-    /// to attach, which includes a first run's download.
+    /// Starts the host for Firefox workspace `ws` and waits for installation
+    /// followed by a bounded start and attach.
     async fn host_firefox(
         &self,
         ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
@@ -5142,7 +5142,7 @@ impl<E: Engine> Service<E> {
         // The host's end is the workspace's: a gone Firefox leaves nothing
         // to serve, and its calls answer `host_unavailable` meanwhile.
         let (service, weak, flag) = (self.me.clone(), Arc::downgrade(ws), exited.clone());
-        let process = launcher
+        let (process, output) = launcher
             .spawn(host_token, move || {
                 flag.store(true, Ordering::SeqCst);
                 if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
@@ -5152,20 +5152,18 @@ impl<E: Engine> Service<E> {
             })
             .await
             .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
-        *lock(&ws.host_process) = Some(process);
-        let deadline = Instant::now() + firefox_host::ATTACH_WITHIN;
-        while hosted.engine().is_none() {
-            if exited.load(Ordering::SeqCst) {
-                let why = "the Firefox host exited before it attached; the service log says why";
-                return Err(err(ErrorCode::Engine, why));
+        {
+            let mut slot = lock(&ws.host_process);
+            // Closing the session takes the process from this same slot.
+            if ws.session.is_closed() {
+                return Err(err(
+                    ErrorCode::HostUnavailable,
+                    "the Firefox workspace closed during startup",
+                ));
             }
-            if Instant::now() >= deadline {
-                let why = "the Firefox host did not attach in time";
-                return Err(err(ErrorCode::Timeout, why));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            *slot = Some(process);
         }
-        Ok(())
+        firefox_host::wait_for_start(output, &hosted, &exited, firefox_host::ATTACH_WITHIN).await
     }
 
     /// Hands WebKit workspace `ws` to the Mac app and waits for the app to
