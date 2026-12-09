@@ -490,3 +490,240 @@ fn edit_row(index: usize, editing: &Editing, cx: &mut Context<Shell>) -> AnyElem
         )
         .into_any_element()
 }
+
+/// #102, #149: the section over a marked Keychain store, with the person's
+/// confirmation answered by the test.
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use gpui::{TestAppContext, WindowHandle};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+    use crate::macos::passwords::marked::{Marked, login};
+
+    fn view(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<PasswordsView> {
+        window
+            .update(cx, |shell, _, _| shell.passwords_view())
+            .unwrap()
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Shell>,
+        store: &LoginStore,
+        authenticate: Authenticate,
+    ) {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.show_passwords_fixture(store.clone(), authenticate, window, cx);
+            })
+            .unwrap();
+    }
+
+    fn act(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Shell>,
+        act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>),
+    ) {
+        window.update(cx, act).unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn passwords_show_after_confirmation_and_change_only_their_login(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let marked = Marked::new("settings");
+        let store = &marked.0;
+        let first = login("https://shop.clast.test/", "ada");
+        let second = login("https://shop.clast.test/", "grace");
+        let shop = Site::parse("https://shop.clast.test/").unwrap();
+        store.save(&first, "first-secret").unwrap();
+        store.save(&second, "second-secret").unwrap();
+        store.never_save(&shop).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let preferences = Some(state.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        // The section never reads the person's own logins.
+        act(cx, window, |shell, _, _| {
+            shell.use_login_store(store.clone())
+        });
+
+        let allow = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let authenticate: Authenticate = {
+            let (allow, asked) = (allow.clone(), asked.clone());
+            Arc::new(move |reason: &str| {
+                asked.lock().unwrap().push(reason.to_owned());
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(allow.load(Ordering::SeqCst));
+                rx
+            })
+        };
+        open(cx, window, store, authenticate);
+        assert_eq!(
+            view(cx, window).unwrap().logins,
+            vec![first.clone(), second.clone()],
+            "the section lists the saved logins"
+        );
+
+        // Refused: nothing shows.
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["show a saved password"],
+            "Show asks macOS first"
+        );
+        let refused = view(cx, window).unwrap();
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("did not confirm")),
+            "{:?}",
+            refused.error
+        );
+        assert!(refused.shown.is_empty());
+
+        // Confirmed: exactly that password shows; a second click hides it.
+        allow.store(true, Ordering::SeqCst);
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        let confirmed = view(cx, window).unwrap();
+        assert_eq!(
+            confirmed.shown,
+            HashMap::from([(first.clone(), "first-secret".to_owned())])
+        );
+        assert_eq!(confirmed.error, None);
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        assert!(view(cx, window).unwrap().shown.is_empty());
+
+        // Leaving the section forgets a shown password, and returning does
+        // not bring it back.
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        assert!(view(cx, window).unwrap().shown.contains_key(&first));
+        act(cx, window, |shell, _, cx| {
+            shell.select_settings_section(Section::Search, cx);
+        });
+        assert!(view(cx, window).is_none());
+        act(cx, window, |shell, _, cx| {
+            shell.select_settings_section(Section::Passwords, cx);
+        });
+        assert!(view(cx, window).unwrap().shown.is_empty());
+
+        // A reply to a request from before leaving shows nothing; only the
+        // current request's reply does.
+        let pending: Arc<Mutex<Vec<oneshot::Sender<bool>>>> = Arc::default();
+        let held: Authenticate = {
+            let pending = pending.clone();
+            Arc::new(move |_: &str| {
+                let (tx, rx) = oneshot::channel();
+                pending.lock().unwrap().push(tx);
+                rx
+            })
+        };
+        open(cx, window, store, held.clone());
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        open(cx, window, store, held);
+        assert!(
+            view(cx, window).unwrap().shown.is_empty(),
+            "returning forgets it"
+        );
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+        let (stale, current) = {
+            let mut pending = pending.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            let current = pending.pop().unwrap();
+            (pending.pop().unwrap(), current)
+        };
+        stale.send(true).unwrap();
+        cx.run_until_parked();
+        assert!(
+            view(cx, window).unwrap().shown.is_empty(),
+            "a stale reply shows nothing"
+        );
+        current.send(true).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view(cx, window)
+                .unwrap()
+                .shown
+                .get(&first)
+                .map(String::as_str),
+            Some("first-secret")
+        );
+        act(cx, window, |shell, _, cx| shell.show_password(&first, cx));
+
+        // Edit: a new username keeps the password when the field stays blank.
+        let renamed = login("https://shop.clast.test/", "lovelace");
+        act(cx, window, |shell, window, cx| {
+            shell.edit_login(&first, window, cx);
+            shell.fill_login_edit("lovelace", "", window, cx);
+            shell.save_login_edit(cx);
+        });
+        assert_eq!(
+            view(cx, window).unwrap().logins,
+            vec![second.clone(), renamed.clone()]
+        );
+        assert_eq!(store.list().unwrap(), vec![second.clone(), renamed.clone()]);
+        assert_eq!(store.password(&renamed).unwrap(), "first-secret");
+        assert_eq!(store.password(&second).unwrap(), "second-secret");
+
+        // Edit: a typed password replaces it.
+        act(cx, window, |shell, window, cx| {
+            shell.edit_login(&renamed, window, cx);
+            shell.fill_login_edit("lovelace", "edited-secret", window, cx);
+            shell.save_login_edit(cx);
+        });
+        assert_eq!(store.password(&renamed).unwrap(), "edited-secret");
+        assert_eq!(store.password(&second).unwrap(), "second-secret");
+
+        // Delete takes a second click and removes only that login.
+        act(cx, window, |shell, _, cx| shell.delete_login(&second, cx));
+        assert_eq!(
+            view(cx, window).unwrap().logins.len(),
+            2,
+            "the first click only asks"
+        );
+        assert_eq!(store.password(&second).unwrap(), "second-secret");
+        act(cx, window, |shell, _, cx| shell.delete_login(&second, cx));
+        assert_eq!(view(cx, window).unwrap().logins, vec![renamed.clone()]);
+        assert!(store.password(&second).is_err());
+        assert_eq!(store.password(&renamed).unwrap(), "edited-secret");
+
+        // A username with spaces around it stays exact when only the password
+        // changes.
+        let padded = login("https://shop.clast.test/", " pad ");
+        store.save(&padded, "padded-secret").unwrap();
+        open(cx, window, store, Arc::new(|_: &str| oneshot::channel().1));
+        act(cx, window, |shell, window, cx| {
+            shell.edit_login(&padded, window, cx);
+            shell.fill_login_edit(" pad ", "padded-edited", window, cx);
+            shell.save_login_edit(cx);
+        });
+        assert_eq!(view(cx, window).unwrap().error, None);
+        assert_eq!(store.password(&padded).unwrap(), "padded-edited");
+        assert_eq!(store.list().unwrap(), vec![padded.clone(), renamed.clone()]);
+
+        // The never-saved site lists apart from the logins, opened as the
+        // section's button does; Remove lets the browser offer to save there
+        // again.
+        act(cx, window, |shell, _, cx| {
+            shell.select_settings_section(Section::Search, cx);
+            shell.select_settings_section(Section::Passwords, cx);
+        });
+        assert_eq!(view(cx, window).unwrap().never, vec![shop.clone()]);
+        act(cx, window, |shell, _, cx| shell.allow_saving(&shop, cx));
+        let allowed = view(cx, window).unwrap();
+        assert_eq!(allowed.never, Vec::new());
+        assert_eq!(allowed.error, None);
+        assert!(!store.never_saves(&shop).unwrap());
+        assert_eq!(store.list().unwrap(), vec![padded, renamed]);
+        marked.close();
+    }
+}

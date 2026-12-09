@@ -520,3 +520,178 @@ pub fn system_authenticate() -> Authenticate {
         rx
     })
 }
+
+/// Stores in their own security domains for tests, so they never list or
+/// change the person's saved logins, and remove their items when dropped,
+/// also after a failed assertion.
+#[cfg(test)]
+pub(crate) mod marked {
+    use super::LoginStore;
+    use crate::logins::{Login, Site};
+
+    pub(crate) struct Marked(pub(crate) LoginStore);
+
+    impl Marked {
+        /// A store no other test or run uses.
+        pub(crate) fn new(tag: &str) -> Marked {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let id = std::process::id();
+            Marked(LoginStore::marked(&format!(
+                "clast-browser check {id} {nanos} {tag}"
+            )))
+        }
+
+        fn clear(&self) {
+            for login in self.0.list().unwrap_or_default() {
+                let _ = self.0.delete(&login);
+            }
+            for site in self.0.never_sites().unwrap_or_default() {
+                let _ = self.0.allow_saving(&site);
+            }
+        }
+
+        /// Removes the store's items and checks that none is left.
+        pub(crate) fn close(self) {
+            self.clear();
+            assert_eq!(self.0.list().unwrap(), Vec::new(), "no login is left");
+            assert_eq!(self.0.never_sites().unwrap(), Vec::new(), "no site is left");
+        }
+    }
+
+    impl Drop for Marked {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn login(address: &str, username: &str) -> Login {
+        Login {
+            site: Site::parse(address).unwrap(),
+            username: username.into(),
+        }
+    }
+}
+
+/// #102, #149: the real login Keychain, in marked stores.
+#[cfg(test)]
+mod tests {
+    use super::marked::{Marked, login};
+    use crate::logins::Site;
+
+    /// Save, list, read, change and delete, and a second store that sees
+    /// and changes none of them.
+    #[test]
+    fn logins_round_trip_through_keychain_apart_from_other_stores() {
+        let (marked, other) = (Marked::new("logins"), Marked::new("logins other"));
+        let (store, other_store) = (&marked.0, &other.0);
+        let first = login("https://shop.clast.test/login", "ada");
+        let second = login("https://shop.clast.test/", "grace");
+        let local = login("http://localhost:5173/", "dev");
+        store.save(&first, "first-secret").unwrap();
+        store.save(&second, "second-secret").unwrap();
+        store.save(&local, "local-secret").unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![local.clone(), first.clone(), second.clone()],
+            "list is sorted by site, then username"
+        );
+        assert_eq!(store.password(&first).unwrap(), "first-secret");
+        assert_eq!(store.password(&local).unwrap(), "local-secret");
+
+        // Saving again replaces the password, never adds a second item.
+        store.save(&first, "newer-secret").unwrap();
+        assert_eq!(store.list().unwrap().len(), 3);
+        assert_eq!(store.password(&first).unwrap(), "newer-secret");
+
+        // Renaming onto an existing username is refused and changes nothing.
+        let refused = store.change(&first, "grace", None).unwrap_err();
+        assert!(refused.contains("already exists"), "{refused}");
+        assert_eq!(store.password(&second).unwrap(), "second-secret");
+        assert_eq!(store.password(&first).unwrap(), "newer-secret");
+
+        store.delete(&local).unwrap();
+        assert_eq!(store.list().unwrap(), vec![first.clone(), second.clone()]);
+        assert!(store.password(&local).is_err());
+        assert_eq!(store.password(&second).unwrap(), "second-secret");
+
+        // Another store lists none of these items, and the same site and
+        // username in it is a separate item.
+        assert_eq!(other_store.list().unwrap(), Vec::new());
+        other_store.save(&first, "other-secret").unwrap();
+        store.change(&first, "ada", Some("newest-secret")).unwrap();
+        assert_eq!(other_store.password(&first).unwrap(), "other-secret");
+        other_store.delete(&first).unwrap();
+        assert_eq!(store.password(&first).unwrap(), "newest-secret");
+        assert_eq!(other_store.list().unwrap(), Vec::new());
+        assert_eq!(store.list().unwrap(), vec![first, second]);
+        marked.close();
+        other.close();
+    }
+
+    /// Never-saved sites are kept apart from the logins and other stores.
+    #[test]
+    fn never_saved_sites_round_trip_apart_from_logins() {
+        let (marked, other) = (Marked::new("never"), Marked::new("never other"));
+        let (store, other_store) = (&marked.0, &other.0);
+        let shop = Site::parse("https://shop.clast.test/login").unwrap();
+        let local = Site::parse("http://localhost:5173/").unwrap();
+        store
+            .save(&login("https://shop.clast.test/", "ada"), "secret")
+            .unwrap();
+        assert_eq!(store.never_sites().unwrap(), Vec::new());
+        assert!(!store.never_saves(&shop).unwrap());
+        store.never_save(&shop).unwrap();
+        store.never_save(&local).unwrap();
+        // Choosing it twice keeps one item.
+        store.never_save(&shop).unwrap();
+        assert_eq!(
+            store.never_sites().unwrap(),
+            vec![local.clone(), shop.clone()]
+        );
+        assert!(store.never_saves(&shop).unwrap());
+        assert!(
+            !other_store.never_saves(&shop).unwrap(),
+            "another store's list"
+        );
+        assert_eq!(other_store.never_sites().unwrap(), Vec::new());
+        assert_eq!(
+            store.list().unwrap().len(),
+            1,
+            "never-saved sites are not logins"
+        );
+        store.allow_saving(&local).unwrap();
+        assert_eq!(store.never_sites().unwrap(), vec![shop]);
+        assert!(!store.never_saves(&local).unwrap());
+        assert_eq!(
+            store
+                .password(&login("https://shop.clast.test/", "ada"))
+                .unwrap(),
+            "secret"
+        );
+        marked.close();
+        other.close();
+    }
+
+    /// A dropped store removes its items, also when its test failed.
+    #[test]
+    fn a_marked_store_leaves_nothing_behind() {
+        let marked = Marked::new("dropped");
+        let store = marked.0.clone();
+        store
+            .save(&login("https://shop.clast.test/", "ada"), "secret")
+            .unwrap();
+        store
+            .never_save(&Site::parse("https://shop.clast.test/").unwrap())
+            .unwrap();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _marked = marked;
+            panic!("a failed check");
+        }));
+        assert!(failed.is_err());
+        assert_eq!(store.list().unwrap(), Vec::new());
+        assert_eq!(store.never_sites().unwrap(), Vec::new());
+    }
+}

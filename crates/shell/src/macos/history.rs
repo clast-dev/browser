@@ -28,6 +28,25 @@ pub(super) enum HistoryReply {
     Suggestions(tokio::sync::oneshot::Sender<Vec<HistoryEntry>>),
 }
 
+/// Runs `op` with the owner token, then reads the history for `text`, as
+/// the connection does for the view.
+pub(super) async fn run(
+    endpoint: &clast_browser_sdk::Endpoint,
+    op: HistoryCommand,
+    text: Option<&str>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let read = async {
+        let mut owner = endpoint.journal().await?;
+        match op {
+            HistoryCommand::List => {}
+            HistoryCommand::Delete(id) => owner.history_delete(&[id]).await?,
+            HistoryCommand::Clear(since) => owner.history_clear(since).await?,
+        }
+        owner.history(text, Some(history::LIMIT)).await
+    };
+    read.await.map_err(|error| error.to_string())
+}
+
 pub(super) struct HistoryUi {
     search: Entity<InputState>,
     /// The last list the service gave; `None` until one arrives.
@@ -282,5 +301,237 @@ impl Shell {
                         shell.delete_history_entry(id.clone(), cx);
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clast_browser_engine::fake::FakeEngine;
+    use clast_browser_sdk::Endpoint;
+    use clast_browser_service::{Config, Service};
+    use gpui::{TestAppContext, WindowHandle};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::macos::Update;
+
+    const MINUTE: u64 = 60_000;
+    const DAY: u64 = 24 * 60 * MINUTE;
+
+    /// A service on the fake engine whose history file already holds
+    /// `entries`, and the owner's endpoint to it.
+    struct Running {
+        runtime: tokio::runtime::Runtime,
+        endpoint: Endpoint,
+        _state: tempfile::TempDir,
+    }
+
+    fn start(entries: &[serde_json::Value]) -> Running {
+        let state = tempfile::tempdir().unwrap();
+        let lines: String = entries.iter().map(|entry| format!("{entry}\n")).collect();
+        std::fs::write(state.path().join("history.jsonl"), lines).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let socket = state.path().join("browser.sock");
+        let _entered = runtime.enter();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let config = Config {
+            files_dir: state.path().to_owned(),
+            max_loaded_tabs: None,
+            relaunch: None,
+            settings: Vec::new(),
+        };
+        let (service, token) = Service::with_config(FakeEngine, config);
+        runtime.spawn(service.serve(listener));
+        std::fs::write(state.path().join("owner-token"), token).unwrap();
+        let endpoint = Endpoint {
+            socket,
+            state_dir: Some(state.path().to_owned()),
+            token: None,
+            host_token: None,
+        };
+        drop(_entered);
+        Running {
+            runtime,
+            endpoint,
+            _state: state,
+        }
+    }
+
+    impl Running {
+        /// Answers each History command the window sent as its connection
+        /// does, until none is left.
+        fn answer(
+            &self,
+            cx: &mut TestAppContext,
+            window: WindowHandle<Shell>,
+            commands: &mut mpsc::Receiver<Command>,
+        ) -> usize {
+            let mut answered = 0;
+            loop {
+                cx.run_until_parked();
+                let Ok(command) = commands.try_recv() else {
+                    return answered;
+                };
+                let Command::History {
+                    op,
+                    text,
+                    reply: HistoryReply::View,
+                } = command
+                else {
+                    continue;
+                };
+                let entries = self
+                    .runtime
+                    .block_on(run(&self.endpoint, op, text.as_deref()));
+                window
+                    .update(cx, |shell, window, cx| {
+                        shell.update(Update::History(entries), window, cx);
+                    })
+                    .unwrap();
+                answered += 1;
+            }
+        }
+
+        /// The addresses the service keeps, newest first.
+        fn kept(&self) -> Vec<String> {
+            let entries = self
+                .runtime
+                .block_on(run(&self.endpoint, HistoryCommand::List, None))
+                .unwrap();
+            entries.into_iter().map(|entry| entry.url).collect()
+        }
+    }
+
+    fn shown(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<Vec<String>> {
+        window
+            .update(cx, |shell, _, _| shell.history_rows())
+            .unwrap()
+            .map(|rows| rows.into_iter().map(|row| row.url).collect())
+    }
+
+    /// #140: History opened before the connection reads once it is ready,
+    /// searches title and address through the service, deletes one entry,
+    /// and each Clear range removes only the visits inside it, in the view
+    /// and in the service.
+    #[gpui::test]
+    fn the_view_searches_deletes_and_clears_through_the_service(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let now = unix_ms();
+        let visit = |id: &str, url: &str, title: &str, ago: u64, agent: Option<&str>| {
+            serde_json::json!({
+                "id": id, "url": url, "title": title, "at": now - ago, "agent": agent,
+            })
+        };
+        // The file is oldest first; the service lists newest first.
+        let service = start(&[
+            visit("h6", "http://old.test/weeks", "Last month", 30 * DAY, None),
+            visit("h5", "http://old.test/days", "This week", 3 * DAY, None),
+            visit(
+                "h4",
+                "http://old.test/hours",
+                "Today",
+                2 * 60 * MINUTE,
+                None,
+            ),
+            visit(
+                "h3",
+                "http://pages.test/three",
+                "Page Gamma",
+                3 * MINUTE,
+                None,
+            ),
+            visit(
+                "h2",
+                "http://pages.test/two",
+                "Page Beta",
+                2 * MINUTE,
+                Some("w1"),
+            ),
+            visit(
+                "h1",
+                "http://pages.test/one",
+                "Page Alpha",
+                MINUTE,
+                Some("w1"),
+            ),
+        ]);
+        let (one, two, three) = (
+            "http://pages.test/one",
+            "http://pages.test/two",
+            "http://pages.test/three",
+        );
+        let (hours, days, weeks) = (
+            "http://old.test/hours",
+            "http://old.test/days",
+            "http://old.test/weeks",
+        );
+        let (actions, mut commands) = mpsc::channel(64);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+
+        // Opened before the connection: nothing can be read yet.
+        window
+            .update(cx, |shell, window, cx| shell.toggle_history(window, cx))
+            .unwrap();
+        assert_eq!(service.answer(cx, window, &mut commands), 0);
+        assert_eq!(shown(cx, window), None);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                shell.connection_ready(cx);
+            })
+            .unwrap();
+        assert!(service.answer(cx, window, &mut commands) > 0);
+        let all = [one, two, three, hours, days, weeks];
+        assert_eq!(shown(cx, window).unwrap(), all, "read once ready");
+
+        let search = |cx: &mut TestAppContext, commands: &mut _, text: &str| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.search_history(text, window, cx)
+                })
+                .unwrap();
+            service.answer(cx, window, commands);
+            shown(cx, window).unwrap()
+        };
+        // Only the title says Beta, in other case.
+        assert_eq!(search(cx, &mut commands, "BETA"), [two]);
+        assert_eq!(search(cx, &mut commands, "pages.test"), [one, two, three]);
+        assert_eq!(
+            search(cx, &mut commands, "no-such-page"),
+            Vec::<String>::new()
+        );
+        assert_eq!(search(cx, &mut commands, ""), all);
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell.delete_history_entry("h2".into(), cx)
+            })
+            .unwrap();
+        service.answer(cx, window, &mut commands);
+        let left = [one, three, hours, days, weeks];
+        assert_eq!(shown(cx, window).unwrap(), left);
+        assert_eq!(service.kept(), left);
+
+        // Each range clears its own visits and keeps the older ones.
+        for (range, kept) in [
+            (Range::Hour, &[hours, days, weeks][..]),
+            (Range::Day, &[days, weeks]),
+            (Range::Week, &[weeks]),
+            (Range::All, &[]),
+        ] {
+            window
+                .update(cx, |shell, _, cx| shell.clear_history(range, cx))
+                .unwrap();
+            service.answer(cx, window, &mut commands);
+            assert_eq!(shown(cx, window).unwrap(), kept, "{range:?} in the view");
+            assert_eq!(service.kept(), kept, "{range:?} in the service");
+        }
     }
 }

@@ -451,16 +451,7 @@ async fn drive(
                             if matches!(&reply, HistoryReply::Suggestions(reply) if reply.is_closed()) {
                                 continue;
                             }
-                            let read = async {
-                                let mut owner = endpoint.journal().await?;
-                                match op {
-                                    HistoryCommand::List => {}
-                                    HistoryCommand::Delete(id) => owner.history_delete(&[id]).await?,
-                                    HistoryCommand::Clear(since) => owner.history_clear(since).await?,
-                                }
-                                owner.history(text.as_deref(), Some(crate::history::LIMIT)).await
-                            };
-                            let entries = read.await.map_err(|error| error.to_string());
+                            let entries = history::run(&endpoint, op, text.as_deref()).await;
                             match reply {
                                 HistoryReply::View => {
                                     if updates.send(Update::History(entries)).await.is_err() {
@@ -1469,6 +1460,16 @@ impl Shell {
         }
     }
 
+    /// What a ready connection reads again: the sessions, open Settings and
+    /// History.
+    fn connection_ready(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sessions();
+        self.reconnected(cx);
+        // A History view opened while connecting or restarting could not
+        // read yet; `reconnected` ends the restart first.
+        self.refresh_history(cx);
+    }
+
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let selected_from_chrome = matches!(&update, Update::Selected(_));
         let selected_by_agent = matches!(
@@ -1486,11 +1487,7 @@ impl Shell {
                 self.page.attach(host);
                 self.workspace_token = token;
                 self.workspace = workspace;
-                self.refresh_sessions();
-                self.reconnected(cx);
-                // A History view opened while connecting or restarting could
-                // not read yet; `reconnected` ends the restart first.
-                self.refresh_history(cx);
+                self.connection_ready(cx);
                 frame
             }
             Update::Changed(frame) | Update::Selected(frame) | Update::SelectedByAgent(frame) => {
