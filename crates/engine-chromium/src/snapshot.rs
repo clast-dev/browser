@@ -227,6 +227,68 @@ pub fn render_from(
     Some(out)
 }
 
+/// Chromium can include an embedded textbox's value in another node's name.
+/// Check the full AX tree before picking the scope and quoting its text.
+pub fn redact_copied_password_values(nodes: &mut [Value], passwords: &HashSet<i64>) {
+    if passwords.is_empty() {
+        return;
+    }
+    let mut hidden_values = HashSet::new();
+    for node in nodes.iter().filter(|n| {
+        n["backendDOMNodeId"]
+            .as_i64()
+            .is_some_and(|id| passwords.contains(&id))
+    }) {
+        let value = str_at(node, &["value", "value"]);
+        if value.is_empty() {
+            continue;
+        }
+        hidden_values.insert(value.to_owned());
+        // Accessible names collapse whitespace in embedded values.
+        let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() {
+            hidden_values.insert(normalized);
+        }
+    }
+    if hidden_values.is_empty() {
+        return;
+    }
+    for node in nodes {
+        for field in ["/name/value", "/value/value"] {
+            if let Some(value) = node.pointer_mut(field)
+                && let Some(redacted) = value.as_str().and_then(|s| redact(s, &hidden_values))
+            {
+                *value = Value::String(redacted);
+            }
+        }
+    }
+}
+
+fn redact(text: &str, hidden_values: &HashSet<String>) -> Option<String> {
+    let mut matches: Vec<_> = hidden_values
+        .iter()
+        .flat_map(|value| {
+            text.match_indices(value.as_str())
+                .map(|(start, value)| (start, start + value.len()))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_unstable();
+    let mut out = String::new();
+    let mut end = 0;
+    for (start, stop) in matches {
+        if start >= end {
+            out.push_str(&text[end..start]);
+            out.push_str("[secret]");
+        }
+        end = end.max(stop);
+    }
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
 /// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
 /// characters, without what its fields hold.
 fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
@@ -399,6 +461,23 @@ mod tests {
             "- document \"Fixture\"\n  - heading \"Count: 0\" [level=1]\n  - button \"Add \\\"one\\\"\\n\" [ref=e4]\n  - textbox \"Name\" [ref=e6]: \"x\"\n"
         );
         assert_eq!(seen, vec![4, 6]);
+    }
+
+    #[test]
+    fn redacts_a_normalized_password_in_a_scoped_accessible_name() {
+        let mut nodes = [
+            json!({"nodeId":"1","role":{"value":"button"},"name":{"value":"Code élan \"demo\""},"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"textbox"},"value":{"value":"élan  \"demo\""},"backendDOMNodeId":2}),
+        ];
+        let passwords = HashSet::from([2]);
+        redact_copied_password_values(&mut nodes, &passwords);
+        let hidden = render_from(&nodes, Some(1), &HashSet::new(), &passwords, |b| {
+            format!("e{b}")
+        });
+        assert_eq!(
+            hidden.as_deref(),
+            Some("- button \"Code [secret]\" [ref=e1]\n")
+        );
     }
 
     #[test]

@@ -2612,6 +2612,9 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
+        if !show_revealed_passwords {
+            snapshot::redact_copied_password_values(&mut nodes, &passwords);
+        }
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);

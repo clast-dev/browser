@@ -17,7 +17,7 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
     Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope, Step,
-    Subscription, Tab, Target,
+    Subscription, Tab, Target, WorkspaceEngine,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1082,6 +1082,65 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported));
+}
+
+#[tokio::test]
+async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
+    const SECRET: &str = "hosted-test-password";
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    for opt_in in [false, true] {
+        let grant = if opt_in {
+            owner
+                .create_workspace_showing_revealed_passwords(Some(WorkspaceEngine::Hosted))
+                .await
+                .unwrap()
+        } else {
+            owner.create_hosted_workspace().await.unwrap()
+        };
+        let caps = ["open", "snapshot", "input"];
+        let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
+            .await
+            .unwrap();
+        let host = tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                let result = match call.call {
+                    HostOp::Snapshot {
+                        show_revealed_passwords,
+                        ..
+                    } => {
+                        assert_eq!(show_revealed_passwords, opt_in.then_some(true));
+                        let value = if opt_in { SECRET } else { "[secret]" };
+                        HostResult::Snapshot {
+                            url: "https://fixture.test/".into(),
+                            content: format!("- button \"Code {value}\" [ref=e1]\n"),
+                        }
+                    }
+                    _ => HostResult::Done,
+                };
+                sender.reply(call.id, 1, Ok(result)).await.unwrap();
+            }
+        });
+        let mut agent = env.client(&grant.token).await;
+        let tab = agent.open_tab(Some("https://fixture.test/")).await.unwrap();
+        let snapshot = agent.snapshot(&tab).await.unwrap();
+        assert_eq!(snapshot.content.text.contains(SECRET), opt_in);
+        assert_eq!(snapshot.content.text.contains("[secret]"), !opt_in);
+        agent
+            .click(&tab, &ref_of(&snapshot.content.text))
+            .await
+            .unwrap();
+
+        env.service.flush_journal().await;
+        let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+        let click = events.iter().find(|event| event.op == "click").unwrap();
+        let name = click
+            .target
+            .as_ref()
+            .and_then(|target| target.name.as_deref());
+        assert_eq!(name, (!opt_in).then_some("Code [secret]"));
+        host.abort();
+    }
 }
 
 /// A host that declares `screenshot` but cannot capture one element (WebKit

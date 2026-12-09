@@ -505,18 +505,29 @@ async fn assert_snapshots_hide_revealed_passwords<C: Context>(
             .and_then(|line| line.reference)
             .unwrap_or_else(|| panic!("{engine}: no ref for {name:?} in\n{snapshot}"))
     };
-    for (name, show, secret) in [
-        ("New password", "Show new password", "agent-test-password"),
+    let container = parse(&snapshot)
+        .into_iter()
+        .find(|line| line.role == "button" && line.name.starts_with("Password control"))
+        .and_then(|line| line.reference)
+        .expect("password's enclosing button");
+    for (name, show, secret, container) in [
+        (
+            "New password",
+            "Show new password",
+            "agent-test-password",
+            Some(container),
+        ),
         (
             "Switched password",
             "Show switched password",
             "switch-test-password",
+            None,
         ),
     ] {
         let field = reference(name);
         assert_eq!(context.fill(&tab, field, secret).await.unwrap(), "");
         context.click(&tab, reference(show)).await.unwrap();
-        for root in [None, Some(field)] {
+        for root in [None, Some(field)].into_iter().chain(container.map(Some)) {
             let hidden = match root {
                 None => context.snapshot(&tab).await.unwrap(),
                 Some(r) => context.snapshot_root(&tab, r).await.unwrap(),
