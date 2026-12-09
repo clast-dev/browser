@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clast_browser_sdk::{Client, Gesture, Origin, Snapshot, Tab, Unit};
-use clast_browser_shell::agents::Agent;
+use clast_browser_shell::agents::{Agent, Env};
 use clast_browser_shell::update::UpdateButton;
 use clast_browser_shell::{AGENT_CURSOR_FILE, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
@@ -534,10 +534,10 @@ async fn update_button_follows_the_check(
     println!("ok update_in_the_sidebar_downloads_the_release");
 }
 
-/// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing
-/// what `claude mcp get` prints for it.
+/// A stand-in `claude` keeping one entry in `STORE`, printing what
+/// `claude mcp get` prints for it.
 const STUB_CLAUDE: &str = r#"#!/bin/sh
-s="$CLAST_STUB_DIR/claude.store"
+s="STORE"
 case "$2" in
 get) [ -f "$s" ] || { echo "No MCP server named \"$3\"."; exit 1; }
   echo "$3:"; echo "  Type: stdio"; cat "$s";;
@@ -552,35 +552,39 @@ esac
 "#;
 
 /// Points the agent apps at stand-ins before the shell reads them: a
-/// `claude` that starts with a stale entry, and a link. Returns the stub
-/// directory.
-fn stub_agents() -> PathBuf {
+/// `claude` that starts with a stale entry, and a link. Returns the
+/// agents' environment for the shell.
+fn stub_agents() -> Env {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap().keep();
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
-    std::fs::write(&claude, STUB_CLAUDE).unwrap();
+    let store = dir.join("claude.store");
+    std::fs::write(
+        &claude,
+        STUB_CLAUDE.replace("STORE", store.to_str().unwrap()),
+    )
+    .unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let link = dir.join("link/clast-browser");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::fs::write(&link, "#!/bin/sh\necho build-native\n").unwrap();
     std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
-        dir.join("claude.store"),
+        store,
         "  Command: /home/u/.cargo/bin/clast-browser-mcp\n  Args:\n  Environment:\n    CLAST_BROWSER_TOKEN=old\n",
     )
     .unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
-    // SAFETY: before the application starts any thread that reads them.
-    unsafe {
-        std::env::set_var("PATH", path);
-        std::env::set_var("CLAST_STUB_DIR", &dir);
-        std::env::set_var("CLAST_BROWSER_LINK_DIR", link.parent().unwrap());
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // Only the stand-ins and the system's tools: never the person's agent
+    // CLIs or their configuration.
+    Env {
+        path: std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap(),
+        home: dir.join("home"),
+        link,
+        bundled: None,
     }
-    dir
 }
 
 /// The gear opens Settings on the Agents section, which reads the agents
@@ -746,7 +750,7 @@ async fn agent_cursor_follows_the_view(
 pub(crate) fn run() {
     let focus_tests = crate::native_focus::focus_tests_enabled();
     let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
-    stub_agents();
+    let agents = stub_agents();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let socket = endpoint.socket.clone();
@@ -760,6 +764,7 @@ pub(crate) fn run() {
                     root.view().clone().downcast().ok().unwrap()
                 })
                 .unwrap();
+            shell.update(cx, |shell, _| shell.use_agents_env(agents));
             if focus_tests {
                 cx.activate(true);
             }

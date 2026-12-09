@@ -1045,6 +1045,13 @@ impl Shell {
         }
     }
 
+    /// Reads and changes the agents in `env` instead of the process's, for
+    /// native checks: they never run the person's agent CLIs.
+    #[doc(hidden)]
+    pub fn use_agents_env(&mut self, env: crate::agents::Env) {
+        self.agents_env = Some(env);
+    }
+
     /// Reads and writes logins in `store` instead of the person's, for
     /// native checks.
     #[doc(hidden)]
