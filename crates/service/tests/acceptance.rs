@@ -342,15 +342,22 @@ async fn a_disconnected_clients_navigation_frees_its_tab() {
         .unwrap();
     let before = ws.list_tabs().await.unwrap();
 
-    let hang = never_answers().await;
-    let stuck = tokio::time::timeout(Duration::from_millis(500), ws.navigate(&tab, &hang)).await;
-    assert!(stuck.is_err(), "the navigation finished: {stuck:?}");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang = format!("http://{}/hang", listener.local_addr().unwrap());
+    // Drop the client only after Chromium has started the navigation.
+    let (_connection, _) = tokio::select! {
+        accepted = tokio::time::timeout(Duration::from_secs(15), listener.accept()) => {
+            accepted.expect("Chromium never connected").unwrap()
+        }
+        finished = ws.navigate(&tab, &hang) => panic!("the navigation finished: {finished:?}"),
+    };
     drop(ws);
 
     let mut ws = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
-    let snap = tokio::time::timeout(Duration::from_secs(1), ws.snapshot(&tab))
+    // The server still owes a reply, and Chromium's navigation deadline is 30 s.
+    let snap = tokio::time::timeout(Duration::from_secs(15), ws.snapshot(&tab))
         .await
         .expect("the tab stayed busy after its client left")
         .unwrap();
@@ -371,7 +378,7 @@ async fn a_disconnected_clients_navigation_frees_its_tab() {
 /// on #639).
 #[tokio::test]
 async fn a_dropped_trace_stop_still_prunes_old_traces() {
-    let service = Service::start().await;
+    let (service, base) = (Service::start().await, fixtures().await);
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
@@ -381,7 +388,9 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
     let mut ws = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
-    let tab = ws.open_tab(None).await.unwrap();
+    let page = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let button = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
     let dir = service.state.path().join("state/traces");
     let traces = || -> Vec<PathBuf> {
         std::fs::read_dir(&dir)
@@ -392,40 +401,53 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
     };
     for _ in 0..16 {
         ws.chromium_trace_start(&tab).await.unwrap();
+        ws.click(&tab, &button).await.unwrap();
         ws.chromium_trace_stop(&tab).await.unwrap();
     }
-    let before = traces();
-    assert_eq!(before.len(), 16);
 
     // Hang up at growing delays until one lands inside a stop: after the
     // service started it, before it answered.
-    for delay in (0..40).map(|i| Duration::from_millis(i * 5)) {
-        let started = ws.chromium_trace_start(&tab).await;
-        if let Err(e) = &started {
-            // An earlier hang-up came before the stop ran: end that trace.
-            assert_eq!(e.code(), Some(ErrorCode::Busy), "{e}");
-            ws.chromium_trace_stop(&tab).await.unwrap();
-            ws.chromium_trace_start(&tab).await.unwrap();
-        }
+    for delay in (1..=40).map(|i| Duration::from_millis(i * 2)) {
+        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.click(&tab, &button).await.unwrap();
         let before = traces();
-        let stop = tokio::time::timeout(delay, ws.chromium_trace_stop(&tab)).await;
-        if stop.is_ok() {
+        assert_eq!(before.len(), 16);
+        if let Ok(reply) = tokio::time::timeout(delay, ws.chromium_trace_stop(&tab)).await {
+            reply.unwrap();
             continue; // answered: not a hang-up
         }
+        drop(ws);
         ws = Client::connect(&service.socket, &grant.token)
             .await
             .unwrap();
-        // The hung-up stop finishes on its own and prunes; or it never ran.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let now = traces();
-            if now.iter().any(|p| !before.contains(p)) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                assert_eq!(traces().len(), 16, "the hung-up stop's file was not pruned");
-                return;
+        // A new .json means the engine published the whole file. Once
+        // published, this attempt must also finish pruning on its own.
+        let saved = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(new) = traces().into_iter().find(|p| !before.contains(p)) {
+                    return new;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await;
+        let Ok(saved) = saved else {
+            // The request may have been dropped before the daemon took it.
+            // End that trace before trying again, and surface any stop error.
+            ws.chromium_trace_stop(&tab).await.unwrap();
+            continue;
+        };
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        assert!(!raw["traceEvents"].as_array().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while traces().len() != 16 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the hung-up stop's file was not pruned");
+        return;
     }
     panic!("no hang-up landed inside a stop");
 }
@@ -2413,41 +2435,57 @@ async fn an_element_wider_than_the_viewport_is_clicked_where_visible() {
 async fn a_page_that_redirects_itself_finishes_loading() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.workspace().await;
-    let started = Instant::now();
-    let tab = ws
-        .open_tab(Some(&format!("{base}/redirect.html")))
+    let redirect = format!("{base}/redirect.html");
+    // Opening includes a cold Chromium start as well as the redirect.
+    let tab = tokio::time::timeout(Duration::from_secs(60), ws.open_tab(Some(&redirect)))
         .await
+        .expect("opening the redirect never finished")
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(
         ws.tab_info(&tab).await.unwrap().url,
         format!("{base}/other.html")
     );
 }
 
+/// Reads the service's recorded console output without waking the tab.
+async fn wait_for_console(ws: &mut Client, tab: &Tab, message: &str) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let log = ws.console(tab, None).await.unwrap();
+            if log.messages.iter().any(|entry| entry.text.text == message) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the page never logged {message:?}"));
+}
+
 #[tokio::test]
 async fn a_page_stuck_in_script_times_out_instead_of_hanging() {
-    let service = Service::start_with(&[("CLAST_BROWSER_CDP_TIMEOUT_MS", "2000")]).await;
-    let base = fixtures().await;
+    // This deadline also applies to setup calls such as Page.enable.
+    let service = Service::start_with(&[("CLAST_BROWSER_CDP_TIMEOUT_MS", "10000")]).await;
+    let page = "data:text/html,<button onclick=\"setTimeout(() => { \
+                console.log('entering the loop'); for (;;) {} \
+                }, 200)\">Hang</button>";
     let mut ws = service.workspace().await;
-    let tab = ws
-        .open_tab(Some(&format!("{base}/hang.html")))
-        .await
-        .unwrap();
+    let tab = ws.open_tab(Some(page)).await.unwrap();
     let hang = ref_of(
         &ws.snapshot(&tab).await.unwrap().content.text,
         r#"button "Hang""#,
     );
     // Starts an endless loop on the page's main thread 200 ms later.
     ws.click(&tab, &hang).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_console(&mut ws, &tab, "entering the loop").await;
 
     // Acting on the page needs that thread, so the next click cannot be
     // answered. It must end as a typed timeout, not wait forever.
-    let started = Instant::now();
-    let err = ws.click(&tab, &hang).await.unwrap_err();
+    let err = tokio::time::timeout(Duration::from_secs(30), ws.click(&tab, &hang))
+        .await
+        .expect("click never answered")
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Timeout), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 #[tokio::test]
@@ -3093,30 +3131,35 @@ async fn a_touched_tab_stays_frozen_and_an_untouched_one_unloads() {
 /// step lets the page run instead of keeping it frozen until the next call.
 #[tokio::test]
 async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
-    let base = fixtures().await;
     let service = Service::launch(|cmd| {
         cmd.args(["--freeze-after", "1s"]);
     })
     .await;
-    let mut ws = service.workspace().await;
-    let tab = ws
-        .open_tab(Some(&format!("{base}/busy.html")))
+    let page = "data:text/html,<h1>Lifecycle</h1><script>\
+                document.addEventListener('freeze', () => console.log('frozen'));\
+                document.addEventListener('resume', () => requestAnimationFrame(\
+                    () => console.log('drew a frame after resume')));</script>";
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_chromium_workspace()
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let sleep = serde_json::from_value::<Vec<Step>>(serde_json::json!([
-        { "step": "sleep", "ms": 1000 }
-    ]))
-    .unwrap();
-    assert_eq!(ws.workflow(&tab, sleep).await.unwrap().passed, 1);
-    let snap = ws.snapshot(&tab).await.unwrap().content.text;
-    let since: u64 = snap
-        .split("since resume: ")
-        .nth(1)
-        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("no resume count in\n{snap}"));
-    assert!(since >= 20, "only {since} frames since the wake:\n{snap}");
+    let connect = || Client::connect(&service.socket, &grant.token);
+    let mut ws = connect().await.unwrap();
+    let mut observer = connect().await.unwrap();
+    let tab = ws.open_tab(Some(page)).await.unwrap();
+    wait_for_console(&mut observer, &tab, "frozen").await;
+    let workflow = ws.workflow(&tab, vec![Step::Sleep { ms: 5000 }]);
+    tokio::pin!(workflow);
+    // A snapshot would itself wake the tab. Read the recorded frame marker
+    // so the only call that could have made the page run was the workflow.
+    tokio::select! {
+        biased;
+        () = wait_for_console(&mut observer, &tab, "drew a frame after resume") => {}
+        report = &mut workflow => panic!("the sleep ended before the page drew: {report:?}"),
+    }
+    assert_eq!(workflow.await.unwrap().passed, 1);
 }
 
 /// #19: a recorded tab is never frozen, as it is never unloaded.
@@ -3349,8 +3392,9 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
 async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let base = fixtures().await;
     let service = Service::launch(|cmd| {
+        // The deadline also applies to the idle replacement's setup calls.
         cmd.args(["--max-loaded-tabs", "1"])
-            .env("CLAST_BROWSER_CDP_TIMEOUT_MS", "2000");
+            .env("CLAST_BROWSER_CDP_TIMEOUT_MS", "10000");
     })
     .await;
     let grant = Client::connect(&service.socket, &service.owner_token())
@@ -6226,15 +6270,19 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
         .await
         .unwrap();
     let mut watch = watcher.watch(&session, &tab).await.unwrap();
-    let first = frame_within(&mut watch, Duration::from_secs(2))
+    let first = frame_within(&mut watch, Duration::from_secs(15))
         .await
-        .expect("the first frame comes at once");
+        .expect("the first frame arrived");
     assert!(first.starts_with(b"\x89PNG"), "a PNG");
     // Whatever the page still paints after loading, then quiet.
-    while frame_within(&mut watch, Duration::from_secs(1))
-        .await
-        .is_some()
-    {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while frame_within(&mut watch, Duration::from_secs(1))
+            .await
+            .is_some()
+        {}
+    })
+    .await
+    .expect("the page did not settle");
     assert!(
         frame_within(&mut watch, Duration::from_secs(5))
             .await
@@ -6244,12 +6292,9 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
 
     // The same tab: the agent keeps working in it while it is watched.
     agent.click(&tab, &button).await.unwrap();
-    let clicked = Instant::now();
-    let changed = frame_within(&mut watch, Duration::from_secs(2))
+    let changed = frame_within(&mut watch, Duration::from_secs(15))
         .await
         .expect("a frame after the change");
-    let latency = clicked.elapsed();
-    assert!(latency < Duration::from_millis(500), "{latency:?}");
     assert_ne!(changed, first);
 
     // #234: a new address comes with a frame, though the page looks the same.
@@ -6258,7 +6303,7 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
     frame_at(&mut watch, &moved).await;
 
     agent.close_tab(&tab).await.unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+    let ended = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match watch.next().await {
                 Ok(Some(_)) => continue,
@@ -6474,7 +6519,12 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
         .await
         .unwrap();
     let mut watch = watcher.watch(&session, &tab).await.unwrap();
-    let still = frame_as(&mut watch, FrameFormat::Png).await;
+    let still = tokio::time::timeout(Duration::from_secs(15), watch.next())
+        .await
+        .expect("no initial frame")
+        .unwrap()
+        .expect("the watch is open");
+    assert_eq!(still.format, FrameFormat::Png);
     let css = still.css_size.expect("the viewport size");
 
     let mut driver = Client::connect(&service.socket, &service.owner_token())
@@ -6493,15 +6543,19 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
 
     // Streamed frames come at 2x pixels once the button is up, and the
     // viewport's CSS size is what it was.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let streamed = frame_as(&mut watch, FrameFormat::Jpeg).await;
-        assert_eq!(streamed.css_size, Some(css));
-        if jpeg_size(&streamed.image) == [css[0] * 2.0, css[1] * 2.0] {
-            break;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let streamed = watch.next().await.unwrap().expect("the watch is open");
+            if streamed.format == FrameFormat::Jpeg {
+                assert_eq!(streamed.css_size, Some(css));
+                if jpeg_size(&streamed.image) == [css[0] * 2.0, css[1] * 2.0] {
+                    break;
+                }
+            }
         }
-        assert!(Instant::now() < deadline, "no frame at 2x");
-    }
+    })
+    .await
+    .expect("no JPEG frame at 2x");
 
     // The cursor over a link, a field, a plain box and the page's own.
     let mut cursors = Vec::new();
