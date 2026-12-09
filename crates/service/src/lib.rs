@@ -567,6 +567,8 @@ struct WorkspaceEntry<C> {
     receipts: receipts::Receipts,
     /// Workflows running in it; its tabs are not frozen meanwhile.
     workflows: AtomicUsize,
+    /// Its calls in flight: its own browser sleeps only with none (#48).
+    calls: AtomicUsize,
     /// Owner connections watching one of its tabs ([`Op::Watch`]).
     watchers: AtomicUsize,
     /// Its provenance, agents and whether it is ending.
@@ -1251,22 +1253,39 @@ impl<E: Engine> Service<E> {
 
     /// Each browser in turn; whether any stopped.
     async fn exit_idle(&self, idle: Duration, keep_tabs: bool) -> bool {
+        let slots: Vec<_> = (lock(&self.browsers).iter())
+            .map(|(key, slot)| (key.clone(), slot.clone()))
+            .collect();
         let mut stopped = false;
-        for slot in self.slots() {
-            stopped |= self
-                .exit_idle_in(&mut *slot.lock().await, idle, keep_tabs)
-                .await;
+        for (key, slot) in slots {
+            let mut slot = slot.lock().await;
+            stopped |= self.exit_idle_in(&key, &mut slot, idle, keep_tabs).await;
         }
         stopped
     }
 
-    async fn exit_idle_in(&self, slot: &mut Slot<E>, idle: Duration, keep_tabs: bool) -> bool {
-        let idle_for = {
-            let a = lock(&self.activity);
-            (a.in_flight == 0).then(|| a.last.elapsed())
-        };
+    /// [`Service::exit_idle`] for the browser in slot `key`.
+    async fn exit_idle_in(
+        &self,
+        key: &str,
+        slot: &mut Slot<E>,
+        idle: Duration,
+        keep_tabs: bool,
+    ) -> bool {
         let Some(r) = slot.running.clone() else {
             return false;
+        };
+        // A session's own browser waits only for that session's calls, so
+        // a busy session keeps no other one's browser awake.
+        let mut served = workspaces(&*self.grants.read().await);
+        served.retain(|w| key == SHARED || w.id == key);
+        let idle_for = {
+            let a = lock(&self.activity);
+            let busy = match key {
+                SHARED => a.in_flight > 0,
+                _ => served.iter().any(|w| w.calls.load(Ordering::SeqCst) > 0),
+            };
+            (!busy).then(|| a.last.elapsed())
         };
         let Some(idle_for) = idle_for else {
             return false; // a call is in flight
@@ -1281,7 +1300,8 @@ impl<E: Engine> Service<E> {
         if keep_tabs && !r.engine.exited() {
             // A call starting now waits for the slot's lock, then starts a
             // new browser, on the profile this one wrote out as it closed.
-            if !self.sleep(r.generation, idle, &mut slot.empty_since).await {
+            let empty_since = &mut slot.empty_since;
+            if !self.sleep(&served, r.generation, idle, empty_since).await {
                 return false;
             }
             slot.running = None;
@@ -1299,21 +1319,21 @@ impl<E: Engine> Service<E> {
         true
     }
 
-    /// Takes every workspace's tabs out of browser `generation` for its
-    /// next one, unless a tab is loaded or a call is making or using a
-    /// context. Whether the browser may be dropped. Nothing is announced:
-    /// the tabs, their ids and what clients hold on them stay as they are.
-    /// Downloads need no check: the engines keep none beyond a call.
-    /// `empty_since` is the browser's own.
+    /// Takes the tabs of the workspaces in `served` out of browser
+    /// `generation` for its next one, unless a tab is loaded or a call is
+    /// making or using a context. Whether the browser may be dropped.
+    /// Nothing is announced: the tabs, their ids and what clients hold on
+    /// them stay as they are. Downloads need no check: the engines keep
+    /// none beyond a call. `empty_since` is the browser's own.
     async fn sleep(
         &self,
+        served: &[Arc<WorkspaceEntry<Ctx<E::Context>>>],
         generation: u64,
         idle: Duration,
         empty_since: &mut Option<Instant>,
     ) -> bool {
-        let all = workspaces(&*self.grants.read().await);
         let mut bound = Vec::new();
-        for w in &all {
+        for w in served {
             // A hosted workspace has no browser to lose; a closed session's
             // context goes with the browser.
             if w.hosted.is_some() || w.session.is_closed() {
@@ -3100,6 +3120,7 @@ impl<E: Engine> Service<E> {
             }
         }
         let _active = Active::enter(&self.activity);
+        let _call = Counted::enter(&ws.calls);
         let closed = tab_of(&mut op)
             .map(|tab| canonical_tab(tab))
             .filter(|tab| lock(&ws.tabs).reason(tab).is_some());
@@ -5286,6 +5307,7 @@ impl<E: Engine> Service<E> {
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
             workflows: AtomicUsize::default(),
+            calls: AtomicUsize::default(),
             watchers: AtomicUsize::default(),
             session,
         }
@@ -6139,6 +6161,7 @@ impl<E: Engine> Service<E> {
             .into_iter()
             .partition(|c| signin::in_site(&c.domain, &site));
         let _active = Active::enter(&self.activity);
+        let _call = Counted::enter(&ws.calls);
         let mut owners = ws.cookie_owners.lock().await;
         self.sweep(ws, &mut owners).await;
         self.may_copy(&approval, host, requester)?;

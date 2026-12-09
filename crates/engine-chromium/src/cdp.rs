@@ -506,9 +506,9 @@ impl Browser {
     /// Asks the browser to quit, so it writes its profile out, and kills it
     /// if it is still running after `within`. Returns once it is gone.
     pub async fn close(&self, within: Duration) {
-        let quit = self.cdp.call(None, "Browser.close", json!({}));
-        let _ = tokio::time::timeout(within, quit).await;
         let deadline = tokio::time::Instant::now() + within;
+        let quit = self.cdp.call(None, "Browser.close", json!({}));
+        let _ = tokio::time::timeout_at(deadline, quit).await;
         while matches!(lock(&self.child).try_wait(), Ok(None))
             && tokio::time::Instant::now() < deadline
         {

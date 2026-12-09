@@ -455,6 +455,7 @@ impl<E: Engine> Service<E> {
         caps: &[Capability],
     ) -> Result<Reply, ErrorBody> {
         let _active = crate::Active::enter(&self.activity);
+        let _call = crate::Counted::enter(&entry.calls);
         let client = canonical_tab(client);
         let open = lock(&entry.tabs).open().to_vec();
         let (tabs, password_tabs, scope, omitted) = {

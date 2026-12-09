@@ -246,3 +246,37 @@ async fn chromium_profile_storage_is_isolated_between_sessions() {
         "one Chromium process per session"
     );
 }
+
+/// A session's own browser sleeps while a call of another session runs:
+/// only its own calls keep it awake.
+#[tokio::test]
+async fn a_busy_session_keeps_no_other_sessions_browser_awake() {
+    // Accepts and never answers: a navigation there stays in flight.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let service =
+        Service::launch(&["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]).await;
+    let mut idle = service.workspace().await;
+    idle.open_tab(None).await.unwrap();
+    let mut busy = service.workspace().await;
+    let tab = busy.open_tab(None).await.unwrap();
+    assert_eq!(service.browsers().len(), 2);
+    let calling = tokio::spawn(async move { busy.navigate(&tab, &hang).await });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while service.browsers().len() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the idle session's browser never slept"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!calling.is_finished(), "the busy session's call still runs");
+    calling.abort();
+}
