@@ -500,12 +500,12 @@ async fn run(
     let remove = move |session: &str| {
         let profile = remove_profiles_of.join(session);
         Box::pin(async move {
-            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&profile));
-            if let Ok(Err(e)) = removed.await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("clast-browserd: removing a session's profile: {e}");
+            let removed = tokio::task::spawn_blocking(move || remove_profiles(&profile)).await;
+            let removed = removed.unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = &removed {
+                eprintln!("clast-browserd: {e}");
             }
+            removed
         }) as _
     };
     let config = Config {

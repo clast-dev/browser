@@ -1012,6 +1012,9 @@ struct Tab {
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
+    /// The script writing back the sessionStorage of the unloaded tab this
+    /// page replaced, until its first navigation is done.
+    restoring_storage: std::sync::Mutex<Option<String>>,
 }
 
 /// A density override: `scale` pixels per CSS pixel for a viewport of
@@ -1364,6 +1367,11 @@ impl Shared {
         let fresh = Arc::new(fresh);
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
+        // Also for a blank load: the navigation the caller makes next may
+        // stay on the origin.
+        if let Some(storage) = &session_storage {
+            self.restore_session_storage(&fresh, storage).await?;
+        }
         if let Some(wait) = wait {
             {
                 let mut registry = self.tabs.lock().await;
@@ -1372,17 +1380,8 @@ impl Shared {
                 };
                 parked.restoring_page = Arc::downgrade(&fresh);
             }
-            let restore = match &session_storage {
-                Some(storage) => Some(self.restore_session_storage(&fresh, storage).await?),
-                None => None,
-            };
             let navigated = self.navigate_registered(&fresh, &url, wait).await;
-            if let Some(script) = restore {
-                let script = json!({ "identifier": script });
-                let removed =
-                    self.call_any(&fresh, "Page.removeScriptToEvaluateOnNewDocument", script);
-                let _ = removed.await;
-            }
+            self.restored_session_storage(&fresh).await;
             let mut dialog = false;
             if let Err(e) = navigated {
                 // A page that no longer loads (server gone) still comes back
@@ -1685,9 +1684,9 @@ impl Shared {
     /// Has the next documents of `tab` write `storage` back before their own
     /// scripts run: a top-level one of its origin whose sessionStorage is
     /// still empty, so a document after the first keeps what that one
-    /// changed. Returns the script's identifier, to remove once the page
-    /// loaded.
-    async fn restore_session_storage(&self, tab: &Tab, storage: &SessionStorage) -> Result<String> {
+    /// changed. Until [`Shared::restored_session_storage`], once the first
+    /// navigation is done.
+    async fn restore_session_storage(&self, tab: &Tab, storage: &SessionStorage) -> Result<()> {
         let (origin, items) = storage;
         let source = format!(
             "if (window === top && location.origin === {} && sessionStorage.length === 0) \
@@ -1702,7 +1701,25 @@ impl Shared {
                 json!({ "source": source }),
             )
             .await?;
-        str_field(&added, "identifier")
+        let script = str_field(&added, "identifier")?;
+        *tab.restoring_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(script);
+        Ok(())
+    }
+
+    /// Ends [`Shared::restore_session_storage`] for `tab`, if it runs.
+    async fn restored_session_storage(&self, tab: &Tab) {
+        let script = tab
+            .restoring_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(script) = script {
+            let script = json!({ "identifier": script });
+            let removed = self.call_any(tab, "Page.removeScriptToEvaluateOnNewDocument", script);
+            let _ = removed.await;
+        }
     }
 
     /// A new blank page target in this context. If the reply only comes
@@ -1922,6 +1939,7 @@ impl Shared {
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
+            restoring_storage: std::sync::Mutex::default(),
         };
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
@@ -3555,7 +3573,9 @@ impl Context for ChromiumContext {
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         let (tab, restored) = self.loaded(tab, true).await?;
         let _busy = tab.busy.lock().await;
-        self.navigate_tab(&tab, url).await?;
+        let navigated = self.navigate_tab(&tab, url).await;
+        self.restored_session_storage(&tab).await;
+        navigated?;
         // A tab restored at about:blank must not go back to it either.
         if restored {
             self.forget_initial_blank(&tab).await?;
@@ -5624,6 +5644,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply["result"]["value"], "2,x");
+
+        // A navigation of the unloaded tab within the origin keeps it too.
+        assert_eq!(
+            context.unload_idle(Duration::ZERO).await.unwrap(),
+            std::slice::from_ref(&tab)
+        );
+        context
+            .navigate(&tab, &format!("{url}?again"))
+            .await
+            .unwrap();
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "seen=v");
     }
 
     /// Time a call spends using a tab is not idle time: a call longer than

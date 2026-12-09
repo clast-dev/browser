@@ -188,7 +188,8 @@ pub struct SessionBrowsers<E> {
     /// Starts session `id`'s browser on the profile its earlier ones left,
     /// or on a new one.
     pub launch: LaunchSession<E>,
-    /// Deletes session `id`'s profile; none of its browsers runs.
+    /// Deletes session `id`'s profile, if it has one; none of its browsers
+    /// runs. Fails with why it could not.
     pub remove: RemoveSession,
 }
 
@@ -201,7 +202,7 @@ pub type LaunchSession<E> = Box<
 
 /// Deletes the profile of the session it is given.
 pub type RemoveSession =
-    Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+    Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
 pub struct Service<E: Engine> {
     /// Each browser slot by what it serves: [`SHARED`] by every workspace,
@@ -211,6 +212,8 @@ pub struct Service<E: Engine> {
     next_generation: std::sync::atomic::AtomicU64,
     /// Set when each session has its own browser.
     session_browsers: std::sync::OnceLock<SessionBrowsers<E>>,
+    /// Set by [`Service::close_browsers`]: no browser starts after it.
+    browsers_closed: AtomicBool,
     relaunch: Option<Relaunch<E>>,
     capabilities: &'static [Capability],
     engine_name: &'static str,
@@ -950,6 +953,7 @@ impl<E: Engine> Service<E> {
             )])),
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
+            browsers_closed: AtomicBool::new(false),
             relaunch: config.relaunch,
             crashed: std::sync::Mutex::default(),
             activity: Arc::new(std::sync::Mutex::new(Activity {
@@ -1009,8 +1013,9 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Workspace `ws`'s browser slot. A closed session gets none: a call
-    /// racing its end must not start a browser that nothing ends.
+    /// Workspace `ws`'s browser slot. A closed session gets none, nor does
+    /// any once the browsers closed: a call racing its end must not start a
+    /// browser that nothing ends.
     fn slot(
         &self,
         ws: &WorkspaceEntry<Ctx<E::Context>>,
@@ -1022,6 +1027,9 @@ impl<E: Engine> Service<E> {
         let mut browsers = lock(&self.browsers);
         if ws.session.is_closed() {
             return Err(err(ErrorCode::Unauthorized, "invalid token"));
+        }
+        if self.browsers_closed.load(Ordering::SeqCst) {
+            return Err(err(ErrorCode::Engine, "the service is stopping"));
         }
         let slot = browsers
             .entry(key.to_owned())
@@ -1043,20 +1051,26 @@ impl<E: Engine> Service<E> {
         let slot = self.slot(ws)?;
         let mut slot = slot.lock().await;
         if let Some(r) = slot.running.take_if(|r| r.engine.exited()) {
-            self.mark_crashed(r.generation).await;
-            slot.crashed = true;
+            self.crashed_in(&mut slot, &r).await;
         }
         if let Some(r) = &slot.running {
             return Ok(r.clone());
         }
         let engine = match (self.session_browsers.get(), &self.relaunch) {
             (Some(own), _) => {
-                // Checked again under the slot's lock, which its end takes.
+                // Checked again under the slot's lock, which its end and
+                // `close_browsers` take.
                 if ws.session.is_closed() {
                     return Err(err(ErrorCode::Unauthorized, "invalid token"));
                 }
-                if std::mem::take(&mut slot.crashed) {
-                    (own.remove)(&ws.id).await;
+                if self.browsers_closed.load(Ordering::SeqCst) {
+                    return Err(err(ErrorCode::Engine, "the service is stopping"));
+                }
+                if slot.crashed {
+                    (own.remove)(&ws.id)
+                        .await
+                        .map_err(|e| err(ErrorCode::Engine, &e))?;
+                    slot.crashed = false;
                 }
                 (own.launch)(&ws.id).await
             }
@@ -1090,10 +1104,25 @@ impl<E: Engine> Service<E> {
         live
     }
 
-    /// Ends every browser, waiting for each process to go: for a daemon
-    /// about to delete their profiles.
+    /// A crashed browser taken out of `slot`: marked first, so a cancelled
+    /// call cannot leave it unmarked, then its process reaped, then every
+    /// workspace told.
+    async fn crashed_in(&self, slot: &mut Slot<E>, r: &Running<E>) {
+        slot.crashed = true;
+        r.engine.close().await;
+        self.mark_crashed(r.generation).await;
+    }
+
+    /// Ends every browser and starts none after, waiting for each process
+    /// to go: for a daemon about to delete their profiles. A session ending
+    /// meanwhile holds its slot's lock until its browser is gone.
     pub async fn close_browsers(&self) {
-        for slot in self.slots() {
+        let slots = {
+            let browsers = lock(&self.browsers);
+            self.browsers_closed.store(true, Ordering::SeqCst);
+            browsers.values().cloned().collect::<Vec<_>>()
+        };
+        for slot in slots {
             if let Some(r) = slot.lock().await.running.take() {
                 r.engine.close().await;
             }
@@ -1261,8 +1290,7 @@ impl<E: Engine> Service<E> {
         }
         slot.running = None;
         if r.engine.exited() {
-            self.mark_crashed(r.generation).await;
-            slot.crashed = true;
+            self.crashed_in(slot, &r).await;
         } else {
             r.engine.close().await;
             let exited = Event::BrowserExited { crashed: false };
@@ -5528,13 +5556,13 @@ impl<E: Engine> Service<E> {
             let sampling: Vec<_> = (running.into_iter())
                 .map(|r| tokio::spawn(async move { r.engine.process_stats().await }))
                 .collect();
-            let mut processes = Some(Vec::new());
+            // A browser that ended meanwhile has no rows; the others keep
+            // theirs.
+            let mut processes: Option<Vec<_>> = None;
             for sample in sampling {
-                let sampled = sample.await.ok().and_then(Result::ok);
-                processes = processes.zip(sampled).map(|(mut all, one)| {
-                    all.extend(one);
-                    all
-                });
+                if let Ok(Ok(sampled)) = sample.await {
+                    processes.get_or_insert_default().extend(sampled);
+                }
             }
             Some(BrowserStats {
                 engine: self.engine_name.to_owned(),
@@ -5700,13 +5728,16 @@ impl<E: Engine> Service<E> {
             return;
         };
         // A call that starts one now finds the session closed (`slot`).
-        let Some(slot) = lock(&self.browsers).remove(&ws.id) else {
+        let Some(slot) = lock(&self.browsers).get(&ws.id).cloned() else {
             return;
         };
-        if let Some(r) = slot.lock().await.running.take() {
+        // Held until the profile is gone, so `close_browsers` waits for it.
+        let mut slot = slot.lock().await;
+        if let Some(r) = slot.running.take() {
             r.engine.close().await;
         }
-        (own.remove)(&ws.id).await;
+        let _ = (own.remove)(&ws.id).await;
+        lock(&self.browsers).remove(&ws.id);
     }
 
     /// Settles every session no agent has been connected to for `after`,
