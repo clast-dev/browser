@@ -255,10 +255,14 @@ async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let token = std::fs::read_to_string(daemon.dir.path().join("state/owner-token")).unwrap();
+    // From the bound socket, not the spawn: a loaded host can take hundreds
+    // of milliseconds to start any process. A hello that waited for a start
+    // also leaves a download or a browser behind, checked below.
+    let bound = Instant::now();
     let mut owner = Client::connect(&daemon.socket(), &token).await.unwrap();
-    let answered = started.elapsed();
+    let answered = bound.elapsed();
     assert!(
-        answered < Duration::from_millis(200),
+        answered < Duration::from_secs(1),
         "hello after {answered:?}"
     );
 
