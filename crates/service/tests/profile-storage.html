@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<h1>Reading storage</h1>
+<script>
+const query = new URLSearchParams(location.search);
+const write = query.get('write');
+const missing = value => value ?? 'missing';
+
+const result = request => new Promise((resolve, reject) => {
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+
+async function probe() {
+  if (query.has('frame')) {
+    if (write !== null) localStorage.setItem('profile-probe', write);
+    parent.postMessage(missing(localStorage.getItem('profile-probe')), query.get('parent'));
+    return;
+  }
+
+  const request = indexedDB.open('profile-probe', 1);
+  request.onupgradeneeded = () => request.result.createObjectStore('values');
+  const db = await result(request);
+  const cache = await caches.open('profile-probe');
+  if (write !== null) {
+    const tx = db.transaction('values', 'readwrite');
+    const committed = new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    tx.objectStore('values').put(write, 'probe');
+    await committed;
+    await cache.put('/profile-probe', new Response(write));
+    sessionStorage.setItem('profile-probe', write);
+  }
+  const indexed = await result(db.transaction('values').objectStore('values').get('probe'));
+  db.close();
+  const cached = await cache.match('/profile-probe');
+  const frameUrl = new URL(location.href);
+  // Distinct sites on the same local listener so the iframe has partitioned storage.
+  frameUrl.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  frameUrl.searchParams.set('frame', '1');
+  frameUrl.searchParams.set('parent', location.origin);
+  const iframe = document.createElement('iframe');
+  const frame = new Promise(resolve => {
+    window.addEventListener('message', event => {
+      if (event.source === iframe.contentWindow && event.origin === frameUrl.origin) {
+        resolve(event.data);
+      }
+    });
+  });
+  iframe.src = frameUrl;
+  document.body.append(iframe);
+  const values = [
+    `IndexedDB=${missing(indexed)}`,
+    `CacheStorage=${missing(await cached?.text())}`,
+    `sessionStorage=${missing(sessionStorage.getItem('profile-probe'))}`,
+    `frameStorage=${await frame}`,
+  ];
+  // On wake the daemon reloads this URL, which now only reads the stores.
+  if (write !== null) history.replaceState(null, '', location.pathname);
+  document.querySelector('h1').textContent = values.join(' ');
+}
+
+probe();
+</script>
