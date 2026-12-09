@@ -2316,8 +2316,8 @@ dev-dependency feature of `service`, `cli` and `mcp`, so a separate
 (`view`, the engines), builds the engine and every crate above it again
 without it: several GB more per worktree.
 
-`crates/service/tests/fake_engine.rs` runs the SDK, socket and service against
-the in-memory fake engine; `crates/service/tests/hosted.rs` does the same for
+`crates/service/tests/integration/fake_engine.rs` runs the SDK, socket and service against
+the in-memory fake engine; `crates/service/tests/integration/hosted.rs` does the same for
 hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
 service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
