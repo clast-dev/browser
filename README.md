@@ -2157,8 +2157,12 @@ the literal `[secret]` for a password and the username for a username field.
 On an identifier-first sign-in, call `fill_login` on the username field, then
 on the password field of the next page: the person is asked once and the
 second fill uses the same login. Only the Mac app's profile windows declare `fill_login`. Its
-WebKit snapshots report a password field's value as `[secret]`, filled or
-not, also once the page shows the field as text.
+Snapshots hide password values, including fields the browser marked as
+passwords before the page revealed them. For test accounts,
+`clast-browser workspace --show-revealed-passwords` enables revealed values
+in snapshot replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
+workspace's token to use it from the CLI or MCP. The journal skips explicit
+snapshot replies in these workspaces.
 
 Approvals share the site sign-in store and its scopes, with a kind and the
 grant that asked: `this_time` and `site` cover the same grant and site,

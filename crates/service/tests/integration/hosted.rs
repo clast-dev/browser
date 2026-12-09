@@ -17,7 +17,7 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
     Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope, Step,
-    Subscription, Tab, Target,
+    Subscription, Tab, Target, WorkspaceEngine,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -476,7 +476,7 @@ async fn run(
         HostOp::Forward => done(ctx.forward(&tab).await),
         HostOp::Reload => done(ctx.reload(&tab).await),
         HostOp::Stop => done(ctx.stop(&tab).await),
-        HostOp::Snapshot { root } => match root {
+        HostOp::Snapshot { root, .. } => match root {
             Some(r) => ctx.snapshot_root(&tab, r).await,
             None => ctx.snapshot(&tab).await,
         }
@@ -944,8 +944,12 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     assert!(reply.missing.is_empty());
     let calls = host.log.lock().unwrap().clone();
     let tail = &calls[calls.len() - 4..];
-    assert_eq!(tail[0].call, HostOp::Snapshot { root: None });
-    assert_eq!(tail[2].call, HostOp::Snapshot { root: None });
+    let snapshot = HostOp::Snapshot {
+        root: None,
+        show_revealed_passwords: None,
+    };
+    assert_eq!(tail[0].call, snapshot);
+    assert_eq!(tail[2].call, snapshot);
     let target = |call: &HostCall| match &call.call {
         HostOp::SetMarkers { markers } => markers[0].r#ref.clone(),
         other => panic!("expected marker replacement, got {other:?}"),
@@ -997,7 +1001,8 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
     assert_eq!(
         host.log.lock().unwrap().last().unwrap().call,
         HostOp::Snapshot {
-            root: Some(own.into())
+            root: Some(own.into()),
+            show_revealed_passwords: None,
         },
         "the host gets its own ref"
     );
@@ -1077,6 +1082,65 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported));
+}
+
+#[tokio::test]
+async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
+    const SECRET: &str = "hosted-test-password";
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    for opt_in in [false, true] {
+        let grant = if opt_in {
+            owner
+                .create_workspace_showing_revealed_passwords(Some(WorkspaceEngine::Hosted))
+                .await
+                .unwrap()
+        } else {
+            owner.create_hosted_workspace().await.unwrap()
+        };
+        let caps = ["open", "snapshot", "input"];
+        let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
+            .await
+            .unwrap();
+        let host = tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                let result = match call.call {
+                    HostOp::Snapshot {
+                        show_revealed_passwords,
+                        ..
+                    } => {
+                        assert_eq!(show_revealed_passwords, opt_in.then_some(true));
+                        let value = if opt_in { SECRET } else { "[secret]" };
+                        HostResult::Snapshot {
+                            url: "https://fixture.test/".into(),
+                            content: format!("- button \"Code {value}\" [ref=e1]\n"),
+                        }
+                    }
+                    _ => HostResult::Done,
+                };
+                sender.reply(call.id, 1, Ok(result)).await.unwrap();
+            }
+        });
+        let mut agent = env.client(&grant.token).await;
+        let tab = agent.open_tab(Some("https://fixture.test/")).await.unwrap();
+        let snapshot = agent.snapshot(&tab).await.unwrap();
+        assert_eq!(snapshot.content.text.contains(SECRET), opt_in);
+        assert_eq!(snapshot.content.text.contains("[secret]"), !opt_in);
+        agent
+            .click(&tab, &ref_of(&snapshot.content.text))
+            .await
+            .unwrap();
+
+        env.service.flush_journal().await;
+        let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+        let click = events.iter().find(|event| event.op == "click").unwrap();
+        let name = click
+            .target
+            .as_ref()
+            .and_then(|target| target.name.as_deref());
+        assert_eq!(name, (!opt_in).then_some("Code [secret]"));
+        host.abort();
+    }
 }
 
 /// A host that declares `screenshot` but cannot capture one element (WebKit
@@ -2967,7 +3031,10 @@ async fn a_reattached_host_reopens_tabs_by_url_and_replays_nothing() {
             HostOp::OpenTab {
                 url: Some("http://fixture.test/b".into())
             },
-            HostOp::Snapshot { root: None }
+            HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None
+            }
         ],
         "the new host got one open per tab and no replayed navigation"
     );
@@ -3010,7 +3077,13 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
     let calls = host.calls();
     assert_eq!(
         &calls[calls.len() - 2..],
-        [HostOp::Wake, HostOp::Snapshot { root: None }]
+        [
+            HostOp::Wake,
+            HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None
+            }
+        ]
     );
     assert!(after.revision > before.revision);
     assert_eq!(agent.last_identity(), Some(&identity));

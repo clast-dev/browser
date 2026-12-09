@@ -10,8 +10,15 @@
 		ids: new WeakMap(),
 		nodes: new Map()
 	});
+	const isPassword = (node) => node instanceof HTMLInputElement && node.type === 'password';
+	const markPassword = (node) => {
+		if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
+	};
 	if (!state.listening) {
 		state.listening = true;
+		for (const type of ['focus', 'pointerdown', 'keydown', 'beforeinput', 'input', 'paste']) {
+			addEventListener(type, (event) => markPassword(event.composedPath()[0]), true);
+		}
 		// A back/forward-cache restore can revive both this global and its nodes.
 		const clear = () => {
 			state.ids = new WeakMap();
@@ -40,7 +47,6 @@
 	// is where the element ends up, not a frame of the animation.
 	const instantScroll = { block: 'nearest', inline: 'nearest', behavior: 'instant' };
 
-	const isPassword = (node) => node instanceof HTMLInputElement && node.type === 'password';
 	// A username or email field of a saved-login fill: one that says it takes
 	// a username or email (autocomplete), an email input, a text or tel input
 	// in a form that also has a password field, or a text or tel input whose
@@ -342,6 +348,7 @@
 		// text; a newline held as text, or several line breaks, are.
 		const node = state.nodes.get(argument);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
+		markPassword(node);
 		// A password field's value never leaves the page, also when the page
 		// cancelled the edit and the field still holds the person's password,
 		// or made the field a text field since fill selected it.
@@ -367,7 +374,7 @@
 				reason: 'element is not a password, username or email field of the page'
 			});
 		}
-		if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
+		markPassword(node);
 		node.dispatchEvent(new Event(`clast-bind-${nonce}`));
 		return JSON.stringify({ status: 'ok' });
 	}
@@ -376,6 +383,7 @@
 		// carrying the text, sent to the focused element, inside open shadow
 		// roots too. page.rs inserts the text natively unless it is cancelled.
 		const target = focused() ?? document.body ?? document.documentElement;
+		markPassword(target);
 		const clipboardData = new DataTransfer();
 		clipboardData.setData('text/plain', argument);
 		const event = new ClipboardEvent('paste', {
@@ -444,11 +452,8 @@
 		const [ref, text] = argument;
 		const node = state.nodes.get(ref);
 		if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
-		// Before scroll and focus run page handlers, which may show a password
-		// field's password as text: the 'value' readback then still hides it.
-		if ((operation === 'reach' || operation === 'fill') && isPassword(node)) {
-			(state.passwords ??= new WeakSet()).add(node);
-		}
+		// Page handlers can change the input type during scroll or focus.
+		markPassword(node);
 		node.scrollIntoView?.(instantScroll);
 		const box = node.getBoundingClientRect();
 		if (!box.width || !box.height || getComputedStyle(node).visibility !== 'visible') {
@@ -481,6 +486,7 @@
 			});
 		}
 		node.focus?.({ preventScroll: true });
+		markPassword(node);
 		if (operation === 'reach') return JSON.stringify({ status: 'ok' });
 		if (operation === 'click') {
 			// SVG and MathML elements have no click().
@@ -726,8 +732,7 @@
 		);
 	}
 
-	// The first new ref number, or [that, root ref] for one element's subtree.
-	const [firstRef, rootRef] = Array.isArray(argument) ? argument : [argument, null];
+	const [firstRef, rootRef, showRevealedPasswords] = argument;
 	let issued = 0;
 	let visited = 0;
 	let truncated = false;
@@ -735,10 +740,10 @@
 	const lines = [];
 	// The live form value, which the DOM's attributes do not reflect.
 	function valueOf(node) {
-		// A password field, also once the page shows it as text, reports no
-		// value, however it got one: always the same marker.
-		if (isPassword(node)) (state.passwords ??= new WeakSet()).add(node);
-		if (node instanceof HTMLInputElement && state.passwords?.has(node)) return '[secret]';
+		markPassword(node);
+		if (isPassword(node) || (!showRevealedPasswords && state.passwords?.has(node))) {
+			return '[secret]';
+		}
 		if (node instanceof HTMLSelectElement) {
 			return normalize([...node.selectedOptions].map((option) => option.label).join(', '));
 		}

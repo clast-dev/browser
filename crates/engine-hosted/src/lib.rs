@@ -883,7 +883,9 @@ impl Shared {
             | wire::HostOp::Paste {
                 r#ref: Some(r#ref), ..
             }
-            | wire::HostOp::Snapshot { root: Some(r#ref) }
+            | wire::HostOp::Snapshot {
+                root: Some(r#ref), ..
+            }
             | wire::HostOp::Screenshot {
                 area: wire::Area::Element(r#ref),
             } => {
@@ -1058,7 +1060,12 @@ impl HostedContext {
         tokio::spawn(silent_host(self.shared.clone(), generation));
     }
 
-    async fn snapshot_of(&self, tab: &TabId, root: Option<String>) -> Result<PageSnapshot> {
+    async fn snapshot_of(
+        &self,
+        tab: &TabId,
+        root: Option<String>,
+        show_revealed_passwords: Option<bool>,
+    ) -> Result<PageSnapshot> {
         // Checked again in `enqueue` against the host the call goes to.
         if root.is_some()
             && !self
@@ -1070,7 +1077,15 @@ impl HostedContext {
         {
             return Err(EngineError::Unsupported(Capability::SnapshotRoot));
         }
-        let answer = self.page_call(tab, wire::HostOp::Snapshot { root }).await?;
+        let answer = self
+            .page_call(
+                tab,
+                wire::HostOp::Snapshot {
+                    root,
+                    show_revealed_passwords,
+                },
+            )
+            .await?;
         match answer.result {
             wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
                 url,
@@ -1280,8 +1295,8 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
         O::Navigate { .. } => Capability::Navigate,
         O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
-        O::Snapshot { root: None } => Capability::Snapshot,
-        O::Snapshot { root: Some(_) } => Capability::SnapshotRoot,
+        O::Snapshot { root: None, .. } => Capability::Snapshot,
+        O::Snapshot { root: Some(_), .. } => Capability::SnapshotRoot,
         O::Click { .. } | O::Type { .. } => Capability::Input,
         O::Press { .. } => Capability::Press,
         O::Fill { .. } => Capability::Fill,
@@ -1839,11 +1854,20 @@ impl Context for HostedContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        self.snapshot_of(tab, None).await
+        self.snapshot_of(tab, None, None).await
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
-        self.snapshot_of(tab, Some(r.to_owned())).await
+        self.snapshot_of(tab, Some(r.to_owned()), None).await
+    }
+
+    async fn snapshot_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<PageSnapshot> {
+        self.snapshot_of(tab, root.map(str::to_owned), Some(true))
+            .await
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
@@ -2753,7 +2777,10 @@ mod tests {
             let call = session.next_call().await.unwrap();
             assert_eq!(
                 call.call,
-                wire::HostOp::Snapshot { root: None },
+                wire::HostOp::Snapshot {
+                    root: None,
+                    show_revealed_passwords: None
+                },
                 "woken twice"
             );
             let content = wire::HostResult::Snapshot {

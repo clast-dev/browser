@@ -79,4 +79,44 @@ async fn snapshots_read_and_act_like_every_other_engine() {
         context.snapshot_root(&tab, image).await,
         Err(EngineError::StaleRef(_))
     ));
+
+    for fill in [true, false] {
+        let tab = context
+            .open_tab(Some(&fixture_url("parity/password.html")))
+            .await
+            .unwrap();
+        let snapshot = context.snapshot(&tab).await.unwrap().text;
+        let reference = |name| {
+            snapshot
+                .lines()
+                .find(|line| line.contains(name))
+                .and_then(|line| line.split_once("[ref="))
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| panic!("no ref for {name:?} in\n{snapshot}"))
+        };
+        let field = reference(r#""Closed password""#);
+        let secret = "closed-test-password";
+        if fill {
+            assert_eq!(context.fill(&tab, field, secret).await.unwrap(), "");
+        } else {
+            context.type_text(&tab, field, secret).await.unwrap();
+        }
+        context
+            .click(&tab, reference(r#""Show closed password""#))
+            .await
+            .unwrap();
+        let hidden = context.snapshot_root(&tab, field).await.unwrap().text;
+        assert!(
+            hidden.contains("[secret]") && !hidden.contains(secret),
+            "{hidden}"
+        );
+        let shown = context
+            .snapshot_with_revealed_passwords(&tab, Some(field))
+            .await
+            .unwrap()
+            .text;
+        assert!(shown.contains(secret), "{shown}");
+        context.close_tab(&tab).await.unwrap();
+    }
 }

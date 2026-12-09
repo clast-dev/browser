@@ -719,7 +719,7 @@ impl Context for WebKitContext {
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
         self.on_page(tab, "snapshot", |view, delegate, reply| {
             let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, None, reply);
+            page::snapshot(view, delegate.clone(), url, None, false, reply);
         })
         .await
     }
@@ -728,7 +728,20 @@ impl Context for WebKitContext {
         let r = r.to_owned();
         self.on_page(tab, "snapshot", move |view, delegate, reply| {
             let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, Some(r), reply);
+            page::snapshot(view, delegate.clone(), url, Some(r), false, reply);
+        })
+        .await
+    }
+
+    async fn snapshot_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<PageSnapshot> {
+        let root = root.map(str::to_owned);
+        self.on_page(tab, "snapshot", move |view, delegate, reply| {
+            let url = delegate.metadata(view).info.url;
+            page::snapshot(view, delegate.clone(), url, root, true, reply);
         })
         .await
     }

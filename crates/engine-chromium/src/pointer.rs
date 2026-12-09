@@ -450,9 +450,11 @@ impl Shared {
             .flatten()
             .map(|v| json!({ "value": v }))
             .collect();
-        let got = self
-            .on_isolated(tab, &object, &script(function), json!(args))
-            .await;
+        let function = format!(
+            "function (...args) {{ globalThis.__clastPasswordFields.mark(this); return ({}).apply(this, args); }}",
+            script(function)
+        );
+        let got = self.on_isolated(tab, &object, &function, json!(args)).await;
         let _ = self
             .call(
                 tab,

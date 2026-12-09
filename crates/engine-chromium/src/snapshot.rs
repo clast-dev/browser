@@ -149,10 +149,12 @@ pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>,
 /// its role, and named by its text if by nothing else. With `root`, from the
 /// node of that DOM element down instead of the document. `None` when no node
 /// of the tree belongs to the element, or the tree is empty.
+/// For a backend id in `passwords`, suppress the AX value and its text subtree.
 pub fn render_from(
     nodes: &[Value],
     root: Option<i64>,
     draggable: &HashSet<i64>,
+    passwords: &HashSet<i64>,
     mut assign: impl FnMut(i64) -> String,
 ) -> Option<String> {
     let mut by_id: HashMap<&str, Node> = HashMap::new();
@@ -164,6 +166,7 @@ pub fn render_from(
         first.get_or_insert(id);
         let backend = n.get("backendDOMNodeId").and_then(Value::as_i64);
         let draggable = backend.is_some_and(|b| draggable.contains(&b)) && draggable_in_ax(n);
+        let password = backend.is_some_and(|b| passwords.contains(&b));
         let empty_image = draggable
             && n["ignoredReasons"]
                 .as_array()
@@ -177,19 +180,26 @@ pub fn render_from(
                     str_at(n, &["role", "value"])
                 },
                 name: str_at(n, &["name", "value"]),
-                value: n.pointer("/value/value").and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Number(x) => Some(x.to_string()),
-                    _ => None,
-                }),
+                value: if password {
+                    Some("[secret]".into())
+                } else {
+                    n.pointer("/value/value").and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(x) => Some(x.to_string()),
+                        _ => None,
+                    })
+                },
                 ignored: !empty_image && n["ignored"] == true,
                 draggable,
                 backend,
-                children: n
-                    .get("childIds")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default(),
+                children: if password {
+                    Vec::new()
+                } else {
+                    n["childIds"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default()
+                },
                 props: n
                     .get("properties")
                     .and_then(Value::as_array)
@@ -214,6 +224,68 @@ pub fn render_from(
     };
     let mut out = String::new();
     walk(&by_id, start, 0, "", &mut assign, &mut out);
+    Some(out)
+}
+
+/// Chromium can include an embedded textbox's value in another node's name.
+/// Check the full AX tree before picking the scope and quoting its text.
+pub fn redact_copied_password_values(nodes: &mut [Value], passwords: &HashSet<i64>) {
+    if passwords.is_empty() {
+        return;
+    }
+    let mut hidden_values = HashSet::new();
+    for node in nodes.iter().filter(|n| {
+        n["backendDOMNodeId"]
+            .as_i64()
+            .is_some_and(|id| passwords.contains(&id))
+    }) {
+        let value = str_at(node, &["value", "value"]);
+        if value.is_empty() {
+            continue;
+        }
+        hidden_values.insert(value.to_owned());
+        // Accessible names collapse whitespace in embedded values.
+        let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() {
+            hidden_values.insert(normalized);
+        }
+    }
+    if hidden_values.is_empty() {
+        return;
+    }
+    for node in nodes {
+        for field in ["/name/value", "/value/value"] {
+            if let Some(value) = node.pointer_mut(field)
+                && let Some(redacted) = value.as_str().and_then(|s| redact(s, &hidden_values))
+            {
+                *value = Value::String(redacted);
+            }
+        }
+    }
+}
+
+fn redact(text: &str, hidden_values: &HashSet<String>) -> Option<String> {
+    let mut matches: Vec<_> = hidden_values
+        .iter()
+        .flat_map(|value| {
+            text.match_indices(value.as_str())
+                .map(|(start, value)| (start, start + value.len()))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_unstable();
+    let mut out = String::new();
+    let mut end = 0;
+    for (start, stop) in matches {
+        if start >= end {
+            out.push_str(&text[end..start]);
+            out.push_str("[secret]");
+        }
+        end = end.max(stop);
+    }
+    out.push_str(&text[end..]);
     Some(out)
 }
 
@@ -346,7 +418,7 @@ mod tests {
     use serde_json::json;
 
     fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
-        render_from(nodes, None, &HashSet::new(), assign).unwrap()
+        render_from(nodes, None, &HashSet::new(), &HashSet::new(), assign).unwrap()
     }
 
     #[test]
@@ -357,7 +429,11 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":30}),
             json!({"nodeId":"4","role":{"value":"link"},"name":{"value":"Away"},"backendDOMNodeId":40}),
         ];
-        let from = |root| render_from(&nodes, Some(root), &HashSet::new(), |b| format!("e{b}"));
+        let from = |root| {
+            render_from(&nodes, Some(root), &HashSet::new(), &HashSet::new(), |b| {
+                format!("e{b}")
+            })
+        };
         assert_eq!(
             from(20).unwrap(),
             "- form \"Order\"\n  - button \"Send\" [ref=e30]\n"
@@ -388,6 +464,23 @@ mod tests {
     }
 
     #[test]
+    fn redacts_a_normalized_password_in_a_scoped_accessible_name() {
+        let mut nodes = [
+            json!({"nodeId":"1","role":{"value":"button"},"name":{"value":"Code élan \"demo\""},"backendDOMNodeId":1}),
+            json!({"nodeId":"2","role":{"value":"textbox"},"value":{"value":"élan  \"demo\""},"backendDOMNodeId":2}),
+        ];
+        let passwords = HashSet::from([2]);
+        redact_copied_password_values(&mut nodes, &passwords);
+        let hidden = render_from(&nodes, Some(1), &HashSet::new(), &passwords, |b| {
+            format!("e{b}")
+        });
+        assert_eq!(
+            hidden.as_deref(),
+            Some("- button \"Code [secret]\" [ref=e1]\n")
+        );
+    }
+
+    #[test]
     fn a_summary_is_a_button_with_a_ref() {
         let nodes = vec![
             json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""},"childIds":["2"]}),
@@ -413,7 +506,10 @@ mod tests {
             json!({"nodeId":"4","role":{"value":"group"},"name":{"value":""},"backendDOMNodeId":4}),
             json!({"nodeId":"6","role":{"value":"link"},"name":{"value":"Card"},"backendDOMNodeId":6}),
         ];
-        let text = render_from(&nodes, None, &draggable, |b| format!("e{b}")).unwrap();
+        let text = render_from(&nodes, None, &draggable, &HashSet::new(), |b| {
+            format!("e{b}")
+        })
+        .unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,
@@ -439,7 +535,10 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
             json!({"nodeId":"4","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
         ];
-        let text = render_from(&nodes, None, &HashSet::from([1]), |_| "e1".into()).unwrap();
+        let text = render_from(&nodes, None, &HashSet::from([1]), &HashSet::new(), |_| {
+            "e1".into()
+        })
+        .unwrap();
         let name = format!("{} {}", "é".repeat(200), "é".repeat(MAX_TEXT_NAME - 201));
         assert!(
             text.starts_with(&format!("- group \"{name}\" [draggable]")),

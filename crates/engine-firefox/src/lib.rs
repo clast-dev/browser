@@ -689,7 +689,12 @@ impl FirefoxContext {
         Ok(())
     }
 
-    async fn snapshot_of(&self, tab: &TabId, root: Option<&str>) -> Result<PageSnapshot> {
+    async fn snapshot_of(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+        show_revealed_passwords: bool,
+    ) -> Result<PageSnapshot> {
         let context = self.context(tab)?;
         let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
         let root = root
@@ -699,10 +704,11 @@ impl FirefoxContext {
         if first > MAX_JS_INTEGER - REF_BATCH {
             return Err(engine("page reference space exhausted"));
         }
-        let argument = match root {
-            Some((_, (number, _))) => json!([first, number]),
-            None => json!(first),
-        };
+        let argument = json!([
+            first,
+            root.map(|(_, (number, _))| number),
+            show_revealed_passwords
+        ]);
         let projection: Projection = self.dom(&context, "snapshot", argument).await?;
         // As on WebKit: the document the script read must be the one the
         // events describe, whatever order the processes reported them in.
@@ -890,11 +896,19 @@ impl Context for FirefoxContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        self.snapshot_of(tab, None).await
+        self.snapshot_of(tab, None, false).await
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
-        self.snapshot_of(tab, Some(r)).await
+        self.snapshot_of(tab, Some(r), false).await
+    }
+
+    async fn snapshot_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<PageSnapshot> {
+        self.snapshot_of(tab, root, true).await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {

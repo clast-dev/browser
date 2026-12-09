@@ -1527,6 +1527,20 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::SnapshotRoot)) }
     }
 
+    /// A snapshot for a test workspace that opted into revealed password values.
+    fn snapshot_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> impl Future<Output = Result<PageSnapshot>> + Send {
+        async move {
+            match root {
+                Some(r) => self.snapshot_root(tab, r).await,
+                None => self.snapshot(tab).await,
+            }
+        }
+    }
+
     /// Clicks the element behind `r`. A ref from an older revision fails
     /// with [`EngineError::StaleRef`]; it is never re-resolved by role or name.
     fn click(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<()>> + Send;

@@ -283,7 +283,10 @@ mod tests {
             remaining_ms,
             received,
             deadline_mono_ms: None,
-            call: HostOp::Snapshot { root: None },
+            call: HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None,
+            },
         }
     }
 

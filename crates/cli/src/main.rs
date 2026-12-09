@@ -7,6 +7,7 @@
 //! clast-browser mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
+//! clast-browser workspace --show-revealed-passwords  # test accounts only
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
@@ -141,7 +142,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -250,8 +251,7 @@ impl From<Error> for Failure {
 fn valid(args: &[&str]) -> bool {
     matches!(
         args,
-        ["workspace"]
-            | ["open"]
+        ["open"]
             | ["open", _]
             | ["navigate", _, _]
             | ["click", _, _]
@@ -290,7 +290,7 @@ fn valid(args: &[&str]) -> bool {
             | ["journal", "list", "--json"]
             | ["journal", "show", _, "--json"]
     ) || matches!(args, ["journal", "show", id] if *id != "--json")
-        || matches!(args, ["workspace", "--engine", engine] if parse_workspace_engine(Some(engine)).is_ok())
+        || matches!(args, ["workspace", options @ ..] if workspace_options(options).is_some())
         || matches!(args, ["snapshot", _, options @ ..] if scope(options).is_some())
         || matches!(args, ["inspect", _, options @ ..] if inspected(options).is_some())
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
@@ -537,6 +537,18 @@ fn inspected(options: &[&str]) -> Option<(Target, Option<u32>, Option<u64>)> {
     Some((target, depth, max_bytes))
 }
 
+fn workspace_options(args: &[&str]) -> Option<(Option<WorkspaceEngine>, bool)> {
+    let (engine, show) = match args {
+        [] => (None, false),
+        ["--engine", engine] => (Some(*engine), false),
+        ["--show-revealed-passwords"] => (None, true),
+        ["--engine", engine, "--show-revealed-passwords"]
+        | ["--show-revealed-passwords", "--engine", engine] => (Some(*engine), true),
+        _ => return None,
+    };
+    Some((parse_workspace_engine(engine).ok()?, show))
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -589,14 +601,18 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return journal(&endpoint, args).await;
     }
     if let ["workspace", options @ ..] = args {
-        let engine = parse_workspace_engine(options.last().copied()).expect("checked by valid()");
+        let (engine, show) = workspace_options(options).expect("checked by valid()");
         endpoint.ensure_service().await?;
-        let token = Endpoint {
-            token: None,
-            ..endpoint
-        }
-        .workspace_token_on(engine)
-        .await?;
+        let token = if show {
+            endpoint.test_workspace_token(engine).await?
+        } else {
+            Endpoint {
+                token: None,
+                ..endpoint
+            }
+            .workspace_token_on(engine)
+            .await?
+        };
         println!("export CLAST_BROWSER_TOKEN={token}");
         return Ok(());
     }

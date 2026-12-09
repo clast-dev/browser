@@ -89,6 +89,7 @@ pub(crate) fn snapshot(
     delegate: Retained<NavigationDelegate>,
     url: String,
     root: Option<String>,
+    show_revealed_passwords: bool,
     reply: Sender<Result<PageSnapshot>>,
 ) {
     let revision = delegate.revision();
@@ -107,10 +108,8 @@ pub(crate) fn snapshot(
             return;
         }
     };
-    let argument = match &root {
-        Some((number, ..)) => serde_json::json!([first, number]).to_string(),
-        None => first.to_string(),
-    };
+    let number = root.as_ref().map(|(number, ..)| number);
+    let argument = serde_json::json!([first, number, show_revealed_passwords]).to_string();
 
     let weak_view = Weak::new(view);
     evaluate(view, "snapshot", argument, move |result| {
