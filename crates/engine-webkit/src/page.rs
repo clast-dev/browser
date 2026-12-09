@@ -8,11 +8,10 @@ use std::ops::Range;
 use std::ptr;
 
 use block2::RcBlock;
-use clast_browser_engine::geometry::{script, Frame};
+use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    describe_expression, inspect_expression, parse_inspected, Area, Described, EngineError,
-    InspectOptions, InspectTarget, Inspected, Located, LoginField, PageSnapshot, Result,
-    SelectedOption,
+    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
+    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
