@@ -8,10 +8,11 @@ use std::ops::Range;
 use std::ptr;
 
 use block2::RcBlock;
-use clast_browser_engine::geometry::{Frame, script};
+use clast_browser_engine::geometry::{script, Frame};
 use clast_browser_engine::{
-    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
-    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    describe_expression, inspect_expression, parse_inspected, Area, Described, EngineError,
+    InspectOptions, InspectTarget, Inspected, Located, LoginField, PageSnapshot, Result,
+    SelectedOption,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -360,7 +361,9 @@ pub(crate) fn input(
 }
 
 /// [`input`] as a call's first stage: the call begins once the page runs
-/// its script, not when AppKit hands it over.
+/// its script, not when AppKit hands it over. A refused call's script still
+/// runs once the dialog is answered, as WebKit queued it: it scrolls to and
+/// focuses the element, and the caller's later stages send nothing.
 pub(crate) fn first_input(
     view: &WKWebView,
     begin: dialog::Begin,

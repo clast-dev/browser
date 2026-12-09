@@ -343,6 +343,12 @@ impl Start {
 /// the script posts its number before it does anything, so a dialog it
 /// opens reaches AppKit after the report, and one the page opened before
 /// it ran reaches AppKit first. The page's own world has no such handler.
+///
+/// That order is WebKit's, not a documented contract: both messages travel
+/// on the content process's one connection and AppKit handles them in
+/// arrival order. While AppKit itself waits on the page, as for an input
+/// method's query, WebKit handles the dialog's synchronous message first,
+/// and a call that ran would be refused.
 const BEGUN_BINDING: &str = "clastBegun";
 
 thread_local! {
