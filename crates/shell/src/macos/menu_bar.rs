@@ -431,7 +431,7 @@ pub fn run_app(
                             steps.extend(alerts.deliver(alert.clone()));
                         }
                         if prompt == SigninPrompt::ShowAndNotify {
-                            cx.update(|cx| handle(cx, Request::Open { activate: false }));
+                            cx.update(show_for_signin);
                         }
                     }
                     signins = waiting;
@@ -541,6 +541,21 @@ fn signin_alert(request: &super::site_signin::SigninRequest) -> Alert {
     };
     let text = format!("{who} needs your approval to {what} on {}", request.site);
     Alert::signin(request.workspace.clone(), request.request, text)
+}
+
+/// Puts a window with the sign-in prompt on screen without activating the
+/// app: an existing one even when minimized or hidden, which the inactive
+/// [`Request::Open`] leaves alone.
+fn show_for_signin(cx: &mut App) {
+    let Some(window) = cx.windows().into_iter().next() else {
+        return handle(cx, Request::Open { activate: false });
+    };
+    cx.set_activation_policy(ActivationPolicy::Regular);
+    let _ = window.update(cx, |_, window, _| {
+        if let Some(native) = chrome_view(window).and_then(|view| view.window()) {
+            show_inactive(&native);
+        }
+    });
 }
 
 /// How the window shows, or none when no window is open.
