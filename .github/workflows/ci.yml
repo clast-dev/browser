@@ -93,7 +93,7 @@ jobs:
             echo "CLAST_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           fi
 
-      # Warm the shared cache before the Firefox host's attach timer starts.
+      # Install the pinned build before running the full suite.
       - name: Pinned Firefox
         timeout-minutes: 10
         run: cargo test --locked -p clast-browser-engine-firefox --test firefox a_dialog_never_hangs_the_tab -- --exact
