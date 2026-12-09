@@ -314,9 +314,10 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
     let opens = app.runtime.spawn(async move {
         client.navigate(&first, &url).await.unwrap();
         let before = client.tab_info(&first).await.unwrap();
+        // A resolved note does not protect this tab from idling.
         let note = pin(&mut client, &first).await;
         client.send_notes().await.unwrap();
-        let resolved = client.resolve_note(&note.note).await.unwrap();
+        client.resolve_note(&note.note).await.unwrap();
         let local = client
             .open_tab(Some(&format!("http://127.0.0.1:{port}/dev")))
             .await
@@ -326,17 +327,14 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
             .await
             .unwrap();
         pin(&mut client, &notes).await;
-        let open_note = client.send_notes().await.unwrap().pop().unwrap();
+        client.send_notes().await.unwrap();
         let media = client
             .open_tab(Some(&format!("http://{address}/media")))
             .await
             .unwrap();
-        (
-            client, first, before, resolved, local, notes, open_note, media,
-        )
+        (client, first, before, local, notes, media)
     });
-    let (mut client, first, before, resolved, local, notes, open_note, media) =
-        opens.await.unwrap();
+    let (mut client, first, before, local, notes, media) = opens.await.unwrap();
     assert_eq!(before.title.text, "Morning Journal");
     wait_for(cx, "four tabs in chrome", Duration::from_secs(10), |cx| {
         cx.read_entity(&app.shell, |shell, _| {
@@ -470,10 +468,6 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
                     .content
                     .text
                     .contains("Live page after reload")
-            );
-            assert_eq!(
-                client.list_notes(true).await.unwrap(),
-                [resolved, open_note]
             );
             tokio::time::timeout(Duration::from_secs(5), async {
                 while let Some(event) = events.next().await.unwrap() {

@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    BriefGap, Client, ErrorCode, NetworkFilter, ScriptsQuery, SecretValue, Step, Tab, Target, Text,
-    describe_request, new_action_id,
+    BriefGap, Client, NetworkFilter, SecretValue, Step, Tab, Target, Text, describe_request,
+    new_action_id,
 };
 
 #[path = "../../../../tests/support/request_details.rs"]
@@ -40,12 +40,6 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
         value(&redirect.steps[0].response_headers, "Location"),
         Some("/api/new?token=[redacted]&page=3")
     );
-    let long = details(agent, tab, "/api/long").await;
-    let long_body = long.steps[0].body.as_ref().unwrap();
-    assert_eq!(long_body.size, Some(70_000));
-    assert!(long_body.truncated);
-    assert_eq!(long_body.text.as_deref().map(str::len), Some(64 << 10));
-
     let filter = NetworkFilter::default();
     let log = agent.network(tab, filter).await.unwrap();
     let cursor = log.cursor.clone().unwrap();
@@ -109,20 +103,6 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
         assert!(!log.navigated);
     }
 
-    let other = agent.open_tab(None).await.unwrap();
-    let error = agent
-        .network(
-            &other,
-            NetworkFilter {
-                since: Some(&cursor),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::UnknownCursor));
-    agent.close_tab(&other).await.unwrap();
-
     let shop = shop::Shop::start().await;
     agent.navigate(tab, &shop.url("/")).await.unwrap();
     agent.select_tab(tab).await.unwrap();
@@ -176,21 +156,5 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
     let shown = serde_json::to_string(&brief).unwrap();
     assert!(!shown.contains(shop::COOKIE));
     assert!(!shown.contains(shop::BEARER));
-    assert_eq!(
-        agent
-            .response_body(tab, &d.id, None)
-            .await
-            .unwrap_err()
-            .code(),
-        Some(ErrorCode::Unsupported)
-    );
-    assert_eq!(
-        agent
-            .scripts(tab, ScriptsQuery::default())
-            .await
-            .unwrap_err()
-            .code(),
-        Some(ErrorCode::Unsupported)
-    );
     println!("ok mounted_webkit_reports_redacted_traffic_and_a_site_brief");
 }

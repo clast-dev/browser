@@ -228,11 +228,12 @@ impl Shell {
         }
         ui.agents.busy = true;
         ui.agents.error = None;
+        let env = self.agents_env.clone();
         cx.spawn(async move |shell, cx| {
             let (error, reports) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(env) = agents::Env::from_process() else {
+                    let Some(env) = env.or_else(agents::Env::from_process) else {
                         return (Some("HOME is not set".to_owned()), Vec::new());
                     };
                     let error = change.and_then(|(agent, action)| {
@@ -1151,4 +1152,110 @@ fn setting_row(
         )
         .child(div().flex_shrink_0().child(control))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use gpui::TestAppContext;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// A stand-in `claude` keeping one entry in `STORE`, printing what
+    /// `claude mcp get` prints for it.
+    const STUB_CLAUDE: &str = r#"#!/bin/sh
+s="STORE"
+case "$2" in
+get) [ -f "$s" ] || { echo "No MCP server named \"$3\"."; exit 1; }
+  echo "$3:"; echo "  Type: stdio"; cat "$s";;
+remove) rm -f "$s";;
+add) shift 2; env=""
+  while [ $# -gt 0 ]; do case "$1" in
+    -s) shift 2;; -e) env="$env    $2
+"; shift 2;; --) shift; break;; *) shift;; esac; done
+  cmd=$1; shift
+  { echo "  Command: $cmd"; echo "  Args: $*"; echo "  Environment:"; printf %s "$env"; } > "$s";;
+esac
+"#;
+
+    fn executable(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #71: the Agents section reads the agents through their CLIs, finds
+    /// a stale entry and the linked build, and Fix replaces the entry with
+    /// the link and no token.
+    #[gpui::test]
+    fn agents_section_reports_a_stale_entry_and_fix_replaces_it(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("claude.store");
+        executable(
+            &dir.path().join("bin/claude"),
+            &STUB_CLAUDE.replace("STORE", store.to_str().unwrap()),
+        );
+        let link = dir.path().join("link").join(agents::SERVER);
+        executable(&link, "#!/bin/sh\necho build-native\n");
+        std::fs::write(
+            &store,
+            "  Command: /home/u/.cargo/bin/clast-browser-mcp\n  Args:\n  Environment:\n    CLAST_BROWSER_TOKEN=old\n",
+        )
+        .unwrap();
+        let env = agents::Env {
+            path: std::env::join_paths([dir.path().join("bin"), "/usr/bin".into(), "/bin".into()])
+                .unwrap(),
+            home: dir.path().join("home"),
+            link: link.clone(),
+            bundled: None,
+        };
+        let preferences = Some(dir.path().join("state"));
+        for made in ["state", "home"] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, preferences);
+            shell.agents_env = Some(env);
+            shell
+        });
+        let claude = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    shell
+                        .agent_reports()?
+                        .into_iter()
+                        .find(|report| report.agent == Agent::Claude)
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.show_settings(window, cx));
+                shell.show_agent_apps(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let report = claude(cx).expect("the agents were read");
+        assert!(matches!(report.status, Status::NeedsFix(_)), "{report:?}");
+        assert_eq!(report.build.as_deref(), Some("build-native"));
+        assert_eq!(report.actions(), [Action::Fix, Action::Remove]);
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell.change_agent(Agent::Claude, Action::Fix, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let report = claude(cx).expect("Fix finished");
+        assert_eq!(report.status, Status::Current, "{report:?}");
+        assert_eq!(report.actions(), [Action::Remove]);
+        let stored = std::fs::read_to_string(&store).unwrap();
+        assert!(stored.contains(link.to_str().unwrap()), "{stored}");
+        assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
+    }
 }

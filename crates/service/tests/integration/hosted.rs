@@ -12,11 +12,12 @@ use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResult, HostSender,
-    ViewState,
+    HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
-    Event, LoadState, MarkerOutline, Notice, SnapshotScope, Step, Subscription, Tab, Target,
+    Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope, Step,
+    Subscription, Tab, Target,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -150,6 +151,92 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
         }
     })
     .await;
+}
+
+async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
+    let (mut calls, sender) = Host::connect(
+        &env.socket,
+        &env.host_token(token),
+        "webkit",
+        &["open", "network", "traffic"],
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        while let Some(call) = calls.next_call().await.unwrap() {
+            let point = HostTrafficPoint {
+                log: call.tab.strip_prefix('t').unwrap().parse().unwrap(),
+                documents: 1,
+                requests: 1,
+                messages: 0,
+            };
+            let result = match call.call {
+                HostOp::OpenTab { .. } => HostResult::Done,
+                HostOp::TrafficPoint => HostResult::TrafficPoint { point },
+                HostOp::TrafficSince { .. } => HostResult::TrafficSince {
+                    requests: Vec::new(),
+                    now: point,
+                    dropped: 0,
+                    navigated: false,
+                    missed_events: false,
+                },
+                other => panic!("unexpected host call: {other:?}"),
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    })
+}
+
+#[tokio::test]
+async fn webkit_traffic_cursors_are_tab_scoped() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = webkit_traffic_host(&env, &token).await;
+    let mut agent = env.client(&token).await;
+    let first = agent.open_tab(None).await.unwrap();
+    let other = agent.open_tab(None).await.unwrap();
+    let cursor = agent
+        .network(&first, NetworkFilter::default())
+        .await
+        .unwrap()
+        .cursor
+        .unwrap();
+    let since = NetworkFilter {
+        since: Some(&cursor),
+        ..Default::default()
+    };
+    assert!(agent.network(&first, since).await.is_ok());
+    assert_eq!(
+        agent.network(&other, since).await.unwrap_err().code(),
+        Some(ErrorCode::UnknownCursor)
+    );
+    host.abort();
+}
+
+#[tokio::test]
+async fn webkit_without_body_or_script_capture_reports_unsupported() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = webkit_traffic_host(&env, &token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    assert_eq!(
+        agent
+            .response_body(&tab, "1", None)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert_eq!(
+        agent
+            .scripts(&tab, ScriptsQuery::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
+    );
+    host.abort();
 }
 
 /// The app side: a fake context behind a host connection.
@@ -2938,6 +3025,55 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let (mut agent, tab) = with_tab(&env, &token).await;
+    let before = agent.snapshot(&tab).await.unwrap();
+    let other = agent.open_tab(None).await.unwrap();
+    let other_page = agent.snapshot(&other).await.unwrap();
+    for (target, page, text) in [
+        (&tab, &before, "Resolve this"),
+        (&other, &other_page, "Keep this open"),
+    ] {
+        agent
+            .create_note(
+                target,
+                &ref_of(&page.content.text),
+                page.revision,
+                text,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let sent = agent.send_notes().await.unwrap();
+    let resolved = agent.resolve_note(&sent[0].note).await.unwrap();
+    let expected = [resolved, sent[1].clone()];
+
+    host.sender
+        .event(
+            &tab.0,
+            HostEvent::View {
+                state: ViewState::Asleep,
+            },
+        )
+        .await
+        .unwrap();
+    eventually!(
+        "the tab to sleep",
+        agent.usage().await.unwrap().unloaded_tabs == 1
+    );
+    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
+    assert!(!host.calls().contains(&HostOp::Wake));
+    assert!(agent.snapshot(&tab).await.unwrap().revision > before.revision);
+    assert!(host.calls().contains(&HostOp::Wake));
+    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
     host.quit().await;
 }
 

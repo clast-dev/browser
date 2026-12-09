@@ -210,3 +210,75 @@ impl Shell {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Frame;
+    use crate::macos::Update;
+    use clast_browser_sdk::Event;
+    use gpui::TestAppContext;
+    use tokio::sync::mpsc;
+
+    #[gpui::test]
+    fn an_offer_follows_its_tab_on_the_sign_ins_site(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                let tab = Tab("t1".into());
+                let page = "https://shop.example/login";
+                let origin = "https://shop.example";
+                shell.save_offer = Some(PendingOffer {
+                    tab: tab.clone(),
+                    page: page.into(),
+                    form_gone: None,
+                    offer: SaveOffer::new(origin, "ada", "fixture", |_| None).unwrap(),
+                });
+                let mut frame = Frame::default();
+                frame.opened(tab.clone());
+                for (url, shown) in [
+                    (page, false),
+                    ("https://shop.example/account", true),
+                    ("https://elsewhere.example/", false),
+                    ("https://shop.example/settings", true),
+                ] {
+                    frame.apply(&Event::NavigationCommitted {
+                        tab: tab.0.clone(),
+                        url: url.into(),
+                    });
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                    assert_eq!(shell.save_offer().is_some(), shown, "{url}");
+                }
+
+                frame.apply(&Event::NavigationCommitted {
+                    tab: tab.0.clone(),
+                    url: page.into(),
+                });
+                shell.update(Update::Changed(frame), window, cx);
+                let form = |shown| LoginForm {
+                    origin: origin.into(),
+                    page: page.into(),
+                    shown,
+                    password_field: shown,
+                };
+                shell.update(Update::LoginForm(tab.clone(), form(false)), window, cx);
+                assert!(
+                    shell.save_offer().is_none(),
+                    "transient absence is too early"
+                );
+                assert!(shell.save_offer.as_ref().unwrap().form_gone.is_some());
+                shell.update(Update::LoginForm(tab, form(true)), window, cx);
+                assert!(
+                    shell.save_offer.as_ref().unwrap().form_gone.is_none(),
+                    "rejection cancels the timer"
+                );
+                assert!(shell.save_offer().is_none());
+            })
+            .unwrap();
+    }
+}

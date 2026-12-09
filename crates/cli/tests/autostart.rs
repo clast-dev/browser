@@ -1,5 +1,7 @@
 //! #925: a client that finds no service starts `clast-browserd` itself, and
 //! the started service outlives the client.
+//!
+//! Keeps its own process because concurrent forks can delay test socket closure.
 
 use std::path::{Path, PathBuf};
 use std::process::Output;

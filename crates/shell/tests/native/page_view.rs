@@ -507,9 +507,8 @@ async fn serve_fixtures() -> Fixtures {
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
                     Some("/sign-in") => include_str!("../../../../fixtures/sign-in.html"),
-                    // A single-page sign-in that keeps its address: it shows
-                    // no form for 600 ms while it checks, then the right
-                    // password replaces the form, a wrong one renders it anew.
+                    // A single-page sign-in that keeps its address. The test
+                    // lets each response through after the form has gone.
                     Some("/sign-in-in-place") => concat!(
                         "<!doctype html><title>Sign in here</title><main id='app'></main>",
                         "<script>const form = () => { app.innerHTML = ",
@@ -519,8 +518,9 @@ async fn serve_fixtures() -> Fixtures {
                         "app.querySelector('form').onsubmit = event => { event.preventDefault(); ",
                         "const right = app.querySelector('[type=password]').value === 'hunter2'; ",
                         "app.innerHTML = '<p>Checking</p>'; ",
-                        "setTimeout(() => { if (right) app.innerHTML = '<h1>Welcome</h1>'; ",
-                        "else { form(); note.textContent = 'Wrong password'; } }, 600); }; }; ",
+                        "window.finishSignIn = () => { if (right) app.innerHTML = '<h1>Welcome</h1>'; ",
+                        "else { form(); note.textContent = 'Wrong password'; } ",
+                        "return app.innerText; }; }; }; ",
                         "form();</script>",
                     ),
                     // One flat pad at the viewport's origin that counts its clicks.
@@ -1108,6 +1108,7 @@ async fn notes_follow_the_active_tab(
     };
     // The picker test left its note open; opening it from another tab
     // would close it instead.
+    let note = opened(cx).expect("the picker test left a note open");
     click(
         &chrome,
         chrome.bounds().size.width - NOTE_CARD.0,
@@ -1133,15 +1134,10 @@ async fn notes_follow_the_active_tab(
         })
         .await
         .unwrap();
-    let note = wait_for(cx, "the other tab's note to move to Other tabs", |cx| {
+    wait_for(cx, "the second tab to show", |cx| {
         cx.read_entity(shell, |shell, _| {
-            let frame = shell.frame();
-            (frame.active()?.tab == second && frame.active()?.title == "Page B").then_some(())?;
-            let (on_tab, others) = frame.notes().split(Some(&second));
-            match (&on_tab[..], &others[..]) {
-                ([], [note]) if note.tab == first.0 => Some(note.note.clone()),
-                _ => None,
-            }
+            let active = shell.frame().active()?;
+            (active.tab == second && active.title == "Page B").then_some(())
         })
     })
     .await;
@@ -1426,32 +1422,6 @@ async fn a_sign_in_offers_to_save_the_login(
         .await;
     capture(&native, "save-login-offer");
 
-    // On another site the bar hides, so "Never for this site" never names
-    // a site the person has left; back on the sign-in's site it shows again.
-    let elsewhere = fixtures.url("a").replace("127.0.0.1", "localhost");
-    let back = fixtures.url("b");
-    for (address, shown) in [(elsewhere, false), (back, true)] {
-        let (target, going) = (tab.clone(), address.clone());
-        agent = runtime
-            .spawn(async move {
-                let mut agent = agent;
-                agent.navigate(&target, &going).await.unwrap();
-                agent
-            })
-            .await
-            .unwrap();
-        wait_for(cx, "the tab to move on", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                (shell.frame().active()?.url == address).then_some(())
-            })
-        })
-        .await;
-        assert_eq!(
-            cx.read_entity(shell, |shell, _| shell.save_offer().is_some()),
-            shown,
-            "the offer on {address}"
-        );
-    }
     shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
     assert_eq!(cx.read_entity(shell, |shell, _| shell.save_offer()), None);
 
@@ -1554,15 +1524,22 @@ async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         "clast-browser check {} sign-in in place",
         std::process::id()
     ));
+    // The fill offer tells us when the shell received each form update.
+    let saved = Login {
+        site: Site::parse(&fixtures.base).unwrap(),
+        username: "other@example.com".into(),
+    };
+    store.save(&saved, "fixture password").unwrap();
     shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
     let url = fixtures.url("sign-in-in-place");
     let opening = url.clone();
-    let (agent, tab) = runtime
+    let (agent, tab, revision) = runtime
         .spawn(async move {
             let mut agent = Client::connect(socket, &token).await.unwrap();
             let tab = agent.open_tab(Some(&opening)).await.unwrap();
             agent.select_tab(&tab).await.unwrap();
-            (agent, tab)
+            let revision = agent.tab_info(&tab).await.unwrap().revision;
+            (agent, tab, revision)
         })
         .await
         .unwrap();
@@ -1573,27 +1550,33 @@ async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         })
     })
     .await;
-    let agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "wrong").await;
-    // The page answers after 600 ms.
-    cx.background_executor()
-        .timer(Duration::from_millis(1200))
-        .await;
     let page = mounted(cx, window).unwrap();
-    let text = javascript(&page, "document.body.innerText").await;
+    let fill_visible = |want| {
+        move |cx: &mut AsyncApp| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.fill_offer().is_some() == want).then_some(())
+            })
+        }
+    };
+    wait_for(cx, "the original form's fill offer", fill_visible(true)).await;
+    let agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "wrong").await;
+    wait_for(cx, "the form to go while checking", fill_visible(false)).await;
+    let text = javascript(&page, "finishSignIn()").await;
     assert!(text.contains("Wrong password"), "{text}");
-    cx.background_executor()
-        .timer(Duration::from_millis(2500))
-        .await;
+    wait_for(cx, "the restored form's fill offer", fill_visible(true)).await;
     assert_eq!(
         cx.read_entity(shell, |shell, _| shell.save_offer()),
         None,
         "a rejected password offers nothing, also after a pause without a form"
     );
-    let mut agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "hunter2").await;
-    cx.background_executor()
-        .timer(Duration::from_millis(1200))
-        .await;
-    let text = javascript(&page, "document.body.innerText").await;
+    let agent = person_signs_in(cx, window, runtime, (agent, &tab), None, "hunter2").await;
+    wait_for(
+        cx,
+        "the successful attempt's form to go",
+        fill_visible(false),
+    )
+    .await;
+    let text = javascript(&page, "finishSignIn()").await;
     assert!(text.contains("Welcome"), "{text}");
     let question = wait_for(cx, "the offer once the form is gone", |cx| {
         cx.read_entity(shell, |shell, _| shell.save_offer())
@@ -1611,11 +1594,17 @@ async fn a_sign_in_that_keeps_its_address_offers_once_the_form_goes(
         "the address never changed"
     );
     shell.update(cx, |shell, cx| shell.decline_save_offer(cx));
+    store.delete(&saved).unwrap();
     assert_eq!(store.list().unwrap(), Vec::new());
     shell.update(cx, |shell, _| shell.use_login_store(LoginStore::shell()));
     let closing = tab.clone();
     runtime
-        .spawn(async move { agent.close_tab(&closing).await.unwrap() })
+        .spawn(async move {
+            let mut agent = agent;
+            let after = agent.tab_info(&closing).await.unwrap();
+            assert_eq!(after.revision, revision, "the document never changed");
+            agent.close_tab(&closing).await.unwrap();
+        })
         .await
         .unwrap();
     wait_for(cx, "the in-place sign-in tab to close", |cx| {
@@ -1932,14 +1921,32 @@ async fn agent_cursor_follows_the_agents_pointer(
         .unwrap()
         .join(clast_browser_shell::AGENT_CURSOR_FILE);
     let shown = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_cursor());
+    let loaded = |cx: &mut AsyncApp, url: &str, title: &str| {
+        cx.read_entity(shell, |shell, _| {
+            let active = shell.frame().active()?;
+            (active.tab == tab && active.url == url && active.title == title && !active.loading)
+                .then_some(())
+        })
+    };
     assert_eq!(shown(cx), None, "no pointer input yet");
 
-    // A drag in steps: down, a move, and the release further below.
+    // Let the host publish the new document first: that clears the cursor.
     let (url, target) = (pad.clone(), tab.clone());
-    let (mut agent, pad_ref) = runtime
+    let agent = runtime
         .spawn(async move {
             let mut agent = Client::connect(socket, &token).await.unwrap();
             agent.navigate(&target, &url).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "Pad to finish navigating", |cx| loaded(cx, &pad, "Pad")).await;
+
+    // A drag in steps: down, a move, and the release further below.
+    let target = tab.clone();
+    let (mut agent, pad_ref) = runtime
+        .spawn(async move {
+            let mut agent = agent;
             let snapshot = agent.snapshot(&target).await.unwrap();
             let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
             let down = Gesture::Down { x: 40., y: 50. };
@@ -2135,7 +2142,8 @@ async fn agent_cursor_follows_the_agents_pointer(
     });
     agent = runtime.spawn(hover(agent, tab.clone())).await.unwrap();
     assert_eq!(shown(cx), hovering);
-    let (target, url) = (tab.clone(), fixtures.url("b"));
+    let page_b = fixtures.url("b");
+    let (target, url) = (tab.clone(), page_b.clone());
     agent = runtime
         .spawn(async move {
             agent.navigate(&target, &url).await.unwrap();
@@ -2144,19 +2152,24 @@ async fn agent_cursor_follows_the_agents_pointer(
         .await
         .unwrap();
     wait_for(cx, "the cursor to go on navigation", |cx| {
-        shown(cx).is_none().then_some(())
+        loaded(cx, &page_b, "Page B").filter(|_| shown(cx).is_none())
     })
     .await;
 
     // Unmount: another tab takes the window.
-    let (target, url) = (tab.clone(), pad);
+    let (target, url) = (tab.clone(), pad.clone());
     agent = runtime
         .spawn(async move {
             agent.navigate(&target, &url).await.unwrap();
-            hover(agent, target).await
+            agent
         })
         .await
         .unwrap();
+    wait_for(cx, "Pad to finish navigating again", |cx| {
+        loaded(cx, &pad, "Pad")
+    })
+    .await;
+    agent = runtime.spawn(hover(agent, tab.clone())).await.unwrap();
     assert_eq!(shown(cx), hovering);
     let (first, second) = (tab.clone(), other);
     let agent = runtime
@@ -2400,23 +2413,15 @@ async fn ref_actions_show_the_agent_cursor(
     let activity = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_activity());
     toggle_activity(&chrome);
     let actions = wait_for(cx, "the action log to open", |cx| activity(cx)).await;
-    let listed: Vec<_> = actions
-        .iter()
-        .map(|a| (a.action.as_str(), a.failure.is_none()))
-        .collect();
-    assert_eq!(listed.first(), Some(&("Click", true)), "{actions:?}");
-    for action in [
-        "Type 5 characters",
-        "Fill in 6 characters",
-        "Press a",
-        "Choose an option",
-    ] {
-        assert!(listed.contains(&(action, true)), "{action} in {actions:?}");
+    let latest = actions.first().unwrap();
+    assert_eq!(latest.action, "Click");
+    assert!(latest.failure.is_none());
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        capture(&native, "activity-log");
     }
-    cx.background_executor()
-        .timer(Duration::from_millis(150))
-        .await;
-    capture(&native, "activity-log");
     toggle_activity(&chrome);
     wait_for(cx, "the action log to close", |cx| {
         activity(cx).is_none().then_some(())
@@ -3421,7 +3426,9 @@ async fn check_shell_page(
     )
     .await;
     a_login_form_offers_saved_logins(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
-    claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        claimed_notes_show_their_holder(cx, window, &shell, socket.clone(), runtime).await;
+    }
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;

@@ -294,6 +294,48 @@ mod tests {
     }
 
     #[test]
+    fn successful_ref_actions_are_listed_newest_first_without_input_text() {
+        let log = ActionLog::default();
+        let reference = "e1".to_owned();
+        for action in [
+            HostOp::Type {
+                r#ref: reference.clone(),
+                text: "hello".into(),
+            },
+            HostOp::Fill {
+                r#ref: reference.clone(),
+                text: "secret".into(),
+            },
+            HostOp::Press {
+                r#ref: Some(reference.clone()),
+                key: "a".into(),
+            },
+            HostOp::SelectOption {
+                r#ref: reference,
+                option: "Second".into(),
+            },
+            click(),
+        ] {
+            log.record("t1", &action, None);
+        }
+        let actions = log.recent("t1");
+        let rows: Vec<_> = actions
+            .iter()
+            .map(|action| (action.action.as_str(), action.failure.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Click", None),
+                ("Choose an option", None),
+                ("Press a", None),
+                ("Fill in 6 characters", None),
+                ("Type 5 characters", None),
+            ]
+        );
+    }
+
+    #[test]
     fn repeats_collapse_into_a_count() {
         let log = ActionLog::default();
         for _ in 0..3 {

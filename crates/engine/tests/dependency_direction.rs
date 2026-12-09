@@ -96,6 +96,12 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
         ],
     ),
     ("clast-browser-cli", &["clast-browser-engine"]),
+    // The shell drives session and note commands over a real service using
+    // a fake engine, without starting a browser process.
+    (
+        "clast-browser-shell",
+        &["clast-browser-engine", "clast-browser-service"],
+    ),
     // Its tests install Firefox in the cache directory Chromium uses.
     (
         "clast-browser-engine-firefox",
