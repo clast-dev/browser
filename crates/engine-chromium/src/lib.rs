@@ -4563,9 +4563,20 @@ async fn stream_frames(
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
+            // Such a frame can also give the CSS size while its picture is
+            // still twice as wide (#314): a picture wider than its device
+            // size was painted at a density above 1.
+            let denser = || {
+                let data = frame.get("data")?.as_str()?;
+                let jpeg = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .ok()?;
+                movie::jpeg_size(&jpeg).map(|(pixels, _)| f64::from(pixels) > width)
+            };
             match unscaling {
                 Some((css, until))
-                    if css != [width, height] && tokio::time::Instant::now() < until =>
+                    if tokio::time::Instant::now() < until
+                        && (css != [width, height] || denser() == Some(true)) =>
                 {
                     continue;
                 }
@@ -4608,7 +4619,6 @@ async fn stream_frames(
             }
             _ => None,
         };
-        drop(live);
         match &shot {
             Some(shot) if *shot == last => {
                 unchanged += 1;
@@ -4632,6 +4642,13 @@ async fn stream_frames(
             let data = frame.get("data")?.as_str()?;
             base64::engine::general_purpose::STANDARD.decode(data).ok()
         });
+        // A frame of a density that has ended meanwhile is not sent (#314):
+        // the change's own wakeup takes the next. Held while sending, so a
+        // change returns either before this check or after the frame went.
+        let current = live.scaled.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != scaled {
+            continue;
+        }
         if let (Some(jpeg), Some(css_size)) = (jpeg, css) {
             sender.send_replace(Some(StreamFrame {
                 jpeg,
