@@ -1,0 +1,13 @@
+# Which checks a change needs (AGENTS.md, "Gates"). Its own workspace and no
+# dependencies, so it builds in seconds on every host.
+[package]
+name = "clast-browser-check"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace]

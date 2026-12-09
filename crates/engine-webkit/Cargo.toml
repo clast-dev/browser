@@ -26,15 +26,19 @@ objc2-foundation = { workspace = true, features = ["block2", "NSDate", "NSNotifi
 png.workspace = true
 tempfile.workspace = true
 
+# Window tests: `test = false` keeps them out of plain `cargo test`
+# (AGENTS.md, "Gates").
 [[test]]
 name = "native_fixtures"
 path = "tests/native_fixtures.rs"
 harness = false
+test = false
 
 [[test]]
 name = "hidden_host"
 path = "tests/hidden_host.rs"
 harness = false
+test = false
 
 [lints]
 workspace = true

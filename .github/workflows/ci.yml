@@ -53,10 +53,19 @@ jobs:
             .browser-cache
           key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
 
+      # `--all-targets` skips the `test = false` window programs.
       - name: Format and lint
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --locked --test '*' -- -D warnings
+
+      # scripts/check is its own workspace: nothing above reaches it.
+      - name: Check rules
+        run: |
+          cargo fmt --manifest-path scripts/check/Cargo.toml --check
+          cargo clippy --manifest-path scripts/check/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path scripts/check/Cargo.toml --locked
 
       # The service downloads its pinned chrome-headless-shell; install the
       # shared libraries it lists only when the runner lacks some of them.
@@ -70,8 +79,7 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends $deps
           fi
           ldd "$exe" | { ! grep 'not found'; }
-          # The tests download Firefox later; it needs GTK 3 and ALSA, which
-          # minimal runner images lack.
+          # Firefox needs GTK 3 and ALSA, which minimal runner images lack.
           if ! ldconfig -p | grep -q 'libgtk-3\.so\.0' || ! ldconfig -p | grep -q 'libasound\.so\.2'; then
             sudo apt-get update -qq
             # Ubuntu 24.04 renamed ALSA's package for the 64-bit time_t transition.
@@ -84,6 +92,11 @@ jobs:
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
             echo "CLAST_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           fi
+
+      # Warm the shared cache before the Firefox host's attach timer starts.
+      - name: Pinned Firefox
+        timeout-minutes: 10
+        run: cargo test --locked -p clast-browser-engine-firefox --test firefox a_dialog_never_hangs_the_tab -- --exact
 
       # `cargo test` builds the binaries the tests spawn; a separate
       # `cargo build` would compile them again without the fake engine.

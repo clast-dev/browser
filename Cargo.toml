@@ -45,7 +45,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std
 pbkdf2 = { version = "=0.13.0", default-features = false, features = ["hmac"] }
 png = "=0.18.1"
 rusqlite = { version = "=0.43.0", features = ["backup", "bundled"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha1 = "=0.11.0"
 sha2 = "=0.11.1"
@@ -68,6 +68,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Reduce cold Firefox setup before the 60 s attach deadline (hash and unpack on M4: 63 s to 39 s).
+[profile.dev.package.lzma-rust2]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
