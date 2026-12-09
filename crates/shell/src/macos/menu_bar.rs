@@ -23,8 +23,12 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use super::notify::{Notifier, NotifyEvent};
-use super::{Shell, open_shell, open_shell_hidden, page_slot::chrome_view, show_inactive};
-use crate::alerts::{self, About, AgentOpen, Alert, Alerts, Permission, Step};
+use super::{
+    Shell, open_shell, open_shell_hidden, page_slot::chrome_view, show_inactive, window_visibility,
+};
+use crate::alerts::{
+    self, About, AgentOpen, Alert, Alerts, Permission, SigninPrompt, Step, WindowVisibility,
+};
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
 use crate::status::menu_lines;
@@ -44,6 +48,8 @@ enum Event {
     Alert(Alert),
     /// The join requests that wait for an answer outside the window.
     Joins(Vec<Alert>),
+    /// The sign-in requests that wait for the person's approval.
+    Signins(Vec<Alert>),
     /// Allow or Deny in the menu, for the join with this [`Alert::id`].
     AnswerJoin {
         id: String,
@@ -324,6 +330,24 @@ pub fn run_app(
             }
         });
     }
+    // Sign-in requests need a window's prompt, open or not.
+    {
+        let events = events.clone();
+        let mut waiting = super::site_signin::requests();
+        runtime.spawn(async move {
+            loop {
+                let alerts = waiting
+                    .borrow_and_update()
+                    .iter()
+                    .map(signin_alert)
+                    .collect();
+                if events.send(Event::Signins(alerts)).is_err() || waiting.changed().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
     handle(cx, first);
     // The profile host role lasts as long as the app runs, windows or not.
     super::profile::keep(runtime, endpoint());
@@ -332,6 +356,7 @@ pub fn run_app(
     let mut polling = false;
     let mut lines = menu_lines(Some(&[]));
     let mut joins: Vec<Alert> = Vec::new();
+    let mut signins: Vec<Alert> = Vec::new();
 
     let runtime = runtime.clone();
     cx.spawn(async move |cx| {
@@ -394,6 +419,24 @@ pub fn run_app(
                     bar.fill(mtm, &lines, &joins);
                     cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
                 }
+                Event::Signins(waiting) => {
+                    let ended = signins.iter().filter(|alert| !waiting.contains(alert));
+                    let mut steps: Vec<_> =
+                        ended.map(|alert| alerts.withdraw(alert.id())).collect();
+                    let state_dir = endpoint().ok().and_then(|e| e.state_dir);
+                    let setting = AgentOpen::read(state_dir.as_deref());
+                    for alert in waiting.iter().filter(|alert| !signins.contains(alert)) {
+                        let prompt = alerts::signin_prompt(setting, cx.update(window_state));
+                        if prompt != SigninPrompt::Nothing {
+                            steps.extend(alerts.deliver(alert.clone()));
+                        }
+                        if prompt == SigninPrompt::ShowAndNotify {
+                            cx.update(show_for_signin);
+                        }
+                    }
+                    signins = waiting;
+                    cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
+                }
                 Event::AnswerJoin { id, allow }
                 | Event::Notify(NotifyEvent::Answered { id, allow }) => {
                     if let Some((session, alerts::Target::Join { id, own_space })) =
@@ -442,6 +485,12 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
                 about: About::Join { .. },
                 ..
             }) => {}
+            // Only the window's prompt shows a sign-in: without a
+            // notification, put it on screen, or the request times out.
+            Step::Banner(Alert {
+                about: About::Signin(_),
+                ..
+            }) => show_for_signin(cx),
             Step::Banner(alert) => {
                 if alert.one_off() && cx.windows().is_empty() {
                     continue;
@@ -476,11 +525,54 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
 /// click allows, and show what the request is about.
 fn open_request(cx: &mut App, session: String, target: alerts::Target) {
     handle(cx, Request::Open { activate: true });
-    // The window that just came forward shows the join prompt.
-    if matches!(target, alerts::Target::Join { .. }) {
+    // The window that just came forward shows the join or sign-in prompt.
+    if matches!(target, alerts::Target::Join { .. } | alerts::Target::Signin) {
         return;
     }
     with_shell(cx, |shell, cx| shell.reveal_request(session, target, cx));
+}
+
+/// The alert asking the person to approve `request`.
+fn signin_alert(request: &super::site_signin::SigninRequest) -> Alert {
+    let who = match (&request.fill, &request.project) {
+        (Some(fill), _) => fill.name.clone(),
+        (None, Some(project)) => format!("An agent ({project})"),
+        (None, None) => "An agent".to_owned(),
+    };
+    let what = if request.fill.is_some() {
+        "fill a saved login"
+    } else {
+        "sign in"
+    };
+    let text = format!("{who} needs your approval to {what} on {}", request.site);
+    Alert::signin(request.workspace.clone(), request.request, text)
+}
+
+/// Puts a window with the sign-in prompt on screen without activating the
+/// app: an existing one even when minimized or hidden, which the inactive
+/// [`Request::Open`] leaves alone.
+fn show_for_signin(cx: &mut App) {
+    let Some(window) = cx.windows().into_iter().next() else {
+        return handle(cx, Request::Open { activate: false });
+    };
+    cx.set_activation_policy(ActivationPolicy::Regular);
+    let _ = window.update(cx, |_, window, _| {
+        if let Some(native) = chrome_view(window).and_then(|view| view.window()) {
+            show_inactive(&native);
+        }
+    });
+}
+
+/// How the window shows, or none when no window is open.
+fn window_state(cx: &mut App) -> Option<WindowVisibility> {
+    let window = cx.windows().into_iter().next()?;
+    let state = window.update(cx, |_, window, _| {
+        chrome_view(window)
+            .and_then(|view| view.window())
+            .as_deref()
+            .map_or(WindowVisibility::Unavailable, window_visibility)
+    });
+    Some(state.unwrap_or(WindowVisibility::Unavailable))
 }
 
 /// Runs `act` on the open window's shell, if there is one.

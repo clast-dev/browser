@@ -31,6 +31,9 @@ pub enum About {
         own_space: bool,
         project: Option<String>,
     },
+    /// An agent's sign-in or login fill request waits for the person's
+    /// approval in a window.
+    Signin(u64),
 }
 
 impl Alert {
@@ -42,6 +45,7 @@ impl Alert {
                 let kind = if *own_space { "space" } else { "join" };
                 format!("{kind}/{}/{id}", self.session)
             }
+            About::Signin(request) => format!("signin/{}/{request}", self.session),
         }
     }
 
@@ -69,6 +73,14 @@ impl Alert {
                 project,
             },
             text: format!("{name} {wants}"),
+        }
+    }
+
+    pub fn signin(session: String, request: u64, text: String) -> Self {
+        Self {
+            session,
+            about: About::Signin(request),
+            text,
         }
     }
 
@@ -120,6 +132,30 @@ pub enum FirstTab {
     Notify,
     Select,
     ShowAndSelect,
+}
+
+/// What the app does about a new sign-in request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigninPrompt {
+    /// A window on screen shows the prompt.
+    Nothing,
+    /// Only a notification; opening it shows the prompt.
+    Notify,
+    /// The window without taking focus, and a notification.
+    ShowAndNotify,
+}
+
+/// What a new sign-in request needs. It cannot proceed without the person,
+/// so `view.agent_open` only decides whether the window opens by itself:
+/// `window` is none when no window is open.
+pub fn signin_prompt(setting: AgentOpen, window: Option<WindowVisibility>) -> SigninPrompt {
+    match (setting, window) {
+        (AgentOpen::ShowInactive, Some(WindowVisibility::Visible)) => SigninPrompt::Nothing,
+        (AgentOpen::ShowInactive, None | Some(WindowVisibility::Hidden)) => {
+            SigninPrompt::ShowAndNotify
+        }
+        _ => SigninPrompt::Notify,
+    }
 }
 
 /// One first tab per approved grant in this window, even across the agent's
@@ -291,6 +327,8 @@ pub enum Target {
         id: u64,
         own_space: bool,
     },
+    /// A sign-in request, which the window's own prompt shows.
+    Signin,
 }
 
 /// Convert a notification's identifier to the session and tab or request
@@ -301,6 +339,8 @@ pub fn notification_target(id: &str) -> Option<(&str, Target)> {
         Some((session, Target::Tab(tab.to_owned())))
     } else if let Some(join) = id.strip_prefix("join/") {
         join_target(join, false)
+    } else if let Some(signin) = id.strip_prefix("signin/") {
+        Some((signin.rsplit_once('/')?.0, Target::Signin))
     } else if let Some(space) = id.strip_prefix("space/") {
         join_target(space, true)
     } else {
@@ -319,7 +359,7 @@ fn join_target(join: &str, own_space: bool) -> Option<(&str, Target)> {
 pub fn tab_of(sessions: &[SessionInfo], session: &str, target: &Target) -> Option<String> {
     match target {
         Target::Tab(tab) => Some(tab.clone()),
-        Target::Join { .. } => None,
+        Target::Join { .. } | Target::Signin => None,
         Target::Request(request) => sessions
             .iter()
             .find(|s| s.id == session)?
@@ -518,6 +558,32 @@ mod tests {
         settings::set(dir.path(), "view.agent_open", "show_inactive").unwrap();
         assert_eq!(first(Visible), Some(FirstTab::Select));
         assert_eq!(AgentOpen::read(None), AgentOpen::ShowInactive);
+    }
+
+    #[test]
+    fn a_signin_always_tells_the_person() {
+        use SigninPrompt::{Nothing, Notify, ShowAndNotify};
+        use WindowVisibility::{Hidden, Unavailable, Visible};
+        let show = AgentOpen::ShowInactive;
+        assert_eq!(signin_prompt(show, None), ShowAndNotify, "the default");
+        assert_eq!(signin_prompt(show, Some(Hidden)), ShowAndNotify);
+        assert_eq!(signin_prompt(show, Some(Visible)), Nothing);
+        assert_eq!(signin_prompt(show, Some(Unavailable)), Notify);
+        for setting in [AgentOpen::Notify, AgentOpen::None] {
+            for window in [None, Some(Hidden), Some(Visible), Some(Unavailable)] {
+                assert_eq!(
+                    signin_prompt(setting, window),
+                    Notify,
+                    "{setting:?} {window:?}"
+                );
+            }
+        }
+        let alert = Alert::signin("w1".into(), 7, "An agent wants to sign in".into());
+        assert_eq!(alert.id(), "signin/w1/7");
+        assert_eq!(
+            notification_target(&alert.id()),
+            Some(("w1", Target::Signin))
+        );
     }
 
     #[test]
