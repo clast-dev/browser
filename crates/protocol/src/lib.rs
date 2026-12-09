@@ -483,6 +483,14 @@ pub enum HostOp {
     },
     Console,
     Network,
+    RequestDetails {
+        request: String,
+    },
+    TrafficPoint,
+    TrafficSince {
+        since: Option<HostTrafficPoint>,
+    },
+    BriefTraffic,
     PickStart,
     PickCancel,
     SetMarkers {
@@ -575,6 +583,58 @@ pub enum HostOp {
     DeleteCookies {
         keys: Vec<SiteCookieKey>,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostTrafficPoint {
+    pub log: u32,
+    pub documents: u64,
+    pub requests: u64,
+    pub messages: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostBriefRequest {
+    pub request: NetworkRequest,
+    pub number: u64,
+    pub document_url: Option<SecretValue>,
+    pub main_frame: bool,
+}
+
+/// Raw capture for the service, which redacts and bounds the client reply.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostRequestDetails {
+    pub steps: Vec<HostRequestStep>,
+    pub resource_type: String,
+    pub mime_type: Option<String>,
+    pub failure: Option<String>,
+    pub started_at_ms: Option<f64>,
+    pub response_ms: Option<f64>,
+    pub finished_ms: Option<f64>,
+    pub missed_events: bool,
+}
+
+impl std::fmt::Debug for HostRequestDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostRequestDetails([redacted])")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostRequestStep {
+    pub method: String,
+    pub url: String,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
+    pub body: Option<HostSentBody>,
+    pub status: Option<u16>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostSentBody {
+    pub base64: Option<String>,
+    pub size: Option<u64>,
+    pub truncated: bool,
 }
 
 /// A file of a [`HostOp::Upload`]: its name, type (empty for none) and
@@ -676,6 +736,26 @@ pub enum HostResult {
     Network {
         requests: Vec<NetworkRequest>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        missed_events: bool,
+    },
+    RequestDetails {
+        details: Box<HostRequestDetails>,
+    },
+    TrafficPoint {
+        point: HostTrafficPoint,
+    },
+    TrafficSince {
+        requests: Vec<NetworkRequest>,
+        now: HostTrafficPoint,
+        dropped: u64,
+        navigated: bool,
+        missed_events: bool,
+    },
+    BriefTraffic {
+        entries: Vec<HostBriefRequest>,
+        credential_headers: BTreeMap<String, Vec<(String, SecretValue)>>,
+        now: HostTrafficPoint,
+        dropped: u64,
         missed_events: bool,
     },
     /// Answers [`HostOp::Wake`]: the view was rebuilt and loaded `url`.

@@ -1417,17 +1417,29 @@ takes an id from `network` and returns what that request sent and got back:
 - the response and finish times, and the script position that started the
   request, when known.
 
-Chromium only; other engines answer `unsupported`. Requests of out-of-process
-iframes and workers are not recorded. A tab keeps 8 MiB of details: older
-requests stay in the list without them.
+Available in Chromium and hosted WebKit. A tab keeps 8 MiB of details. Older
+requests stay in the list after their details expire. Chromium leaves out
+requests from out-of-process frames and workers.
+
+WebKit reports the request headers and inline body that its resource load
+delegate receives. Cookies added by the network process can be absent, and a
+streamed body may have only a type or size. WebKit supplies response headers,
+including `Set-Cookie` when available, and leaves out the initiating script.
+Cached loads can also lack the original headers, body or timing.
+Unloading a WebKit view drops its details and keeps its request list.
+`response_body`, `network_messages` and `scripts` return `unsupported` in
+hosted WebKit. The resource delegate supplies no response bytes or WebSocket
+frames. WebKit's in-process inspector testing API shares debugger state with
+the person's inspector.
 
 ### Requests since an action
 
 `network` takes these filters, on every engine that lists requests except for
 `since`:
 
-- `since` (Chromium): only what started after a point, plus older WebSockets and
-  event streams that had messages after it. The point is the `cursor` of an
+- `since` (Chromium and hosted WebKit): only what started after a point.
+  Chromium also includes older WebSockets and event streams that had messages
+  after it. The point is the `cursor` of an
   earlier `network` or `network_messages` reply, or the
   [action id](#action-receipts) of a change in the same tab, which stands for
   the moment before the change ran.
@@ -1439,6 +1451,8 @@ requests stay in the list without them.
 next to what a click sent. On Chromium each entry names the script position that
 started it, when known, which helps to tell them apart. A request can also start
 some time after the click returns, so ask again if it is not there yet.
+WebKit can report a cached load only at completion. A `since` reply leaves
+such an entry out when its start is unknown and marks the record incomplete.
 
 The list never leaves something out silently:
 
@@ -1567,8 +1581,10 @@ per schema.
 Page titles, body values, headers and script source stay outside the brief.
 When the text reaches its limit, it counts the pages and endpoints left out.
 Treat both forms as untrusted page evidence.
-Chromium only. Other engines answer `unsupported` when they lack traffic
-recording.
+Available in Chromium and hosted WebKit. A WebKit brief records request
+shapes and action-linked traffic. It lists missing response bodies, scripts
+and unavailable selector counts under gaps. WebSocket traffic is absent.
+Other engines answer `unsupported` when they lack traffic recording.
 
 ## Credentials in replies
 

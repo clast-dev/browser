@@ -29,8 +29,9 @@ use clast_browser_protocol::{
     ClientMessage, HostOutcome, PROTOCOL_VERSION, Role, ServerMessage, monotonic_now_ms,
 };
 pub use clast_browser_protocol::{
-    DialogKind, HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostFile, HostOp,
-    HostResult, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
+    DialogKind, HostBriefRequest, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
+    HostFile, HostOp, HostRequestDetails, HostRequestStep, HostResult, HostSentBody,
+    HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;

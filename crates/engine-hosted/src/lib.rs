@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, Capability, Chord, CloseReason, ConsoleMessage, Context, Cookie, CookieCopy,
-    CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER, ElementShot, Engine, EngineError,
-    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
-    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, Result,
-    Screenshot, SelectedOption, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, UploadFile, Usage, from_page_json,
+    Area, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason, ConsoleMessage,
+    Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER,
+    ElementShot, Engine, EngineError, InspectOptions, InspectTarget, Inspected, Level, LoadState,
+    Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame,
+    Pointer, Recorded, Refusal, RequestDetails, RequestStep, Result, Screenshot, SelectedOption,
+    SentBody, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
+    TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -54,6 +55,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
+    Capability::RequestDetails,
+    Capability::Traffic,
     Capability::Events,
     Capability::Pick,
     Capability::Markers,
@@ -93,6 +96,8 @@ const DECLARABLE: &[Capability] = &[
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
+    Capability::RequestDetails,
+    Capability::Traffic,
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
@@ -838,6 +843,8 @@ impl Shared {
                 | Capability::Dialogs
                 | Capability::SelectTab
                 | Capability::SnapshotRoot
+                | Capability::RequestDetails
+                | Capability::Traffic
         ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
         if declared && !host.capabilities.contains(&capability) {
             return Err(EngineError::Unsupported(capability));
@@ -1286,6 +1293,8 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Screenshot { .. } => Capability::Screenshot,
         O::Console => Capability::Console,
         O::Network => Capability::Network,
+        O::RequestDetails { .. } => Capability::RequestDetails,
+        O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
         O::FindAnchor { .. } => Capability::Anchor,
@@ -1344,6 +1353,7 @@ fn host_error(
         C::Timeout => EngineError::Timeout(e.message),
         C::Busy => EngineError::Busy(e.message),
         C::UnknownRequest => EngineError::UnknownRequest(e.message),
+        C::UnknownCursor => EngineError::UnknownCursor,
         C::StaleRevision if reference.is_some() => {
             unrun(EngineError::StaleRef(subject), capability)
         }
@@ -2194,20 +2204,152 @@ impl Context for HostedContext {
                 requests,
                 missed_events,
             } => Ok(Recorded {
-                entries: requests
+                entries: requests.into_iter().map(request_from_wire).collect(),
+                missed_events,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {
+        let op = wire::HostOp::RequestDetails {
+            request: request.into(),
+        };
+        match self.call(tab, op).await?.result {
+            wire::HostResult::RequestDetails { details } => {
+                let steps = details
+                    .steps
                     .into_iter()
-                    .map(|r| NetworkRequest {
-                        id: r.id,
-                        method: r.method,
-                        url: r.url,
-                        resource_type: r.resource_type,
-                        status: r.status,
-                        mime_type: r.mime_type,
-                        failure: r.failure,
-                        script: None,
-                        messages: None,
+                    .map(|step| {
+                        let body = step
+                            .body
+                            .map(|body| {
+                                let bytes = body
+                                    .base64
+                                    .map(|text| {
+                                        base64::engine::general_purpose::STANDARD
+                                            .decode(text)
+                                            .map_err(|_| {
+                                                EngineError::Engine(
+                                                    "host sent invalid request body bytes".into(),
+                                                )
+                                            })
+                                    })
+                                    .transpose()?;
+                                Ok(SentBody {
+                                    bytes,
+                                    size: body.size,
+                                    truncated: body.truncated,
+                                })
+                            })
+                            .transpose()?;
+                        Ok(RequestStep {
+                            method: step.method,
+                            url: step.url,
+                            request_headers: step.request_headers,
+                            response_headers: step.response_headers,
+                            body,
+                            status: step.status,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RequestDetails {
+                    steps,
+                    resource_type: details.resource_type,
+                    mime_type: details.mime_type,
+                    failure: details.failure,
+                    script: None,
+                    started_at_ms: details.started_at_ms,
+                    response_ms: details.response_ms,
+                    finished_ms: details.finished_ms,
+                    missed_events: details.missed_events,
+                })
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
+        match self.call(tab, wire::HostOp::TrafficPoint).await?.result {
+            wire::HostResult::TrafficPoint { point } => Ok(point_from_wire(point)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn network_since(&self, tab: &TabId, since: Option<TrafficPoint>) -> Result<Traffic> {
+        if since.is_none() && self.lacks(Capability::Traffic).is_err() {
+            return Ok(Traffic {
+                recorded: self.network(tab).await?,
+                now: None,
+                dropped: 0,
+                navigated: false,
+            });
+        }
+        let since = since.map(|p| wire::HostTrafficPoint {
+            log: p.log,
+            documents: p.documents,
+            requests: p.requests,
+            messages: p.messages,
+        });
+        match self
+            .call(tab, wire::HostOp::TrafficSince { since })
+            .await?
+            .result
+        {
+            wire::HostResult::TrafficSince {
+                requests,
+                now,
+                dropped,
+                navigated,
+                missed_events,
+            } => Ok(Traffic {
+                recorded: Recorded {
+                    entries: requests.into_iter().map(request_from_wire).collect(),
+                    missed_events,
+                },
+                now: Some(point_from_wire(now)),
+                dropped,
+                navigated,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> Result<BriefTraffic> {
+        match self.call(tab, wire::HostOp::BriefTraffic).await?.result {
+            wire::HostResult::BriefTraffic {
+                entries,
+                credential_headers,
+                now,
+                dropped,
+                missed_events,
+            } => Ok(BriefTraffic {
+                entries: entries
+                    .into_iter()
+                    .map(|entry| BriefRequest {
+                        request: request_from_wire(entry.request),
+                        number: entry.number,
+                        document_url: entry.document_url.map(|url| url.0),
+                        main_frame: entry.main_frame,
                     })
                     .collect(),
+                credential_headers: credential_headers
+                    .into_iter()
+                    .filter_map(|(id, headers)| {
+                        let matched: Vec<_> = headers
+                            .into_iter()
+                            .filter(|(name, _)| credential_header(name))
+                            .map(|(name, value)| (name, value.0))
+                            .collect();
+                        (!matched.is_empty()).then_some((id, matched))
+                    })
+                    .collect(),
+                now: point_from_wire(now),
+                dropped,
                 missed_events,
             }),
             other => Err(unexpected(&other)),
@@ -2359,6 +2501,29 @@ impl Context for HostedContext {
             .iter()
             .map(|(id, t)| (id.clone(), stats(t)))
             .collect())
+    }
+}
+
+fn point_from_wire(point: wire::HostTrafficPoint) -> TrafficPoint {
+    TrafficPoint {
+        log: point.log,
+        documents: point.documents,
+        requests: point.requests,
+        messages: point.messages,
+    }
+}
+
+fn request_from_wire(r: wire::NetworkRequest) -> NetworkRequest {
+    NetworkRequest {
+        id: r.id,
+        method: r.method,
+        url: r.url,
+        resource_type: r.resource_type,
+        status: r.status,
+        mime_type: r.mime_type,
+        failure: r.failure,
+        script: None,
+        messages: None,
     }
 }
 

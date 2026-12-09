@@ -1,5 +1,9 @@
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{
+    HashMap, HashSet, VecDeque,
+    hash_map::{Entry, RandomState},
+};
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -10,20 +14,22 @@ use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
     InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
-    SameSite, TabEvent, TabEventKind, TabId, TabInfo,
+    RequestDetails, SameSite, TabEvent, TabEventKind, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
     copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
-    DialogKind, HostCall, HostCalls, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
-    HostOp, HostResult, HostSender, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
+    DialogKind, HostBriefRequest, HostCall, HostCalls, HostConsoleMessage, HostDialog,
+    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResult,
+    HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
+    SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{
     Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState,
-    NetworkRequest, SiteCookie, Tab, Target,
+    NetworkRequest, SecretValue, SiteCookie, Tab, Target,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -65,16 +71,16 @@ impl ViewWork {
 #[derive(Default)]
 struct TabQueue {
     pending: VecDeque<ViewWork>,
-    /// Only loads accept out-of-order work, and only Stop can enter here.
-    stops: Option<mpsc::UnboundedSender<HostCall>>,
+    /// Stop and its traffic point can run while a load is held.
+    during_load: Option<mpsc::UnboundedSender<HostCall>>,
 }
 
 impl TabQueue {
     fn push(&mut self, work: ViewWork) {
         let work = match work {
-            ViewWork::Call(call) if matches!(call.call, HostOp::Stop) => {
-                if let Some(stops) = &self.stops {
-                    match stops.send(call) {
+            ViewWork::Call(call) if matches!(call.call, HostOp::Stop | HostOp::TrafficPoint) => {
+                if let Some(during_load) = &self.during_load {
+                    match during_load.send(call) {
                         Ok(()) => return,
                         Err(error) => ViewWork::Call(error.0),
                     }
@@ -131,6 +137,8 @@ struct HostedTab {
     passwords: Arc<Passwords>,
     /// The requests it made in them.
     requested: Arc<[Request]>,
+    /// Sleeping retires the native view's cursor.
+    asleep_log: u32,
     info: TabInfo,
     load: LoadStatus,
     sequence: u64,
@@ -139,6 +147,15 @@ struct HostedTab {
 }
 
 impl HostedTab {
+    fn asleep_point(&self) -> HostTrafficPoint {
+        HostTrafficPoint {
+            log: self.asleep_log,
+            documents: self.info.revision,
+            requests: 0,
+            messages: 0,
+        }
+    }
+
     /// This tab as its native view's `metadata` describes it.
     fn with(&self, metadata: TabMetadata) -> Self {
         let TabMetadata {
@@ -222,6 +239,43 @@ fn network_request(request: Request) -> NetworkRequest {
         failure: request.failure,
         script: None,
         messages: None,
+    }
+}
+
+fn traffic_point(point: TrafficPoint) -> HostTrafficPoint {
+    HostTrafficPoint {
+        log: point.log,
+        documents: point.documents,
+        requests: point.requests,
+        messages: point.messages,
+    }
+}
+
+fn request_details(details: RequestDetails) -> HostRequestDetails {
+    HostRequestDetails {
+        steps: details
+            .steps
+            .into_iter()
+            .map(|step| HostRequestStep {
+                method: step.method,
+                url: step.url,
+                request_headers: step.request_headers,
+                response_headers: step.response_headers,
+                status: step.status,
+                body: step.body.map(|body| HostSentBody {
+                    base64: body.bytes.map(|bytes| STANDARD.encode(bytes)),
+                    size: body.size,
+                    truncated: body.truncated,
+                }),
+            })
+            .collect(),
+        resource_type: details.resource_type,
+        mime_type: details.mime_type,
+        failure: details.failure,
+        started_at_ms: details.started_at_ms,
+        response_ms: details.response_ms,
+        finished_ms: details.finished_ms,
+        missed_events: details.missed_events,
     }
 }
 
@@ -487,7 +541,7 @@ impl HostedViews {
                     result?;
                     let queue = queues.get_mut(&tab).unwrap();
                     if let Some(work) = queue.pending.pop_front() {
-                        queue.stops = self.start(&mut running, &sender, tab, work);
+                        queue.during_load = self.start(&mut running, &sender, tab, work);
                     } else {
                         queues.remove(&tab);
                     }
@@ -499,7 +553,7 @@ impl HostedViews {
                 Entry::Occupied(mut queue) => queue.get_mut().push(work),
                 Entry::Vacant(queue) => {
                     queue.insert(TabQueue {
-                        stops: self.start(&mut running, &sender, tab, work),
+                        during_load: self.start(&mut running, &sender, tab, work),
                         ..TabQueue::default()
                     });
                 }
@@ -514,27 +568,34 @@ impl HostedViews {
         tab: String,
         work: ViewWork,
     ) -> Option<mpsc::UnboundedSender<HostCall>> {
-        let can_stop = match &work {
+        let is_loading = match &work {
             ViewWork::Call(call) => is_load(&call.call),
             ViewWork::Navigate(_) => true,
             ViewWork::Sleep(_) => false,
         };
-        let (stops, requests) = if can_stop {
-            let (stops, requests) = mpsc::unbounded_channel();
-            (Some(stops), Some(requests))
+        let (during_load, requests) = if is_loading {
+            let (calls, requests) = mpsc::unbounded_channel();
+            (Some(calls), Some(requests))
         } else {
             (None, None)
         };
         let views = self.clone();
         let sender = sender.clone();
         running.spawn(async move {
+            let answer = |call: HostCall| {
+                let views = &views;
+                let sender = &sender;
+                async move {
+                    match call.call {
+                        _ if call.expired() => Ok(()),
+                        HostOp::Stop => views.answer_stop(call, sender).await,
+                        _ => views.answer(call, sender).await,
+                    }
+                }
+            };
             let run = async {
                 match work {
-                    ViewWork::Call(call) if call.expired() => Ok(()),
-                    ViewWork::Call(call) if matches!(call.call, HostOp::Stop) => {
-                        views.answer_stop(call, &sender).await
-                    }
-                    ViewWork::Call(call) => views.answer(call, &sender).await,
+                    ViewWork::Call(call) => answer(call).await,
                     ViewWork::Sleep(request) => views.sleep(request, &sender).await,
                     ViewWork::Navigate(request) => {
                         views.navigate(request).await;
@@ -543,14 +604,12 @@ impl HostedViews {
                 }
             };
             let result = match requests {
-                Some(stops) => {
-                    finish_load(run, stops, |stop| views.answer_stop(stop, &sender)).await
-                }
+                Some(requests) => finish_load(run, requests, answer).await,
                 None => run.await,
             };
             (tab, result)
         });
-        stops
+        during_load
     }
 
     async fn navigate(
@@ -959,6 +1018,31 @@ impl HostedViews {
             };
             return Ok(Answer::live(tab.clone(), outcome));
         }
+        let traffic = match &call.call {
+            HostOp::RequestDetails { request } => {
+                let page = tab
+                    .page
+                    .as_ref()
+                    .ok_or_else(|| EngineError::UnknownRequest(request.clone()))?;
+                let details = ctx.request_details(page, request).await?;
+                Some(HostResult::RequestDetails {
+                    details: Box::new(request_details(details)),
+                })
+            }
+            HostOp::TrafficPoint => {
+                let point = match &tab.page {
+                    Some(page) => traffic_point(ctx.traffic_point(page).await?),
+                    None => tab.asleep_point(),
+                };
+                Some(HostResult::TrafficPoint { point })
+            }
+            HostOp::TrafficSince { since } => Some(self.traffic_since(tab, *since).await?),
+            HostOp::BriefTraffic => Some(self.brief_traffic(tab).await?),
+            _ => None,
+        };
+        if let Some(outcome) = traffic {
+            return Ok(Answer::live(tab.clone(), outcome));
+        }
         if let HostOp::SetMarkers { markers } = &call.call {
             let outcome = tab
                 .set_markers(call, markers, |page, revision, markers| async move {
@@ -1241,6 +1325,10 @@ impl HostedViews {
             | HostOp::CopyCookies { .. }
             | HostOp::DeleteCookies { .. }
             | HostOp::Network
+            | HostOp::RequestDetails { .. }
+            | HostOp::TrafficPoint
+            | HostOp::TrafficSince { .. }
+            | HostOp::BriefTraffic
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }
@@ -1312,6 +1400,7 @@ impl HostedViews {
             logged: Arc::default(),
             passwords: Arc::default(),
             requested: Arc::default(),
+            asleep_log: 0,
             base,
             info,
             load,
@@ -1335,6 +1424,94 @@ impl HostedViews {
             None => Vec::new(),
         };
         Ok(newest(&tab.requested, now))
+    }
+
+    async fn traffic_since(
+        &self,
+        tab: &HostedTab,
+        since: Option<HostTrafficPoint>,
+    ) -> clast_browser_engine::Result<HostResult> {
+        let (now, mut entries, mut dropped, navigated, missed_events) = match &tab.page {
+            Some(page) => {
+                let since = since.map(|p| TrafficPoint {
+                    log: p.log,
+                    documents: p.documents,
+                    requests: p.requests,
+                    messages: p.messages,
+                });
+                let traffic = self.context.network_since(page, since).await?;
+                let now = traffic
+                    .now
+                    .ok_or(EngineError::Unsupported(Capability::Traffic))?;
+                (
+                    traffic_point(now),
+                    traffic.recorded.entries,
+                    traffic.dropped,
+                    traffic.navigated,
+                    traffic.recorded.missed_events,
+                )
+            }
+            None => {
+                let now = tab.asleep_point();
+                if since.is_some_and(|point| point != now) {
+                    return Err(EngineError::UnknownCursor);
+                }
+                (now, Vec::new(), 0, false, false)
+            }
+        };
+        if since.is_none() {
+            dropped += (tab.requested.len() + entries.len()).saturating_sub(RECORDS_KEPT) as u64;
+            entries = newest(&tab.requested, entries);
+        }
+        Ok(HostResult::TrafficSince {
+            requests: entries.into_iter().map(network_request).collect(),
+            now,
+            dropped,
+            navigated,
+            missed_events,
+        })
+    }
+
+    async fn brief_traffic(&self, tab: &HostedTab) -> clast_browser_engine::Result<HostResult> {
+        let Some(page) = &tab.page else {
+            return Ok(HostResult::BriefTraffic {
+                entries: Vec::new(),
+                credential_headers: Default::default(),
+                now: tab.asleep_point(),
+                dropped: tab.requested.len() as u64,
+                missed_events: false,
+            });
+        };
+        // The service applies its credential header predicate to these values.
+        let brief = self.context.brief_traffic(page, |_| true).await?;
+        Ok(HostResult::BriefTraffic {
+            entries: brief
+                .entries
+                .into_iter()
+                .map(|entry| HostBriefRequest {
+                    request: network_request(entry.request),
+                    number: entry.number,
+                    document_url: entry.document_url.map(SecretValue),
+                    main_frame: entry.main_frame,
+                })
+                .collect(),
+            credential_headers: brief
+                .credential_headers
+                .into_iter()
+                .map(|(id, headers)| {
+                    (
+                        id,
+                        headers
+                            .into_iter()
+                            .map(|(name, value)| (name, SecretValue(value)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            now: traffic_point(brief.now),
+            dropped: brief.dropped + tab.requested.len() as u64,
+            missed_events: brief.missed_events,
+        })
     }
 
     async fn sleep(
@@ -1396,6 +1573,7 @@ impl HostedViews {
                 logged: newest(&previous.logged, records.console).into(),
                 passwords: passwords.into(),
                 requested: newest(&previous.requested, records.network.unwrap_or_default()).into(),
+                asleep_log: RandomState::new().hash_one(0) as u32,
                 ..previous.with(metadata)
             };
             // Once the view is unmapped, its final load update cannot be delivered.
@@ -1507,13 +1685,13 @@ fn load_events(
     )
 }
 
-async fn finish_load<T, Stop>(
+async fn finish_load<T, Reply>(
     answer: impl Future<Output = clast_browser_sdk::Result<()>>,
-    mut stops: mpsc::UnboundedReceiver<T>,
-    mut stop: impl FnMut(T) -> Stop,
+    mut requests: mpsc::UnboundedReceiver<T>,
+    mut reply: impl FnMut(T) -> Reply,
 ) -> clast_browser_sdk::Result<()>
 where
-    Stop: Future<Output = clast_browser_sdk::Result<()>>,
+    Reply: Future<Output = clast_browser_sdk::Result<()>>,
 {
     tokio::pin!(answer);
     loop {
@@ -1521,32 +1699,31 @@ where
             // Poll the load first so its AppKit work is queued before a stop.
             biased;
             result = &mut answer => {
-                stops.close();
+                requests.close();
                 result?;
                 break;
             }
-            Some(request) = stops.recv() => {
-                let stopping = stop(request);
-                tokio::pin!(stopping);
+            Some(request) = requests.recv() => {
+                let replying = reply(request);
+                tokio::pin!(replying);
                 tokio::select! {
                     biased;
                     result = &mut answer => {
-                        // Both paths publish under the same lock. The load
-                        // must keep running while Stop waits for the lock.
-                        stops.close();
+                        // Both paths publish under the same lock. Keep the
+                        // load running even while a reply waits for the lock.
+                        requests.close();
                         result?;
-                        stopping.await?;
+                        replying.await?;
                         break;
                     }
-                    result = &mut stopping => result?,
+                    result = &mut replying => result?,
                 }
             }
         }
     }
-    // Settle stops already accepted by this load before advancing its
-    // queue. A later stop goes through the ordinary queue.
-    while let Ok(request) = stops.try_recv() {
-        stop(request).await?;
+    // Settle calls already accepted by this load before advancing its queue.
+    while let Ok(request) = requests.try_recv() {
+        reply(request).await?;
     }
     Ok(())
 }
@@ -1670,6 +1847,8 @@ fn error_body(error: EngineError) -> ErrorBody {
     let code = match error {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
+        EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
+        EngineError::UnknownCursor => ErrorCode::UnknownCursor,
         EngineError::StaleRef(_) => ErrorCode::StaleRef,
         EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
         EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
@@ -1809,6 +1988,7 @@ mod tests {
             logged: Arc::default(),
             passwords: Arc::default(),
             requested: Arc::default(),
+            asleep_log: 0,
             info: TabInfo {
                 url: "about:blank".into(),
                 title: "Before navigation".into(),

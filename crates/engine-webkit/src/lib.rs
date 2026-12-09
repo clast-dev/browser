@@ -28,10 +28,10 @@ mod upload;
 use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Area, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine, EngineError,
-    InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField, MarkerPlacement,
-    MarkerTarget, NetworkRequest, PageSnapshot, Recorded, Result, Screenshot, SelectedOption,
-    TabEvent, TabId, TabInfo, UploadFile,
+    Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
+    EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField,
+    MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded, RequestDetails, Result,
+    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -109,6 +109,8 @@ impl WebKitEngine {
         Capability::Dialogs,
         Capability::Console,
         Capability::Network,
+        Capability::RequestDetails,
+        Capability::Traffic,
     ];
 }
 
@@ -1184,6 +1186,65 @@ impl Context for WebKitContext {
                 .ok_or(EngineError::Unsupported(Capability::Network))?,
             missed_events: false,
         })
+    }
+
+    async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {
+        let request = request.to_owned();
+        let (mut details, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::RequestDetails, move |net, _| {
+                net.details(&request)
+            })
+            .await?;
+        records::hide_details(&mut details, &passwords.values());
+        Ok(details)
+    }
+
+    async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
+        lifecycle::network_record(self.id, tab, Capability::Traffic, |net, revision| {
+            Ok(net.point(revision))
+        })
+        .await
+        .map(|(point, _)| point)
+    }
+
+    async fn network_since(&self, tab: &TabId, since: Option<TrafficPoint>) -> Result<Traffic> {
+        let (mut traffic, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::Traffic, move |net, revision| {
+                net.since(revision, since)
+            })
+            .await?;
+        let passwords = passwords.values();
+        if !passwords.is_empty() {
+            for entry in &mut traffic.recorded.entries {
+                records::hide_request(entry, &passwords);
+            }
+        }
+        Ok(traffic)
+    }
+
+    async fn brief_traffic(
+        &self,
+        tab: &TabId,
+        credential_header: fn(&str) -> bool,
+    ) -> Result<BriefTraffic> {
+        let (mut brief, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::Traffic, move |net, revision| {
+                Ok(net.brief(revision, credential_header))
+            })
+            .await?;
+        let passwords = passwords.values();
+        if !passwords.is_empty() {
+            for entry in &mut brief.entries {
+                records::hide_request(&mut entry.request, &passwords);
+                if let Some(url) = &mut entry.document_url {
+                    *url = passwords::hide(url, &passwords);
+                }
+            }
+            for headers in brief.credential_headers.values_mut() {
+                records::hide_headers(headers, &passwords);
+            }
+        }
+        Ok(brief)
     }
 
     async fn locate(&self, tab: &TabId, selector: &str) -> Result<Option<Located>> {
