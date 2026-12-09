@@ -164,6 +164,17 @@ pub struct HeldKey {
 }
 
 impl HeldKey {
+    /// A name [`HeldKey::parse`] reads this key back from.
+    pub fn name(&self) -> &str {
+        if self.modifier != 0 {
+            return &self.key.key;
+        }
+        let code = self.key.code.as_str();
+        code.strip_prefix("Key")
+            .or_else(|| code.strip_prefix("Digit"))
+            .unwrap_or(code)
+    }
+
     /// Parses one key name, written as a chord's last part or as a modifier
     /// (`Alt`/`Option`, `Control`/`Ctrl`, `Meta`/`Cmd`/`Command`, `Shift`),
     /// pressed while `held` modifiers are down. Refuses what [`Chord`]
@@ -290,6 +301,16 @@ mod tests {
         }
         for good in ["Alt+V", "Shift+V", "V", "1"] {
             assert!(good.parse::<Chord>().is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_held_keys_name_reads_back_as_the_same_key() {
+        for name in [
+            "Alt", "Control", "Meta", "Shift", "a", "7", "Space", "Enter",
+        ] {
+            let key = HeldKey::parse(name, 0).unwrap();
+            assert_eq!(HeldKey::parse(key.name(), 0).unwrap(), key, "{name}");
         }
     }
 

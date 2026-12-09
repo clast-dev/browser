@@ -81,14 +81,14 @@ define_class!(
     impl PageView {
         #[unsafe(method(viewWillMoveToSuperview:))]
         fn will_move_to_superview(&self, parent: Option<&NSView>) {
-            crate::pointer::release_now(self);
+            release_held(self);
             // SAFETY: forward AppKit's lifecycle callback to WebKit.
             unsafe { msg_send![super(self), viewWillMoveToSuperview: parent] }
         }
 
         #[unsafe(method(viewWillMoveToWindow:))]
         fn will_move_to_window(&self, window: Option<&NSWindow>) {
-            crate::pointer::release_now(self);
+            release_held(self);
             // SAFETY: forward AppKit's lifecycle callback to WebKit.
             unsafe { msg_send![super(self), viewWillMoveToWindow: window] }
         }
@@ -96,8 +96,16 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             crate::pointer::note_button(event, true);
+            crate::pointer::note_press(self, event);
             // SAFETY: forward the press to WebKit.
             unsafe { msg_send![super(self), mouseDown: event] }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            crate::pointer::note_press(self, event);
+            // SAFETY: forward the press to WebKit.
+            unsafe { msg_send![super(self), rightMouseDown: event] }
         }
 
         #[unsafe(method(mouseUp:))]
@@ -230,9 +238,16 @@ impl Tab {
     }
 }
 
+/// Releases the button and keys held in `view`, which is about to detach or
+/// close. The button first: it comes up with the modifiers still held.
+fn release_held(view: &WKWebView) {
+    crate::pointer::release_now(view);
+    crate::keys::release_now(view);
+}
+
 impl Drop for Tab {
     fn drop(&mut self) {
-        crate::pointer::release_now(&self.view);
+        release_held(&self.view);
         self.delegate.unobserve(&self.view);
         self.delegate.picker().close(&self.view);
         self.delegate.close(&self.id.0);
