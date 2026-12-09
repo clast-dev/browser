@@ -122,15 +122,7 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
         // Support that several window programs share runs one that includes
         // it: the smallest with the lock and the focus guard, the one that
         // loads most test pages, and the one with both shell helpers.
-        ["tests", "support", "window_lock.rs"] => {
-            windows.push("hidden_host".to_owned());
-            // Plain `cargo test` runs it: it opens no window.
-            (
-                "desktop lock, proved by the service's `window_lock` test",
-                MAC,
-            )
-        }
-        ["tests", "support", "native_focus.rs"] => {
+        ["tests", "support", "window_lock.rs" | "native_focus.rs"] => {
             windows.push("hidden_host".to_owned());
             ("window test support", MAC)
         }

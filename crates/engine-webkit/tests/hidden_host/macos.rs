@@ -4,7 +4,8 @@
 //! view into a window without activating the app.
 //!
 //! `CLAST_HIDDEN_SECONDS` sets how long the tabs run unseen (default 10;
-//! the ticket's soak is 600).
+//! the ticket's soak is 600, which needs
+//! `CLAST_NATIVE_WINDOW_LIMIT_SECS=900`).
 
 use std::future::Future;
 use std::io::{BufRead, BufReader, Cursor, Write};

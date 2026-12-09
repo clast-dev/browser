@@ -192,21 +192,24 @@ fn say(held: Duration, limit: Duration) {
 /// are all that the limit ends: a compiler cache's server that its build
 /// started serves other checkouts too. A browser ends with its daemon.
 fn end_children() {
-    let (me, mut children) = (std::process::id().cast_signed(), vec![0i32; 1024]);
-    // SAFETY: proc_listchildpids writes at most the given 4096 bytes.
-    let count = unsafe { proc_listchildpids(me, children.as_mut_ptr().cast(), 4096) };
-    children.truncate(count.max(0) as usize);
+    let me = std::process::id().cast_signed();
+    // Listed each time: a test that waited for a child can start the next one.
     let running = || {
+        let mut children = vec![0i32; 1024];
+        // SAFETY: proc_listchildpids writes at most the given 4096 bytes.
+        let count = unsafe { proc_listchildpids(me, children.as_mut_ptr().cast(), 4096) };
+        children.truncate(count.max(0) as usize);
         // Zero is a child that still runs; 1 is `WNOHANG`.
         // SAFETY: waitpid(2) takes any process id and no status pointer.
         children.retain(|pid| *pid > 1 && unsafe { waitpid(*pid, std::ptr::null_mut(), 1) } == 0);
-        children.clone()
+        children
     };
     end(running, || false);
 }
 
 /// Asks what is `running` to end (`SIGTERM`), as a daemon then closes its
-/// browser. Kills what is left, or came while there was `more`, after a while.
+/// browser. Kills what is left or came since, after a while; waits that long
+/// only while something runs or there can be `more`.
 ///
 /// A child keeps its process id until this process waits for it, and a
 /// listener's is read from its socket before each signal. In the milliseconds
@@ -217,8 +220,10 @@ fn end(mut running: impl FnMut() -> Vec<i32>, more: impl Fn() -> bool) {
             // SAFETY: kill(2) takes any process id and signal.
             unsafe { kill(pid, signal) };
         }
-        let sent = Instant::now();
-        while sent.elapsed() < time && (more() || !running().is_empty()) {
+        let (sent, mut wait) = (Instant::now(), true);
+        while wait && sent.elapsed() < time {
+            wait = more() || !running().is_empty();
+            // Also after the last one ended: the test may be replacing it.
             sleep(Duration::from_millis(50));
         }
     }

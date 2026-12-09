@@ -34,9 +34,10 @@ const LIMIT: Duration = Duration::from_secs(1);
 
 /// A child of a stuck holder, which the limit ends, and that child's own
 /// background process, which it leaves alone: a build's compiler cache
-/// serves other checkouts too. This one waits for `stop`, then writes
-/// `survived`.
-const CHILD: &str = "(i=0; while [ ! -e stop ] && [ $i -lt 1500 ]; do sleep 0.2; i=$((i+1)); done
+/// serves other checkouts too. This one writes `started`, waits for `stop`,
+/// then writes `survived`.
+const CHILD: &str =
+    "(: > started; i=0; while [ ! -e stop ] && [ $i -lt 1500 ]; do sleep 0.2; i=$((i+1)); done
     [ -e stop ] && : > survived) > /dev/null 2>&1 &
     exec sleep 300";
 
@@ -105,6 +106,7 @@ fn holder() {
             while UnixStream::connect(&app).is_err() {
                 sleep(Duration::from_millis(10));
             }
+            appears(&Path::new(&dir).join("started"));
             println!("ready");
             // Stuck here: the limit ends the child with this process.
             child.wait().unwrap();
@@ -145,6 +147,20 @@ fn holder() {
             drop(desktop);
             println!("passed");
             return;
+        }
+        "replaces" => {
+            _desktop = acquire_at(&lock, LIMIT, at_limit);
+            let mut child = Command::new("sleep").arg("300").spawn().unwrap();
+            // Brings the limit, and keeps the cleanup busy until `SIGKILL`.
+            let mut stubborn = Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; : > limit; exec sleep 300"])
+                .current_dir(&dir)
+                .spawn()
+                .unwrap();
+            let _ = child.wait();
+            let mut replacement = Command::new("sleep").arg("300").spawn().unwrap();
+            println!("replaced");
+            let _ = (replacement.wait(), stubborn.wait());
         }
         "exits in time" => {
             _desktop = acquire_at(&lock, LIMIT, at_limit);
@@ -267,6 +283,17 @@ fn a_holder_that_the_limit_frees_cannot_exit_with_success() {
     let (status, said) = run(holder_command("exits", dir.path()));
     assert_eq!(status, Some(1), "{said}");
     assert!(said.contains("over the limit of 1s"), "{said}");
+}
+
+/// As a test that restarts its daemon: the cleanup ends the old one, and the
+/// test starts the next.
+#[test]
+fn a_child_started_during_the_cleanup_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    // Returns once no child has the holder's output open.
+    let (status, said) = run(holder_command("replaces", dir.path()));
+    assert_eq!(status, Some(1), "{said}");
+    assert!(said.contains("replaced"), "{said}");
 }
 
 #[test]
