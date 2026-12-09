@@ -613,8 +613,10 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
     }
 }
 
+/// Fails a call that never finishes: a deadlock or a lost reply. Not a speed
+/// limit; a loaded host took over 5 s for a 3 MB screenshot through the fake.
 async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(5), f)
+    tokio::time::timeout(Duration::from_secs(30), f)
         .await
         .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
