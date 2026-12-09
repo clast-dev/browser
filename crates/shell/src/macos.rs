@@ -798,6 +798,8 @@ pub struct Shell {
     fill_offers: Vec<fill_offer::PendingFill>,
     /// The Keychain logins and never-saved sites the offers read and write.
     logins: LoginStore,
+    /// The agents' environment in place of the process's, for tests.
+    agents_env: Option<crate::agents::Env>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
@@ -982,6 +984,7 @@ impl Shell {
             save_offer: None,
             fill_offers: Vec::new(),
             logins: LoginStore::shell(),
+            agents_env: None,
             guest,
             watch_view,
             page_keys,
