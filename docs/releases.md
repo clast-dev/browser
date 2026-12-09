@@ -28,9 +28,9 @@ yet: neither has a native test run behind it.
   choice). It builds the newest `main` commit whose CI push run passed and
   publishes it as a GitHub prerelease tagged
   `v<version>-nightly.<yyyymmdd>.<short sha>`: the build date (UTC) and the
-  commit. Once it is published, the run deletes the older nightly releases and
-  tags, so one nightly exists at a time. When that commit already has a
-  nightly, the run publishes nothing.
+  commit. After publishing, the run keeps the 14 newest published nightlies
+  and deletes older nightly releases and their tags. When that commit already
+  has a nightly, the run publishes nothing.
 - **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
   past the highest existing alpha of that version. Cut one when there is
   something worth announcing, after adding its notes to `CHANGELOG.md`.
@@ -43,6 +43,12 @@ yet: neither has a native test run behind it.
 Nightly and alpha apps are ad-hoc signed, so Gatekeeper blocks them on first
 open; the release notes give the `xattr` step to run them anyway. Older
 `v0.1.0-preview.<sha>` prereleases came from a channel the alphas replaced.
+
+To roll back on macOS, download the Mac zip from an older nightly's release
+page. Quit Clast Browser, unpack the zip in Finder or with `ditto -x -k`,
+and replace `Clast Browser.app` in `/Applications`. Run
+`xattr -dr com.apple.quarantine "/Applications/Clast Browser.app"` before
+opening it.
 
 The Mac app checks this repository's releases when it opens, every 6 hours
 and on request (`crates/shell/src/update.rs`). The state is the app's, not a

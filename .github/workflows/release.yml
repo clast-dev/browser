@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'nightly: rolling prerelease tagged nightly, newest green main. alpha: prerelease v<version>-alpha.<n>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
+        description: 'nightly: prerelease from the newest green main (keeps 14 builds). alpha: prerelease v<version>-alpha.<n>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
         type: choice
         options: [nightly, alpha, release]
         default: nightly
@@ -313,7 +313,7 @@ jobs:
           cd ..
           {
             if [ "$CHANNEL" = nightly ]; then
-              echo "**Nightly build of $SHA**, the newest \`main\` commit whose CI passed. It is replaced by the next nightly and may break at any time."
+              echo "**Nightly build of $SHA**, the newest \`main\` commit whose CI passed. The 14 newest nightlies are kept. Nightlies may break at any time."
               echo
             fi
             if [ "$CHANNEL" != release ]; then
@@ -369,19 +369,38 @@ jobs:
           fi
           url=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url --jq .url)
           echo "Release: $url" >> "$GITHUB_STEP_SUMMARY"
-          # Only the newest nightly stays: once this one is published, delete
-          # the older nightly releases and tags (and the old rolling `nightly`).
-          if [ "$CHANNEL" = nightly ] && [ "$KEEP_DRAFT" != true ]; then
-            old=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[].tag_name
-              | select((test(\"^v.*-nightly\\\\.\") or . == \"nightly\") and . != \"$TAG\")")
-            for t in $old; do
-              gh release delete "$t" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
-              echo "Deleted the older nightly $t." >> "$GITHUB_STEP_SUMMARY"
-            done
-            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq ".[].ref
-              | ltrimstr(\"refs/tags/\")
-              | select((test(\"^v.*-nightly\\\\.\") or . == \"nightly\") and . != \"$TAG\")")
-            for t in $tags; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$t" >/dev/null
-            done
+
+      - name: Prune older nightlies
+        if: (inputs.channel || 'nightly') == 'nightly' && !inputs.draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          # Match the updater's date and version order. Break ties by publication
+          # time, then by tag if two releases were published in the same second.
+          older=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | {tag_name, draft, published_at}' |
+            jq -sr --arg current "$TAG" '
+              14 as $keep
+              | [ .[]
+                  | select(.draft == false)
+                  | .tag_name as $tag
+                  | .published_at as $published
+                  | $tag
+                  | capture("^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)-nightly\\.(?<date>[0-9]{8})\\.[0-9a-fA-F]+$")
+                  | {tag: $tag, date, version: (.version | split(".") | map(tonumber)), published: $published}
+                ]
+              | sort_by(.date, .version, .published, .tag)
+              | reverse
+              | map(.tag)
+              | if (.[0:$keep] | index($current)) == null then
+                  error("Published nightly \($current) is missing from the \($keep) newest nightlies")
+                else .[$keep:][] end
+            ')
+          if [ -n "$older" ]; then
+            while IFS= read -r tag; do
+              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              echo "Deleted the older nightly $tag." >> "$GITHUB_STEP_SUMMARY"
+            done <<< "$older"
           fi
