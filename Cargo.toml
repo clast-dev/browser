@@ -69,6 +69,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Reduce cold Firefox setup before the 60 s attach deadline (hash and unpack on M4: 63 s to 39 s).
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
