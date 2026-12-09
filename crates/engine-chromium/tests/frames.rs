@@ -190,6 +190,9 @@ async fn density_round_trips_keep_the_css_size_and_end_at_1x() {
         let at_2x = Instant::now() + Duration::from_millis(200 + round * 7 % 60);
         watch(&mut stream, at_2x).await;
         context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
+        // A 2x frame sent before the scale of 1 returned may still be
+        // unread; none may be sent after it (#314).
+        stream.borrow_and_update();
         until_density(&context, &tab, "1").await;
         let pixels = watch(&mut stream, Instant::now() + Duration::from_millis(300)).await;
         assert!(

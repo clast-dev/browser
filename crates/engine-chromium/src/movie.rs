@@ -332,7 +332,7 @@ fn put32(out: &mut Vec<u8>, v: u32) {
 }
 
 /// Width and height from a JPEG's frame header.
-fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
+pub(crate) fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
