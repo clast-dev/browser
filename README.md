@@ -1,9 +1,10 @@
 # Clast Browser
 
 A shared browser service for AI agents, by [Clast](https://github.com/clast-dev).
-One process per machine owns one pinned Chromium. Clients connect over a local
+One process per machine runs the pinned Chromium. Clients connect over a local
 socket with a token and each get a workspace (a browser context with its own
-tabs and cookies) in that browser. No client ever gets a raw CDP endpoint.
+tabs and cookies); each session's workspace runs in a Chromium process of its
+own, on a profile of its own. No client ever gets a raw CDP endpoint.
 
 Licensed under [Apache-2.0](LICENSE). Bug reports and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as
@@ -173,7 +174,8 @@ Limits:
   call that needs the page loads it again (blank before a navigation) and
   its response carries a `reloaded` notice (`Client::take_notice`): form
   input, scroll, script state and history are gone, and refs from before
-  are stale. Response bodies from before the unload are gone with the page.
+  are stale. Its top-level sessionStorage is written back before the page's
+  scripts run. Response bodies from before the unload are gone with the page.
 - `--max-loaded-tabs N` caps each workspace at N loaded tabs (no cap by
   default). Opening a tab, or reloading an unloaded one, past the cap first
   unloads the workspace's least recently used tab that no call is using, as
@@ -188,26 +190,32 @@ Limits:
   answer `browser_installing` with the progress until it is done. A failed
   download answers `browser_install_failed` with the reason once, and the
   next call downloads again.
-- Chromium sleeps once no tab of any workspace has been loaded for 2
-  minutes (`--engine-sleep-after 10m`, or `off`) and no call is running:
-  idle tabs unload after `--unload-idle-after`, and a tab that got input is
-  never unloaded by that timer, so it keeps Chromium awake. Sleeping loses
+- Each session's Chromium starts with its first call that needs a page and
+  sleeps once none of its tabs has been loaded for 2 minutes
+  (`--engine-sleep-after 10m`, or `off`) and no call is running: idle tabs
+  unload after `--unload-idle-after`, and a tab that got input is never
+  unloaded by that timer, so it keeps that Chromium awake. Sleeping loses
   no tab: each keeps its id, URL and title, and its next call starts
-  Chromium again, loads it and says so (`reloaded`). Each session keeps its
-  cookies (session and partitioned ones included) and the localStorage of
-  the sites its tabs visited, so it stays signed in; they stay in the
-  service's memory, never on disk, and go when the session ends. History,
-  console and network logs, refs, sessionStorage, IndexedDB, Cache Storage
-  and the localStorage of embedded third-party frames are gone. The sleep itself is not announced. Every idle
-  timer (tab unloading, this sleep, sessions settling) counts only time the
+  Chromium again, loads it and says so (`reloaded`). The session keeps its
+  site data, so it stays signed in: cookies (session and partitioned ones
+  included), localStorage (that of embedded third-party frames included),
+  IndexedDB and Cache Storage stay in its profile under
+  `<state-dir>/chromium-profiles/`, readable by you only; session cookies
+  and each unloaded tab's sessionStorage, which Chromium drops when its page
+  or process ends, stay in the service's memory until the page loads again.
+  The profile is deleted when the session ends, and at the daemon's next
+  start if it exited without ending it. History, console and network logs
+  and refs are gone. The sleep itself is not announced. Every idle timer
+  (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
   where they were.
-- If Chromium crashes, each workspace hears of it once as `browser_crashed`:
-  from a call in flight at the crash, or else from its next call, which does
-  not run. The call after that runs in a new browser: the workspace keeps
-  its token but gets a fresh context, so its tabs, cookies and storage are
-  gone. Tabs in the new browser get ids like `t1@1`, which never repeat an
-  old one.
+- If a session's Chromium crashes, its workspace hears of it once as
+  `browser_crashed`: from a call in flight at the crash, or else from its
+  next call, which does not run. The call after that runs in a new browser
+  on an empty profile: the workspace keeps its token but gets a fresh
+  context, so its tabs, cookies and storage are gone. Tabs in the new
+  browser get ids like `t1@1`, which never repeat an old one. Other
+  sessions' browsers are not affected.
 
 ### Settings
 
@@ -309,9 +317,9 @@ clast-browser stats                     # what the browser and each session cost
 ```
 
 `stats` (owner token) prints tab-separated rows: `process pid kind cpu%
-memory` for each process Chromium lists (not its zygote or crash handler),
-`browser engine cpu% memory` for their total (`browser asleep` while no
-browser runs), `session id loaded tabs heap` and `tab session tab
+memory` for each process each running Chromium lists (not its zygote or
+crash handler), `browser engine cpu% memory` for their total (`browser
+asleep` while no browser runs), `session id loaded tabs heap` and `tab session tab
 loaded|unloaded heap_used heap_total`. Sizes are bytes, `-` where the engine
 reports nothing, including a heap not read within 2 s. Values are
 estimates: CPU is sampled over 1 s (percent of one core, so above 100 on
@@ -323,7 +331,8 @@ or loads, wakes or uses a tab; `usage` is unchanged.
 
 Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
 the session in `ending` for 10 s; calls keep working and `cancel_end`
-restores it. After that the service closes its tabs and context, removes its
+restores it. After that the service closes its tabs and its Chromium, deletes
+its Chromium profile, removes its
 tokens (agent, host and join grants) and closes its open connections. The
 next `hello` with one of those tokens is `unauthorized`, "invalid token". An
 unknown id is `unknown_session`; `cancel_end` on a session that is not ending
