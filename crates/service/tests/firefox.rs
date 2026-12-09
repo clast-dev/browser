@@ -1,6 +1,9 @@
 //! Firefox workspaces: the public SDK against a running `clast-browserd`
 //! that starts the pinned Firefox itself (downloaded on first run), with the
 //! pages in `fixtures/` served from the test. Linux only.
+//!
+//! Firefox startup can saturate the host on its own, so it has a separate
+//! test pool from Chromium.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};

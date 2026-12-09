@@ -2,6 +2,9 @@
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
+//!
+//! This suite keeps its own executable because its TCP listener probe
+//! checks the test process's file descriptors.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
