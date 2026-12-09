@@ -578,6 +578,16 @@ impl Client {
         self.new_workspace(Some(engine), Provenance::Explicit).await
     }
 
+    /// Owner only: creates a test workspace whose snapshots show password
+    /// fields that the page has revealed as text.
+    pub async fn create_workspace_showing_revealed_passwords(
+        &mut self,
+        engine: Option<WorkspaceEngine>,
+    ) -> Result<WorkspaceGrant> {
+        self.new_workspace_with_passwords(engine, Provenance::Explicit, Some(true))
+            .await
+    }
+
     /// Owner only: a new workspace in the service's shared Chromium.
     pub async fn create_chromium_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.create_workspace_on(WorkspaceEngine::Chromium).await
@@ -617,6 +627,7 @@ impl Client {
             engine,
             provenance: Some(Provenance::McpAuto),
             session_key: Some(session_key.to_owned()),
+            show_revealed_passwords: None,
         };
         match self.request(op).await? {
             Reply::Workspace {
@@ -680,12 +691,23 @@ impl Client {
         engine: Option<WorkspaceEngine>,
         provenance: Provenance,
     ) -> Result<WorkspaceGrant> {
+        self.new_workspace_with_passwords(engine, provenance, None)
+            .await
+    }
+
+    async fn new_workspace_with_passwords(
+        &mut self,
+        engine: Option<WorkspaceEngine>,
+        provenance: Provenance,
+        show_revealed_passwords: Option<bool>,
+    ) -> Result<WorkspaceGrant> {
         // Absent on the wire means explicit, as for clients before sessions.
         let provenance = (provenance != Provenance::Explicit).then_some(provenance);
         let op = Op::CreateWorkspace {
             engine,
             provenance,
             session_key: None,
+            show_revealed_passwords,
         };
         match self.request(op).await? {
             Reply::Workspace {

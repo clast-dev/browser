@@ -476,7 +476,7 @@ async fn run(
         HostOp::Forward => done(ctx.forward(&tab).await),
         HostOp::Reload => done(ctx.reload(&tab).await),
         HostOp::Stop => done(ctx.stop(&tab).await),
-        HostOp::Snapshot { root } => match root {
+        HostOp::Snapshot { root, .. } => match root {
             Some(r) => ctx.snapshot_root(&tab, r).await,
             None => ctx.snapshot(&tab).await,
         }
@@ -944,8 +944,12 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     assert!(reply.missing.is_empty());
     let calls = host.log.lock().unwrap().clone();
     let tail = &calls[calls.len() - 4..];
-    assert_eq!(tail[0].call, HostOp::Snapshot { root: None });
-    assert_eq!(tail[2].call, HostOp::Snapshot { root: None });
+    let snapshot = HostOp::Snapshot {
+        root: None,
+        show_revealed_passwords: None,
+    };
+    assert_eq!(tail[0].call, snapshot);
+    assert_eq!(tail[2].call, snapshot);
     let target = |call: &HostCall| match &call.call {
         HostOp::SetMarkers { markers } => markers[0].r#ref.clone(),
         other => panic!("expected marker replacement, got {other:?}"),
@@ -997,7 +1001,8 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
     assert_eq!(
         host.log.lock().unwrap().last().unwrap().call,
         HostOp::Snapshot {
-            root: Some(own.into())
+            root: Some(own.into()),
+            show_revealed_passwords: None,
         },
         "the host gets its own ref"
     );
@@ -2967,7 +2972,10 @@ async fn a_reattached_host_reopens_tabs_by_url_and_replays_nothing() {
             HostOp::OpenTab {
                 url: Some("http://fixture.test/b".into())
             },
-            HostOp::Snapshot { root: None }
+            HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None
+            }
         ],
         "the new host got one open per tab and no replayed navigation"
     );
@@ -3010,7 +3018,13 @@ async fn a_sleeping_view_is_woken_before_the_next_call() {
     let calls = host.calls();
     assert_eq!(
         &calls[calls.len() - 2..],
-        [HostOp::Wake, HostOp::Snapshot { root: None }]
+        [
+            HostOp::Wake,
+            HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None
+            }
+        ]
     );
     assert!(after.revision > before.revision);
     assert_eq!(agent.last_identity(), Some(&identity));

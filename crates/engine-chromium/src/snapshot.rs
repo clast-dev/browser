@@ -149,10 +149,12 @@ pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>,
 /// its role, and named by its text if by nothing else. With `root`, from the
 /// node of that DOM element down instead of the document. `None` when no node
 /// of the tree belongs to the element, or the tree is empty.
+/// For a backend id in `passwords`, suppress the AX value and its text subtree.
 pub fn render_from(
     nodes: &[Value],
     root: Option<i64>,
     draggable: &HashSet<i64>,
+    passwords: &HashSet<i64>,
     mut assign: impl FnMut(i64) -> String,
 ) -> Option<String> {
     let mut by_id: HashMap<&str, Node> = HashMap::new();
@@ -164,6 +166,7 @@ pub fn render_from(
         first.get_or_insert(id);
         let backend = n.get("backendDOMNodeId").and_then(Value::as_i64);
         let draggable = backend.is_some_and(|b| draggable.contains(&b)) && draggable_in_ax(n);
+        let password = backend.is_some_and(|b| passwords.contains(&b));
         let empty_image = draggable
             && n["ignoredReasons"]
                 .as_array()
@@ -177,19 +180,26 @@ pub fn render_from(
                     str_at(n, &["role", "value"])
                 },
                 name: str_at(n, &["name", "value"]),
-                value: n.pointer("/value/value").and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Number(x) => Some(x.to_string()),
-                    _ => None,
-                }),
+                value: if password {
+                    Some("[secret]".into())
+                } else {
+                    n.pointer("/value/value").and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(x) => Some(x.to_string()),
+                        _ => None,
+                    })
+                },
                 ignored: !empty_image && n["ignored"] == true,
                 draggable,
                 backend,
-                children: n
-                    .get("childIds")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default(),
+                children: if password {
+                    Vec::new()
+                } else {
+                    n["childIds"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default()
+                },
                 props: n
                     .get("properties")
                     .and_then(Value::as_array)
@@ -346,7 +356,7 @@ mod tests {
     use serde_json::json;
 
     fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
-        render_from(nodes, None, &HashSet::new(), assign).unwrap()
+        render_from(nodes, None, &HashSet::new(), &HashSet::new(), assign).unwrap()
     }
 
     #[test]
@@ -357,7 +367,11 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":30}),
             json!({"nodeId":"4","role":{"value":"link"},"name":{"value":"Away"},"backendDOMNodeId":40}),
         ];
-        let from = |root| render_from(&nodes, Some(root), &HashSet::new(), |b| format!("e{b}"));
+        let from = |root| {
+            render_from(&nodes, Some(root), &HashSet::new(), &HashSet::new(), |b| {
+                format!("e{b}")
+            })
+        };
         assert_eq!(
             from(20).unwrap(),
             "- form \"Order\"\n  - button \"Send\" [ref=e30]\n"
@@ -413,7 +427,10 @@ mod tests {
             json!({"nodeId":"4","role":{"value":"group"},"name":{"value":""},"backendDOMNodeId":4}),
             json!({"nodeId":"6","role":{"value":"link"},"name":{"value":"Card"},"backendDOMNodeId":6}),
         ];
-        let text = render_from(&nodes, None, &draggable, |b| format!("e{b}")).unwrap();
+        let text = render_from(&nodes, None, &draggable, &HashSet::new(), |b| {
+            format!("e{b}")
+        })
+        .unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,
@@ -439,7 +456,10 @@ mod tests {
             json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
             json!({"nodeId":"4","role":{"value":"StaticText"},"name":{"value":"é".repeat(200)}}),
         ];
-        let text = render_from(&nodes, None, &HashSet::from([1]), |_| "e1".into()).unwrap();
+        let text = render_from(&nodes, None, &HashSet::from([1]), &HashSet::new(), |_| {
+            "e1".into()
+        })
+        .unwrap();
         let name = format!("{} {}", "é".repeat(200), "é".repeat(MAX_TEXT_NAME - 201));
         assert!(
             text.starts_with(&format!("- group \"{name}\" [draggable]")),

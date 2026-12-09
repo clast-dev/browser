@@ -468,6 +468,7 @@ impl Drop for Counted<'_> {
 
 struct WorkspaceEntry<C> {
     id: String,
+    show_revealed_passwords: bool,
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
@@ -2567,9 +2568,15 @@ impl<E: Engine> Service<E> {
                     engine,
                     provenance,
                     session_key,
+                    show_revealed_passwords,
                 },
             ) => {
-                let created = self.create_keyed_workspace(engine, provenance, session_key);
+                let created = self.create_keyed_workspace(
+                    engine,
+                    provenance,
+                    session_key,
+                    show_revealed_passwords.unwrap_or_default(),
+                );
                 return (created.await, None);
             }
             (Grant::Owner, Op::ResumeSession { session_key }) => {
@@ -3509,12 +3516,14 @@ impl<E: Engine> Service<E> {
                         })?)
                     }
                 };
-                let snap = match &root {
-                    Some(r) => ws.snapshot_root(&tab, r).await,
-                    None => ws.snapshot(&tab).await,
+                let snap = match (entry.show_revealed_passwords, root.as_deref()) {
+                    (true, root) => ws.snapshot_with_revealed_passwords(&tab, root).await,
+                    (false, Some(r)) => ws.snapshot_root(&tab, r).await,
+                    (false, None) => ws.snapshot(&tab).await,
                 }
                 .map_err(fail)?;
-                if self.journal.recording() {
+                // Revealed values belong only in the explicit test reply.
+                if self.journal.recording() && !entry.show_revealed_passwords {
                     let client = client_tab(tab.0, epoch);
                     entry
                         .events
@@ -4880,7 +4889,8 @@ impl<E: Engine> Service<E> {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
-        self.create_keyed_workspace(engine, provenance, None).await
+        self.create_keyed_workspace(engine, provenance, None, false)
+            .await
     }
 
     async fn create_keyed_workspace(
@@ -4888,6 +4898,7 @@ impl<E: Engine> Service<E> {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
         session_key: Option<String>,
+        show_revealed_passwords: bool,
     ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
         let engine = resolve_workspace_engine(engine, self.prefer_webkit);
@@ -4969,6 +4980,7 @@ impl<E: Engine> Service<E> {
             sessions::Session::new(provenance.unwrap_or(Provenance::Explicit), key, identity);
         let entry = Arc::new(WorkspaceEntry {
             hosted,
+            show_revealed_passwords,
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             startup: tokio::sync::watch::channel(match engine {
@@ -5098,6 +5110,7 @@ impl<E: Engine> Service<E> {
         events.history.start(self.history.clone(), id.clone());
         WorkspaceEntry {
             id,
+            show_revealed_passwords: false,
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),

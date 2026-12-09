@@ -364,10 +364,15 @@ impl Session {
             HostOp::Navigate { url } => {
                 ctx.navigate(&page, url).await.map(|()| HostResult::Done)?
             }
-            HostOp::Snapshot { root } => {
-                let snapshot = match root {
-                    Some(r) => ctx.snapshot_root(&page, r).await?,
-                    None => ctx.snapshot(&page).await?,
+            HostOp::Snapshot {
+                root,
+                show_revealed_passwords,
+            } => {
+                let snapshot = match (show_revealed_passwords.unwrap_or_default(), root.as_deref())
+                {
+                    (true, root) => ctx.snapshot_with_revealed_passwords(&page, root).await?,
+                    (false, Some(r)) => ctx.snapshot_root(&page, r).await?,
+                    (false, None) => ctx.snapshot(&page).await?,
                 };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {

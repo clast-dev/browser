@@ -179,6 +179,17 @@ impl Endpoint {
             .token)
     }
 
+    /// Mints a new test workspace, using the owner token even if an agent
+    /// token is configured on this endpoint.
+    pub async fn test_workspace_token(&self, engine: Option<WorkspaceEngine>) -> Result<String> {
+        Ok(self
+            .owner()
+            .await?
+            .create_workspace_showing_revealed_passwords(engine)
+            .await?
+            .token)
+    }
+
     /// [`Endpoint::workspace_token`] for the MCP server: a workspace it
     /// mints is marked `mcp_auto`, so the service ends it once no agent has
     /// been connected for a while.

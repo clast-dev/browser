@@ -382,6 +382,8 @@ pub enum HostOp {
     Snapshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_revealed_passwords: Option<bool>,
     },
     Click {
         r#ref: String,
@@ -1356,6 +1358,10 @@ pub enum Op {
         /// settled, creating another answers [`Reply::Resumed`] for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_key: Option<String>,
+        /// Show revealed password fields in snapshot replies for this workspace.
+        /// Absent or false keeps them hidden. Use only with test accounts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_revealed_passwords: Option<bool>,
     },
     /// Owner only: the active or settled workspace made with `session_key`,
     /// with one more agent token; earlier ones keep working (#926). An unknown,
@@ -5424,6 +5430,7 @@ mod tests {
                 engine: None,
                 provenance: None,
                 session_key: None,
+                show_revealed_passwords: None,
             }
         );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
@@ -5431,14 +5438,28 @@ mod tests {
             engine: Some(WorkspaceEngine::Chromium),
             provenance: None,
             session_key: None,
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&chromium).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"chromium"}"#);
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), chromium);
+        let test_workspace = Op::CreateWorkspace {
+            engine: Some(WorkspaceEngine::Chromium),
+            provenance: None,
+            session_key: None,
+            show_revealed_passwords: Some(true),
+        };
+        let line = serde_json::to_string(&test_workspace).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"create_workspace","engine":"chromium","show_revealed_passwords":true}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), test_workspace);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
             session_key: None,
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
@@ -5447,6 +5468,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Firefox),
             provenance: None,
             session_key: None,
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&firefox).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
@@ -5455,6 +5477,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Webkit),
             provenance: None,
             session_key: None,
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&webkit).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"webkit"}"#);
@@ -5862,6 +5885,7 @@ mod tests {
             engine: None,
             provenance: Some(Provenance::McpAuto),
             session_key: None,
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&auto).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","provenance":"mcp_auto"}"#);
@@ -5870,6 +5894,7 @@ mod tests {
             engine: None,
             provenance: Some(Provenance::McpAuto),
             session_key: Some("k1".into()),
+            show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&keyed).unwrap();
         assert_eq!(
@@ -6110,7 +6135,10 @@ mod tests {
                 key: "Mod+A".into()
             }
         );
-        assert!(!mutates(HostOp::Snapshot { root: None }));
+        assert!(!mutates(HostOp::Snapshot {
+            root: None,
+            show_revealed_passwords: None
+        }));
         assert!(!mutates(HostOp::Screenshot {
             area: Area::Viewport
         }));

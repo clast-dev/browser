@@ -488,9 +488,64 @@ async fn assert_fill_hides_passwords<C: Context>(
     context.close_tab(&tab).await.unwrap();
 }
 
+async fn assert_snapshots_hide_revealed_passwords<C: Context>(
+    engine: &str,
+    context: &C,
+    url_of: &impl Fn(&str) -> String,
+) {
+    let tab = context
+        .open_tab(Some(&url_of("parity/password.html")))
+        .await
+        .unwrap();
+    let snapshot = context.snapshot(&tab).await.unwrap().text;
+    let reference = |name| {
+        parse(&snapshot)
+            .into_iter()
+            .find(|line| line.name == name)
+            .and_then(|line| line.reference)
+            .unwrap_or_else(|| panic!("{engine}: no ref for {name:?} in\n{snapshot}"))
+    };
+    for (name, show, secret) in [
+        ("New password", "Show new password", "agent-test-password"),
+        (
+            "Switched password",
+            "Show switched password",
+            "switch-test-password",
+        ),
+    ] {
+        let field = reference(name);
+        assert_eq!(context.fill(&tab, field, secret).await.unwrap(), "");
+        context.click(&tab, reference(show)).await.unwrap();
+        for root in [None, Some(field)] {
+            let hidden = match root {
+                None => context.snapshot(&tab).await.unwrap(),
+                Some(r) => context.snapshot_root(&tab, r).await.unwrap(),
+            };
+            assert!(hidden.text.contains(name), "{engine}: {hidden:?}");
+            assert!(!hidden.text.contains(secret), "{engine}: {hidden:?}");
+            let revealed = context
+                .snapshot_with_revealed_passwords(&tab, root)
+                .await
+                .unwrap();
+            assert!(revealed.text.contains(secret), "{engine}: {revealed:?}");
+        }
+    }
+    let masked = context
+        .snapshot_with_revealed_passwords(&tab, Some(reference("Kept password")))
+        .await
+        .unwrap();
+    assert!(masked.text.contains("[secret]"), "{engine}: {masked:?}");
+    assert!(
+        !masked.text.contains("person-typed-secret"),
+        "{engine}: {masked:?}"
+    );
+    context.close_tab(&tab).await.unwrap();
+}
+
 /// Asserts this engine's differences are exactly the listed ones.
 pub async fn assert_parity<C: Context>(engine: &str, context: &C, url_of: impl Fn(&str) -> String) {
     assert_fill_hides_passwords(engine, context, &url_of).await;
+    assert_snapshots_hide_revealed_passwords(engine, context, &url_of).await;
     let found = differences(context, &url_of).await;
     let listed: Vec<String> = known_differences::KNOWN
         .iter()

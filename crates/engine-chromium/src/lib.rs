@@ -18,7 +18,7 @@ mod snapshot;
 mod stats;
 mod trace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -115,6 +115,7 @@ const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// though `contains` says otherwise (#920).
 const HIT_CHECK: &str = "function (x, y) {
     if (!this.isConnected) return 'detached';
+    globalThis.__clastPasswordFields.mark(this);
     const root = this.getRootNode();
     const hit = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
     for (let up = hit; up; up = up.assignedSlot
@@ -140,25 +141,52 @@ const CONNECTED_CHECK: &str = "function () {
     return this.isConnected ? 'connected' : 'detached';
 }";
 
-/// Evaluated in an isolated world: the elements with `draggable="true"` in
-/// the document and the open shadow roots in it.
-const DRAGGABLE: &str = "(() => {
-    const within = (root) => [...root.querySelectorAll('*')].flatMap((e) => [
-        ...(e.matches('[draggable=true i]') ? [e] : []),
-        ...(e.shadowRoot ? within(e.shadowRoot) : []),
-    ]);
-    return within(document);
+/// Finds draggable and password elements in the document and its open
+/// shadow roots. The AX tree cannot identify revealed passwords on its
+/// own, so use the isolated-world marks that protect fill readback.
+const SNAPSHOT_ELEMENTS: &str = "(showRevealedPasswords) => {
+    const passwords = globalThis.__clastPasswordFields;
+    const elements = {};
+    let next = 0;
+    const within = (root) => {
+        for (const e of root.querySelectorAll('*')) {
+            passwords.mark(e);
+            if (e.matches('[draggable=true i]')) elements['draggable' + next++] = e;
+            if (e.shadowRoot) within(e.shadowRoot);
+        }
+    };
+    within(document);
+    for (const ref of passwords.refs) {
+        const field = ref.deref();
+        if (!field) passwords.refs.delete(ref);
+        else if (field.isConnected && (field.type === 'password' || !showRevealedPasswords)) {
+            elements['password' + next++] = field;
+        }
+    }
+    return next ? elements : null;
+}";
+
+const INPUT_WORLD: &str = "clast-click";
+const WATCH_PASSWORD_FIELDS: &str = "(() => {
+    const nodes = new WeakSet();
+    const refs = new Set();
+    const mark = (field) => {
+        if (field instanceof HTMLInputElement && field.type === 'password' && !nodes.has(field)) {
+            nodes.add(field);
+            refs.add(new WeakRef(field));
+        }
+    };
+    globalThis.__clastPasswordFields = { nodes, refs, mark };
+    for (const type of ['focus', 'pointerdown', 'keydown', 'beforeinput', 'input', 'paste']) {
+        addEventListener(type, (event) => mark(event.composedPath()[0]), true);
+    }
 })()";
 
-/// Run on a field in an isolated world before fill focuses it: marks a
+/// Run on a field in an isolated world before input focuses it: marks a
 /// password field, so that a focus handler that shows the password as text
 /// does not make fill read it back. The mark lives as long as the tab's
 /// isolated world.
-const MARK_PASSWORD: &str = "function () {
-    if (this instanceof HTMLInputElement && this.type === 'password') {
-        (globalThis.__clastPasswords ??= new WeakSet()).add(this);
-    }
-}";
+const MARK_PASSWORD: &str = "function () { globalThis.__clastPasswordFields.mark(this); }";
 
 /// Run on a focused element in an isolated world: selects all of its text
 /// so that the next insert replaces it. `ok`, `password` for a field that
@@ -170,10 +198,10 @@ const FILL_SELECT: &str = "function () {
     if (this instanceof HTMLTextAreaElement
         || (this instanceof HTMLInputElement && textual.includes(this.type))) {
         if (this.disabled || this.readOnly) return 'read-only';
+        const passwords = globalThis.__clastPasswordFields;
+        passwords.mark(this);
         this.select();
-        if (this.type !== 'password' && !globalThis.__clastPasswords?.has(this)) return 'ok';
-        (globalThis.__clastPasswords ??= new WeakSet()).add(this);
-        return 'password';
+        return passwords.nodes.has(this) ? 'password' : 'ok';
     }
     if (this.isContentEditable) {
         const range = document.createRange();
@@ -421,7 +449,9 @@ const COPY_SELECTION: &str = "(cut) => {
 /// Run on a field in an isolated world: the text it holds. An emptied
 /// editable element keeps a placeholder line break, which is no text.
 const FIELD_VALUE: &str = "function () {
-    if (this instanceof HTMLInputElement && this.type === 'password') return '';
+    const passwords = globalThis.__clastPasswordFields;
+    passwords.mark(this);
+    if (passwords.nodes.has(this)) return '';
     if (!this.isContentEditable) return String(this.value);
     return this.innerText === '\\n' ? '' : this.innerText;
 }";
@@ -1799,6 +1829,12 @@ impl Shared {
             json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
         )
         .await?;
+        self.call(
+            &tab,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
+        )
+        .await?;
         // The element picker's report, from its own isolated world only.
         self.call(
             &tab,
@@ -2138,7 +2174,7 @@ impl Shared {
             .call(
                 tab,
                 "Page.createIsolatedWorld",
-                json!({ "frameId": id, "worldName": "clast-click" }),
+                json!({ "frameId": id, "worldName": INPUT_WORLD }),
             )
             .await?;
         let context = world
@@ -2437,6 +2473,31 @@ impl Shared {
             .ok_or_else(|| EngineError::StaleRef(r.to_owned()))
     }
 
+    /// Marks the target on both sides of focus. A closed shadow root can
+    /// retarget the focus event to its host before our listener sees it.
+    async fn focus_for_input(&self, tab: &Tab, r: &str, node: i64) -> Result<()> {
+        let group = "clast-focus";
+        let focused = async {
+            let object = self.isolated_element(tab, r, node, group).await?;
+            self.on_isolated(tab, &object, MARK_PASSWORD, json!([]))
+                .await?;
+            self.on_element(tab, r, "DOM.focus", json!({ "backendNodeId": node }))
+                .await?;
+            self.on_isolated(tab, &object, MARK_PASSWORD, json!([]))
+                .await
+        }
+        .await;
+        let _ = self
+            .call(
+                tab,
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": group }),
+            )
+            .await;
+        focused?;
+        self.element(tab, r).await.map(drop)
+    }
+
     /// Checks the element (see [`HIT_CHECK`]), then presses and releases at
     /// (x, y).
     async fn checked_click(&self, tab: &Tab, r: &str, node: i64, x: f64, y: f64) -> Result<()> {
@@ -2505,6 +2566,7 @@ impl Shared {
         self: &Arc<Self>,
         tab: &TabId,
         root: Option<&str>,
+        show_revealed_passwords: bool,
     ) -> Result<PageSnapshot> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
@@ -2514,11 +2576,12 @@ impl Shared {
             None => None,
         };
         let url = str_field(&self.main_frame(&tab).await?, "url")?;
+        let (mut missing, passwords) = self
+            .snapshot_elements(&tab, show_revealed_passwords)
+            .await?;
         let mut tree = self
             .call(&tab, "Accessibility.getFullAXTree", json!({}))
             .await?;
-        // Without them the tree still reads as it is.
-        let mut missing = self.draggable_elements(&tab).await.unwrap_or_default();
         let draggable = missing.keys().copied().collect();
         let mut nodes = match tree["nodes"].take() {
             Value::Array(nodes) => nodes,
@@ -2552,9 +2615,13 @@ impl Shared {
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
-            snapshot::render_from(&nodes, root.map(|(_, b)| b), &draggable, |backend| {
-                refs.assign(backend)
-            })
+            snapshot::render_from(
+                &nodes,
+                root.map(|(_, b)| b),
+                &draggable,
+                &passwords,
+                |backend| refs.assign(backend),
+            )
         };
         let text = match (rendered, root) {
             (Some(text), _) => text,
@@ -2589,54 +2656,92 @@ impl Shared {
         })
     }
 
-    /// AX details for visible elements with `draggable="true"`, by backend id.
-    /// The partial query also finds elements omitted from the full AX tree.
-    async fn draggable_elements(&self, tab: &Tab) -> Result<HashMap<i64, Value>> {
-        let group = "clast-draggable";
+    /// AX details of draggables and the backend IDs of password fields to hide.
+    async fn snapshot_elements(
+        &self,
+        tab: &Tab,
+        show_revealed_passwords: bool,
+    ) -> Result<(HashMap<i64, Value>, HashSet<i64>)> {
+        enum Element {
+            Password(i64),
+            Draggable(i64, Value),
+        }
+        let group = "clast-snapshot";
         let context = self.isolated_world(tab).await?;
+        let expression = format!("({SNAPSHOT_ELEMENTS})({show_revealed_passwords})");
         let found = self
             .call(
                 tab,
                 "Runtime.evaluate",
-                json!({ "expression": DRAGGABLE, "contextId": context, "objectGroup": group }),
+                json!({ "expression": expression, "contextId": context, "objectGroup": group }),
             )
             .await;
         if found.is_err() {
             self.forget_world(tab).await;
         }
-        let found = found?;
-        // An empty array, on most pages, needs no more calls.
-        let none = found.pointer("/result/description") == Some(&json!("Array(0)"));
-        let elements = match found.pointer("/result/objectId") {
-            Some(array) if !none => {
-                let params = json!({ "objectId": array, "ownProperties": true });
-                self.call(tab, "Runtime.getProperties", params).await
+        let elements = async {
+            let found = found?;
+            if found["result"]["subtype"] == "null" {
+                return Ok((HashMap::new(), HashSet::new()));
             }
-            _ => Ok(Value::Null),
-        };
-        let objects = elements.as_ref().ok().and_then(|e| e["result"].as_array());
-        let nodes = objects.into_iter().flatten().filter_map(|property| {
-            let value = property.get("value")?;
-            (value.get("subtype")? == "node").then(|| {
-                // DOM.describeNode would send an inline image's whole source.
-                self.call(
+            let object = str_field(&found["result"], "objectId")?;
+            let properties = self
+                .call(
                     tab,
-                    "Accessibility.getPartialAXTree",
-                    json!({ "objectId": value["objectId"], "fetchRelatives": false }),
+                    "Runtime.getProperties",
+                    json!({ "objectId": object, "ownProperties": true }),
                 )
-            })
-        });
-        // An element that went meanwhile fails alone.
-        let draggables = join_all(nodes)
-            .await
-            .into_iter()
-            .filter_map(|tree| {
-                let mut tree = tree.ok()?;
-                let node = tree.pointer_mut("/nodes/0")?;
-                let backend = node["backendDOMNodeId"].as_i64()?;
-                snapshot::draggable_in_ax(node).then(|| (backend, node.take()))
-            })
-            .collect();
+                .await?;
+            let objects = properties["result"].as_array().ok_or_else(|| {
+                EngineError::Engine("snapshot elements without properties".into())
+            })?;
+            let nodes = objects.iter().map(|property| async {
+                let name = str_field(property, "name")?;
+                let object = str_field(&property["value"], "objectId")?;
+                if name.starts_with("password") {
+                    let node = self
+                        .call(
+                            tab,
+                            "DOM.describeNode",
+                            json!({ "objectId": object, "depth": 0 }),
+                        )
+                        .await?;
+                    let backend = node["node"]["backendNodeId"].as_i64().ok_or_else(|| {
+                        EngineError::Engine("password field without a backend node".into())
+                    })?;
+                    Ok(Some(Element::Password(backend)))
+                } else {
+                    // DescribeNode would send an inline image's whole source.
+                    let tree = self
+                        .call(
+                            tab,
+                            "Accessibility.getPartialAXTree",
+                            json!({ "objectId": object, "fetchRelatives": false }),
+                        )
+                        .await;
+                    Ok(tree.ok().and_then(|mut tree| {
+                        let node = tree.pointer_mut("/nodes/0")?;
+                        let backend = node["backendDOMNodeId"].as_i64()?;
+                        snapshot::draggable_in_ax(node)
+                            .then(|| Element::Draggable(backend, node.take()))
+                    }))
+                }
+            });
+            let (mut draggables, mut passwords) = (HashMap::new(), HashSet::new());
+            for node in join_all(nodes).await {
+                match node? {
+                    Some(Element::Password(backend)) => {
+                        passwords.insert(backend);
+                    }
+                    Some(Element::Draggable(backend, node)) => {
+                        draggables.insert(backend, node);
+                    }
+                    None => {}
+                }
+            }
+            Ok((draggables, passwords))
+        }
+        .await;
         let _ = self
             .call(
                 tab,
@@ -2644,7 +2749,7 @@ impl Shared {
                 json!({ "objectGroup": group }),
             )
             .await;
-        elements.map(|_| draggables)
+        elements
     }
 
     /// Backend node id for `r`, checked against the tab's current revision.
@@ -3353,11 +3458,19 @@ impl Context for ChromiumContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        self.snapshot_at(tab, None).await
+        self.snapshot_at(tab, None, false).await
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
-        self.snapshot_at(tab, Some(r)).await
+        self.snapshot_at(tab, Some(r), false).await
+    }
+
+    async fn snapshot_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<PageSnapshot> {
+        self.snapshot_at(tab, root, true).await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
@@ -3654,9 +3767,7 @@ impl Context for ChromiumContext {
             .await
             .map_err(EngineError::before_input)?;
         tab.mark_input();
-        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-            .await?;
-        self.element(&tab, r).await?;
+        self.focus_for_input(&tab, r, node).await?;
         self.call(&tab, "Input.insertText", json!({ "text": text }))
             .await?;
         Ok(())
@@ -3674,9 +3785,7 @@ impl Context for ChromiumContext {
                 .element(&tab, r)
                 .await
                 .map_err(EngineError::before_input)?;
-            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-                .await?;
-            self.element(&tab, r).await?;
+            self.focus_for_input(&tab, r, node).await?;
         }
         tab.mark_input();
         self.press_keys(&tab, key, busy).await
@@ -3867,9 +3976,7 @@ impl Context for ChromiumContext {
                 .element(&tab, r)
                 .await
                 .map_err(EngineError::before_input)?;
-            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-                .await?;
-            self.element(&tab, r).await?;
+            self.focus_for_input(&tab, r, node).await?;
         }
         tab.mark_input();
         // The payload goes in as a JSON literal, which is valid JavaScript.

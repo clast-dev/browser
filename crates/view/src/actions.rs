@@ -253,7 +253,14 @@ mod tests {
             binding: "b1".into(),
             username: "ada".into(),
         };
-        for op in [chunk, fill, HostOp::Snapshot { root: None }] {
+        for op in [
+            chunk,
+            fill,
+            HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None,
+            },
+        ] {
             let log = ActionLog::default();
             assert!(!log.record("t1", &op, None));
             assert!(log.last("t1").is_some(), "{op:?}");
@@ -360,7 +367,14 @@ mod tests {
             },
         };
         assert!(!log.record("t1", &step, None));
-        assert!(!log.record("t1", &HostOp::Snapshot { root: None }, None));
+        assert!(!log.record(
+            "t1",
+            &HostOp::Snapshot {
+                root: None,
+                show_revealed_passwords: None
+            },
+            None
+        ));
         assert!(log.recent("t1").is_empty());
         assert_eq!(log.recorded(), 0, "nothing for the app to redraw");
     }
