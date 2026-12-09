@@ -2559,6 +2559,20 @@ mod tests {
         assert!(observed.fragments.is_empty());
     }
 
+    /// Hosted engines can have a brief too: no stream leaves its events out.
+    #[test]
+    fn site_brief_sees_the_navigations_of_every_stream() {
+        let stream = crate::Stream::new();
+        lock(&stream.brief).opened(&Access::Agent, "t1".into(), None);
+        stream.send(Event::NavigationCommitted {
+            tab: "t1".into(),
+            url: "https://shop.test/#access_token=quietcredential".into(),
+        });
+        let observed = lock(&stream.brief);
+        assert_eq!(observed.tabs[0].pages.len(), 1);
+        assert_eq!(observed.own_fragments(&Access::Agent).len(), 1);
+    }
+
     #[test]
     fn site_brief_keeps_fragments_past_the_held_tabs_and_marks_cut_urls() {
         let mut observed = Observations::default();
