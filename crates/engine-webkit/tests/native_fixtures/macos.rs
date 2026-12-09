@@ -522,6 +522,29 @@ async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine) {
     }
     assert!(!context.snapshot(&tab).await.unwrap().text.contains("count"));
 
+    // The busy page alerts after the click's first script reached it and
+    // before it ran: the click is refused, and does not run after the
+    // answer (#228).
+    context.click(&tab, &button("Busy")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = context.click(&tab, &button("Count")).await;
+    assert!(
+        matches!(&refused, Err(EngineError::DialogOpen(d)) if d.message == "Busy"),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        next_dialog_event(&mut events).await,
+        TabEventKind::DialogOpened(_)
+    ));
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    assert_eq!(
+        next_dialog_event(&mut events).await,
+        TabEventKind::DialogClosed
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(!after.contains("count"), "the refused click ran: {after}");
+
     // A paste handler's dialog ends the paste before its text: after the
     // answer, the stage WebKit still runs inserts nothing.
     let paste = context

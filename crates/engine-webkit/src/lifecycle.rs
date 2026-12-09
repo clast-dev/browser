@@ -181,6 +181,7 @@ impl Tab {
             config.setWebsiteDataStore(&context.store);
             crate::keys::install(&config);
             crate::pointer::install(&config);
+            dialog::install_begun(&config);
             let missing = crate::unthrottle::configure(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
@@ -376,7 +377,7 @@ pub(super) async fn on_page<T: Send + 'static>(
         tab,
         operation,
         move |tab, reply| match dialog::refuse_open(tab.dialogs.current()) {
-            Ok(()) if start.take() => work(&tab.view, &tab.delegate, reply),
+            Ok(()) if start.send() => work(&tab.view, &tab.delegate, reply),
             // A dialog, answered by now, ended the call.
             Ok(()) => {}
             Err(error) => {
@@ -809,7 +810,7 @@ pub(super) async fn navigate(
             Ok(tab)
         });
         match started {
-            Ok(tab) if begin.take() => tab.delegate.start(&tab.view, operation, ticket, reply),
+            Ok(tab) if begin.send() => tab.delegate.start(&tab.view, operation, ticket, reply),
             // A dialog, answered by now, ended the call.
             Ok(_) => {}
             Err(error) => {

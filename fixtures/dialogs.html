@@ -9,6 +9,7 @@
 <button id="guard">Guard</button>
 <button id="count">Count</button>
 <button id="press">Press</button>
+<button id="busy">Busy</button>
 <input id="field" aria-label="Field" />
 <p id="log"></p>
 <script>
@@ -40,4 +41,12 @@
 	// The press itself alerts: the release must still reach the page.
 	press.onmousedown = () => alert('Pressed');
 	press.onmouseup = () => record('press up');
+	// Keeps the page busy for a second, then alerts on its own: a call sent
+	// meanwhile reaches the page only after the alert.
+	busy.onclick = () =>
+		setTimeout(() => {
+			const end = Date.now() + 1000;
+			while (Date.now() < end);
+			alert('Busy');
+		});
 </script>
