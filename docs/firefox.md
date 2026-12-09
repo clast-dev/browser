@@ -29,6 +29,13 @@ download that does not match is refused. The build lands in the same cache
 directory as Chromium ([chromium.md](chromium.md)), as
 `firefox-<version>-<platform>/`.
 
+The first workspace waits while its host downloads, verifies, and unpacks
+Firefox. Concurrent first opens share the installed build. A download that
+stops making progress fails with a Firefox download error after 30 seconds
+of idle I/O. Once the build is ready, the host has 60 seconds to start and
+attach. The service log records download, verification and unpacking, and
+start-to-attach times.
+
 macOS and Windows are out of scope: on macOS the visible shell hosts WebKit.
 
 ## Licensing

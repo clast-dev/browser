@@ -8,8 +8,10 @@
 //! [`HostProcess`].
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -17,16 +19,18 @@ use clast_browser_engine::{
     Area as EngineArea, Capability, Chord, Context, Engine, EngineError, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
-use clast_browser_protocol::{Area, LoadState, NetworkRequest, monotonic_now_ms};
+use clast_browser_engine_hosted::HostedContext;
+use clast_browser_protocol::{
+    Area, ErrorBody, ErrorCode, LoadState, NetworkRequest, monotonic_now_ms,
+};
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
 };
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::oneshot;
 
-/// How long a host gets to start Firefox (a first run downloads it) and
-/// attach, before the workspace is refused.
+/// How long a host gets to start Firefox and attach after installation.
 pub(crate) const ATTACH_WITHIN: Duration = Duration::from_secs(60);
 /// How long a host gets to exit after SIGTERM before it is killed.
 const TERMINATE_WITHIN: Duration = Duration::from_secs(5);
@@ -47,12 +51,13 @@ pub(crate) struct HostProcess {
 
 impl Launcher {
     /// Starts the host for the workspace whose host token is `token`.
+    /// Returns its process handle and the pipe carrying its install status.
     /// `exited` runs once the process is gone, however it ended.
     pub(crate) async fn spawn(
         &self,
         token: &str,
         exited: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<HostProcess> {
+    ) -> std::io::Result<(HostProcess, ChildStdout)> {
         let mut child = Command::new(&self.exe)
             .arg("firefox-host")
             .arg("--socket")
@@ -60,7 +65,7 @@ impl Launcher {
             .arg("--cache-dir")
             .arg(&self.cache_dir)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         // The token goes over stdin, not argv or the environment, so no
@@ -72,6 +77,7 @@ impl Launcher {
             let _ = child.kill().await;
             return Err(e);
         }
+        let output = child.stdout.take().expect("piped");
         let (kill, killed) = oneshot::channel::<()>();
         tokio::spawn(async move {
             tokio::select! {
@@ -80,8 +86,54 @@ impl Launcher {
             }
             exited();
         });
-        Ok(HostProcess { _kill: kill })
+        Ok((HostProcess { _kill: kill }, output))
     }
+}
+
+pub(crate) async fn wait_for_start(
+    output: impl AsyncRead + Unpin,
+    hosted: &HostedContext,
+    exited: &AtomicBool,
+    within: Duration,
+) -> Result<(), ErrorBody> {
+    let mut status = String::new();
+    BufReader::new(output)
+        .read_line(&mut status)
+        .await
+        .map_err(|e| {
+            crate::err(
+                ErrorCode::Engine,
+                &format!("read Firefox install status: {e}"),
+            )
+        })?;
+    match status.trim_end() {
+        "installed" => {}
+        "" => {
+            return Err(crate::err(
+                ErrorCode::Engine,
+                "the Firefox host exited during installation; the service log says why",
+            ));
+        }
+        reason => return Err(crate::err(ErrorCode::Engine, reason)),
+    }
+
+    tokio::time::timeout(within, async {
+        while hosted.engine().is_none() {
+            if exited.load(Ordering::SeqCst) {
+                let why = "the Firefox host exited before it attached; the service log says why";
+                return Err(crate::err(ErrorCode::Engine, why));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        crate::err(
+            ErrorCode::Timeout,
+            "the Firefox host did not attach in time",
+        )
+    })?
 }
 
 /// SIGTERM, so the host stops Firefox itself; SIGKILL after a grace.
@@ -106,10 +158,20 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         .read_line(&mut token)
         .map_err(|e| format!("host token: {e}"))?;
     let token = token.trim();
-    let exe = tokio::task::spawn_blocking(move || ensure_firefox(&cache_dir))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("firefox: {e}"))?;
+    // This process owns installation. Its stdout is a private startup pipe
+    // to the service, and Firefox does not inherit it.
+    let installed = ensure_firefox(&cache_dir).map_err(|e| format!("install Firefox: {e}"));
+    let status = installed
+        .as_ref()
+        .map_or_else(String::as_str, |_| "installed");
+    {
+        let mut output = std::io::stdout().lock();
+        writeln!(output, "{status}")
+            .and_then(|()| output.flush())
+            .map_err(|e| format!("send Firefox install status: {e}"))?;
+    }
+    let exe = installed?;
+    let start = std::time::Instant::now();
     let firefox = Firefox::launch(&exe)
         .await
         .map_err(|e| format!("start firefox: {e}"))?;
@@ -121,6 +183,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
     let (mut calls, sender) = Host::connect(socket, token, "firefox", &names)
         .await
         .map_err(|e| format!("attach: {e}"))?;
+    eprintln!(
+        "clast-browser firefox-host: started and attached in {:.2?}",
+        start.elapsed()
+    );
     let mut session = Session {
         context,
         sender,
@@ -546,5 +612,61 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::Inspect { .. } => Capability::Inspect,
         HostOp::SelectTab => Capability::SelectTab,
         _ => Capability::Pointer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_workspace_opens_after_an_install_longer_than_its_attach_budget() {
+        let (output, mut host) = tokio::io::duplex(128);
+        let hosted = HostedContext::new(Default::default());
+        let exited = AtomicBool::new(false);
+        let within = Duration::from_millis(250);
+        let mut opening = std::pin::pin!(wait_for_start(output, &hosted, &exited, within));
+        tokio::select! {
+            biased;
+            result = &mut opening => panic!("workspace replied during installation: {result:?}"),
+            () = tokio::time::sleep(within * 2) => {}
+        }
+        host.write_all(b"installed\n").await.unwrap();
+        let _session = hosted.attach("firefox", &[]).unwrap();
+        opening.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_installed_host_still_has_a_deadline_to_attach() {
+        let hosted = HostedContext::new(Default::default());
+        let error = wait_for_start(
+            &b"installed\n"[..],
+            &hosted,
+            &AtomicBool::new(false),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn the_install_failure_reaches_the_workspace_caller() {
+        let (output, mut host) = tokio::io::duplex(128);
+        let reason = "Firefox download: connection refused";
+        host.write_all(format!("{reason}\n").as_bytes())
+            .await
+            .unwrap();
+        let hosted = HostedContext::new(Default::default());
+        let error = wait_for_start(
+            output,
+            &hosted,
+            &AtomicBool::new(false),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Engine);
+        assert_eq!(error.message, reason);
     }
 }
