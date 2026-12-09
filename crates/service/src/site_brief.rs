@@ -15,8 +15,7 @@ use clast_browser_engine::{
 };
 use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefGap as Gap, BriefSource, ElementPlace,
-    ErrorBody, ErrorCode, Event, FindBy, Inspected, Op, Reply, SiteBrief, Target, WorkflowReport,
-    WorkflowStep,
+    ErrorBody, ErrorCode, Event, FindBy, Inspected, Op, Reply, SiteBrief,
 };
 use url::{Origin, Url};
 
@@ -32,12 +31,13 @@ const MAX_TAB_PAGES: usize = 24;
 const MAX_REQUESTS: usize = 96;
 const MAX_ACTIONS: usize = 24;
 const MAX_SELECTORS: usize = 16;
-const MAX_SELECTOR_BYTES: usize = 80;
+pub(super) const MAX_SELECTOR_BYTES: usize = 80;
 const MAX_ENDPOINTS: usize = 48;
 const MAX_SCRIPT_PATHS: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 256 << 10;
 const MAX_BODY_BYTES: usize = 3 << 20;
 const MAX_URL: usize = 8 << 10;
+const MAX_FRAGMENT_BYTES: usize = 64 << 10;
 const MAX_SCHEMA_BYTES: usize = 64 << 10;
 const READ_TIME: Duration = Duration::from_secs(5);
 const FINISH_TIME: Duration = Duration::from_millis(300);
@@ -49,12 +49,23 @@ pub(crate) struct Observations {
     scopes: HashMap<String, TabScope>,
     /// Secret workflows are tied to the caller and the tab they ran in.
     workflows: HashMap<(String, Option<String>), RedactionEvidence>,
-    /// An input reached a registered tab before any open call named its
-    /// owner. That tab's first traffic may already mix callers.
+    /// Credentials in the fragments of each tab's pages, which no request
+    /// carries. A mixed tab keeps those from before the transition.
+    fragments: HashMap<String, Result<FragmentCredentials, ()>>,
+    /// Some navigations were not seen, nor what their fragments held.
+    missed_events: bool,
+    /// Tabs without an agent scope that are host-owned or received input
+    /// before an open call named their owner.
     unconfirmed: HashSet<String>,
     dropped: u64,
     /// Invalidates an in-flight brief when a tab left its agent's control.
     scope_changed: u64,
+}
+
+#[derive(Clone, Default)]
+struct FragmentCredentials {
+    values: HashSet<String>,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -71,7 +82,8 @@ struct ObservedTab {
 
 struct TabScope {
     actor: Option<String>,
-    /// Once mixed, only password evidence from before the transition may be used.
+    /// Once mixed, only password and fragment evidence from before the
+    /// transition may be used.
     before_mix: Option<RedactionEvidence>,
 }
 
@@ -136,6 +148,8 @@ impl Observations {
     pub(crate) fn opened(&mut self, access: &Access, client: String, origin: Option<Origin>) {
         let mixed = self.unconfirmed.remove(&client);
         let Some(actor) = brief_actor(access) else {
+            self.fragments.remove(&client);
+            self.unconfirmed.insert(client);
             return;
         };
         self.scopes.insert(
@@ -201,6 +215,7 @@ impl Observations {
                 self.scope_changed += 1;
             }
         } else {
+            self.fragments.remove(client);
             self.unconfirmed.insert(client.to_owned());
         }
     }
@@ -219,18 +234,37 @@ impl Observations {
                 self.closed(tab);
                 return;
             }
+            Event::Lagged { .. } => {
+                self.missed_events = true;
+                return;
+            }
             _ => return,
         };
         if person {
             self.changed(&Access::Host, client, Err(()));
             return;
         }
+        if self.unconfirmed.contains(client)
+            || self
+                .scopes
+                .get(client)
+                .is_some_and(|s| s.before_mix.is_some())
+        {
+            return;
+        }
+        let parsed = parse_url(url);
+        if let Some(fragment) = parsed.as_ref().and_then(Url::fragment) {
+            // The first commit can arrive before the open call sets the scope.
+            self.keep_fragment(client, fragment);
+        } else if url.len() > MAX_URL && (url.starts_with("http:") || url.starts_with("https:")) {
+            // The engine cuts a long URL: in its fragment, or before one.
+            self.fragments.insert(client.clone(), Err(()));
+        }
         let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
-        let url = parse_url(url);
-        tab.current_origin = url.as_ref().map(Url::origin);
-        let Some(url) = url else {
+        tab.current_origin = parsed.as_ref().map(Url::origin);
+        let Some(url) = parsed else {
             return;
         };
         if tab.pages.back() == Some(&url) {
@@ -243,17 +277,39 @@ impl Observations {
         tab.pages.push_back(url);
     }
 
+    fn keep_fragment(&mut self, client: &str, fragment: &str) {
+        shape::fragment_credentials(fragment, |value| {
+            let evidence = self
+                .fragments
+                .entry(client.to_owned())
+                .or_insert_with(|| Ok(FragmentCredentials::default()));
+            let Ok(kept) = evidence else { return };
+            if kept.values.contains(value) {
+                return;
+            }
+            kept.bytes += value.len();
+            if kept.bytes > MAX_FRAGMENT_BYTES {
+                *evidence = Err(());
+            } else {
+                kept.values.insert(value.to_owned());
+            }
+        });
+    }
+
     pub(crate) fn browser_ended(&mut self) {
         self.dropped += self.tabs.len() as u64;
         self.tabs.clear();
         self.scopes.clear();
         self.workflows.clear();
+        self.fragments.clear();
+        self.missed_events = false;
         self.unconfirmed.clear();
         self.scope_changed += 1;
     }
 
     pub(crate) fn closed(&mut self, client: &str) {
         self.workflows.retain(|(tab, _), _| tab != client);
+        self.fragments.remove(client);
         self.unconfirmed.remove(client);
         if self.scopes.remove(client).is_some() {
             self.scope_changed += 1;
@@ -275,8 +331,19 @@ impl Observations {
             .entry((client.into(), actor.map(str::to_owned)))
             .or_insert(Ok(None));
         if let Ok(known) = evidence {
-            *evidence = Redactor::for_brief(known.iter().map(Arc::as_ref).chain([redactor]));
+            *evidence = Redactor::for_brief(
+                known.iter().map(Arc::as_ref).chain([redactor]),
+                std::iter::empty(),
+            );
         }
+    }
+
+    fn own_fragments(&self, access: &Access) -> Vec<Result<FragmentCredentials, ()>> {
+        self.scopes
+            .iter()
+            .filter(|(_, scope)| scope.belongs_to(access))
+            .filter_map(|(client, _)| self.fragments.get(client).cloned())
+            .collect()
     }
 
     fn redact_workflows(&self, access: &Access, read: &mut Read<'_>) {
@@ -288,28 +355,15 @@ impl Observations {
         }
     }
 
-    pub(crate) fn workflow(
-        &mut self,
-        client: &str,
-        report: &WorkflowReport,
-        selectors: Vec<(u32, String)>,
-    ) {
+    pub(crate) fn workflow(&mut self, client: &str, selectors: Vec<crate::workflow::SelectorUse>) {
         let Some(tab) = self.unmixed_tab(client) else {
             return;
         };
-        let Some(url) = report.url.as_deref().and_then(parse_url) else {
-            return;
-        };
-        let origin = url.origin().ascii_serialization();
-        for (step, css) in selectors {
-            if !report.not_executed.contains(&step)
-                && !report.skipped.iter().any(|s| s.step == step)
-                && report
-                    .failed
-                    .as_ref()
-                    .is_none_or(|failed| failed.step != step)
-            {
-                tab.selector(&origin, &css);
+        for used in selectors {
+            if let Some(url) = used.url.as_deref().and_then(parse_url) {
+                tab.selector(&url.origin().ascii_serialization(), &used.css);
+            } else {
+                tab.selectors_omitted += 1;
             }
         }
     }
@@ -390,23 +444,6 @@ impl ObservedTab {
         }
         self.selectors.push((origin.to_owned(), css.to_owned()));
     }
-}
-
-pub(crate) fn workflow_selectors(steps: &mut [WorkflowStep]) -> Vec<(u32, String)> {
-    (1..)
-        .zip(steps)
-        .filter_map(|(i, step)| {
-            let Target::Selector(css) = crate::saved::target_mut(&mut step.step)? else {
-                return None;
-            };
-            let bounded = if css.len() <= MAX_SELECTOR_BYTES {
-                css.clone()
-            } else {
-                String::new()
-            };
-            Some((i, bounded))
-        })
-        .collect()
 }
 
 impl<E: Engine> Service<E> {
@@ -587,7 +624,16 @@ impl<E: Engine> Service<E> {
                 read.current(&*ws, &tab, &observed, &origin).await;
             }
         }
-        lock(&entry.events.brief).redact_workflows(access, &mut read);
+        // After the last read: a page can commit while the brief reads.
+        let (fragments, missed_events) = {
+            let observed = lock(&entry.events.brief);
+            observed.redact_workflows(access, &mut read);
+            (observed.own_fragments(access), observed.missed_events)
+        };
+        read.gap(Gap::TrafficMissed, u64::from(missed_events));
+        for fragments in fragments {
+            read.fragment_credentials(fragments);
+        }
         if scope_changed() {
             return Err(retry());
         }
@@ -706,6 +752,20 @@ impl<'a> Read<'a> {
         self.gap(Gap::RedactionEvidenceUnavailable, 1);
     }
 
+    fn fragment_credentials(&mut self, fragments: Result<FragmentCredentials, ()>) {
+        let Ok(fragments) = fragments else {
+            self.redaction_unavailable();
+            return;
+        };
+        for value in fragments.values {
+            if Instant::now() >= self.until {
+                self.redaction_unavailable();
+                return;
+            }
+            self.values.learn(&value, true);
+        }
+    }
+
     async fn traffic_credentials(&mut self, traffic: &mut clast_browser_engine::BriefTraffic) {
         let deadline = self.until - FINISH_TIME;
         for (_, headers) in traffic.credential_headers.drain() {
@@ -726,7 +786,7 @@ impl<'a> Read<'a> {
             for raw in
                 std::iter::once(entry.request.url.as_str()).chain(entry.document_url.as_deref())
             {
-                if raw.contains(['@', '?'])
+                if raw.contains(['@', '?', '#'])
                     && let Some(url) = parse_endpoint_url(raw)
                 {
                     self.values.url_credentials(&url);
@@ -1022,12 +1082,16 @@ impl<'a> Read<'a> {
     }
 
     fn finish(mut self, nonce: String) -> SiteBrief {
-        let credentials = self.values.redactor();
-        let known = Redactor::for_brief(self.known.iter().chain(&credentials).map(Arc::as_ref))
-            .unwrap_or_else(|()| {
+        let known = match Redactor::for_brief(
+            self.known.iter().map(Arc::as_ref),
+            self.values.take_credentials(),
+        ) {
+            Ok(known) => known,
+            Err(()) => {
                 self.values.credentials_overflow = true;
                 None
-            });
+            }
+        };
         let host_known = known.as_ref().and_then(|known| known.for_host());
         self.gap(
             Gap::TimeLimitReached,
@@ -1790,6 +1854,29 @@ mod tests {
         assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
     }
 
+    #[test]
+    fn site_brief_rotating_short_cookies_preserve_names() {
+        let mut read = Read::new(&[]);
+        for response in 0..1_000 {
+            for cookie in 0..5 {
+                read.values.header(
+                    "Set-Cookie",
+                    &format!("session{cookie}=roll{cookie}-{response:04}; HttpOnly"),
+                );
+            }
+        }
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/catalog",
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/api/catalog");
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
     #[tokio::test]
     async fn site_brief_credential_scan_stops_at_deadline() {
         let mut read = Read::new(&[]);
@@ -1813,6 +1900,50 @@ mod tests {
         let brief = read.finish("fixture".into());
         assert_eq!(brief.gaps.get(&Gap::RedactionEvidenceUnavailable), Some(&1));
         assert_eq!(brief.gaps.get(&Gap::TimeLimitReached), Some(&1));
+    }
+
+    #[test]
+    fn site_brief_learns_credentials_from_fragment_parameters() {
+        for fragment in [
+            "access_token=quietcredential&mode=test",
+            "/callback?access_token=quietcredential",
+            "/access_token=quietcredential",
+            "/item;id=3?access_token=quietcredential",
+            "!/callback!access_token=quietcredential",
+            "/callback?state=active&code=quietcredential",
+            "access_token=%71uietcredential",
+        ] {
+            let mut read = Read::new(&[]);
+            let callback = Url::parse(&format!("https://shop.test/#{fragment}")).unwrap();
+            read.values.url_credentials(&callback);
+            push(
+                &mut read,
+                "GET",
+                "https://shop.test/api/vquietcredential",
+                None,
+                None,
+            );
+            let brief = read.finish("fixture".into());
+            assert_eq!(brief.endpoints[0].path, "/api/{id}", "{fragment}");
+        }
+    }
+
+    #[test]
+    fn site_brief_keeps_graphql_document_ids_private_with_a_fragment_query() {
+        let mut read = Read::new(&[]);
+        let id = "a".repeat(32);
+        let graphql = format!("https://shop.test/graphql?id={id}&variables=%7B%7D#query=local");
+        push(&mut read, "GET", &graphql, None, None);
+        push(
+            &mut read,
+            "GET",
+            &format!("https://shop.test/api/v{id}"),
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].operation, Some(1));
+        assert_eq!(brief.endpoints[1].path, "/api/{id}");
     }
 
     #[test]
@@ -2387,6 +2518,111 @@ mod tests {
     }
 
     #[test]
+    fn site_brief_keeps_fragments_only_for_own_unmixed_tabs() {
+        let mut observed = Observations::default();
+        let commit = |tab: &str| Event::NavigationCommitted {
+            tab: tab.into(),
+            url: "https://shop.test/#access_token=quietcredential".into(),
+        };
+        observed.event(&commit("t1"), false);
+        observed.opened(&Access::Agent, "t1".into(), None);
+        observed.event(&commit("t1"), false);
+        let kept = observed.fragments["t1"].as_ref().ok().unwrap();
+        assert_eq!(kept.values.len(), 1);
+        assert_eq!(kept.bytes, "quietcredential".len());
+        // The agent's own evidence outlives a handover; later pages add none.
+        let later = Event::NavigationCommitted {
+            tab: "t1".into(),
+            url: "https://shop.test/#access_token=othercredential".into(),
+        };
+        observed.event(&later, true);
+        observed.event(&later, false);
+        let own = observed.own_fragments(&Access::Agent);
+        assert_eq!(own.len(), 1);
+        let kept = own[0].as_ref().ok().unwrap();
+        assert_eq!(kept.values, HashSet::from(["quietcredential".to_owned()]));
+        let other = Access::Paired("other".into());
+        assert!(observed.own_fragments(&other).is_empty());
+
+        observed.event(&commit("t2"), true);
+        observed.event(&commit("t2"), false);
+        assert!(!observed.fragments.contains_key("t2"));
+        observed.opened(&Access::Host, "t3".into(), None);
+        observed.event(&commit("t3"), false);
+        assert!(!observed.fragments.contains_key("t3"));
+
+        observed.event(&commit("t4"), false);
+        observed.closed("t4");
+        assert!(!observed.fragments.contains_key("t4"));
+        observed.event(&commit("t5"), false);
+        observed.browser_ended();
+        assert!(observed.fragments.is_empty());
+    }
+
+    /// Hosted engines can have a brief too: no stream leaves its events out.
+    #[test]
+    fn site_brief_sees_the_navigations_of_every_stream() {
+        let stream = crate::Stream::new();
+        lock(&stream.brief).opened(&Access::Agent, "t1".into(), None);
+        stream.send(Event::NavigationCommitted {
+            tab: "t1".into(),
+            url: "https://shop.test/#access_token=quietcredential".into(),
+        });
+        let observed = lock(&stream.brief);
+        assert_eq!(observed.tabs[0].pages.len(), 1);
+        assert_eq!(observed.own_fragments(&Access::Agent).len(), 1);
+    }
+
+    #[test]
+    fn site_brief_keeps_fragments_past_the_held_tabs_and_marks_cut_urls() {
+        let mut observed = Observations::default();
+        let commit = |url: String| Event::NavigationCommitted {
+            tab: "first".into(),
+            url,
+        };
+        let long = "x".repeat(MAX_URL);
+        observed.opened(&Access::Agent, "first".into(), None);
+        let callback = "https://shop.test/#access_token=quietcredential";
+        observed.event(&commit(callback.into()), false);
+        for index in 0..TABS_HELD {
+            observed.opened(&Access::Agent, format!("t{index}"), None);
+        }
+        assert!(observed.tabs.iter().all(|tab| tab.client != "first"));
+        let own = observed.own_fragments(&Access::Agent);
+        assert!(matches!(own.as_slice(), [Ok(_)]));
+        observed.event(&commit(format!("data:text/html,{long}")), false);
+        assert!(observed.fragments["first"].is_ok());
+        observed.event(&commit(format!("https://shop.test/?state={long}")), false);
+        assert!(observed.fragments["first"].is_err());
+    }
+
+    #[test]
+    fn site_brief_withholds_names_after_fragment_evidence_overflows() {
+        let mut observed = Observations::default();
+        observed.keep_fragment(
+            "t1",
+            &format!("access_token={}", "x".repeat(MAX_CREDENTIAL_TEXT + 1)),
+        );
+        assert!(observed.fragments.is_empty());
+        for index in 0..=MAX_FRAGMENT_BYTES / 256 {
+            let value = format!("{index:04x}{}", "x".repeat(252));
+            observed.keep_fragment("t1", &format!("access_token={value}"));
+        }
+        let mut read = Read::new(&[]);
+        read.fragment_credentials(observed.fragments.remove("t1").unwrap());
+        push(
+            &mut read,
+            "GET",
+            "https://shop.test/api/catalog",
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.endpoints[0].path, "/{id}/{id}");
+        assert_eq!(brief.gaps.get(&Gap::RedactionEvidenceUnavailable), Some(&1));
+    }
+
+    #[test]
     fn site_brief_tab_selection_is_not_a_page_action() {
         // The dispatcher checks ownership only for operations classified here.
         assert_eq!(action_kind(&Op::SelectTab { tab: "t1".into() }), None);
@@ -2630,19 +2866,62 @@ mod tests {
     }
 
     #[test]
-    fn site_brief_fails_closed_when_credentials_overflow() {
-        let mut values = Values::default();
-        for index in 0..10_000 {
-            values.header("authorization", &format!("Bearer credential-{index}"));
+    fn site_brief_finishes_with_a_full_credential_budget() {
+        let mut read = full_credential_budget();
+        read.site = parse_url("https://example.test/");
+        read.known
+            .extend(Redactor::passwords(&["typedfixture".into()]));
+        read.known
+            .extend(Redactor::from_values(["workflowfixture"].into_iter()));
+        for index in 0..MAX_REQUESTS {
+            let url = format!("https://example.test/api/catalog?filter={index}");
+            push(&mut read, "GET", &url, None, None);
         }
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.origin.as_deref(), Some("https://example.test"));
+        assert_eq!(brief.endpoints[0].path, "/api/catalog");
+        assert!(!brief.gaps.contains_key(&Gap::CredentialLimitReached));
+    }
+
+    fn full_credential_budget() -> Read<'static> {
+        let mut read = Read::new(&[]);
+        for index in 0..16_384 {
+            read.values
+                .header("Cookie", &format!("session={index:04x}{}", "x".repeat(60)));
+        }
+        assert!(!read.values.credentials_overflow);
+        read
+    }
+
+    #[test]
+    fn site_brief_fails_closed_when_credentials_overflow() {
+        let mut read = full_credential_budget();
+        let beyond_limit = "quietspillover";
+        read.values
+            .header("Cookie", &format!("session={beyond_limit}"));
         let names = Names {
-            values: &values,
+            values: &read.values,
             known: None,
         };
         let url = Url::parse("https://example.test/api/resource").unwrap();
         assert!(!names.safe("resource"));
         assert_eq!(names.path(&url, 0), "/{id}/{id}");
         assert!(!names.selector("main a"));
+        push(
+            &mut read,
+            "GET",
+            &format!("https://example.test/api/v{beyond_limit}"),
+            None,
+            None,
+        );
+        let brief = read.finish("fixture".into());
+        assert_eq!(brief.gaps.get(&Gap::CredentialLimitReached), Some(&1));
+        assert!(!describe_site_brief(&brief).contains(beyond_limit));
+        assert!(
+            !serde_json::to_string(&brief)
+                .unwrap()
+                .contains(beyond_limit)
+        );
     }
 
     #[test]

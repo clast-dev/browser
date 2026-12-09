@@ -3,6 +3,7 @@
 //! result instead of a call and a snapshot per action.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
@@ -22,6 +23,7 @@ const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Pause between two checks of a `wait` step's condition.
 const POLL: Duration = Duration::from_millis(100);
+const SELECTOR_URL_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Evidence a workspace keeps, in items and in bytes of reply text; newer
 /// items push out the oldest. An item over the byte budget is not kept.
@@ -114,6 +116,12 @@ pub(crate) struct Ran {
     pub(crate) skipped: Vec<(u32, ErrorBody)>,
     pub(crate) not_executed: Vec<u32>,
     pub(crate) extracted: Vec<Read>,
+    pub(crate) selectors: Vec<SelectorUse>,
+}
+
+pub(crate) struct SelectorUse {
+    pub(crate) css: String,
+    pub(crate) url: Option<String>,
 }
 
 /// What an extract step read, and the URL it read it at.
@@ -149,6 +157,7 @@ pub(crate) async fn run<C: Context>(
         items,
         secrets,
         observe_snapshot,
+        false,
     )
     .await
 }
@@ -174,6 +183,7 @@ pub(crate) async fn run_planned<C: Context>(
     items: Vec<Planned>,
     secrets: &BTreeMap<String, SecretValue>,
     observe_snapshot: &ObserveSnapshot<'_>,
+    observe_selectors: bool,
 ) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
@@ -186,6 +196,8 @@ pub(crate) async fn run_planned<C: Context>(
         deadline: Instant::now() + Duration::from_millis(WORKFLOW_DEADLINE_MS),
         secrets,
         observe_snapshot,
+        selector: (observe_selectors && capabilities.contains(&Capability::Traffic))
+            .then(Mutex::default),
     };
     let total = items.len() as u32;
     let mut ran = Ran::default();
@@ -193,6 +205,9 @@ pub(crate) async fn run_planned<C: Context>(
     // Redacted before the budget cuts it, which could leave part of a value.
     let redactor = crate::secrets::Redactor::new(secrets);
     for (i, item) in (1..).zip(items) {
+        if let Some(selector) = &runner.selector {
+            crate::lock(selector).take();
+        }
         let optional = matches!(&item.action, Action::Step(s) if s.optional);
         let done = async {
             let step = match &item.action {
@@ -288,6 +303,11 @@ pub(crate) async fn run_planned<C: Context>(
         match done {
             Ok(read) => {
                 ran.passed += 1;
+                if let Some(selector) = &runner.selector
+                    && let Some(used) = crate::lock(selector).take()
+                {
+                    ran.selectors.push(used);
+                }
                 if let Some((mut url, mut text)) = read {
                     if let Some(r) = &redactor {
                         r.str(&mut url);
@@ -352,6 +372,7 @@ struct Runner<'a, C> {
     deadline: Instant,
     secrets: &'a BTreeMap<String, SecretValue>,
     observe_snapshot: &'a ObserveSnapshot<'a>,
+    selector: Option<Mutex<Option<SelectorUse>>>,
 }
 
 impl<C: Context> Runner<'_, C> {
@@ -503,7 +524,7 @@ impl<C: Context> Runner<'_, C> {
                     .await
             }
             Step::Assert { that } => {
-                if self.holds(&that).await? {
+                if self.holds(&that, self.deadline).await? {
                     Ok(())
                 } else {
                     Err(ErrorBody {
@@ -573,9 +594,9 @@ impl<C: Context> Runner<'_, C> {
         .map_err(crate::fail)
     }
 
-    async fn check(&self, check: &Check<'_>) -> Result<bool, Failure> {
+    async fn check(&self, check: &Check<'_>, deadline: Instant) -> Result<bool, Failure> {
         match check {
-            Check::Condition(condition) => self.holds(condition).await,
+            Check::Condition(condition) => self.holds(condition, deadline).await,
             Check::Candidates(candidates, visible) => {
                 self.holds_candidates(candidates, *visible).await
             }
@@ -594,7 +615,7 @@ impl<C: Context> Runner<'_, C> {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             // A check can sit behind a navigation; a takeover
             // meanwhile still ends the wait.
-            let checking = tokio::time::timeout(left, self.check(&check));
+            let checking = tokio::time::timeout(left, self.check(&check, deadline));
             let checked = tokio::select! {
                 checked = checking => checked,
                 taken = self.taken() => return Err(taken.into()),
@@ -791,7 +812,10 @@ impl<C: Context> Runner<'_, C> {
         self.needs(Capability::Locate)?;
         let found = self.ctx.locate(self.tab, s).await;
         match found.map_err(|e| moved(crate::fail(e)))? {
-            Some(found) if !found.more => Ok(found.r#ref),
+            Some(found) if !found.more => {
+                self.observe_selector(s, self.deadline).await;
+                Ok(found.r#ref)
+            }
             Some(_) => Err(ErrorBody {
                 code: ErrorCode::AmbiguousMatch,
                 message: format!("more than one element matches the selector {s}"),
@@ -805,6 +829,30 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
+    async fn observe_selector(&self, css: &str, deadline: Instant) {
+        let Some(selector) = &self.selector else {
+            return;
+        };
+        let css = if css.len() <= crate::site_brief::MAX_SELECTOR_BYTES {
+            css.to_owned()
+        } else {
+            String::new()
+        };
+        // Leave time for the visibility check when a wait is near its deadline.
+        let timeout =
+            SELECTOR_URL_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()) / 2);
+        let url = if css.is_empty() || timeout.is_zero() {
+            None
+        } else {
+            tokio::time::timeout(timeout, self.ctx.tab_info(self.tab))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|info| info.url)
+        };
+        *crate::lock(selector) = Some(SelectorUse { css, url });
+    }
+
     /// The first element matching `selector`, which is what a condition
     /// checks.
     async fn locate(&self, selector: &str) -> Result<Option<String>, Failure> {
@@ -815,7 +863,7 @@ impl<C: Context> Runner<'_, C> {
 
     /// Whether the condition holds now. A missing element is not visible;
     /// a stale ref or a broken selector is an error, not a false.
-    async fn holds(&self, condition: &Condition) -> Result<bool, Failure> {
+    async fn holds(&self, condition: &Condition, deadline: Instant) -> Result<bool, Failure> {
         match condition {
             Condition::Text(text) => {
                 self.needs(Capability::Snapshot)?;
@@ -823,36 +871,30 @@ impl<C: Context> Runner<'_, C> {
                 (self.observe_snapshot)(&snap);
                 Ok(quoted(&snap.text).any(|s| s.contains(text.as_str())))
             }
-            Condition::Visible(target) => {
-                self.needs(Capability::Locate)?;
-                let r = match target {
-                    Target::Ref(r) => r.clone(),
-                    Target::Selector(s) => match self.locate(s).await? {
-                        Some(r) => r,
-                        None => return Ok(false),
-                    },
-                };
-                self.ctx.is_visible(self.tab, &r).await.map_err(crate::fail)
-            }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
                 Ok(info.url.contains(part.as_str()))
             }
-            Condition::Gone(target) => {
+            Condition::Visible(target) | Condition::Gone(target) => {
+                let gone = matches!(condition, Condition::Gone(_));
                 self.needs(Capability::Locate)?;
                 let (r, given) = match target {
                     Target::Ref(r) => (r.clone(), true),
-                    Target::Selector(s) => match self.locate(s).await? {
-                        Some(r) => (r, false),
-                        None => return Ok(true),
-                    },
+                    Target::Selector(s) => {
+                        let found = self.locate(s).await?;
+                        if found.is_some() || gone {
+                            self.observe_selector(s, deadline).await;
+                        }
+                        let Some(r) = found else { return Ok(gone) };
+                        (r, false)
+                    }
                 };
                 // A given ref of an older document names nothing on this
                 // one. A selector's fresh ref going stale means the page
                 // navigated mid-check: the selector must be resolved again.
                 match self.ctx.is_visible(self.tab, &r).await {
-                    Ok(visible) => Ok(!visible),
-                    Err(EngineError::StaleRef(_)) if given => Ok(true),
+                    Ok(visible) => Ok(visible != gone),
+                    Err(EngineError::StaleRef(_)) if given && gone => Ok(true),
                     Err(e) => Err(crate::fail(e)),
                 }
             }
@@ -1154,6 +1196,7 @@ mod tests {
             items,
             &BTreeMap::new(),
             &|_| {},
+            false,
         )
         .await;
         let Some((3, Failure::Error(e))) = &ran.failed else {
@@ -1191,6 +1234,7 @@ mod tests {
             items,
             &BTreeMap::new(),
             &|_| {},
+            false,
         )
         .await;
         assert!(ran.failed.is_none());

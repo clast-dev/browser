@@ -3287,6 +3287,7 @@ impl<E: Engine> Service<E> {
         tab: String,
         items: Vec<saved::Planned>,
         secrets: BTreeMap<String, SecretValue>,
+        observe_selectors: bool,
     ) -> Result<Reply, Failure> {
         let _counted = Counted::enter(&entry.workflows);
         // A sleep step runs no call, and the page must run meanwhile.
@@ -3344,8 +3345,12 @@ impl<E: Engine> Service<E> {
             items,
             &secrets,
             &snapshot,
+            observe_selectors,
         ))
         .await;
+        if !ran.selectors.is_empty() {
+            lock(&entry.events.brief).workflow(&client, ran.selectors);
+        }
         let failed = ran.failed.map(|(step, failure)| FailedStep {
             step,
             error: self.failed(failure),
@@ -4051,20 +4056,13 @@ impl<E: Engine> Service<E> {
             }
             Op::Workflow {
                 tab,
-                mut steps,
+                steps,
                 secrets,
             } => {
                 workflow::check(&steps, &secrets)?;
-                let selectors = site_brief::workflow_selectors(&mut steps);
                 let items = steps.into_iter().map(saved::Planned::from).collect();
-                let client = client_tab(tab.clone(), epoch);
-                let reply = self
-                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
-                    .await?;
-                if let Reply::Workflow(report) = &reply {
-                    lock(&entry.events.brief).workflow(&client, report, selectors);
-                }
-                Ok(reply)
+                self.run_steps(entry, ws, epoch, conn, access, tab, items, secrets, true)
+                    .await
             }
             Op::RunSaved {
                 tab,
@@ -4081,7 +4079,7 @@ impl<E: Engine> Service<E> {
                 };
                 let shown = client_tab(tab.clone(), epoch);
                 let ran = self
-                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets)
+                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets, false)
                     .await?;
                 Ok(match ran {
                     Reply::Workflow(mut report) => {

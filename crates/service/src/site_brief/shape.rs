@@ -24,7 +24,10 @@ const MAX_DEPTH: usize = 5;
 const MAX_ARRAY: usize = 16;
 const MAX_VISITS: usize = 512;
 const MAX_VALUES: usize = 4096;
-const MAX_CREDENTIAL_BYTES: usize = 512 << 10;
+const MAX_SEEN_CREDENTIAL_BYTES: usize = 512 << 10;
+// Chromium retains 1,000 requests per tab, each with several cookies.
+const MAX_CREDENTIALS: usize = 16_384;
+const MAX_CREDENTIAL_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
 pub(super) struct Values {
@@ -81,7 +84,7 @@ impl Values {
         }
     }
 
-    fn learn(&mut self, value: &str, named: bool) {
+    pub(super) fn learn(&mut self, value: &str, named: bool) {
         if self.credentials_overflow || !redact::hides(value) {
             return;
         }
@@ -98,7 +101,7 @@ impl Values {
         // Memoization is optional. Only distinct usable forms count toward
         // the fail-closed redaction limit.
         if seen.len() < MAX_VALUES
-            && self.seen_credential_bytes + value.len() <= MAX_CREDENTIAL_BYTES
+            && self.seen_credential_bytes + value.len() <= MAX_SEEN_CREDENTIAL_BYTES
         {
             seen.insert(value.into());
             self.seen_credential_bytes += value.len();
@@ -116,7 +119,7 @@ impl Values {
     }
 
     fn keep_credential(&mut self, value: String) {
-        if self.credentials.len() >= MAX_VALUES
+        if self.credentials.len() >= MAX_CREDENTIALS
             || self.credential_bytes + value.len() > MAX_CREDENTIAL_BYTES
         {
             self.credentials_overflow = true;
@@ -126,11 +129,11 @@ impl Values {
         }
     }
 
-    pub(super) fn redactor(&mut self) -> Option<std::sync::Arc<Redactor>> {
-        if self.hide_names() {
-            return None;
-        }
-        Redactor::credentials(self.credentials.drain())
+    pub(super) fn take_credentials(&mut self) -> impl Iterator<Item = String> + '_ {
+        (!self.hide_names())
+            .then(|| self.credentials.drain())
+            .into_iter()
+            .flatten()
     }
 
     fn hide_names(&self) -> bool {
@@ -179,6 +182,9 @@ impl Values {
             if name == "query" && graphql::hash_like(&value) {
                 self.learn(&value, true);
             }
+        }
+        if let Some(fragment) = url.fragment() {
+            fragment_credentials(fragment, |value| self.learn(value, true));
         }
     }
 
@@ -269,6 +275,27 @@ fn credential_candidate(value: &str, named: bool) -> bool {
 
 fn may_decode(value: &str) -> bool {
     value.contains(['%', '\\', '&'])
+}
+
+pub(super) fn fragment_credentials(fragment: &str, mut learn: impl FnMut(&str)) {
+    let pairs: Vec<_> = std::iter::once(fragment)
+        .chain(fragment.split_once('?').map(|(_, tail)| tail))
+        .flat_map(|params| url::form_urlencoded::parse(params.as_bytes()))
+        .collect();
+    let params = pairs.iter().map(|(name, value)| {
+        (
+            name.rsplit(['/', '?', '!']).next().unwrap_or_default(),
+            value,
+        )
+    });
+    let oauth = redact::is_oauth(params.clone().map(|(name, _)| name));
+    for (name, value) in params {
+        if redact::is_secret_parameter(name, oauth)
+            && (may_decode(value) || credential_candidate(value, true))
+        {
+            learn(value);
+        }
+    }
 }
 
 pub(super) struct Names<'a> {

@@ -2376,6 +2376,95 @@ async fn site_brief_learns_credentials_before_filtering_the_requesting_site() {
 }
 
 #[tokio::test]
+async fn site_brief_learns_fragments_removed_on_open() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(
+            &shop.url("/fragment-callback#access_token=quietcredential"),
+        ))
+        .await
+        .unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
+    assert_fragment_credential_hidden(&sdk.site_brief(&tab).await.unwrap());
+}
+
+#[tokio::test]
+async fn site_brief_learns_fragments_from_another_origin_outside_the_sample() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let callback = sdk.open_tab(None).await.unwrap();
+    sdk.navigate(
+        &callback,
+        &shop.peer_url("/redaction-fixture#/callback?access_token=quietcredential"),
+    )
+    .await
+    .unwrap();
+    for _ in 0..7 {
+        sdk.open_tab(None).await.unwrap();
+    }
+    let tab = sdk
+        .open_tab(Some(&shop.url("/fragment-callback")))
+        .await
+        .unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .gaps
+            .contains_key(&clast_browser_sdk::BriefGap::TabsOmitted)
+    );
+    assert_fragment_credential_hidden(&brief);
+}
+
+#[tokio::test]
+async fn site_brief_keeps_fragment_credentials_after_page_eviction() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk.open_tab(None).await.unwrap();
+    sdk.navigate(
+        &tab,
+        &shop.url("/redaction-fixture#/access_token=quietcredential"),
+    )
+    .await
+    .unwrap();
+    for page in 0..25 {
+        sdk.navigate(&tab, &shop.url(&format!("/redaction-fixture#visit={page}")))
+            .await
+            .unwrap();
+    }
+    sdk.navigate(&tab, &shop.url("/fragment-callback"))
+        .await
+        .unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    assert!(
+        brief
+            .gaps
+            .contains_key(&clast_browser_sdk::BriefGap::PagesOmitted)
+    );
+    assert_fragment_credential_hidden(&brief);
+}
+
+fn assert_fragment_credential_hidden(brief: &clast_browser_sdk::SiteBrief) {
+    let text = clast_browser_sdk::describe_site_brief(brief);
+    let json = serde_json::to_value(brief).unwrap();
+    assert!(text.contains("GET /api/{id}"), "{text}");
+    assert!(
+        json["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["path"] == "/api/{id}" && entry["source"] == "traffic" })
+    );
+    assert!(!text.contains("quietcredential"));
+    assert!(!json.to_string().contains("quietcredential"));
+}
+
+#[tokio::test]
 async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_close() {
     let browser = browser_with(Some(2)).await;
     let shop = shop::Shop::start().await;
@@ -2619,6 +2708,49 @@ async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
         "{json}"
     );
     assert!(!text.contains("fixturebefore") && !json.contains("fixturebefore"));
+}
+
+#[tokio::test]
+async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
+    let browser = browser().await;
+    let shop = shop::Shop::start().await;
+    let (mut sdk, _) = brief_clients(&browser).await;
+    let tab = sdk
+        .open_tab(Some(&shop.url("/workflow-departure")))
+        .await
+        .unwrap();
+    let steps: Vec<clast_browser_sdk::WorkflowStep> = serde_json::from_value(json!([
+        {"step":"assert","visible":{"selector":"#departure"}},
+        {"step":"click","selector":"#nextsite"},
+        {"step":"wait","visible":{"selector":"#arrival"}},
+        {"step":"wait","gone":{"selector":"#absent"}},
+        {"step":"assert","visible":{"selector":"#optional"},"optional":true}
+    ]))
+    .unwrap();
+    let report = sdk.workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 4, "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(
+        report.url.as_deref(),
+        Some(shop.peer_url("/workflow-arrival").as_str())
+    );
+
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let elements: Vec<_> = brief
+        .elements
+        .iter()
+        .map(|e| (e.selector.as_str(), e.matches))
+        .collect();
+    assert_eq!(elements, [("#arrival", 1), ("#absent", 0)]);
+    sdk.back(&tab).await.unwrap();
+    wait_for_brief_tab(&mut sdk, &tab, "/workflow-departure").await;
+    let brief = sdk.site_brief(&tab).await.unwrap();
+    let elements: Vec<_> = brief
+        .elements
+        .iter()
+        .map(|e| (e.selector.as_str(), e.matches))
+        .collect();
+    assert_eq!(elements, [("#departure", 1), ("#nextsite", 1)]);
 }
 
 #[tokio::test]
