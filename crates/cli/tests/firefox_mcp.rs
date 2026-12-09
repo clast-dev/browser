@@ -1,6 +1,8 @@
 //! `clast-browser mcp --engine firefox` (issue #16): an agent drives a page
 //! in Firefox over MCP stdio, against a real `clast-browser serve` that
 //! starts the pinned Firefox (downloaded on first run). Linux only.
+//!
+//! Keeps its own test pool so real Firefox startup cannot delay CLI contract tests.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};

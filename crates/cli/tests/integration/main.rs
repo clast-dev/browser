@@ -1,0 +1,16 @@
+//! CLI contracts using isolated test state and child processes.
+//!
+//! `app_link.rs` stays separate as the macOS-only install-script suite.
+//! `socket_activation.rs` stays separate for inherited sockets and real service-manager units.
+
+mod config;
+mod control_characters;
+mod fill_login;
+mod join;
+mod notes_watch;
+mod one_binary;
+mod receipts;
+mod replay;
+mod sessions;
+mod site_signin;
+mod usage;
