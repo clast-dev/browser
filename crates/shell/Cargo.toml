@@ -64,11 +64,6 @@ harness = false
 test = false
 
 [[test]]
-name = "history"
-harness = false
-test = false
-
-[[test]]
 name = "address_suggestions"
 harness = false
 test = false
@@ -90,11 +85,6 @@ test = false
 
 [[test]]
 name = "profile_store"
-harness = false
-test = false
-
-[[test]]
-name = "passwords"
 harness = false
 test = false
 

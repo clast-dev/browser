@@ -325,6 +325,9 @@ pub struct Updates {
     /// Where the app replaces itself; `None` when it does not run from its
     /// bundle, and then Update opens the release page.
     pub target: Option<Target>,
+    /// The release list to read in place of [`feed_url`], for checks.
+    #[doc(hidden)]
+    pub feed: Option<String>,
     /// The release being installed, and how far it got.
     installing: Option<(Build, Install)>,
 }

@@ -7267,3 +7267,72 @@ async fn watching_an_animating_page_costs_little_cpu() {
     );
     assert!(core(watched) - core(baseline) < 15.0);
 }
+
+// #97, #140: the history keeps real Chromium's commits, each as its caller's.
+
+#[tokio::test]
+async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
+    // A call claims its tab's commits for a second after its reply, so the
+    // next one waits it out and each visit is its own caller's.
+    const SETTLE: Duration = Duration::from_millis(1500);
+    let base = fixtures().await;
+    let service = Service::launch(|cmd| {
+        let state = cmd
+            .get_args()
+            .skip_while(|arg| *arg != "--state-dir")
+            .nth(1)
+            .map(PathBuf::from)
+            .unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("settings.toml"),
+            "[history]\nrecord_agents = \"on\"\n",
+        )
+        .unwrap();
+    })
+    .await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner.create_chromium_workspace().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let (counter, form, editing) = (
+        format!("{base}/counter.html"),
+        format!("{base}/form.html"),
+        format!("{base}/editing.html"),
+    );
+    let tab = agent.open_tab(Some(&counter)).await.unwrap();
+    agent.navigate(&tab, &form).await.unwrap();
+    tokio::time::sleep(SETTLE).await;
+    // The person's app navigates the agent's tab: the person's visit.
+    let mut app = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    app.navigate(&tab, &editing).await.unwrap();
+
+    // A visit is recorded at its commit and titled later, so wait for the
+    // whole history, not just the last URL.
+    let ws = Some(grant.workspace.clone());
+    let expected = [
+        (editing.clone(), "Editing".to_owned(), None),
+        (form.clone(), "Form".to_owned(), ws.clone()),
+        (counter.clone(), "Counter".to_owned(), ws),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let visits: Vec<_> = owner
+            .history(None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.url, e.title, e.agent))
+            .collect();
+        if visits == expected || Instant::now() >= deadline {
+            assert_eq!(visits, expected, "history by url, title and owner");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

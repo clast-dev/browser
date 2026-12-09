@@ -155,8 +155,14 @@ const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Dev
 
 enum Update {
     /// The agents' workspace token, when known, for Copy Workspace Token,
-    /// and the window's workspace id.
-    Ready(Frame, Arc<AppKitHost>, Option<String>, Option<String>),
+    /// and the window's workspace id. The connection always sends its
+    /// host; a test without views sends none.
+    Ready(
+        Frame,
+        Option<Arc<AppKitHost>>,
+        Option<String>,
+        Option<String>,
+    ),
     Changed(Frame),
     PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
@@ -358,7 +364,7 @@ async fn drive(
         if updates
             .send(Update::Ready(
                 session.frame().clone(),
-                host.clone(),
+                Some(host.clone()),
                 token.clone(),
                 workspace,
             ))
@@ -448,28 +454,8 @@ async fn drive(
                             continue;
                         }
                         Some(Command::History { op, text, reply }) => {
-                            if matches!(&reply, HistoryReply::Suggestions(reply) if reply.is_closed()) {
-                                continue;
-                            }
-                            let read = async {
-                                let mut owner = endpoint.journal().await?;
-                                match op {
-                                    HistoryCommand::List => {}
-                                    HistoryCommand::Delete(id) => owner.history_delete(&[id]).await?,
-                                    HistoryCommand::Clear(since) => owner.history_clear(since).await?,
-                                }
-                                owner.history(text.as_deref(), Some(crate::history::LIMIT)).await
-                            };
-                            let entries = read.await.map_err(|error| error.to_string());
-                            match reply {
-                                HistoryReply::View => {
-                                    if updates.send(Update::History(entries)).await.is_err() {
-                                        return Ok(None);
-                                    }
-                                }
-                                HistoryReply::Suggestions(reply) => {
-                                    let _ = reply.send(entries.unwrap_or_default());
-                                }
+                            if !history::answer(&endpoint, op, text, reply, updates).await {
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -807,6 +793,8 @@ pub struct Shell {
     fill_offers: Vec<fill_offer::PendingFill>,
     /// The Keychain logins and never-saved sites the offers read and write.
     logins: LoginStore,
+    /// The agents' environment in place of the process's, for tests.
+    agents_env: Option<crate::agents::Env>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// The watched page's text input (#14).
@@ -991,6 +979,12 @@ impl Shell {
             save_offer: None,
             fill_offers: Vec::new(),
             logins: LoginStore::shell(),
+            #[cfg(not(test))]
+            agents_env: None,
+            // Settings reads the agents as it opens; a test never runs the
+            // person's CLIs.
+            #[cfg(test)]
+            agents_env: Some(crate::agents::Env::isolated()),
             guest,
             watch_view,
             page_keys,
@@ -1049,6 +1043,13 @@ impl Shell {
         if let Some(serial) = self.shown_fill_serial() {
             self.answer_fill_offer(serial, username, cx);
         }
+    }
+
+    /// Reads and changes the agents in `env` instead of the process's, for
+    /// native checks: they never run the person's agent CLIs.
+    #[doc(hidden)]
+    pub fn use_agents_env(&mut self, env: crate::agents::Env) {
+        self.agents_env = Some(env);
     }
 
     /// Reads and writes logins in `store` instead of the person's, for
@@ -1483,7 +1484,9 @@ impl Shell {
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
-                self.page.attach(host);
+                if let Some(host) = host {
+                    self.page.attach(host);
+                }
                 self.workspace_token = token;
                 self.workspace = workspace;
                 self.refresh_sessions();

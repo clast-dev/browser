@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clast_browser_sdk::{Client, Gesture, Origin, Snapshot, Tab, Unit};
-use clast_browser_shell::agents::{Action, Agent, Status};
+use clast_browser_shell::agents::{Agent, Env};
 use clast_browser_shell::update::UpdateButton;
 use clast_browser_shell::{AGENT_CURSOR_FILE, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, Window, WindowHandle};
@@ -356,8 +356,8 @@ async fn check_settings_view(
 
 /// Serves a releases list at `/releases` whose alpha.2 has a Mac app (a
 /// signed fixture built in `dir`) and its `SHA256SUMS` under `/assets/`,
-/// 404 at `/missing`, and a page for every other path, until the test
-/// ends. Returns its origin.
+/// and a page for every other path, until the test ends. Returns its
+/// origin.
 fn serve_release_feed(dir: &std::path::Path) -> String {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
@@ -402,14 +402,9 @@ fn serve_release_feed(dir: &std::path::Path) -> String {
         }
         let path = request.split(' ').nth(1).unwrap_or("/");
         let page;
-        let (status, kind, body) = match (path, files.get(path)) {
-            ("/missing", _) => (
-                "404 Not Found",
-                "application/json",
-                &br#"{"message":"Not Found"}"#[..],
-            ),
-            (_, Some(file)) => ("200 OK", "application/octet-stream", &file[..]),
-            _ => {
+        let (status, kind, body) = match files.get(path) {
+            Some(file) => ("200 OK", "application/octet-stream", &file[..]),
+            None => {
                 page = format!("<title>Release</title><h1>Release {path}</h1>");
                 ("200 OK", "text/html", page.as_bytes())
             }
@@ -440,12 +435,10 @@ async fn check_as(
     url: &str,
     build: &str,
 ) -> UpdateButton {
-    // SAFETY: the shell reads it only on the check it starts below.
-    unsafe { std::env::set_var(clast_browser_shell::update::FEED_ENV, url) };
     let started = window
         .update(cx, |_, _, cx| {
             shell.update(cx, |shell, cx| {
-                shell.check_for_updates_as(build, cx);
+                shell.check_for_updates_as(build, url, cx);
                 shell.update_button_state(cx)
             })
         })
@@ -458,9 +451,10 @@ async fn check_as(
     .await
 }
 
-/// The button beside the gear checks, says when the build is current, and
-/// turns into Update when the channel has a newer build, which opens its
-/// release page in a new tab. A failed check leaves it on Check.
+/// With a newer build on the channel, the button beside the gear turns into
+/// Update; on the rail it opens the release page in a new tab, and in the
+/// sidebar of an installed app it downloads the release. The check's states
+/// and the staged download are `macos::settings::updates`' tests.
 async fn update_button_follows_the_check(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -471,58 +465,15 @@ async fn update_button_follows_the_check(
     let fixtures = tempfile::tempdir().unwrap();
     let origin = serve_release_feed(fixtures.path());
     let feed = format!("{origin}/releases");
-    assert_eq!(
-        cx.read_entity(shell, |shell, cx| shell.update_button_state(cx)),
-        None,
-        "a local test build shows no update button"
-    );
-
-    let failed = check_as(
-        cx,
-        window,
-        shell,
-        &format!("{origin}/missing"),
-        "0.1.0-alpha.1+633078a",
-    )
-    .await;
-    assert_eq!(
-        failed,
-        UpdateButton::Check {
-            tooltip: "Check for updates".into()
-        },
-        "a failed check stays out of the sidebar"
-    );
-    capture(cx, &native, "update-idle-sidebar").await;
-    toggle_sidebar(&native);
-    wait_for(cx, "the rail", |cx| {
-        cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())
-            .then_some(())
-    })
-    .await;
-    capture(cx, &native, "update-idle-rail").await;
-    toggle_sidebar(&native);
     window
         .update(cx, |_, window, cx| {
             shell.update(cx, |shell, cx| shell.show_updates(window, cx))
         })
         .unwrap();
-    capture(cx, &native, "settings-updates-failed").await;
-
-    let current = check_as(cx, window, shell, &feed, "0.1.0-alpha.2+633078a").await;
-    assert_eq!(
-        current,
-        UpdateButton::Check {
-            tooltip: "Up to date · 0.1.0-alpha.2".into()
-        },
-        "an alpha is not offered the newer nightly"
-    );
-    capture(cx, &native, "settings-updates-current").await;
-
     let available = check_as(cx, window, shell, &feed, "0.1.0-alpha.1+633078a").await;
-    let UpdateButton::Update { tooltip, release } = available else {
+    let UpdateButton::Update { release, .. } = available else {
         panic!("alpha.1 is offered alpha.2, got {available:?}");
     };
-    assert_eq!(tooltip, "Update to 0.1.0-alpha.2");
     capture(cx, &native, "settings-updates-available").await;
     let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
     click(chrome, SIDEBAR_WIDTH / 2., foot);
@@ -562,8 +513,7 @@ async fn update_button_follows_the_check(
     capture(cx, &native, "update-release-page").await;
     println!("ok update_button_follows_the_check");
 
-    // Run from an app bundle, Update downloads, checks and unpacks the
-    // release, then offers Restart.
+    // Run from an app bundle, the sidebar's Update downloads the release.
     let installed = tempfile::tempdir().unwrap();
     let bundle = installed.path().join(clast_browser_shell::install::APP);
     std::fs::create_dir_all(&bundle).unwrap();
@@ -575,45 +525,19 @@ async fn update_button_follows_the_check(
     mouse(chrome, NSEventType::MouseMoved, x, foot);
     delay(cx, Duration::from_millis(300)).await;
     click(chrome, x, foot);
-    let restart = wait_for(cx, "Update to download and unpack the release", |cx| {
+    // Waits for Restart: the download writes into `installed` until then.
+    wait_for(cx, "Update to download the release", |cx| {
         cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
-            .filter(|state| !matches!(state, UpdateButton::Downloading { .. }))
+            .filter(|state| matches!(state, UpdateButton::Restart { .. }))
     })
     .await;
-    assert_eq!(
-        restart,
-        UpdateButton::Restart {
-            tooltip: "Restart to update to 0.1.0-alpha.2".into()
-        }
-    );
-    let app = clast_browser_shell::install::download_dir(&cache, "0.1.0-alpha.2")
-        .join("Clast-Browser-0.1.0-alpha.2-macos-arm64/Clast Browser.app");
-    assert!(
-        app.join("Contents/MacOS/clast-browser").is_file(),
-        "the unpacked app waits in the cache"
-    );
-    capture(cx, &native, "update-restart-sidebar").await;
-    toggle_sidebar(&native);
-    wait_for(cx, "the rail", |cx| {
-        cx.read_entity(shell, |shell, _| shell.sidebar_is_collapsed())
-            .then_some(())
-    })
-    .await;
-    capture(cx, &native, "update-restart-rail").await;
-    toggle_sidebar(&native);
-    window
-        .update(cx, |_, window, cx| {
-            shell.update(cx, |shell, cx| shell.show_updates(window, cx))
-        })
-        .unwrap();
-    capture(cx, &native, "settings-updates-restart").await;
-    println!("ok update_downloads_and_waits_for_restart");
+    println!("ok update_in_the_sidebar_downloads_the_release");
 }
 
-/// A stand-in `claude` keeping one entry in `$CLAST_STUB_DIR`, printing
-/// what `claude mcp get` prints for it.
+/// A stand-in `claude` keeping one entry in `STORE`, printing what
+/// `claude mcp get` prints for it.
 const STUB_CLAUDE: &str = r#"#!/bin/sh
-s="$CLAST_STUB_DIR/claude.store"
+s="STORE"
 case "$2" in
 get) [ -f "$s" ] || { echo "No MCP server named \"$3\"."; exit 1; }
   echo "$3:"; echo "  Type: stdio"; cat "$s";;
@@ -628,46 +552,51 @@ esac
 "#;
 
 /// Points the agent apps at stand-ins before the shell reads them: a
-/// `claude` that starts with a stale entry, and a link. Returns the stub
-/// directory.
-fn stub_agents() -> PathBuf {
+/// `claude` that starts with a stale entry, and a link. Returns the
+/// agents' environment for the shell.
+fn stub_agents() -> Env {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap().keep();
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
-    std::fs::write(&claude, STUB_CLAUDE).unwrap();
+    let store = dir.join("claude.store");
+    std::fs::write(
+        &claude,
+        STUB_CLAUDE.replace("STORE", store.to_str().unwrap()),
+    )
+    .unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let link = dir.join("link/clast-browser");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::fs::write(&link, "#!/bin/sh\necho build-native\n").unwrap();
     std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
-        dir.join("claude.store"),
+        store,
         "  Command: /home/u/.cargo/bin/clast-browser-mcp\n  Args:\n  Environment:\n    CLAST_BROWSER_TOKEN=old\n",
     )
     .unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
-    // SAFETY: before the application starts any thread that reads them.
-    unsafe {
-        std::env::set_var("PATH", path);
-        std::env::set_var("CLAST_STUB_DIR", &dir);
-        std::env::set_var("CLAST_BROWSER_LINK_DIR", link.parent().unwrap());
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // Only the stand-ins and the system's tools: never the person's agent
+    // CLIs or their configuration.
+    Env {
+        path: std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap(),
+        home: dir.join("home"),
+        link,
+        bundled: None,
     }
-    dir
 }
 
-/// The Agents section reads the agents through their CLIs; Fix replaces the
-/// stale entry with the link and no token, off the UI thread.
+/// The gear opens Settings on the Agents section, which reads the agents
+/// through their CLIs (the stand-ins of [`stub_agents`]), and the gear
+/// returns to the tabs. What the section reports and Fix are
+/// `macos::settings`' tests.
 async fn agent_apps_connect_and_fix(
     cx: &mut AsyncApp,
     window: ShellWindow,
     chrome: &NSView,
     shell: &Entity<Shell>,
 ) {
-    let stub = PathBuf::from(std::env::var_os("CLAST_STUB_DIR").unwrap());
     let foot = chrome.bounds().size.height - GEAR_FROM_BOTTOM;
     click(chrome, SIDEBAR_WIDTH / 2., foot);
     wait_for(cx, "the gear to open settings", |cx| {
@@ -679,43 +608,24 @@ async fn agent_apps_connect_and_fix(
             shell.update(cx, |shell, cx| shell.show_agent_apps(cx))
         })
         .unwrap();
-    let claude = |cx: &mut AsyncApp| {
+    wait_for(cx, "the agents to be read", |cx| {
         cx.read_entity(shell, |shell, _| {
             shell
                 .agent_reports()?
                 .into_iter()
-                .find(|report| report.agent == Agent::Claude)
+                .any(|report| report.agent == Agent::Claude)
+                .then_some(())
         })
-    };
-    let report = wait_for(cx, "the agents to be read", claude).await;
-    assert!(matches!(report.status, Status::NeedsFix(_)), "{report:?}");
-    assert_eq!(report.build.as_deref(), Some("build-native"));
-    assert_eq!(report.actions(), [Action::Fix, Action::Remove]);
-    capture(cx, &chrome.window().unwrap(), "settings-agents-needs-fix").await;
-
-    window
-        .update(cx, |_, _, cx| {
-            shell.update(cx, |shell, cx| {
-                shell.change_agent(Agent::Claude, Action::Fix, cx)
-            })
-        })
-        .unwrap();
-    let report = wait_for(cx, "Fix to finish", |cx| {
-        claude(cx).filter(|report| report.status == Status::Current)
     })
     .await;
-    assert_eq!(report.actions(), [Action::Remove]);
-    let stored = std::fs::read_to_string(stub.join("claude.store")).unwrap();
-    assert!(stored.contains("link/clast-browser"), "{stored}");
-    assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
-    capture(cx, &chrome.window().unwrap(), "settings-agents-connected").await;
+    capture(cx, &chrome.window().unwrap(), "settings-agents").await;
 
     click(chrome, SIDEBAR_WIDTH / 2., foot);
     wait_for(cx, "the tabs to come back", |cx| {
         (!settings_open(cx, shell)).then_some(())
     })
     .await;
-    println!("ok agent_apps_fix_replaces_a_stale_entry");
+    println!("ok agent_apps_open_and_close_from_the_gear");
 }
 
 /// The agent hovers the pad; returns the client.
@@ -840,7 +750,7 @@ async fn agent_cursor_follows_the_view(
 pub(crate) fn run() {
     let focus_tests = crate::native_focus::focus_tests_enabled();
     let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
-    stub_agents();
+    let agents = stub_agents();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let socket = endpoint.socket.clone();
@@ -849,11 +759,12 @@ pub(crate) fn run() {
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {
             let window = open_shell(cx, runtime.handle(), Ok(endpoint), focus_tests);
-            let shell = window
+            let shell: Entity<Shell> = window
                 .update(cx, |root, _, _| {
                     root.view().clone().downcast().ok().unwrap()
                 })
                 .unwrap();
+            shell.update(cx, |shell, _| shell.use_agents_env(agents));
             if focus_tests {
                 cx.activate(true);
             }

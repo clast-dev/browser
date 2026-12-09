@@ -9,13 +9,8 @@ use std::collections::BTreeSet;
 /// source files, as `crate/path under src`. A file that many features edit
 /// (`lib.rs`, `shell/macos.rs`, `view/hosted.rs`) belongs to no row.
 const AREAS: &[(&str, &[&str], &str)] = &[
-    (
-        "logins and passwords: saved logins",
-        &["passwords"],
-        // `macos/settings.rs` owns the Passwords section's state.
-        "shell/logins.rs shell/macos/passwords.rs shell/macos/settings.rs \
-         shell/macos/settings/passwords.rs",
-    ),
+    // Saved logins in Keychain and the Passwords section need no window:
+    // plain `cargo test` covers them.
     (
         "logins and passwords: save and fill offers",
         &["native_fixtures", "page_view"],
@@ -426,10 +421,10 @@ mod tests {
                 assert_eq!(windows(&[&format!("crates/{krate}/src/{file}")]), expected);
             }
         }
-        // Removing `ui.passwords = None` there breaks the Passwords section.
+        // Windowless tests cover the Settings view and its Passwords section.
         assert_eq!(
             windows(&["crates/shell/src/macos/settings.rs"]),
-            ["passwords"]
+            Vec::<String>::new()
         );
         assert_eq!(
             windows(&["crates/service/src/signin.rs"]),

@@ -123,6 +123,20 @@ impl Env {
         })
     }
 
+    /// An environment with no agent CLI and no home to read, so a test
+    /// that opens Settings never runs the person's CLIs against their
+    /// configuration.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn isolated() -> Env {
+        let none = std::env::temp_dir().join("clast-browser-test-no-agents");
+        Env {
+            path: none.join("bin").into_os_string(),
+            home: none.join("home"),
+            link: none.join("link").join(SERVER),
+            bundled: None,
+        }
+    }
+
     fn find(&self, program: &str) -> Option<PathBuf> {
         std::env::split_paths(&self.path)
             .map(|dir| dir.join(program))

@@ -66,7 +66,7 @@ fn check(updates: &mut Updates, cx: &mut Context<Updates>) {
         return;
     };
     cx.notify();
-    let url = update::feed_url();
+    let url = updates.feed.clone().unwrap_or_else(update::feed_url);
     cx.spawn(async move |updates, cx| {
         let result = cx
             .background_executor()
@@ -186,14 +186,15 @@ impl Shell {
         self.updates.update(cx, restart);
     }
 
-    /// Checks as though `build` were installed, for native checks: a test
-    /// build names no channel.
+    /// Checks the release list at `feed` as though `build` were installed,
+    /// for native checks: a test build names no channel.
     #[doc(hidden)]
-    pub fn check_for_updates_as(&mut self, build: &str, cx: &mut Context<Self>) {
+    pub fn check_for_updates_as(&mut self, build: &str, feed: &str, cx: &mut Context<Self>) {
         self.updates.update(cx, |updates, cx| {
             let target = updates.target.take();
             *updates = Updates::new(Build::installed(build));
             updates.target = target;
+            updates.feed = Some(feed.to_owned());
             check(updates, cx);
         });
     }
@@ -405,6 +406,14 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gpui::{TestAppContext, WindowHandle};
+    use tokio::sync::mpsc;
+
     use super::*;
 
     /// A window opened again finds the update the closed one downloaded.
@@ -424,5 +433,172 @@ mod tests {
                 Some("0.1.0-alpha.1")
             );
         });
+    }
+
+    /// Serves a releases list at `/releases` whose alpha.2 has a Mac app (a
+    /// signed fixture built in `dir`) and its `SHA256SUMS` under
+    /// `/assets/`, with a nightly and alpha.1 beside it, until dropped.
+    fn serve_release_feed(dir: &std::path::Path) -> Feed {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://{address}");
+        let name = update::mac_asset("0.1.0-alpha.2");
+        let zip = install::fixture_zip(dir, "0.1.0-alpha.2+abc1234", &name);
+        let sums = std::process::Command::new("/usr/bin/shasum")
+            .args(["-a", "256"])
+            .arg(&name)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(sums.status.success());
+        let asset = |name: &str| {
+            format!(r#"{{"name":"{name}","browser_download_url":"{origin}/assets/{name}"}}"#)
+        };
+        let release = |tag: &str, assets: &[String]| {
+            format!(
+                r#"{{"tag_name":"{tag}","draft":false,"prerelease":true,"html_url":"{origin}/release/{tag}","assets":[{}]}}"#,
+                assets.join(",")
+            )
+        };
+        let feed = format!(
+            "[{},{},{}]",
+            release("v0.1.0-alpha.2", &[asset(&name), asset("SHA256SUMS")]),
+            release("v0.1.0-nightly.20261207.abc1234", &[]),
+            release("v0.1.0-alpha.1", &[]),
+        );
+        let files = HashMap::from([
+            ("/releases".to_owned(), feed.into_bytes()),
+            (format!("/assets/{name}"), std::fs::read(&zip).unwrap()),
+            ("/assets/SHA256SUMS".to_owned(), sums.stdout),
+        ]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let path = request.split(' ').nth(1).unwrap_or("/");
+                let (status, body) = files
+                    .get(path)
+                    .map_or(("404 Not Found", &[][..]), |file| ("200 OK", &file[..]));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        Feed {
+            origin,
+            address,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// The release feed's server, which stops when dropped.
+    struct Feed {
+        origin: String,
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Feed {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wakes the waiting accept, which then sees the stop.
+            let _ = std::net::TcpStream::connect(self.address);
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    fn button(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<UpdateButton> {
+        window
+            .update(cx, |shell, _, cx| shell.update_button_state(cx))
+            .unwrap()
+    }
+
+    /// #185, #187: a check from Settings reads the channel's releases: a
+    /// current alpha is up to date, an older one is offered the newer alpha
+    /// (never the nightly), and Update downloads, checks and unpacks it into
+    /// the cache, then offers Restart.
+    #[gpui::test]
+    fn the_check_offers_the_newer_release_and_update_stages_it(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let fixtures = tempfile::tempdir().unwrap();
+        let server = serve_release_feed(fixtures.path());
+        let origin = &server.origin;
+        let feed = format!("{origin}/releases");
+        let state = tempfile::tempdir().unwrap();
+        let preferences = Some(state.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        let check_as = |cx: &mut TestAppContext, build: &str| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.show_updates(window, cx);
+                    shell.check_for_updates_as(build, &feed, cx);
+                })
+                .unwrap();
+            assert_eq!(button(cx, window), Some(UpdateButton::Checking), "{build}");
+            cx.run_until_parked();
+            button(cx, window).unwrap()
+        };
+        assert_eq!(
+            check_as(cx, "0.1.0-alpha.2+633078a"),
+            UpdateButton::Check {
+                tooltip: "Up to date · 0.1.0-alpha.2".into()
+            },
+            "an alpha is not offered the newer nightly"
+        );
+        let available = check_as(cx, "0.1.0-alpha.1+633078a");
+        let UpdateButton::Update { tooltip, release } = available else {
+            panic!("alpha.1 is offered alpha.2, got {available:?}");
+        };
+        assert_eq!(tooltip, "Update to 0.1.0-alpha.2");
+        assert_eq!(release.page, format!("{origin}/release/v0.1.0-alpha.2"));
+
+        let installed = tempfile::tempdir().unwrap();
+        let bundle = installed.path().join(install::APP);
+        std::fs::create_dir_all(&bundle).unwrap();
+        let cache = installed.path().join("cache");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.install_updates_into(bundle.clone(), cache.clone(), cx);
+                shell.update_to(&release, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            button(cx, window),
+            Some(UpdateButton::Downloading { .. })
+        ));
+        cx.run_until_parked();
+        assert_eq!(
+            button(cx, window),
+            Some(UpdateButton::Restart {
+                tooltip: "Restart to update to 0.1.0-alpha.2".into()
+            })
+        );
+        let app = install::download_dir(&cache, "0.1.0-alpha.2")
+            .join("Clast-Browser-0.1.0-alpha.2-macos-arm64/Clast Browser.app");
+        assert!(
+            app.join("Contents/MacOS/clast-browser").is_file(),
+            "the unpacked app waits in the cache"
+        );
     }
 }
