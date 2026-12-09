@@ -4496,7 +4496,9 @@ async fn stream_frames(
     // would capture itself forever on a page that does not change: after a
     // capture that matches the last, the next waits longer each time (up to
     // a second), the paint the capture causes is skipped, and input or a
-    // later frame ends the wait. While the person's button is down the
+    // later frame ends the wait. A new capture is checked again too:
+    // Chromium can send no frame for a scroll right after it (#259), which
+    // left the old picture. While the person's button is down the
     // screencast's frames stay: a screenshot taken during an HTML5 drag
     // left the page's pointer events dead after the drop.
     let (mut last, mut unchanged, mut known) = (Vec::new(), 0u32, None);
@@ -4515,16 +4517,16 @@ async fn stream_frames(
     let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
     let mut painted = None;
     loop {
-        let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.min(25)));
+        let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
         // A frame, a change of density or button that may bring none, or
-        // the wait after a capture that showed nothing new running out.
+        // the wait after a capture running out.
         let mut frame = tokio::select! {
             frame = routed.rx.recv() => match frame {
                 Some(frame) => frame,
                 None => break,
             },
             () = restyled.notified() => Value::Null,
-            () = tokio::time::sleep_until(recheck), if unchanged > 0 => Value::Null,
+            () = tokio::time::sleep_until(recheck), if !last.is_empty() => Value::Null,
             () = sender.closed() => break,
         };
         let Some(live) = tab.upgrade() else { break };
@@ -4615,6 +4617,7 @@ async fn stream_frames(
             Some(shot) => {
                 last.clone_from(shot);
                 unchanged = 0;
+                settled = tokio::time::Instant::now();
             }
             // The next capture is news: it replaces this frame's size.
             None => {
