@@ -12,16 +12,23 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{Client, ErrorCode, Event, Gesture, Origin, Unit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+/// How many tests run at once. Ten Firefox starts together on a loaded
+/// machine took up to 79 s each, longer than the service waits for one.
+static SLOTS: Semaphore = Semaphore::const_new(2);
 
 /// A running service in its own temporary state directory.
 struct Service {
     child: Child,
     socket: PathBuf,
     state: tempfile::TempDir,
+    _slot: SemaphorePermit<'static>,
 }
 
 impl Service {
     async fn start() -> Self {
+        let slot = SLOTS.acquire().await.unwrap();
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let child = Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
@@ -36,6 +43,7 @@ impl Service {
             child,
             socket,
             state,
+            _slot: slot,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while tokio::net::UnixStream::connect(&service.socket)

@@ -219,6 +219,8 @@ async fn a_hold_refuses_other_connections_select_option_and_paste() {
 #[tokio::test]
 async fn a_refused_upload_frees_its_staging() {
     let env = start().await;
+    // Staging 100 MB can outlast the usual 30 s hold on a loaded machine.
+    env.service.set_hold_timeout(Duration::from_secs(600));
     let (mut holder, mut other) = (env.client().await, env.client().await);
     let full = |name: &str| UploadSource {
         name: name.into(),
