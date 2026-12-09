@@ -587,3 +587,86 @@ impl Shell {
             )
     }
 }
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::{Shell, Update, sidebar, start_test_service};
+    use crate::Frame;
+    use clast_browser_sdk::{Client, Event};
+    use gpui::TestAppContext;
+    use tokio::sync::mpsc;
+
+    #[gpui::test]
+    fn a_claim_updates_only_its_tabs_holder_in_the_sidebar(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _, endpoint) = start_test_service(dir.path());
+        let (mut frame, mut events, mut claims, first, second) = runtime.block_on(async {
+            let grant = endpoint
+                .journal()
+                .await
+                .unwrap()
+                .create_workspace()
+                .await
+                .unwrap();
+            let mut agent = Client::connect(&endpoint.socket, &grant.token)
+                .await
+                .unwrap();
+            let first = agent.open_tab(None).await.unwrap();
+            let second = agent.open_tab(None).await.unwrap();
+            let person = Client::connect(&endpoint.socket, &grant.host_token)
+                .await
+                .unwrap();
+            let events = person.subscribe().await.unwrap();
+            let mut frame = Frame::default();
+            frame.replace_tabs(agent.list_tabs().await.unwrap());
+            let claims = agent.note_claims("Example agent").await.unwrap();
+            (frame, events, claims, first, second)
+        });
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        for (holder, tooltip) in [
+            (Some("Example agent"), "Page (notes go to Example agent)"),
+            (None, "Page"),
+        ] {
+            let event = runtime.block_on(async {
+                if holder.is_some() {
+                    claims.claim(&first).await.unwrap();
+                } else {
+                    claims.release(&first).await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let event = events.next().await.unwrap().unwrap();
+                        if let Event::NotesClaimed { tab, holder: heard } = &event {
+                            assert_eq!(*tab, first.0);
+                            assert_eq!(heard.as_deref(), holder);
+                            break event;
+                        }
+                    }
+                })
+                .await
+                .expect("the shell heard the claim update")
+            });
+            frame.apply(&event);
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                    let tabs = shell.frame().tabs();
+                    let claimed = tabs.iter().find(|row| row.tab == first).unwrap();
+                    let other = tabs.iter().find(|row| row.tab == second).unwrap();
+                    assert_eq!(claimed.notes_holder.as_deref(), holder);
+                    assert_eq!(
+                        sidebar::tab_tooltip(claimed, &"Page".into(), false),
+                        tooltip
+                    );
+                    assert!(other.notes_holder.is_none());
+                })
+                .unwrap();
+        }
+    }
+}

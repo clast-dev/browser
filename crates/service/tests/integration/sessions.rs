@@ -165,8 +165,11 @@ async fn ending_can_be_cancelled_within_the_grace_and_not_otherwise() {
 async fn an_ended_session_refuses_its_token_and_closes_its_connections() {
     let mut env = start().await;
     let grant = env.owner.create_workspace().await.unwrap();
+    let other = env.owner.create_workspace().await.unwrap();
     let id = grant.workspace.as_str();
     let mut agent = env.agent(&grant).await;
+    let mut other_agent = env.agent(&other).await;
+    let other_tab = other_agent.open_tab(None).await.unwrap();
     let mut events = env.agent(&grant).await.subscribe().await.unwrap();
     let mut host = Client::connect(&env.socket, &grant.host_token)
         .await
@@ -174,7 +177,14 @@ async fn an_ended_session_refuses_its_token_and_closes_its_connections() {
     agent.open_tab(None).await.unwrap();
 
     env.owner.end_session(id).await.unwrap();
+    assert_eq!(env.state(id).await, SessionState::Ending);
     env.gone(id).await;
+    assert_eq!(env.state(&other.workspace).await, SessionState::Active);
+    assert_eq!(other_agent.list_tabs().await.unwrap()[0].tab, other_tab);
+    assert!(
+        env.session(id).await.is_none(),
+        "a fresh list still omits it"
+    );
 
     assert!(agent.list_tabs().await.is_err(), "its connection closed");
     assert!(host.list_tabs().await.is_err(), "the host's too");

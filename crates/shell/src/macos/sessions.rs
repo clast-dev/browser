@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{GRID, Ink, Shape};
-use clast_browser_sdk::{AgentMark, SessionInfo, Stats, Tab};
+use clast_browser_sdk::{AgentMark, Endpoint, SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
@@ -12,9 +12,10 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
+use tokio::sync::mpsc;
 
 use super::menu_bar::Banners;
-use super::{Action, Command, Shell, engine_host, theme};
+use super::{Action, Command, Shell, Update, engine_host, theme};
 use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Ended, Row, UNDO_FOR};
 
@@ -36,6 +37,49 @@ pub(super) enum SessionCommand {
     DeleteSpace(String),
     CancelEnd(String),
     Revive(String),
+}
+
+impl SessionCommand {
+    /// Runs a session action and sends the new list; false means the UI closed.
+    pub(super) async fn run(self, endpoint: &Endpoint, updates: &mpsc::Sender<Update>) -> bool {
+        match self {
+            Self::Refresh | Self::Stats => {}
+            Self::End(id) => {
+                let _ = endpoint.end_session(&id).await;
+            }
+            Self::DeleteSpace(id) => {
+                if let Err(error) = endpoint.delete_space(&id).await {
+                    let _ = updates
+                        .send(Update::DeleteFailed(id, error.to_string()))
+                        .await;
+                }
+            }
+            Self::CancelEnd(id) => {
+                if let Err(error) = endpoint.cancel_end(&id).await {
+                    let _ = updates
+                        .send(Update::UndoFailed(id, error.to_string()))
+                        .await;
+                }
+            }
+            // A space's answer waits until this app hosts it.
+            Self::Revive(id) => {
+                let (endpoint, updates) = (endpoint.clone(), updates.clone());
+                tokio::spawn(async move {
+                    let error = endpoint
+                        .revive_session(&id)
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                    let _ = updates.send(Update::Revived(id, error)).await;
+                    let sessions = endpoint.list_sessions().await.ok();
+                    let _ = updates.send(Update::Sessions(sessions)).await;
+                });
+                return true;
+            }
+        }
+        let sessions = endpoint.list_sessions().await.ok();
+        updates.send(Update::Sessions(sessions)).await.is_ok()
+    }
 }
 
 #[derive(Default)]
@@ -801,5 +845,155 @@ fn avatar_view(shapes: &[Shape], size: f32, color: u32) -> gpui::Div {
 impl From<SessionCommand> for Command {
     fn from(command: SessionCommand) -> Self {
         Self::Sessions(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use clast_browser_sdk::{Client, SessionState};
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::macos::start_test_service;
+
+    #[gpui::test]
+    fn the_sidebar_undoes_expires_and_revives_sessions_over_the_service(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, service, endpoint) = start_test_service(dir.path());
+        service.set_end_grace(Duration::from_secs(2));
+        let (first, second, settled, _first_agent, _second_agent) = runtime.block_on(async {
+            let mut owner = endpoint.journal().await.unwrap();
+            let first = owner.create_workspace().await.unwrap();
+            let first_agent = Client::connect(&endpoint.socket, &first.token)
+                .await
+                .unwrap();
+            let second = owner.create_workspace().await.unwrap();
+            let second_agent = Client::connect(&endpoint.socket, &second.token)
+                .await
+                .unwrap();
+            let settled = owner.create_workspace().await.unwrap();
+            service
+                .settle_once(Duration::ZERO, Duration::from_secs(60))
+                .await;
+            (
+                first.workspace,
+                second.workspace,
+                settled.workspace,
+                first_agent,
+                second_agent,
+            )
+        });
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, _| shell.connected = true)
+            .unwrap();
+
+        let (send, mut replies) = mpsc::channel(4);
+        let mut dispatch = |cx: &mut TestAppContext, command: Command, expected| {
+            let Command::Sessions(command) = command else {
+                panic!("expected a session command");
+            };
+            let updates = runtime.block_on(async {
+                assert!(command.run(&endpoint, &send).await);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut updates = Vec::new();
+                    for _ in 0..expected {
+                        updates.push(replies.recv().await.unwrap());
+                    }
+                    updates
+                })
+                .await
+                .expect("the session action returned its updates")
+            });
+            window
+                .update(cx, |shell, window, cx| {
+                    for update in updates {
+                        shell.update(update, window, cx);
+                    }
+                    assert!(shell.error.is_none());
+                })
+                .unwrap();
+        };
+        let state = |id: &str| {
+            runtime
+                .block_on(endpoint.list_sessions())
+                .unwrap()
+                .into_iter()
+                .find(|session| session.id == id)
+                .map(|session| session.state)
+        };
+        let check_counts = |cx: &mut TestAppContext, expected| {
+            window
+                .update(cx, |shell, _, _| {
+                    assert_eq!(shell.session_counts(), expected)
+                })
+                .unwrap();
+        };
+
+        dispatch(cx, SessionCommand::Refresh.into(), 1);
+        check_counts(cx, (2, 1));
+        window
+            .update(cx, |shell, _, cx| shell.end_session(first.clone(), cx))
+            .unwrap();
+        check_counts(cx, (1, 1));
+        dispatch(cx, commands.try_recv().unwrap(), 1);
+        assert_eq!(state(&first), Some(SessionState::Ending));
+
+        window
+            .update(cx, |shell, _, cx| shell.undo_end(cx))
+            .unwrap();
+        check_counts(cx, (2, 1));
+        dispatch(cx, commands.try_recv().unwrap(), 1);
+        assert_eq!(state(&first), Some(SessionState::Active));
+
+        window
+            .update(cx, |shell, _, cx| shell.revive_session(settled.clone(), cx))
+            .unwrap();
+        check_counts(cx, (2, 1));
+        dispatch(cx, commands.try_recv().unwrap(), 2);
+        assert_eq!(state(&settled), Some(SessionState::Active));
+        check_counts(cx, (3, 0));
+
+        service.set_end_grace(Duration::from_millis(300));
+        window
+            .update(cx, |shell, _, cx| shell.end_session(second.clone(), cx))
+            .unwrap();
+        check_counts(cx, (2, 0));
+        dispatch(cx, commands.try_recv().unwrap(), 1);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while endpoint
+                    .list_sessions()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|session| session.id == second)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the ended session expired");
+        });
+        window
+            .update(cx, |shell, _, _| shell.refresh_sessions())
+            .unwrap();
+        dispatch(cx, commands.try_recv().unwrap(), 1);
+        window
+            .update(cx, |shell, _, _| {
+                let listed = shell.sessions.list.as_ref().unwrap();
+                assert!(listed.iter().all(|session| session.id != second));
+                assert!(shell.session_card(&second).is_none());
+                assert!(shell.session_card(&first).is_some());
+                assert!(shell.session_card(&settled).is_some());
+            })
+            .unwrap();
     }
 }
