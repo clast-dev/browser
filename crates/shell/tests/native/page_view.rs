@@ -1889,6 +1889,23 @@ fn cursor_overlay(chrome: &NSView) -> Option<Retained<NSView>> {
         .find(|view| view.isKindOfClass(overlay))
 }
 
+async fn navigate_to_committed_document(agent: &mut Client, tab: &Tab, url: &str) {
+    let before = agent.tab_info(tab).await.unwrap().revision;
+    agent.navigate(tab, url).await.unwrap();
+    // The host clears the cursor before publishing a new revision.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let info = agent.tab_info(tab).await.unwrap();
+            if info.revision > before && info.url == url {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {url} to commit"));
+}
+
 /// #818: the agent cursor follows the agent's pointer over the page and
 /// shows its press, is no part of a screenshot, lets a person's click
 /// through to the page, and goes on takeover, navigation and unmount.
@@ -1921,32 +1938,18 @@ async fn agent_cursor_follows_the_agents_pointer(
         .unwrap()
         .join(clast_browser_shell::AGENT_CURSOR_FILE);
     let shown = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_cursor());
-    let loaded = |cx: &mut AsyncApp, url: &str, title: &str| {
-        cx.read_entity(shell, |shell, _| {
-            let active = shell.frame().active()?;
-            (active.tab == tab && active.url == url && active.title == title && !active.loading)
-                .then_some(())
-        })
-    };
     assert_eq!(shown(cx), None, "no pointer input yet");
 
-    // Let the host publish the new document first: that clears the cursor.
+    // The active tab's frame can update before AppKit mounts its view.
+    // Select waits for the mount that the host requires to show the cursor.
     let (url, target) = (pad.clone(), tab.clone());
-    let agent = runtime
-        .spawn(async move {
-            let mut agent = Client::connect(socket, &token).await.unwrap();
-            agent.navigate(&target, &url).await.unwrap();
-            agent
-        })
-        .await
-        .unwrap();
-    wait_for(cx, "Pad to finish navigating", |cx| loaded(cx, &pad, "Pad")).await;
-
-    // A drag in steps: down, a move, and the release further below.
-    let target = tab.clone();
     let (mut agent, pad_ref) = runtime
         .spawn(async move {
-            let mut agent = agent;
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            navigate_to_committed_document(&mut agent, &target, &url).await;
+            agent.select_tab(&target).await.unwrap();
+
+            // A drag in steps: down, a move, and the release further below.
             let snapshot = agent.snapshot(&target).await.unwrap();
             let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
             let down = Gesture::Down { x: 40., y: 50. };
@@ -2142,34 +2145,26 @@ async fn agent_cursor_follows_the_agents_pointer(
     });
     agent = runtime.spawn(hover(agent, tab.clone())).await.unwrap();
     assert_eq!(shown(cx), hovering);
-    let page_b = fixtures.url("b");
-    let (target, url) = (tab.clone(), page_b.clone());
+    let (target, url) = (tab.clone(), fixtures.url("b"));
     agent = runtime
         .spawn(async move {
-            agent.navigate(&target, &url).await.unwrap();
+            navigate_to_committed_document(&mut agent, &target, &url).await;
             agent
         })
         .await
         .unwrap();
-    wait_for(cx, "the cursor to go on navigation", |cx| {
-        loaded(cx, &page_b, "Page B").filter(|_| shown(cx).is_none())
-    })
-    .await;
+    assert_eq!(shown(cx), None, "the cursor goes on navigation");
 
     // Unmount: another tab takes the window.
-    let (target, url) = (tab.clone(), pad.clone());
+    let target = tab.clone();
     agent = runtime
         .spawn(async move {
-            agent.navigate(&target, &url).await.unwrap();
-            agent
+            navigate_to_committed_document(&mut agent, &target, &pad).await;
+            agent.select_tab(&target).await.unwrap();
+            hover(agent, target).await
         })
         .await
         .unwrap();
-    wait_for(cx, "Pad to finish navigating again", |cx| {
-        loaded(cx, &pad, "Pad")
-    })
-    .await;
-    agent = runtime.spawn(hover(agent, tab.clone())).await.unwrap();
     assert_eq!(shown(cx), hovering);
     let (first, second) = (tab.clone(), other);
     let agent = runtime
