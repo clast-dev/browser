@@ -7,19 +7,23 @@
 //! API, and without a delegate for it WebKit leaves the page without asking.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use block2::RcBlock;
 use clast_browser_engine::{
     Dialog, DialogKind, EngineError, Result, TabEvent, TabEventKind, TabId,
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::NSString;
-use objc2_web_kit::{WKFrameInfo, WKUIDelegate, WKWebView};
+use objc2_web_kit::{
+    WKContentWorld, WKFrameInfo, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKUserContentController, WKWebView, WKWebViewConfiguration,
+};
 use tokio::sync::{broadcast, watch};
 
 /// Longest page text kept, as the Chromium engine keeps it.
@@ -276,16 +280,168 @@ pub(crate) fn refuse_open(dialog: Option<Dialog>) -> Result<()> {
     dialog.map_or(Ok(()), |d| Err(EngineError::DialogOpen(d)))
 }
 
-/// Whether a call began on the page. AppKit takes it right before the
-/// call's work, or the caller does when a dialog ends the call first: then
-/// the work never runs.
+const IDLE: u8 = 0;
+const SENT: u8 = 1;
+const BEGUN: u8 = 2;
+const REFUSED: u8 = 3;
+
+/// Whether a call began on the page. AppKit sends the call's work, and a
+/// dialog that opens before the call began refuses it: work not sent yet
+/// never runs. A call begins as AppKit sends it, or, for one made
+/// [`Start::from_page`], once its first page script reports that it runs.
 #[derive(Clone, Default)]
-pub(crate) struct Start(Arc<AtomicBool>);
+pub(crate) struct Start {
+    state: Arc<AtomicU8>,
+    from_page: bool,
+}
 
 impl Start {
-    /// Whether this is the first take.
-    pub(crate) fn take(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+    /// A call that begins only when its first page script runs: a busy
+    /// page can open its own dialog after AppKit handed it the script and
+    /// before it ran (#228).
+    pub(crate) fn from_page() -> Self {
+        Self {
+            from_page: true,
+            ..Self::default()
+        }
+    }
+
+    /// Taken on AppKit right before the work: false once a dialog refused
+    /// the call, when the work must not run.
+    pub(crate) fn send(&self) -> bool {
+        let to = if self.from_page { SENT } else { BEGUN };
+        self.state
+            .compare_exchange(IDLE, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The call's first page script runs, or its first native input goes.
+    fn begin(&self) {
+        let _ = self
+            .state
+            .compare_exchange(SENT, BEGUN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Taken when a dialog opens: true when the call had not begun, which
+    /// it now never will.
+    fn refuse(&self) -> bool {
+        let mut state = self.state.load(Ordering::Acquire);
+        while state != BEGUN {
+            match self
+                .state
+                .compare_exchange(state, REFUSED, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => state = now,
+            }
+        }
+        false
+    }
+}
+
+/// Reports that a call's first page script runs, from the client world:
+/// the script posts its number before it does anything, so a dialog it
+/// opens reaches AppKit after the report, and one the page opened before
+/// it ran reaches AppKit first. The page's own world has no such handler.
+const BEGUN_BINDING: &str = "clastBegun";
+
+thread_local! {
+    /// Calls whose first page script has not reported yet, by number. Only
+    /// AppKit's thread registers and reports.
+    static WAITING: RefCell<HashMap<u64, Start>> = RefCell::default();
+    static NUMBER: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A [`Start::from_page`] call's work, as AppKit sends it.
+pub(crate) struct Begin(Start);
+
+impl Begin {
+    pub(crate) fn new(start: Start) -> Self {
+        Self(start)
+    }
+
+    /// The call begins now: its first step is native input, not script.
+    pub(crate) fn now(self) {
+        self.0.begin();
+    }
+
+    /// The call begins when the script that starts with
+    /// [`Reporting::report`] runs. Dropping the guard, once WebKit
+    /// answered the script, forgets the call.
+    pub(crate) fn on_page(self, _: MainThreadMarker) -> Reporting {
+        let number = NUMBER.with(|n| {
+            n.set(n.get() + 1);
+            n.get()
+        });
+        WAITING.with(|w| w.borrow_mut().insert(number, self.0));
+        Reporting(number)
+    }
+}
+
+/// A call waiting for its first page script; see [`Begin::on_page`].
+pub(crate) struct Reporting(u64);
+
+impl Reporting {
+    /// The statement the script starts with.
+    pub(crate) fn report(&self) -> String {
+        format!(
+            "globalThis.webkit.messageHandlers.{BEGUN_BINDING}.postMessage('{}');",
+            self.0
+        )
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        WAITING.with(|w| w.borrow_mut().remove(&self.0));
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject permits subclassing and WebKit delivers script
+    // messages on the AppKit main thread.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ClastCallBegun"]
+    struct BegunHandler;
+
+    unsafe impl NSObjectProtocol for BegunHandler {}
+
+    unsafe impl WKScriptMessageHandler for BegunHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn receive(&self, _: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: WebKit's message, read during its main-thread callback.
+            let body = unsafe { message.body() };
+            let Some(number) = body
+                .downcast_ref::<NSString>()
+                .and_then(|b| b.to_string().parse::<u64>().ok())
+            else {
+                return;
+            };
+            if let Some(start) = WAITING.with(|w| w.borrow_mut().remove(&number)) {
+                start.begin();
+            }
+        }
+    }
+);
+
+/// Registers the handler that [`Reporting::report`] posts to, in the
+/// client world the engine's page scripts run in.
+pub(crate) fn install_begun(config: &WKWebViewConfiguration) {
+    let mtm = config.mtm();
+    // SAFETY: a plain NSObject subclass, initialized on the AppKit thread;
+    // the configuration is being built there too, and the controller
+    // retains the handler.
+    unsafe {
+        let handler: Retained<BegunHandler> =
+            msg_send![super(BegunHandler::alloc(mtm).set_ivars(())), init];
+        config
+            .userContentController()
+            .addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*handler),
+                &WKContentWorld::defaultClientWorld(mtm),
+                &NSString::from_str(BEGUN_BINDING),
+            );
     }
 }
 
@@ -334,7 +490,7 @@ async fn watch<T>(
     };
     tokio::select! {
         biased;
-        dialog = opened(&mut shown, before) => Err(if start.take() {
+        dialog = opened(&mut shown, before) => Err(if start.refuse() {
             EngineError::DialogOpen(dialog)
         } else {
             EngineError::DialogOpened(dialog)
@@ -387,7 +543,7 @@ mod tests {
 
     fn started() -> Start {
         let start = Start::default();
-        assert!(start.take());
+        assert!(start.send());
         start
     }
 
@@ -405,7 +561,51 @@ mod tests {
         };
         let (ran, ()) = tokio::join!(call, open);
         assert!(matches!(ran, Err(EngineError::DialogOpen(d)) if d == alert()));
-        assert!(!start.take());
+        assert!(!start.send());
+    }
+
+    /// A busy page opens its own dialog after AppKit sent the call's first
+    /// script and before it ran: the call never began (#228).
+    #[tokio::test]
+    async fn a_dialog_before_the_first_script_runs_refuses_the_call() {
+        let (shown, receiver) = watch::channel(Dialogs::default());
+        let start = Start::from_page();
+        assert!(start.send());
+        let call = unless_open(
+            Some(receiver),
+            start.clone(),
+            std::future::pending::<Result<()>>(),
+        );
+        let open = async {
+            tokio::task::yield_now().await;
+            shown.send_modify(open);
+        };
+        let (ran, ()) = tokio::join!(call, open);
+        assert!(matches!(ran, Err(EngineError::DialogOpen(d)) if d == alert()));
+        // The script runs after the answer: its late report changes nothing.
+        start.begin();
+        assert!(start.refuse());
+    }
+
+    /// A dialog the first script opens, as from a focus handler, reaches
+    /// AppKit after the script's report: the call ran.
+    #[tokio::test]
+    async fn a_dialog_the_first_script_opens_ends_the_call_that_ran() {
+        let (shown, receiver) = watch::channel(Dialogs::default());
+        let start = Start::from_page();
+        assert!(start.send());
+        let call = unless_open(
+            Some(receiver),
+            start.clone(),
+            std::future::pending::<Result<()>>(),
+        );
+        let open = async {
+            tokio::task::yield_now().await;
+            start.begin();
+            shown.send_modify(open);
+        };
+        let (ran, ()) = tokio::join!(call, open);
+        assert!(matches!(ran, Err(EngineError::DialogOpened(d)) if d == alert()));
     }
 
     #[tokio::test]

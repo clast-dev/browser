@@ -354,7 +354,35 @@ impl WebKitContext {
         dialog::unless_open(self.shown(tab), start, page).await
     }
 
-    /// [`Self::on_page`] for an agent's text input: the sign-in script marks
+    /// [`Self::on_page`] for input in stages: the call begins when `work`
+    /// says through its [`dialog::Begin`], as its first page script runs,
+    /// so a dialog a busy page opens before then refuses the call (#228).
+    async fn staged<T: Send + 'static>(
+        &self,
+        tab: &TabId,
+        operation: &'static str,
+        work: impl FnOnce(
+            &WKWebView,
+            &Retained<navigation::NavigationDelegate>,
+            dialog::Begin,
+            oneshot::Sender<Result<T>>,
+        ) + Send
+        + 'static,
+    ) -> Result<T> {
+        let start = dialog::Start::from_page();
+        let begin = dialog::Begin::new(start.clone());
+        let page = lifecycle::on_page(
+            self.id,
+            tab,
+            operation,
+            start.clone(),
+            |_| {},
+            move |view, delegate, reply| work(view, delegate, begin, reply),
+        );
+        dialog::unless_open(self.shown(tab), start, page).await
+    }
+
+    /// [`Self::staged`] for an agent's text input: the sign-in script marks
     /// what it types as the agent's, so a password an agent typed is not
     /// offered to save (#149). The mark ends with the input; a mark the end
     /// cannot reach, as behind a dialog, runs out on its own.
@@ -365,13 +393,14 @@ impl WebKitContext {
         work: impl FnOnce(
             &WKWebView,
             &Retained<navigation::NavigationDelegate>,
+            dialog::Begin,
             oneshot::Sender<Result<T>>,
         ) + Send
         + 'static,
     ) -> Result<T> {
         // An unmarked input only offers what a person would be offered.
         let _ = self.start_agent_input(tab).await;
-        let result = self.on_page(tab, operation, work).await;
+        let result = self.staged(tab, operation, work).await;
         // Ended past an open dialog too: the page runs it once the dialog
         // closes, before the person can type there.
         lifecycle::on_view(self.id, tab, |view| {
@@ -757,23 +786,29 @@ impl Context for WebKitContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let (r, windowed) = (r.to_owned(), self.windowed());
-        self.on_page(tab, "click", move |view, _, reply| {
+        self.staged(tab, "click", move |view, _, begin, reply| {
             ensure_window(windowed, view);
             let (since, view) = (Since::now(view), view.retain());
-            page::input(&view.clone(), r.clone(), Action::Reach, move |reached| {
-                // A focus handler's dialog ended the call: no click follows.
-                if since.dialog_opened() {
-                    return;
-                }
-                if let Err(e) = reached {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                ensure_window(windowed, &view);
-                page::input(&view, r, Action::Click, move |r| {
-                    let _ = reply.send(r);
-                });
-            });
+            page::first_input(
+                &view.clone(),
+                begin,
+                r.clone(),
+                Action::Reach,
+                move |reached| {
+                    // A focus handler's dialog ended the call: no click follows.
+                    if since.dialog_opened() {
+                        return;
+                    }
+                    if let Err(e) = reached {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                    ensure_window(windowed, &view);
+                    page::input(&view, r, Action::Click, move |r| {
+                        let _ = reply.send(r);
+                    });
+                },
+            );
         })
         .await
     }
@@ -781,24 +816,30 @@ impl Context for WebKitContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let windowed = self.windowed();
-        self.agent_input(tab, "type text", move |view, _, reply| {
+        self.agent_input(tab, "type text", move |view, _, begin, reply| {
             ensure_window(windowed, view);
             let (since, view) = (Since::now(view), view.retain());
-            page::input(&view.clone(), r.clone(), Action::Focus, move |focused| {
-                // A focus handler's dialog ended the call: no text follows.
-                if since.dialog_opened() {
-                    return;
-                }
-                if let Err(e) = focused {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                ensure_window(windowed, &view);
-                // The field already has focus, so no focus handler runs again.
-                page::input(&view, r, Action::Type(text), move |r| {
-                    let _ = reply.send(r);
-                });
-            });
+            page::first_input(
+                &view.clone(),
+                begin,
+                r.clone(),
+                Action::Focus,
+                move |focused| {
+                    // A focus handler's dialog ended the call: no text follows.
+                    if since.dialog_opened() {
+                        return;
+                    }
+                    if let Err(e) = focused {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                    ensure_window(windowed, &view);
+                    // The field already has focus, so no focus handler runs again.
+                    page::input(&view, r, Action::Type(text), move |r| {
+                        let _ = reply.send(r);
+                    });
+                },
+            );
         })
         .await
     }
@@ -806,7 +847,7 @@ impl Context for WebKitContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let (r, key) = (r.map(str::to_owned), key.clone());
         let windowed = self.windowed();
-        self.agent_input(tab, "press", move |view, _, reply| {
+        self.agent_input(tab, "press", move |view, _, begin, reply| {
             ensure_window(windowed, view);
             let (view, since) = (view.retain(), Since::now(view));
             let finish = move |r| {
@@ -826,17 +867,22 @@ impl Context for WebKitContext {
                 }
             };
             match r {
-                None => keys::press(view, key, ready, finish),
-                Some(r) => page::input(&view.clone(), r, Action::Focus, move |focused| {
-                    // A focus handler's dialog ended the call: no key follows.
-                    if since.dialog_opened() {
-                        return;
-                    }
-                    match focused {
-                        Ok(()) => keys::press(view, key, ready, finish),
-                        Err(e) => finish(Err(e)),
-                    }
-                }),
+                None => {
+                    begin.now();
+                    keys::press(view, key, ready, finish);
+                }
+                Some(r) => {
+                    page::first_input(&view.clone(), begin, r, Action::Focus, move |focused| {
+                        // A focus handler's dialog ended the call: no key follows.
+                        if since.dialog_opened() {
+                            return;
+                        }
+                        match focused {
+                            Ok(()) => keys::press(view, key, ready, finish),
+                            Err(e) => finish(Err(e)),
+                        }
+                    })
+                }
             }
         })
         .await
@@ -847,7 +893,7 @@ impl Context for WebKitContext {
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let (r, text) = (r.to_owned(), text.to_owned());
         let windowed = self.windowed();
-        self.agent_input(tab, "fill", move |view, delegate, reply| {
+        self.agent_input(tab, "fill", move |view, delegate, begin, reply| {
             ensure_window(windowed, view);
             let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
@@ -884,23 +930,29 @@ impl Context for WebKitContext {
             };
             // Focus first, then select: a focus handler's dialog ends the
             // call before the engine selects or edits anything.
-            page::input(&view.clone(), r.clone(), Action::Reach, move |reached| {
-                if since.dialog_opened() {
-                    return;
-                }
-                if let Err(e) = reached {
-                    select(view, r, Err(e));
-                    return;
-                }
-                let target = view.clone();
-                page::input(&target, r.clone(), Action::Select, move |selected| {
-                    // A select handler's dialog ended the call: no text follows.
+            page::first_input(
+                &view.clone(),
+                begin,
+                r.clone(),
+                Action::Reach,
+                move |reached| {
                     if since.dialog_opened() {
                         return;
                     }
-                    select(view, r, selected);
-                });
-            });
+                    if let Err(e) = reached {
+                        select(view, r, Err(e));
+                        return;
+                    }
+                    let target = view.clone();
+                    page::input(&target, r.clone(), Action::Select, move |selected| {
+                        // A select handler's dialog ended the call: no text follows.
+                        if since.dialog_opened() {
+                            return;
+                        }
+                        select(view, r, selected);
+                    });
+                },
+            );
         })
         .await
     }
@@ -997,12 +1049,13 @@ impl Context for WebKitContext {
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
         let (r, option) = (r.to_owned(), option.to_owned());
         let windowed = self.windowed();
-        self.on_page(tab, "select option", move |view, delegate, reply| {
+        self.staged(tab, "select option", move |view, delegate, begin, reply| {
             ensure_window(windowed, view);
             let (delegate, revision) = (delegate.clone(), delegate.revision());
             let (since, view) = (Since::now(view), view.retain());
-            page::input(
+            page::first_input(
                 &view.clone(),
+                begin,
                 r.clone(),
                 Action::FocusSelect,
                 move |focused| {
@@ -1037,7 +1090,7 @@ impl Context for WebKitContext {
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let (r, text) = (r.map(str::to_owned), text.to_owned());
         let windowed = self.windowed();
-        self.agent_input(tab, "paste", move |view, delegate, reply| {
+        self.agent_input(tab, "paste", move |view, delegate, begin, reply| {
             ensure_window(windowed, view);
             let (since, view, delegate) = (Since::now(view), view.retain(), delegate.clone());
             let revision = delegate.revision();
@@ -1084,8 +1137,11 @@ impl Context for WebKitContext {
                 });
             };
             match target {
-                None => send(Ok(())),
-                Some(target) => page::input(&focus, target, Action::Focus, send),
+                None => {
+                    begin.now();
+                    send(Ok(()));
+                }
+                Some(target) => page::first_input(&focus, begin, target, Action::Focus, send),
             }
         })
         .await
