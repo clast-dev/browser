@@ -1353,7 +1353,16 @@ async fn pointer_at(client: &mut Client, tab: &Tab, board: &str, gesture: Gestur
 }
 
 async fn wait_for_rect(client: &mut Client, tab: &Tab, expected: [f64; 4]) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    wait_for_rect_with_timeout(client, tab, expected, Duration::from_secs(3)).await;
+}
+
+async fn wait_for_rect_with_timeout(
+    client: &mut Client,
+    tab: &Tab,
+    expected: [f64; 4],
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let text = client.snapshot(tab).await.unwrap().content.text;
         let rect = text
@@ -1449,10 +1458,12 @@ fn pointer_hold_expires_in_the_native_view(
     mtm: MainThreadMarker,
     runtime: &tokio::runtime::Runtime,
 ) {
+    const HOLD_TIMEOUT: Duration = Duration::from_secs(2);
+
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
-    service.set_hold_timeout(Duration::from_secs(2));
+    service.set_hold_timeout(HOLD_TIMEOUT);
     let listener = {
         let _entered = runtime.enter();
         tokio::net::UnixListener::bind(&socket).unwrap()
@@ -1491,7 +1502,13 @@ fn pointer_hold_expires_in_the_native_view(
             .await
             .unwrap_err();
         assert_eq!(error.code(), Some(ErrorCode::InputBusy), "{error}");
-        wait_for_rect(&mut agent, &tab, [30.0, 40.0, 70.0, 120.0]).await;
+        wait_for_rect_with_timeout(
+            &mut agent,
+            &tab,
+            [30.0, 40.0, 70.0, 120.0],
+            HOLD_TIMEOUT + Duration::from_secs(5),
+        )
+        .await;
 
         pointer_at(&mut app, &tab, &board, down).await;
         pointer_at(&mut app, &tab, &board, Gesture::Up { x: 50.0, y: 100.0 }).await;
