@@ -220,6 +220,7 @@ impl Log {
         let id = load.id;
         let finished = load.details.started;
         if !self.running.contains(&id) {
+            let main_frame = load.main_frame;
             self.sent(Load {
                 details: Detail {
                     incomplete: true,
@@ -229,6 +230,11 @@ impl Log {
             });
             if let Some(entry) = self.requests.back_mut() {
                 entry.observed_start = false;
+            }
+            // A document seen only as it finished (from the disk cache) has
+            // already committed: it is the one shown now, not the next.
+            if main_frame && let Some(document) = self.documents.back_mut() {
+                document.commits = self.revision.get();
             }
         }
         self.running.remove(&id);
@@ -875,6 +881,20 @@ mod tests {
             Source::Document
         ));
         assert!(log.body_target("3001", 2).is_ok());
+    }
+
+    #[test]
+    fn a_document_seen_only_as_it_finished_is_the_committed_one() {
+        let mut log = Log::default();
+        // The disk cache reports the load only at its end, after the commit.
+        log.revision.set(1);
+        log.ended(main_load(1, "http://a/", "Document", true), None, None);
+        log.sent(main_load(2, "http://a/app.js", "Script", false));
+        assert!(matches!(
+            log.body_target("1", 1).unwrap().source,
+            Source::Document
+        ));
+        assert!(log.body_target("2", 1).is_ok());
     }
 
     #[test]

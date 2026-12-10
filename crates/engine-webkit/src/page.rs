@@ -10,8 +10,9 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
-    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    ALT, Area, CONTROL, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located,
+    LoginField, META, PageSnapshot, Result, SHIFT, SelectedOption, describe_expression,
+    inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -334,7 +335,8 @@ enum InputResult {
 
 /// What [`input`] does to the element.
 pub(crate) enum Action {
-    Click,
+    /// Click it, with these held modifiers.
+    Click(u8),
     /// Check that a click would reach it and focus it if it can take
     /// focus, so a focus handler runs before the click is sent.
     Reach,
@@ -388,7 +390,16 @@ fn input_reporting(
     let previously_issued = was_issued(view, number);
     let (operation, argument) = match &action {
         Action::Type(text) => ("type", serde_json::json!([number, text])),
-        Action::Click => ("click", serde_json::json!([number])),
+        Action::Click(0) => ("click", serde_json::json!([number])),
+        &Action::Click(held) => (
+            "click",
+            serde_json::json!([number, {
+                "altKey": held & ALT != 0,
+                "ctrlKey": held & CONTROL != 0,
+                "metaKey": held & META != 0,
+                "shiftKey": held & SHIFT != 0,
+            }]),
+        ),
         Action::Reach => ("reach", serde_json::json!([number])),
         Action::FocusSelect => ("select_focus", serde_json::json!([number])),
         Action::Focus => ("focus", serde_json::json!([number])),

@@ -399,6 +399,21 @@ pub enum HostOp {
         r#ref: Option<String>,
         key: String,
     },
+    /// Presses `key`, one key or modifier as [`Op::KeyDown`] writes it, and
+    /// leaves it down in the focused element: later keys and pointer events
+    /// carry a held modifier. Hosts that declare `key_hold`.
+    KeyDown {
+        key: String,
+    },
+    /// Releases a key [`HostOp::KeyDown`] left down; [`HostResult::Done`]
+    /// also when the host holds it no longer. Hosts that declare `key_hold`.
+    KeyUp {
+        key: String,
+    },
+    /// Releases every held key, the last pressed first. Safe to repeat,
+    /// including before a tab exists on a replacement host. Hosts that
+    /// declare `key_hold`.
+    ReleaseKeys,
     /// Replaces the field's value; answers [`HostResult::Filled`]. Hosts
     /// that declare `fill`.
     Fill {
@@ -708,6 +723,8 @@ impl HostOp {
                 | HostOp::Click { .. }
                 | HostOp::Type { .. }
                 | HostOp::Press { .. }
+                | HostOp::KeyDown { .. }
+                | HostOp::KeyUp { .. }
                 | HostOp::Fill { .. }
                 | HostOp::FillLogin { .. }
                 | HostOp::SelectOption { .. }

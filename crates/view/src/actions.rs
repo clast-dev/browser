@@ -126,6 +126,8 @@ fn describe(op: &HostOp) -> Option<String> {
         HostOp::Fill { text, .. } => format!("Fill in {}", characters(text)),
         HostOp::Paste { text, .. } => format!("Paste {}", characters(text)),
         HostOp::Press { key, .. } => format!("Press {key}"),
+        HostOp::KeyDown { key } => format!("Hold {key}"),
+        HostOp::KeyUp { key } => format!("Let go of {key}"),
         HostOp::SelectOption { .. } => "Choose an option".into(),
         HostOp::UploadChunk { count, .. } => upload(*count),
         HostOp::Upload { files, .. } => upload(files.len()),

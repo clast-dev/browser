@@ -616,6 +616,7 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::Describe { .. } => Capability::Describe,
         HostOp::Inspect { .. } => Capability::Inspect,
         HostOp::SelectTab => Capability::SelectTab,
+        HostOp::KeyDown { .. } | HostOp::KeyUp { .. } | HostOp::ReleaseKeys => Capability::KeyHold,
         _ => Capability::Pointer,
     }
 }
