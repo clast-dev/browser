@@ -1780,7 +1780,7 @@ async fn a_login_form_offers_saved_logins(
         .unwrap();
     // The menu is native, so it shows over the page; typing picks the
     // first login by its title.
-    let items = type_into_next_menu(&native, &[("m", 46), ("\r", 36)]);
+    let items = type_into_next_menu(&native, &[("m", 46)], more[0]);
     let width = view.bounds().size.width;
     click_toolbar(cx, window, &view, (width - FILL_MORE.0, FILL_MORE.1)).await;
     let deadline = Instant::now() + Duration::from_secs(5);

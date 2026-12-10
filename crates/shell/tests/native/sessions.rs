@@ -963,9 +963,14 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     // wait until it closes: the person's keys come from AppKit's
     // notification that it opened, through the app's queue as from a
     // keyboard. Typing selects the item by its title, Return picks it.
-    let items = type_into_next_menu(&native, &[("l", 37), ("\r", 36)]);
+    let items = type_into_next_menu(&native, &[("l", 37)], "Lemon");
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    // Opening the menu gets its own, longer wait than the page's.
+    wait_for(cx, "the select's menu", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
     let (back, picked) = page_text(&env, back, &tab, "picked Lemon").await;
     let shown = items.take();
     assert_eq!(
