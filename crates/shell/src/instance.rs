@@ -12,10 +12,11 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// How long a later launch waits for the running shell to listen and answer.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,9 +42,42 @@ pub enum Request {
         store: Option<String>,
     },
     /// Delete persistent WebKit store `store`: its workspace ended while
-    /// no host of it was attached. Only the service sends it.
-    Forget { store: String },
+    /// no host of it was attached. Only the service sends it, and hears
+    /// `gone` once the app reported through `removal` that the store is.
+    Forget { store: String, removal: Removal },
 }
+
+/// How long the service waits for the app to remove a store before it
+/// hears `kept` and leaves the store for the next app.
+const REMOVE_WITHIN: Duration = Duration::from_secs(20);
+
+/// Where the app reports whether a [`Request::Forget`] removed its store.
+/// Equal to every other: it is no part of what was asked.
+#[derive(Clone, Default)]
+pub struct Removal(Arc<Mutex<Option<oneshot::Sender<bool>>>>);
+
+impl Removal {
+    fn new() -> (Self, oneshot::Receiver<bool>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
+    }
+
+    /// The store is gone, or the app could not remove it.
+    pub fn done(&self, removed: bool) {
+        let sender = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(sender) = sender {
+            let _ = sender.send(removed);
+        }
+    }
+}
+
+impl PartialEq for Removal {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Removal {}
 
 impl std::fmt::Debug for Request {
     /// Never shows a host token.
@@ -104,7 +138,7 @@ impl Request {
                 token,
                 store: Some(store),
             } => format!("host {token} {store}"),
-            Request::Forget { store } => format!("forget {store}"),
+            Request::Forget { store, .. } => format!("forget {store}"),
         }
     }
 
@@ -120,6 +154,7 @@ impl Request {
                 if let Some(s) = line.strip_prefix("forget ") {
                     return store(s).then(|| Request::Forget {
                         store: s.to_owned(),
+                        removal: Removal::default(),
                     });
                 }
                 let mut words = line.strip_prefix("host ")?.split(' ');
@@ -185,7 +220,8 @@ impl Instance {
                 };
                 let requests = requests.clone();
                 tokio::spawn(async move {
-                    let _ = tokio::time::timeout(HANDOFF_TIMEOUT, answer(stream, &requests)).await;
+                    let within = HANDOFF_TIMEOUT + REMOVE_WITHIN;
+                    let _ = tokio::time::timeout(within, answer(stream, &requests)).await;
                 });
             }
         });
@@ -205,9 +241,22 @@ async fn answer(
     // A line cut off at the limit is no request, even if a prefix parses.
     let whole = line.ends_with('\n');
     let request = Request::parse(&line).filter(|_| whole);
-    let reply = match request.map(|request| requests.send(request)) {
-        Some(Ok(())) => "ok\n",
-        Some(Err(_)) => "closing\n",
+    let reply = match request {
+        // Answered once the store is gone, so the service lists it until then.
+        Some(Request::Forget { store, .. }) => {
+            let (removal, removed) = Removal::new();
+            match requests.send(Request::Forget { store, removal }) {
+                Ok(()) => match tokio::time::timeout(REMOVE_WITHIN, removed).await {
+                    Ok(Ok(true)) => "gone\n",
+                    _ => "kept\n",
+                },
+                Err(_) => "closing\n",
+            }
+        }
+        Some(request) => match requests.send(request) {
+            Ok(()) => "ok\n",
+            Err(_) => "closing\n",
+        },
         None => "unknown request\n",
     };
     write.write_all(reply.as_bytes()).await
@@ -325,6 +374,7 @@ mod tests {
             },
             Request::Forget {
                 store: "0f".repeat(16),
+                removal: Removal::default(),
             },
         ] {
             let line = format!("{}\n", request.line());
@@ -350,6 +400,34 @@ mod tests {
         };
         assert!(!format!("{request:?}").contains("5ec2e7"));
         assert!(!format!("{request:?}").contains("secret0"));
+    }
+
+    /// #255: the service hears `gone` only once the app removed the store,
+    /// and `kept` when it could not.
+    #[tokio::test]
+    async fn forget_is_answered_once_the_store_is_removed() {
+        use tokio::io::AsyncReadExt as _;
+        for (removed, expected) in [(true, "gone\n"), (false, "kept\n")] {
+            let (mut service, shell) = tokio::net::UnixStream::pair().unwrap();
+            let (requests, mut received) = mpsc::unbounded_channel();
+            let store = "0f".repeat(16);
+            service
+                .write_all(format!("forget {store}\n").as_bytes())
+                .await
+                .unwrap();
+            let answering = tokio::spawn(async move { answer(shell, &requests).await });
+            let Some(Request::Forget { store: s, removal }) = received.recv().await else {
+                panic!("a forget request");
+            };
+            assert_eq!(s, store);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!answering.is_finished(), "answered before the removal");
+            removal.done(removed);
+            answering.await.unwrap().unwrap();
+            let mut reply = String::new();
+            service.read_to_string(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
+        }
     }
 
     #[tokio::test]

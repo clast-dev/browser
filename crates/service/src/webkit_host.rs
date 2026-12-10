@@ -29,6 +29,9 @@ use tokio::time::Instant;
 const LISTEN_WITHIN: Duration = Duration::from_secs(20);
 /// How long one handoff waits for the app's answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// How long the app gets to remove a store and answer `gone`; it gives up
+/// itself before that and answers `kept`.
+const FORGET_WITHIN: Duration = Duration::from_secs(25);
 
 /// How the service reaches the Mac app.
 #[derive(Clone, Debug)]
@@ -126,11 +129,14 @@ impl Launcher {
 
     /// Tells a running app to delete persistent store `store`, whose
     /// workspace ended while no app hosted it. Starts no app: with none
-    /// running, the store stays on disk. Whether an app took it.
-    pub(crate) async fn forget(&self, store: &str) -> bool {
-        send(&self.instance, &format!("forget {store}"))
-            .await
-            .is_ok()
+    /// running, the store stays on disk. Whether the app said the store is
+    /// gone; `None` when no app answered.
+    pub(crate) async fn forget(&self, store: &str) -> Option<bool> {
+        // SAFETY: geteuid(2) cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let line = format!("forget {store}");
+        let reply = exchange(&self.instance, &line, uid, FORGET_WITHIN).await;
+        reply.ok().map(|reply| reply == "gone")
     }
 }
 
@@ -198,6 +204,20 @@ async fn send(instance: &Path, line: &str) -> Result<(), &'static str> {
 /// [`send`], to a listener that must run as `uid`: a host token goes to no
 /// other user's process. Errors are fixed text, never the peer's words.
 async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static str> {
+    match exchange(instance, line, uid, ANSWER_WITHIN).await?.as_str() {
+        "ok" => Ok(()),
+        _ => Err("the app refused the request"),
+    }
+}
+
+/// Sends `line` to the app's listener, which must run as `uid`, and returns
+/// its answer within `within`. The answer is only compared, never logged.
+async fn exchange(
+    instance: &Path,
+    line: &str,
+    uid: u32,
+    within: Duration,
+) -> Result<String, &'static str> {
     let exchange = async {
         let mut stream = UnixStream::connect(instance)
             .await
@@ -217,12 +237,9 @@ async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static s
             .read_line(&mut reply)
             .await
             .map_err(|_| "the app hung up")?;
-        match reply.trim_end() {
-            "ok" => Ok(()),
-            _ => Err("the app refused the request"),
-        }
+        Ok(reply.trim_end().to_owned())
     };
-    tokio::time::timeout(ANSWER_WITHIN, exchange)
+    tokio::time::timeout(within, exchange)
         .await
         .unwrap_or(Err("the app did not answer"))
 }

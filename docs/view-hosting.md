@@ -730,9 +730,11 @@ state directory names the store of each running workspace before an app opens
 it. A workspace ends with its service, so the next service, also after a kill,
 has an app delete every store it finds there. While the file cannot be
 written, only a running app is told, and a store can stay on disk. An app
-answers `forget` before the store is gone, so the service asks twice, the
-second time when an app registers again; a store that WebKit keeps both times
-stays on disk too.
+answers `forget` with `gone` only once WebKit removed the store, and with
+`kept` when it could not within 20 s; the service drops a store from the file
+only on `gone`. A store an app kept is tried again by the next app, when it
+registers. The service tells the app apart from ending the session, so a slow
+removal holds up no end.
 
 `crates/service/tests/integration/webkit.rs` covers the handoff, the second handoff and
 `forget` with a stand-in app, and `crates/service/tests/integration/spaces.rs` the stores

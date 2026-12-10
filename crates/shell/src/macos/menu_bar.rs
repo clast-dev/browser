@@ -680,7 +680,9 @@ fn handle(cx: &mut App, request: Request) {
         Request::Host { token, store } => {
             return super::engine_host::host(cx, &runtime, endpoint(), &token, store.as_deref());
         }
-        Request::Forget { store } => return super::engine_host::forget(cx, &runtime, &store),
+        Request::Forget { store, removal } => {
+            return super::engine_host::forget(cx, &runtime, &store, removal);
+        }
     };
     cx.set_activation_policy(ActivationPolicy::Regular);
     match cx.windows().into_iter().next() {
