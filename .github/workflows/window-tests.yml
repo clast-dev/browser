@@ -23,7 +23,9 @@ jobs:
     name: window
     # Fork code stays off the free macOS minutes this repository runs on.
     if: ${{ !github.event.pull_request.head.repo.fork }}
-    runs-on: macos-15
+    # macOS 15's WebKit resolves no `*.localhost` host and keeps no cookie
+    # in a persistent store the way the tests expect (first run on #277).
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
@@ -53,6 +55,11 @@ jobs:
           sw_vers
           system_profiler SPDisplaysDataType | sed -n '1,30p' || true
           who
+
+      # A test that needs Chromium fails while the service still downloads it.
+      - name: Pinned Chromium
+        timeout-minutes: 10
+        run: cargo run -q --locked --bin clast-browser -- serve --install
 
       - name: All window tests
         run: cargo run -q --manifest-path scripts/check/Cargo.toml -- window
