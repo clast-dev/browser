@@ -293,7 +293,15 @@ async fn field_on_page(
                 agent.navigate(&tab, &url).await.unwrap();
             }
             for _ in 0..200 {
-                let text = agent.snapshot(&tab).await.unwrap().content.text;
+                // The page may move on to the next one mid-snapshot, which
+                // the engine answers with a retry.
+                let text = match agent.snapshot(&tab).await {
+                    Ok(snapshot) => snapshot.content.text,
+                    Err(clast_browser_sdk::Error::Service(e)) if e.message.ends_with("; retry") => {
+                        String::new()
+                    }
+                    Err(e) => panic!("snapshot: {e:?}"),
+                };
                 if text.contains(&format!("\"{label}\"")) {
                     return ref_of(&text, label);
                 }
