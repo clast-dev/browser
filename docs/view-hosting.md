@@ -668,7 +668,9 @@ two contexts parked under a screen-saver-level opaque window hold 5 timer
 ticks/s and 20 frames/s in every 10 s window, fetch over HTTP, render a
 non-flat screenshot and take a click and typing with no key window. Showing
 one moves its view into a window and keeps its page state, and the process
-is never activated. It runs 10 s by default;
+is never activated. That a tab gets every switch (`hidden_throttling()`
+reports full) needs no window: `context_fixtures` checks it. `hidden_host`
+runs 10 s by default;
 `CLAST_HIDDEN_SECONDS=600 CLAST_NATIVE_WINDOW_LIMIT_SECS=900` is the ticket's
 10-minute soak, over the 600 s a test may keep the desktop by default. User
 idle, display sleep and a locked screen are checked by hand.

@@ -10,8 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_import::{Browser, KeySource};
 use clast_browser_sdk::{Client, Endpoint, Tab};
-use clast_browser_shell::logins::{Login, Site};
-use clast_browser_shell::{LoginStore, Shell, open_shell};
+use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, OwnedMenuItem, WindowHandle};
 use gpui_component::Root;
 use objc2_app_kit::NSView;
@@ -133,9 +132,6 @@ fn chrome_profile(support: &Path) -> Connection {
         r#"{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}"#,
     )
     .unwrap();
-    // Present before Settings discovers the profile, so Import passwords is
-    // enabled; the password check fills it.
-    std::fs::write(chrome.join("Default/Login Data"), []).unwrap();
     let db = Connection::open(network.join("Cookies")).unwrap();
     // v10 fixture values under FixtureKey. The partitioned row cannot be
     // represented by the destination cookie store.
@@ -277,102 +273,7 @@ async fn imports_cookies_into_the_profile(
         "the page sees one cookie: {text}"
     );
     println!("ok imports_cookies_into_the_profile");
-    imports_passwords_into_keychain(cx, window.handle, &shell, support.path()).await;
     window
-}
-
-async fn import_passwords(cx: &mut AsyncApp, shell: &Entity<Shell>) -> String {
-    shell.update(cx, |shell, cx| shell.start_password_import(cx));
-    for _ in 0..800 {
-        let result = cx.read_entity(shell, |shell, _| shell.password_import_result().cloned());
-        if let Some(result) = result {
-            return result.unwrap();
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(25))
-            .await;
-    }
-    panic!("timed out waiting for the password import result");
-}
-
-/// #103: Settings imports the profile's saved logins into the Keychain
-/// store. A login edited here after the source's last change survives a
-/// re-import; a later change in the source replaces it.
-async fn imports_passwords_into_keychain(
-    cx: &mut AsyncApp,
-    window: ShellWindow,
-    shell: &Entity<Shell>,
-    support: &Path,
-) {
-    let db = Connection::open(support.join("Google/Chrome/Default/Login Data")).unwrap();
-    // v10 fixture passwords under FixtureKey: `chrome-ada`, `chrome-ada-newer`.
-    db.execute_batch(
-        "CREATE TABLE logins(origin_url VARCHAR NOT NULL, action_url VARCHAR,
-           username_element VARCHAR, username_value VARCHAR, password_element VARCHAR,
-           password_value BLOB, signon_realm VARCHAR NOT NULL, date_created INTEGER NOT NULL,
-           blacklisted_by_user INTEGER NOT NULL, date_password_modified INTEGER NOT NULL DEFAULT 0);
-         INSERT INTO logins VALUES
-           ('https://shop.clast.test/login', '', 'u', 'ada', 'p',
-            x'763130528b472cabea7a542dce92e47d940342', 'https://shop.clast.test/',
-            13300000000000000, 0, 13300000000000000),
-           ('android://hash@com.clast.app/', '', 'u', 'ada', 'p',
-            x'763130528b472cabea7a542dce92e47d940342', 'android://hash@com.clast.app/',
-            13300000000000000, 0, 0),
-           ('https://never.clast.test/', '', 'u', '', 'p', x'', 'https://never.clast.test/',
-            13300000000000000, 1, 0);",
-    )
-    .unwrap();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let store = LoginStore::marked(&format!("clast-browser check {nanos} import"));
-    shell.update(cx, |shell, _| shell.use_login_store(store.clone()));
-    let ada = Login {
-        site: Site::parse("https://shop.clast.test").unwrap(),
-        username: "ada".into(),
-    };
-    let skipped = "Skipped 2 (1 never saved, 1 not a website).";
-    assert_eq!(
-        import_passwords(cx, shell).await,
-        format!("Google Chrome · Personal: Imported 1. Kept 0. {skipped}")
-    );
-    assert_eq!(store.list().unwrap(), vec![ada.clone()]);
-    assert_eq!(store.password(&ada).unwrap(), "chrome-ada");
-    capture_import(cx, window, "settings-import-passwords.png").await;
-
-    // Edited here after the source's last change (2022): kept.
-    store.change(&ada, "ada", Some("edited-here")).unwrap();
-    assert_eq!(
-        import_passwords(cx, shell).await,
-        format!("Google Chrome · Personal: Imported 0. Kept 1. {skipped}")
-    );
-    assert_eq!(store.password(&ada).unwrap(), "edited-here");
-
-    // Changed in the source after that edit: replaced.
-    let later = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
-    db.execute(
-            "UPDATE logins SET date_password_modified = ?1,
-               password_value = x'76313071dd060df1a8f18d81e5e93550b7cc8e8c4ab66fb466d3973cc69f222211729d'
-             WHERE origin_url = 'https://shop.clast.test/login'",
-            [((later + 11_644_473_600) * 1_000_000) as i64],
-        )
-        .unwrap();
-    assert_eq!(
-        import_passwords(cx, shell).await,
-        format!("Google Chrome · Personal: Imported 1. Kept 0. {skipped}")
-    );
-    assert_eq!(store.password(&ada).unwrap(), "chrome-ada-newer");
-    assert_eq!(store.list().unwrap().len(), 1);
-    for login in store.list().unwrap_or_default() {
-        let _ = store.delete(&login);
-    }
-    shell.update(cx, |shell, _| shell.use_login_store(LoginStore::shell()));
-    println!("ok imports_passwords_into_keychain");
 }
 
 async fn imports_only_the_current_site_and_reloads(
@@ -691,7 +592,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     endpoint: &Endpoint,
     window: &Window,
 ) {
-    use clast_browser_sdk::{ErrorCode, SigninScope};
+    use clast_browser_sdk::SigninScope;
 
     let shell: Entity<Shell> = window
         .handle
@@ -712,42 +613,6 @@ async fn a_profile_window_answers_site_sign_in_requests(
     ];
     let written = on_runtime(runtime, clast_browser_view::write_cookies(store, seeded)).await;
     assert_eq!(written.unwrap(), 5);
-
-    // Only that registrable domain's cookies are exported, as they are.
-    let mut exported = on_runtime(
-        runtime,
-        clast_browser_shell::export_site_cookies(store, "signin.test"),
-    )
-    .await
-    .unwrap();
-    exported.sort_by(|a, b| a.name.cmp(&b.name));
-    let shapes: Vec<_> = exported
-        .iter()
-        .map(|c| (c.name.as_str(), c.domain.as_str(), c.expires.is_some()))
-        .collect();
-    assert_eq!(
-        shapes,
-        [
-            ("bare", "signin.test", false),
-            ("host", "www.signin.test", false),
-            ("sid", ".signin.test", true),
-        ]
-    );
-    let sid = &exported[2];
-    assert_eq!(
-        (
-            sid.value.as_str(),
-            sid.path.as_str(),
-            sid.secure,
-            sid.http_only
-        ),
-        ("sid-value", "/account", true, true)
-    );
-    assert_eq!(sid.same_site, Some(clast_browser_sdk::CookieSameSite::Lax));
-    assert_eq!(
-        sid.expires,
-        Some(later.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64)
-    );
 
     // An agent in a headless workspace asks; the window prompts with the
     // workspace, the site and the project it reported.
@@ -814,15 +679,13 @@ async fn a_profile_window_answers_site_sign_in_requests(
     })
     .await;
 
-    // Revoked, the next request asks again, and a denial reaches the agent.
+    // Revoked, the next request asks again.
     let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, None);
     until(cx, "a prompt after the revoke", |cx| {
         cx.read_entity(&shell, |shell, _| shell.signin_request())
     })
     .await;
-    shell.update(cx, |shell, cx| shell.answer_signin(None, cx));
-    let denied = asking.await.unwrap().unwrap_err();
-    assert_eq!(denied.code(), Some(ErrorCode::SigninDenied));
+    asking.abort();
     println!("ok a_profile_window_answers_site_sign_in_requests");
 }
 

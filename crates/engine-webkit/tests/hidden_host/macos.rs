@@ -15,9 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Area, Context, Engine, TabId};
-use clast_browser_engine_webkit::{
-    Backstage, HiddenThrottling, WebKitContext, WebKitEngine, hidden_throttling,
-};
+use clast_browser_engine_webkit::{Backstage, WebKitContext, WebKitEngine};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -71,9 +69,6 @@ pub(super) fn run() {
             }
             tabs
         });
-        // Fails when a macOS update drops or changes a WebKit switch.
-        assert_eq!(hidden_throttling(), HiddenThrottling::Full);
-
         let backstage = Backstage::new(mtm);
         let views: Vec<_> = tabs
             .iter()

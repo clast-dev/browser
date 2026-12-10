@@ -1,15 +1,25 @@
 use std::time::Duration;
 
 use clast_browser_engine::{Context, Engine, EngineError};
-use clast_browser_engine_webkit::{StoreId, WebKitEngine};
+use clast_browser_engine_webkit::{HiddenThrottling, StoreId, WebKitEngine, hidden_throttling};
 
 use super::{fixture_url, parity, ref_of};
 
 pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
+    a_tab_gets_every_throttling_switch(engine).await;
     back_forward_and_reload_move_through_the_tabs_history(engine).await;
     fragment_history_preserves_the_document(engine).await;
     stop_interrupts_a_held_load(engine).await;
     a_persistent_store_keeps_cookies_until_removed(engine).await;
+}
+
+/// Fails when a macOS update drops or changes a WebKit switch;
+/// `hidden_host` times what the switches do to a covered page.
+async fn a_tab_gets_every_throttling_switch(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    context.open_tab(None).await.unwrap();
+    assert_eq!(hidden_throttling(), HiddenThrottling::Full);
+    println!("a_tab_gets_every_throttling_switch passed");
 }
 
 async fn back_forward_and_reload_move_through_the_tabs_history(engine: &WebKitEngine) {

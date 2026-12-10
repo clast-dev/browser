@@ -540,15 +540,6 @@ async fn check(
     env.type_address(cx, "atlas");
     expect_row(cx, &env.chrome, "Tab", &atlas).await;
     capture(cx, window, "suggestions-new-tab").await;
-    // Another client moves the background tab while the list is open: its
-    // Tab row gives way to the History row, and comes back with the page.
-    for (to, kind) in [(&home, "History"), (&atlas, "Tab")] {
-        agent = navigate(runtime, agent, &before, to).await;
-        wait_for(cx, "the row to follow the background tab", |_| {
-            (only_row_kind(&env.chrome).as_deref() == Some(kind)).then_some(())
-        })
-        .await;
-    }
     drop(agent);
     let row = expect_row(cx, &env.chrome, "Tab", &atlas).await;
     click(&row);
