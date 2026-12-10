@@ -1,0 +1,211 @@
+use std::time::Duration;
+
+use clast_browser_engine::{Context, Engine, EngineError};
+use clast_browser_engine_webkit::{StoreId, WebKitEngine};
+
+use super::{fixture_url, parity, ref_of};
+
+pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
+    back_forward_and_reload_move_through_the_tabs_history(engine).await;
+    fragment_history_preserves_the_document(engine).await;
+    stop_interrupts_a_held_load(engine).await;
+    a_persistent_store_keeps_cookies_until_removed(engine).await;
+}
+
+async fn back_forward_and_reload_move_through_the_tabs_history(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let counter = fixture_url("counter.html");
+    let other = fixture_url("other.html");
+    let tab = context.open_tab(Some(&counter)).await.unwrap();
+    let first = context.tab_info(&tab).await.unwrap();
+    assert!(!first.can_go_back && !first.can_go_forward, "{first:?}");
+    assert!(matches!(
+        context.back(&tab).await,
+        Err(EngineError::NavigationFailed(message)) if message == "no history entry"
+    ));
+
+    context.navigate(&tab, &other).await.unwrap();
+    let second = context.tab_info(&tab).await.unwrap();
+    assert!(second.can_go_back && !second.can_go_forward, "{second:?}");
+    context.back(&tab).await.unwrap();
+    let back = context.tab_info(&tab).await.unwrap();
+    assert_eq!(
+        (back.url.as_str(), back.title.as_str()),
+        (counter.as_str(), "Counter")
+    );
+    assert!(back.can_go_forward && !back.can_go_back, "{back:?}");
+    assert_eq!(back.revision, second.revision + 1);
+    context.forward(&tab).await.unwrap();
+    let forward = context.tab_info(&tab).await.unwrap();
+    assert_eq!(forward.url, other);
+    assert_eq!(forward.revision, back.revision + 1);
+    assert!(matches!(
+        context.forward(&tab).await,
+        Err(EngineError::NavigationFailed(message)) if message == "no history entry"
+    ));
+    assert_eq!(
+        context.tab_info(&tab).await.unwrap().revision,
+        forward.revision
+    );
+
+    context.back(&tab).await.unwrap();
+    let before = context.snapshot(&tab).await.unwrap();
+    let button = before
+        .text
+        .lines()
+        .find(|line| line.contains("Add one"))
+        .unwrap();
+    context.click(&tab, ref_of(button)).await.unwrap();
+    assert!(
+        context
+            .snapshot(&tab)
+            .await
+            .unwrap()
+            .text
+            .contains("Count: 1")
+    );
+    context.reload(&tab).await.unwrap();
+    let reloaded = context.snapshot(&tab).await.unwrap();
+    assert_eq!(reloaded.revision, before.revision + 1);
+    assert_eq!(reloaded.url, counter);
+    assert!(reloaded.text.contains("Count: 0"));
+    println!("back_forward_and_reload_move_through_the_tabs_history passed");
+}
+
+/// #920: the same parity fixtures and expectations the Chromium engine runs.
+pub(super) async fn snapshots_read_and_act_like_every_other_engine(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    parity::assert_parity("webkit", &context, fixture_url).await;
+    // A scope never shows what the full snapshot hides: a light-DOM button
+    // no slot takes is not rendered, so scoping to it yields no ref.
+    let tab = context
+        .open_tab(Some(&fixture_url("parity/shadow.html")))
+        .await
+        .unwrap();
+    let unslotted = context
+        .locate(&tab, "#unslotted")
+        .await
+        .expect("locate the unslotted button")
+        .expect("the unslotted button exists")
+        .r#ref;
+    let scoped = context.snapshot_root(&tab, &unslotted).await.unwrap();
+    assert!(!scoped.text.contains("[ref="), "{}", scoped.text);
+    println!("snapshots_read_and_act_like_every_other_engine passed");
+}
+
+async fn fragment_history_preserves_the_document(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let url = fixture_url("tall.html");
+    let fragment = format!("{url}#later");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let revision = context.tab_info(&tab).await.unwrap().revision;
+    context.navigate(&tab, &fragment).await.unwrap();
+    for (forward, expected) in [(false, url), (true, fragment)] {
+        let step = async {
+            if forward {
+                context.forward(&tab).await
+            } else {
+                context.back(&tab).await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), step)
+            .await
+            .expect("fragment history waited for a new document")
+            .unwrap();
+        let info = context.tab_info(&tab).await.unwrap();
+        assert_eq!((info.url, info.revision), (expected, revision));
+        assert_eq!((info.can_go_back, info.can_go_forward), (forward, !forward));
+    }
+    println!("fragment_history_preserves_the_document passed");
+}
+
+async fn stop_interrupts_a_held_load(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let initial = fixture_url("counter.html");
+    let tab = context.open_tab(Some(&initial)).await.unwrap();
+    let before = context.tab_info(&tab).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held = format!("http://{}/held", listener.local_addr().unwrap());
+    let (navigation, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(context.navigate(&tab, &held), async {
+            let (_stream, _) = listener.accept().await.unwrap();
+            context.stop(&tab).await.unwrap();
+        })
+    })
+    .await
+    .expect("stop waited for the held load");
+    assert!(matches!(
+        navigation,
+        Err(EngineError::NavigationFailed(message)) if message == "load stopped"
+    ));
+    let after = context.tab_info(&tab).await.unwrap();
+    assert_eq!((after.url, after.revision), (initial, before.revision));
+    context.reload(&tab).await.unwrap();
+    println!("stop_interrupts_a_held_load passed");
+}
+
+/// A persistent store keeps a cookie for the next context in it, and only
+/// for that store; removing the store deletes the cookie.
+async fn a_persistent_store_keeps_cookies_until_removed(engine: &WebKitEngine) {
+    if !objc2::available!(macos = 14.0) {
+        println!("skipped a_persistent_store_keeps_cookies_until_removed (macOS 14 or later)");
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            let cookie = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Cookie: "))
+                .unwrap_or("none")
+                .to_owned();
+            let set = if request.starts_with("GET /set ") {
+                "Set-Cookie: login=kept; Max-Age=3600; Path=/\r\n"
+            } else {
+                ""
+            };
+            let body = format!("<title>Cookie</title><p>cookie {cookie}</p>");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let store = StoreId::parse(&format!("{:032x}", std::process::id() as u128 + 1)).unwrap();
+    let other =
+        StoreId::parse(&format!("{:032x}", u128::MAX - std::process::id() as u128)).unwrap();
+    let cookie_in = |store: Option<StoreId>, path: &'static str| {
+        let url = format!("{base}{path}");
+        async move {
+            let context = match store {
+                Some(store) => engine.create_context_in(store).await.unwrap(),
+                None => engine.create_context().await.unwrap(),
+            };
+            let tab = context.open_tab(Some(&url)).await.unwrap();
+            let text = context.snapshot(&tab).await.unwrap().text;
+            context.close_tab(&tab).await.unwrap();
+            text
+        }
+    };
+    cookie_in(Some(store), "/set").await;
+    let kept = cookie_in(Some(store), "/read").await;
+    assert!(kept.contains("cookie login=kept"), "{kept}");
+    let elsewhere = cookie_in(Some(other), "/read").await;
+    assert!(elsewhere.contains("cookie none"), "{elsewhere}");
+    let ephemeral = cookie_in(None, "/read").await;
+    assert!(ephemeral.contains("cookie none"), "{ephemeral}");
+    engine.remove_store(store).await.unwrap();
+    let removed = cookie_in(Some(store), "/read").await;
+    assert!(removed.contains("cookie none"), "{removed}");
+    engine.remove_store(store).await.unwrap();
+    engine.remove_store(other).await.unwrap();
+    server.abort();
+    println!("a_persistent_store_keeps_cookies_until_removed passed");
+}

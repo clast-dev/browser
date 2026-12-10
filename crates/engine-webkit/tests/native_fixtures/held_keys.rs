@@ -15,8 +15,8 @@ use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 
+use super::eval;
 use super::keys::desktop;
-use super::picker::eval;
 use super::pointer::eval_until;
 use super::{fixture_url, ref_of, run_on_worker, test_window, wait_for_occlusion};
 

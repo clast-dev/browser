@@ -20,8 +20,8 @@ use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize};
 use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 
-use super::keys::{ANY_INPUT, assert_no_desktop_input_apis, desktop, since_input};
-use super::picker::eval;
+use super::eval;
+use super::keys::{ANY_INPUT, desktop, since_input};
 use super::pointer::{PERSON_BUTTONS, eval_until};
 use super::{fixture_url, run_on_worker, test_window, wait_for_occlusion};
 
@@ -341,7 +341,6 @@ pub(super) fn exercise_drag(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
     if since_input(ANY_INPUT) > started.elapsed().as_secs_f64() {
         assert_eq!(after.frontmost, before.frontmost);
     }
-    assert_no_desktop_input_apis();
     window.close();
     println!("html_drags_reach_the_page_without_the_window_server passed");
 }

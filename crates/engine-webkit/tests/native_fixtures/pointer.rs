@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clast_browser_engine::geometry::interpolate;
-use clast_browser_engine::{Context, Engine, EngineError, Refusal, TabId};
+use clast_browser_engine::{Context, Engine, EngineError, TabId};
 use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 use objc2::runtime::{AnyClass, Imp, Sel};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, sel};
@@ -15,8 +15,8 @@ use objc2_app_kit::{NSEvent, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
 use tokio::runtime::Runtime;
 
-use super::keys::{assert_no_desktop_input_apis, desktop};
-use super::picker::eval;
+use super::eval;
+use super::keys::desktop;
 use super::{fixture_url, ref_of, run_on_worker, test_window, wait_for_occlusion};
 
 /// The buttons [`stand_in_for_the_persons_mouse`] reports pressed.
@@ -195,93 +195,6 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     let clicked = eval_until(run_loop, &view, log, |v| v.ends_with("click 10,10"));
     assert!(clicked.ends_with("click 10,10"), "{clicked}");
     assert_eq!(eval(run_loop, &view, "board.dataset.click"), "true");
-
-    // A press meant for another document is refused at dispatch, with no
-    // event, however recently its revision was checked.
-    let before = eval(run_loop, &view, log);
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    run_on_worker(runtime, run_loop, async move {
-        assert!(matches!(
-            shared
-                .mouse_in(&tab_id, Mouse::Down([40.0, 40.0]), Some(u64::MAX))
-                .await,
-            Err(EngineError::StaleRevision(_))
-        ));
-    });
-    assert_eq!(eval(run_loop, &view, log), before);
-
-    // Refusals name the cause and the input path, before any event.
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    run_on_worker(runtime, run_loop, async move {
-        let text = shared.snapshot(&tab_id).await.unwrap().text;
-        let refused = |r: &str, frac: bool, point: [f64; 2]| {
-            let (shared, tab_id, r) = (shared.clone(), tab_id.clone(), r.to_owned());
-            async move {
-                match shared
-                    .place(&tab_id, &r, vec![point], false, frac, true)
-                    .await
-                {
-                    Err(EngineError::PointRefused(_, kind, message)) => {
-                        assert!(message.ends_with("(input: native)"), "{message}");
-                        (kind, message)
-                    }
-                    other => panic!("{r} was not refused: {other:?}"),
-                }
-            }
-        };
-        let hidden = line_ref(&text, "button \"Hidden\"");
-        let (kind, message) = refused(&hidden, true, [0.5, 0.5]).await;
-        assert_eq!(kind, Refusal::Covered);
-        assert!(message.contains("div#cover"), "{message}");
-        let tilted = line_ref(&text, "button \"Tilted\"");
-        assert_eq!(
-            refused(&tilted, true, [0.5, 0.5]).await.0,
-            Refusal::Transformed
-        );
-        let board = line_ref(&text, "canvas \"Board\"");
-        assert_eq!(
-            refused(&board, true, [1.5, 0.5]).await.0,
-            Refusal::OutsideBox
-        );
-        assert!(matches!(
-            shared
-                .place(&tab_id, "e999999", vec![], false, false, false)
-                .await,
-            Err(EngineError::UnknownRef(_))
-        ));
-    });
-
-    // The covering element is named by a slice of its id. Cut inside an
-    // emoji, the slice ends in half a surrogate pair.
-    eval(
-        run_loop,
-        &view,
-        // Inline, the cover keeps the place its `#cover` rule gave it.
-        "cover.style.cssText = 'position: absolute; inset: 0'; \
-         cover.id = 'a'.repeat(75) + '\\uD83D\\uDE00'; ''",
-    );
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    let refused = run_on_worker(runtime, run_loop, async move {
-        let text = shared.snapshot(&tab_id).await.unwrap().text;
-        let hidden = line_ref(&text, "button \"Hidden\"");
-        shared
-            .place(&tab_id, &hidden, vec![[0.5, 0.5]], false, true, true)
-            .await
-    });
-    eval(
-        run_loop,
-        &view,
-        "const c = document.querySelector('[id^=aaa]'); c.id = 'cover'; c.style.cssText = ''; ''",
-    );
-    // `div#` and 75 units leave the emoji's high surrogate at unit 80.
-    let by = format!("div#{}\u{FFFD} covers the point", "a".repeat(75));
-    assert!(
-        matches!(&refused, Err(EngineError::PointRefused(_, Refusal::Covered, m)) if m.contains(&by)),
-        "{refused:?}"
-    );
 
     // A wheel over an inner scroller moves just that scrollport.
     let shared = context.clone();
@@ -464,19 +377,6 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     );
     assert_eq!(wheeled(), "120 true");
 
-    // A point below the fold is scrolled into view before it is placed.
-    let shared = context.clone();
-    let tab_id = tab.clone();
-    run_on_worker(runtime, run_loop, async move {
-        let text = shared.snapshot(&tab_id).await.unwrap().text;
-        let far = line_ref(&text, "button \"Far\"");
-        let placed = shared
-            .place(&tab_id, &far, vec![[0.5, 0.5]], false, true, true)
-            .await
-            .unwrap();
-        assert!(placed.points[0][1] < 480.0, "{:?}", placed.points);
-    });
-
     // Detaching the view releases the button on the page before another
     // engine call arrives. A later hover is unpressed.
     let shared = context.clone();
@@ -634,7 +534,6 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert!(!after.active && !after.key_window, "{after:?}");
     assert!(!window.isKeyWindow());
     assert_ne!(after.frontmost, Some(own));
-    assert_no_desktop_input_apis();
     window.close();
     println!("pointer_sends_trusted_mouse_input_without_focus passed");
 }

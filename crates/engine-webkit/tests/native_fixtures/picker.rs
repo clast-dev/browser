@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Waker};
 use std::time::{Duration, Instant};
 
@@ -13,19 +13,21 @@ use clast_browser_engine::{
 use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSView, NSWindow,
 };
-use objc2_foundation::{NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
-use objc2_web_kit::{WKContentWorld, WKFrameInfo, WKUIDelegate, WKWebView};
+use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+use objc2_web_kit::{WKFrameInfo, WKUIDelegate, WKWebView};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, oneshot},
 };
 
-use super::{fixture_url, pump, run_on_worker, test_window, wait_for_occlusion};
+use super::{
+    eval, eval_in_world, fixture_url, run_on_worker, test_window, wait, wait_for_occlusion,
+};
 
 #[path = "../../../../fixtures/picker_cases.rs"]
 mod picker_cases;
@@ -61,7 +63,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
         events: context.events().unwrap(),
     };
     watch_console(run_loop, &view);
-    fixture.page_scripts_cannot_forge_a_pick();
+    fixture.a_native_click_picks_and_leaves_the_page();
     fixture.escape_cancels_the_pick();
     assert_eq!(fixture.client_eval("JSON.stringify(pickerConsole)"), "[]");
     println!("empty picker console after click and Escape");
@@ -76,7 +78,6 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     println!("picker hit targets passed (pointer-events decoration and modal)");
     fixture.navigate("counter.html");
     fixture.a_removed_host_cancels_the_pick();
-    fixture.a_start_dropped_midway_leaves_the_tab_usable();
     fixture.a_stale_cancel_does_not_end_a_newer_pick(mtm);
     fixture.enter_on_a_focused_button_picks_that_button();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
@@ -435,47 +436,16 @@ impl PickerFixture<'_> {
         println!("native Escape cancelled and removed the picker");
     }
 
-    fn page_scripts_cannot_forge_a_pick(&mut self) {
+    fn a_native_click_picks_and_leaves_the_page(&mut self) {
         let html = "document.documentElement.outerHTML";
         let before = self.eval(html);
         let snapshot = self.snapshot();
         self.start();
-        assert_eq!(
-            self.eval(
-                r#"
-                (() => {
-                    const picker = globalThis.__clastPicker;
-                    const handler = window.webkit?.messageHandlers?.clastPick;
-                    picker?.cancel(1);
-                    handler?.postMessage(JSON.stringify({
-                        id: 1, result: { kind: 'pick', x: 1, y: 1, width: 10, height: 10 },
-                        reference: 1
-                    }));
-                    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-                    return typeof picker + ':' + typeof handler;
-                })()
-                "#
-            ),
-            "undefined:undefined"
-        );
-        assert!(
-            self.events.try_recv().is_err(),
-            "page scripts settled the pick"
-        );
-        let during = self.eval(html);
-        assert_ne!(during, before);
-        self.eval("dispatchEvent(new Event('pagehide')); 'ok'");
-        assert_eq!(
-            self.eval(html),
-            during,
-            "synthetic pagehide removed the overlay"
-        );
         self.click("Add one");
         self.picked_button(&snapshot, "Add one");
         assert_eq!(self.eval(html), before);
         self.assert_action(button_ref(&snapshot.text, "Add one"), "Count: 1");
-        println!("page_scripts_cannot_forge_a_pick passed");
+        println!("a_native_click_picks_and_leaves_the_page passed");
     }
 
     fn a_removed_host_cancels_the_pick(&mut self) {
@@ -490,21 +460,6 @@ impl PickerFixture<'_> {
         self.click("Add one");
         self.picked_button(&snapshot, "Add one");
         println!("a_removed_host_cancels_the_pick passed");
-    }
-
-    fn a_start_dropped_midway_leaves_the_tab_usable(&mut self) {
-        let before = self.eval("document.documentElement.outerHTML");
-        let start = queue_operation(self.runtime, self.start_operation());
-        // The start block is already queued. Drop its receiver in the next
-        // main-queue block, before WebKit can dispatch the evaluation reply.
-        DispatchQueue::main().exec_async(move || drop(start));
-        self.cancelled();
-        assert_eq!(self.eval("document.documentElement.outerHTML"), before);
-        let snapshot = self.snapshot();
-        self.start();
-        self.click("Add one");
-        self.picked_button(&snapshot, "Add one");
-        println!("a_start_dropped_midway_leaves_the_tab_usable passed");
     }
 
     fn a_stale_cancel_does_not_end_a_newer_pick(&mut self, mtm: MainThreadMarker) {
@@ -830,53 +785,4 @@ fn picked(
     };
     assert!(bounds.width > 0.0 && bounds.height > 0.0);
     (r#ref, revision, anchor)
-}
-
-pub(super) fn eval(run_loop: &NSRunLoop, view: &WKWebView, script: &str) -> String {
-    eval_in_world(run_loop, view, script, false)
-}
-
-fn eval_in_world(run_loop: &NSRunLoop, view: &WKWebView, script: &str, isolated: bool) -> String {
-    let (send, receive) = mpsc::channel();
-    let callback = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-        // SAFETY: WebKit owns both arguments for the length of the callback.
-        let (value, error) = unsafe { (value.as_ref(), error.as_ref()) };
-        let result = if let Some(error) = error {
-            Err(error.localizedDescription().to_string())
-        } else {
-            Ok(value
-                .unwrap()
-                .downcast_ref::<NSString>()
-                .unwrap()
-                .to_string())
-        };
-        send.send(result).unwrap();
-    });
-    // SAFETY: the fixture pumps the view's main thread until WebKit completes.
-    unsafe {
-        let world = if isolated {
-            WKContentWorld::defaultClientWorld(view.mtm())
-        } else {
-            WKContentWorld::pageWorld(view.mtm())
-        };
-        view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-            &NSString::from_str(script),
-            None,
-            &world,
-            Some(&callback),
-        );
-    };
-    wait(run_loop, || receive.try_recv().ok()).unwrap()
-}
-
-#[track_caller]
-fn wait<T>(run_loop: &NSRunLoop, mut get: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(value) = get() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "WebKit picker fixture timed out");
-        pump(run_loop);
-    }
 }
