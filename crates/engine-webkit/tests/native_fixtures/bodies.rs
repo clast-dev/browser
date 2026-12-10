@@ -13,6 +13,7 @@ const PAGE: &str = r#"<!doctype html>
 <script>window.inline = 'INLINE_SCRIPT';</script>
 <script src="/app.js"></script>
 <script src="/uncached.js"></script>
+<script src="/silence.js"></script>
 <script>
 	(async () => {
 		await (await fetch('/api')).text();
@@ -24,12 +25,16 @@ const PAGE: &str = r#"<!doctype html>
 		});
 		// A page can change its own DOM; WebKit's copy of the document stays.
 		document.querySelectorAll('script').forEach((script) => script.remove());
+		// The address changes without a new document.
+		history.pushState(null, '', '/pushed?x=1');
 		document.title = 'Loaded';
 	})();
 </script>"#;
 
 const APP: &str = "window.app = () => 'EXTERNAL_SCRIPT_SOURCE';";
 const UNCACHED: &str = "window.uncached = 'NO_STORE_SOURCE';";
+/// Valid UTF-8 that is not text, like silent 16-bit PCM.
+const SILENCE: &str = "\0\0\0\0\0\0\0\0";
 const STYLE: &str = "p { color: red } /* STYLE_SOURCE */";
 
 /// Serves the fixture, and keeps the path of every request it gets.
@@ -48,6 +53,7 @@ async fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
                 seen.lock().unwrap().push(path.clone());
                 let (mime, cache, body) = match &*path {
+                    "/silence.js" => ("text/javascript", "max-age=600", SILENCE),
                     "/" => ("text/html", "max-age=600", PAGE),
                     "/app.js" => ("text/javascript", "max-age=600", APP),
                     "/uncached.js" => ("text/javascript", "no-store", UNCACHED),
@@ -130,6 +136,12 @@ pub(super) async fn response_bodies_are_read_without_asking_again(engine: &WebKi
         assert!(!body.truncated, "{path}");
         assert_eq!(text(body.content), source, "{path}");
     }
+    // Valid UTF-8 with control bytes is binary, not text for the service.
+    let silence = context
+        .response_body(&tab, &find("/silence.js", "Script"), 1 << 20)
+        .await
+        .unwrap();
+    assert!(matches!(silence.content, BodyContent::Binary(ref b) if b == SILENCE.as_bytes()));
     let cut = context
         .response_body(&tab, &find("/app.js", "Script"), 8)
         .await

@@ -1266,13 +1266,21 @@ impl Context for WebKitContext {
         max_bytes: usize,
     ) -> Result<ResponseBody> {
         let id = request.to_owned();
-        let (target, _) =
-            lifecycle::network_record(self.id, tab, Capability::Network, move |net, _| {
-                net.body_target(&id)
+        let (target, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::Network, move |net, revision| {
+                net.body_target(&id, revision)
             })
             .await?;
-        self.on_page(tab, "read a response body", move |view, _, reply| {
-            bodies::read(view, target, max_bytes, reply);
+        let passwords = passwords.values();
+        self.on_page(tab, "read a response body", move |view, delegate, reply| {
+            bodies::read(
+                view,
+                target,
+                delegate.revision(),
+                passwords,
+                max_bytes,
+                reply,
+            );
         })
         .await
     }

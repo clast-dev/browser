@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use block2::RcBlock;
@@ -73,7 +74,7 @@ pub(super) struct DelegateState {
     picker: Retained<Picker>,
     metadata: Metadata,
     /// Committed main-frame documents so far: the tab's revision.
-    revision: Cell<u64>,
+    revision: Rc<Cell<u64>>,
 }
 
 define_class!(
@@ -186,6 +187,11 @@ impl NavigationDelegate {
         self.ivars().revision.get()
     }
 
+    /// The revision as a cell the network log reads when a load is sent.
+    pub(super) fn revision_cell(&self) -> Rc<Cell<u64>> {
+        self.ivars().revision.clone()
+    }
+
     pub(super) fn picker(&self) -> &Picker {
         &self.ivars().picker
     }
@@ -200,7 +206,7 @@ impl NavigationDelegate {
             load: RefCell::default(),
             picker,
             metadata,
-            revision: Cell::new(0),
+            revision: Rc::default(),
         });
         // SAFETY: the superclass initializer is called once on an allocated NSObject.
         unsafe { msg_send![super(this), init] }
