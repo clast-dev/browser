@@ -17,6 +17,57 @@ fn refused(r: &str, refusal: Refusal, detail: String) -> EngineError {
     clast_browser_engine::geometry::refused(r, refusal, detail, "cdp")
 }
 
+/// How long a drag that a navigation stopped holds its release for the new
+/// document's parser.
+const PARSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits until the document a navigation committed during a drag has run
+/// its parse-time scripts, or [`PARSE_WAIT`], or a dialog opens. Sent on the
+/// commit, the release could land before the first script added a listener
+/// for it, and the page never saw the button go up (#328). `events` was
+/// subscribed before the drag, so the commit and its `DOMContentLoaded` are
+/// in it, unless a busy stream dropped them: then the wait runs out.
+async fn parsed(events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>, tab: &Tab) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut loader: Option<String> = None;
+    let parsed = async {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) if event.session.as_deref() == Some(&tab.session) => event,
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            };
+            let p = &event.params;
+            match event.method.as_str() {
+                "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                    // A restored document ran its scripts long ago.
+                    if p.get("type").and_then(Value::as_str) == Some("BackForwardCacheRestore") {
+                        return;
+                    }
+                    loader = p
+                        .pointer("/frame/loaderId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                "Page.lifecycleEvent"
+                    if loader.is_some()
+                        && p.get("name").and_then(Value::as_str) == Some("DOMContentLoaded")
+                        && p.get("loaderId").and_then(Value::as_str) == loader.as_deref() =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
+    };
+    let mut shown = tab.revision.dialog();
+    tokio::select! {
+        biased;
+        _ = crate::blocked(&mut shown) => {}
+        _ = tokio::time::timeout(PARSE_WAIT, parsed) => {}
+    }
+}
+
 /// The pointer button a tab's `Pointer::Down` left down, and where the
 /// pointer last was while it is, so a release lands there.
 #[derive(Default)]
@@ -361,6 +412,9 @@ impl Shared {
                     "Input.dispatchMouseEvent",
                     at("mouseReleased", first, button.clone()),
                 );
+                // Before the press: the new document's events must not be
+                // missed while the drag runs.
+                let mut events = self.cdp.subscribe();
                 self.call(
                     tab,
                     "Input.dispatchMouseEvent",
@@ -376,7 +430,8 @@ impl Shared {
                     let now = self.frame(tab, r, node).await;
                     if tab.revision.get() != revision {
                         // Dropping the guard releases where the last event
-                        // went, in the new document.
+                        // went, in the new document, once it can see it.
+                        parsed(&mut events, tab).await;
                         drop(release);
                         return Err(navigated());
                     }
@@ -414,6 +469,7 @@ impl Shared {
                         )
                         .await;
                     if moved.is_err() && tab.revision.get() != revision {
+                        parsed(&mut events, tab).await;
                         drop(release);
                         return Err(navigated());
                     }
