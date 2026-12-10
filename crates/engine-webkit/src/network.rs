@@ -157,7 +157,11 @@ impl Log {
         self.recorded += 1;
         if load.main_frame {
             if self.documents.len() == MAX_DOCUMENTS {
-                self.documents.pop_front();
+                // Loads that never committed go first: the shown document
+                // stays however many of them pile up after it.
+                let shown = self.revision.get();
+                let at = self.documents.iter().position(|d| d.commits != shown);
+                self.documents.remove(at.unwrap_or(0));
             }
             self.documents.push_back(Document {
                 commits: self.revision.get() + 1,
@@ -904,6 +908,18 @@ mod tests {
         log.sent(main_load(4, "http://b/app.js", "Script", false));
         assert!(log.body_target("3", 2).is_err());
         assert!(log.body_target("4", 2).is_ok());
+    }
+
+    #[test]
+    fn the_shown_document_outlives_navigations_that_never_commit() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        for id in 2..2 + MAX_DOCUMENTS as u64 {
+            log.sent(main_load(id, "http://a/refused", "Document", true));
+        }
+        log.sent(main_load(500, "http://a/app.js", "Script", false));
+        assert!(log.body_target("500", 1).is_ok());
     }
 
     #[test]
