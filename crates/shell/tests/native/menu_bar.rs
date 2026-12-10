@@ -22,10 +22,19 @@ fn policy() -> NSApplicationActivationPolicy {
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).activationPolicy()
 }
 
-fn frontmost_pid() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
+/// The shell runs in this process and must never take the focus. Which other
+/// app is frontmost does not matter: someone may switch between apps while
+/// the test runs.
+#[track_caller]
+fn assert_shell_not_frontmost() {
+    let frontmost = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
-        .map(|app| app.processIdentifier())
+        .map(|app| app.processIdentifier());
+    assert_ne!(
+        frontmost,
+        Some(std::process::id() as i32),
+        "the shell took the focus"
+    );
 }
 
 async fn delay(cx: &mut AsyncApp, time: Duration) {
@@ -151,7 +160,6 @@ async fn agents_join_and_work_without_a_window(
     const PAGE: &str = "data:text/html,<button onclick=\"out.textContent=\
         `clicked at ${innerWidth}`\">Go</button><p id=out></p>";
     let state = endpoint.state_dir.as_deref().unwrap();
-    let frontmost = frontmost_pid();
     for setting in ["notify", "none"] {
         settings::set(state, "view.agent_open", setting).unwrap();
         launch_again(runtime, dir, Request::OpenForAgent).await;
@@ -160,7 +168,7 @@ async fn agents_join_and_work_without_a_window(
         let unseen = || {
             assert!(!native.isVisible(), "{setting} shows no window");
             assert_eq!(policy(), NSApplicationActivationPolicy::Accessory);
-            assert_eq!(frontmost_pid(), frontmost);
+            assert_shell_not_frontmost();
         };
         let denied = join_window(runtime, endpoint);
         answer_in_menu(cx, "Deny").await;
@@ -197,7 +205,7 @@ async fn agents_join_and_work_without_a_window(
             native.isVisible().then_some(())
         })
         .await;
-        assert_eq!(frontmost_pid(), frontmost);
+        assert_shell_not_frontmost();
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -267,8 +275,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
     let joining = join();
     allow(cx).await;
     let grant = joining.await.unwrap().unwrap();
-    let frontmost = frontmost_pid();
-    assert!(frontmost.is_some_and(|pid| pid != std::process::id() as i32));
+    assert_shell_not_frontmost();
     let key = app.keyWindow();
     native.orderOut(None);
     assert!(!native.isVisible());
@@ -305,7 +312,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
         (native.isVisible() && active_and_listed(cx, &first) == (true, true)).then_some(())
     })
     .await;
-    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    assert_shell_not_frontmost();
     assert_eq!(app.keyWindow(), key, "the shell's key window is unchanged");
     assert!(
         !native.isKeyWindow(),
@@ -325,7 +332,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
         "a reconnect under the grant does not re-show the window"
     );
     assert_eq!(active_and_listed(cx, &first), (true, true));
-    assert_eq!(frontmost_pid(), frontmost);
+    assert_shell_not_frontmost();
     assert_eq!(app.keyWindow(), key);
     println!("ok first approved agent tab is selected and shown non-key; later tab stays hidden");
 
@@ -350,7 +357,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
         },
     )
     .await;
-    assert_eq!(frontmost_pid(), frontmost);
+    assert_shell_not_frontmost();
     assert_eq!(app.keyWindow(), key);
     assert!(!native.isKeyWindow());
     println!("ok a different grant restores the minimized window without taking focus");
@@ -360,7 +367,6 @@ async fn background_app_lives_in_the_menu_bar(
     cx: &mut AsyncApp,
     runtime: &tokio::runtime::Handle,
     dir: &Path,
-    frontmost: Option<i32>,
     endpoint: &Endpoint,
 ) {
     delay(cx, Duration::from_millis(500)).await;
@@ -370,7 +376,7 @@ async fn background_app_lives_in_the_menu_bar(
         NSApplicationActivationPolicy::Accessory,
         "--background shows no Dock icon"
     );
-    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    assert_shell_not_frontmost();
     profile_host_is_registered(runtime, endpoint).await;
 
     launch_again(runtime, dir, Request::Background).await;
@@ -404,7 +410,7 @@ async fn background_app_lives_in_the_menu_bar(
 
     launch_again(runtime, dir, Request::Open { activate: false }).await;
     let window = wait_for(cx, "a window opened from the menu bar", first_window).await;
-    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    assert_shell_not_frontmost();
 
     first_agent_tab_keeps_keyboard_focus(cx, runtime, endpoint, window).await;
 
@@ -433,7 +439,7 @@ async fn background_app_lives_in_the_menu_bar(
     );
     assert!(first_window(cx).is_some());
     assert_eq!(policy(), NSApplicationActivationPolicy::Regular);
-    assert_eq!(frontmost_pid(), frontmost, "the frontmost app is unchanged");
+    assert_shell_not_frontmost();
     profile_host_is_registered(runtime, endpoint).await;
 }
 
@@ -452,7 +458,6 @@ pub(crate) fn run() {
         let _entered = runtime.enter();
         instance.serve().unwrap()
     };
-    let frontmost = frontmost_pid();
     let daemon = Rc::new(RefCell::new(Some(daemon)));
     let finished = Rc::new(Cell::new(false));
     gpui_platform::application()
@@ -493,14 +498,8 @@ pub(crate) fn run() {
             cx.spawn(async move |cx| {
                 let result = {
                     let mut test = std::pin::pin!(async {
-                        background_app_lives_in_the_menu_bar(
-                            cx,
-                            runtime.handle(),
-                            &dir,
-                            frontmost,
-                            &probe,
-                        )
-                        .await;
+                        background_app_lives_in_the_menu_bar(cx, runtime.handle(), &dir, &probe)
+                            .await;
                         if let Some(watch) = &activation_watch {
                             watch.assert_inactive();
                         }
