@@ -583,7 +583,8 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         ));
         shared.answer_dialog(&tab_id, true, None).await.unwrap();
     });
-    assert_eq!(eval(run_loop, &view, "String(ups)"), "1");
+    let ups = eval_until(run_loop, &view, "String(ups)", |v| v != "0");
+    assert_eq!(ups, "1");
     let shared = context.clone();
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {
@@ -592,6 +593,42 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
         shared.mouse(&tab_id, Mouse::Up(at)).await.unwrap();
     });
     assert_eq!(eval(run_loop, &view, "String(ups)"), "2");
+
+    // The `mouseup` that the answer lets through opens a dialog of its own:
+    // the answer still returns at once rather than wait on the blocked page.
+    eval(
+        run_loop,
+        &view,
+        "board.addEventListener('mousedown', () => alert('down'), { once: true }); \
+         board.addEventListener('mouseup', () => alert('up'), { once: true }); ''",
+    );
+    let shared = context.clone();
+    let tab_id = tab.clone();
+    run_on_worker(runtime, run_loop, async move {
+        let at = [50.0, 50.0];
+        let pressed = shared.mouse(&tab_id, Mouse::Down(at)).await;
+        assert!(
+            matches!(pressed, Err(EngineError::DialogOpened(_))),
+            "{pressed:?}"
+        );
+        assert!(matches!(
+            shared.release_pointer(&tab_id).await,
+            Err(EngineError::DialogOpen(_))
+        ));
+        let started = std::time::Instant::now();
+        shared.answer_dialog(&tab_id, true, None).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        for _ in 0..500 {
+            if shared.dialog(&tab_id).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(shared.dialog(&tab_id).await.unwrap().is_some());
+        shared.answer_dialog(&tab_id, true, None).await.unwrap();
+    });
+    assert_eq!(eval(run_loop, &view, "String(ups)"), "3");
 
     let after = desktop(mtm);
     assert!(!after.active && !after.key_window, "{after:?}");

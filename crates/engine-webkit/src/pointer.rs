@@ -496,14 +496,14 @@ pub(crate) fn block_release(view: &WKWebView) {
 }
 
 /// Sends the release a dialog blocked, if one is waiting.
-pub(crate) fn release_blocked(view: Retained<WKWebView>, done: impl FnOnce() + 'static) {
+pub(crate) fn release_blocked(view: Retained<WKWebView>) {
     let waiting = held()
         .iter_mut()
         .find(|h| h.view == address(&view) && h.blocked)
         .map(|h| h.blocked = false)
         .is_some();
     if !waiting {
-        return done();
+        return;
     }
     let gone = view.clone();
     release(view, move |r| {
@@ -511,7 +511,6 @@ pub(crate) fn release_blocked(view: Retained<WKWebView>, done: impl FnOnce() + '
         if r.is_err() {
             forget(&gone);
         }
-        done();
     });
 }
 

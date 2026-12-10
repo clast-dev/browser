@@ -457,13 +457,13 @@ pub(super) async fn answer_dialog(
 ) -> Result<()> {
     with_native(id, tab, "answer the dialog", move |tab, reply| {
         let answered = tab.dialogs.answer(accept, text.as_deref());
-        if answered.is_err() {
-            return drop(reply.send(answered));
+        let ok = answered.is_ok();
+        let _ = reply.send(answered);
+        // The release a dialog blocked goes now. Its check that the page saw
+        // it would wait on a next dialog, so the answer does not wait for it.
+        if ok {
+            crate::pointer::release_blocked(tab.view.clone());
         }
-        // The release a dialog blocked goes before the call returns.
-        crate::pointer::release_blocked(tab.view.clone(), move || {
-            let _ = reply.send(answered);
-        });
     })
     .await
 }
