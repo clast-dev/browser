@@ -11,8 +11,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResult, HostSender,
-    HostTrafficPoint, ViewState,
+    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
+    HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
@@ -172,6 +172,17 @@ async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
             };
             let result = match call.call {
                 HostOp::OpenTab { .. } => HostResult::Done,
+                HostOp::ResponseBody { request, max_bytes } => {
+                    assert_eq!((&*request, max_bytes), ("1", 1 << 20));
+                    HostResult::ResponseBody {
+                        body: Box::new(HostResponseBody {
+                            url: "http://shop.test/app.js".into(),
+                            text: Some("window.app = 1;".into()),
+                            base64: None,
+                            truncated: false,
+                        }),
+                    }
+                }
                 HostOp::TrafficPoint => HostResult::TrafficPoint { point },
                 HostOp::TrafficSince { .. } => HostResult::TrafficSince {
                     requests: Vec::new(),
@@ -214,20 +225,14 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
 }
 
 #[tokio::test]
-async fn webkit_without_body_or_script_capture_reports_unsupported() {
+async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsupported() {
     let env = start().await;
     let token = env.hosted_workspace().await;
     let host = webkit_traffic_host(&env, &token).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    assert_eq!(
-        agent
-            .response_body(&tab, "1", None)
-            .await
-            .unwrap_err()
-            .code(),
-        Some(ErrorCode::Unsupported)
-    );
+    let body = agent.response_body(&tab, "1", None).await.unwrap();
+    assert_eq!(body.text.unwrap().text, "window.app = 1;");
     assert_eq!(
         agent
             .scripts(&tab, ScriptsQuery::default())

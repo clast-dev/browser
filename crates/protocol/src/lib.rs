@@ -488,6 +488,10 @@ pub enum HostOp {
     RequestDetails {
         request: String,
     },
+    ResponseBody {
+        request: String,
+        max_bytes: u64,
+    },
     TrafficPoint,
     TrafficSince {
         since: Option<HostTrafficPoint>,
@@ -622,6 +626,22 @@ impl std::fmt::Debug for HostRequestDetails {
     }
 }
 
+/// A raw response body for the service, which redacts and bounds it. Text is
+/// UTF-8; anything else is base64.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostResponseBody {
+    pub url: String,
+    pub text: Option<String>,
+    pub base64: Option<String>,
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for HostResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostResponseBody([redacted])")
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostRequestStep {
     pub method: String,
@@ -742,6 +762,9 @@ pub enum HostResult {
     },
     RequestDetails {
         details: Box<HostRequestDetails>,
+    },
+    ResponseBody {
+        body: Box<HostResponseBody>,
     },
     TrafficPoint {
         point: HostTrafficPoint,
