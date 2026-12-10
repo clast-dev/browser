@@ -2754,7 +2754,12 @@ async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
         .iter()
         .map(|e| (e.selector.as_str(), e.matches))
         .collect();
-    assert_eq!(elements, [("#departure", 1), ("#nextsite", 1)]);
+    assert_eq!(
+        elements,
+        [("#departure", 1), ("#nextsite", 1)],
+        "{:?}",
+        serde_json::to_value(&brief).unwrap()["gaps"]
+    );
 }
 
 #[tokio::test]
