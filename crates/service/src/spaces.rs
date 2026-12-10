@@ -59,8 +59,8 @@ pub(crate) struct Space {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Deleted {
     store: String,
-    /// An app took the request to remove it. It answers before the removal
-    /// is done, so the next app is told once more.
+    /// An app could not remove it: the next app tries again. The store
+    /// stays listed until an app says it is gone.
     told: bool,
 }
 
@@ -215,9 +215,9 @@ impl Spaces {
         })
     }
 
-    /// The stores to tell an app to remove: those none took yet and, for a
-    /// `new_app`, the others once more. None while the last write failed: a
-    /// delete the disk does not have yet could come undone.
+    /// The stores to tell an app to remove: those no app failed to remove
+    /// and, for a `new_app`, the others once more. None while the last write
+    /// failed: a delete the disk does not have yet could come undone.
     fn to_forget(&self, new_app: bool) -> Vec<String> {
         let state = lock(&self.state);
         if state.unwritten {
@@ -227,10 +227,12 @@ impl Spaces {
         due.map(|d| d.store.clone()).collect()
     }
 
-    /// An app took the request to remove `store`.
-    fn told(&self, store: &str) -> io::Result<()> {
+    /// An app removed `store`, or could not (`removed` false).
+    fn told(&self, store: &str, removed: bool) -> io::Result<()> {
         self.change(|kept| {
-            kept.deleted.retain(|d| !(d.store == store && d.told));
+            if removed {
+                kept.deleted.retain(|d| d.store != store);
+            }
             for deleted in kept.deleted.iter_mut().filter(|d| d.store == store) {
                 deleted.told = true;
             }
@@ -588,9 +590,10 @@ impl<E: Engine> Service<E> {
             return;
         }
         for store in self.spaces.to_forget(new_app) {
-            if launcher.forget(&store).await
-                && let Err(e) = self.spaces.told(&store)
-            {
+            let Some(removed) = launcher.forget(&store).await else {
+                continue;
+            };
+            if let Err(e) = self.spaces.told(&store, removed) {
                 eprintln!("clast-browserd: a removed store stays listed: {e}");
             }
         }
@@ -672,13 +675,16 @@ mod tests {
         assert_eq!(again.all(), [space("/a", "1")]);
         assert_eq!(again.last_workspace(), 2, "its id is not used again");
         assert_eq!(again.to_forget(false), ["2"]);
-        // The app answers before it removed the store, so the next app is
-        // told once more.
-        again.told("2").unwrap();
+        // #255: an app that could not remove it leaves it listed, and the
+        // next app tries again.
+        again.told("2", false).unwrap();
         assert!(again.to_forget(false).is_empty());
         let next = Spaces::load(dir.path());
         assert_eq!(next.to_forget(true), ["2"]);
-        next.told("2").unwrap();
+        next.told("2", false).unwrap();
+        assert_eq!(Spaces::load(dir.path()).to_forget(true), ["2"]);
+        // Only an app that removed it drops it from the list.
+        next.told("2", true).unwrap();
         assert!(Spaces::load(dir.path()).to_forget(true).is_empty());
     }
 

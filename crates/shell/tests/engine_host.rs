@@ -248,8 +248,20 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let second = app_pid(&instance).await.expect("an app hosts it");
     assert_ne!(second, first, "a new app process");
 
+    let listed = endpoint.state_dir.as_ref().unwrap().join("spaces.json");
+    let id = ours.replace('-', "").to_lowercase();
+    let lists = || std::fs::read_to_string(&listed).is_ok_and(|file| file.contains(&id));
+    assert!(lists(), "the service lists the running workspace's store");
     owner.end_session(&grant.workspace).await.unwrap();
     store_deleted(&ours).await;
+    // #255: once the app said the store is gone, and not before.
+    timeout(Duration::from_secs(30), async {
+        while lists() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the service drops the removed store from its list");
 }
 
 /// Stops the daemon and starts another on the same state directory, as an
