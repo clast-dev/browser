@@ -406,6 +406,8 @@ struct Hold {
     /// The button is up: its drag ended without the caller, whose next held
     /// move or release must fail.
     stopped: bool,
+    /// A dialog refused the release: it goes once the dialog is answered.
+    blocked: bool,
 }
 
 /// One per view: a press adds its view, a release or the view going removes
@@ -474,11 +476,42 @@ pub(crate) fn release_now(view: &WKWebView) {
     }
 }
 
-/// The view's document is gone, and a drag that began in it with it.
+/// The view's document is gone, and a drag that began in it with it, as
+/// does a release a dialog blocked.
 pub(crate) fn document_gone(view: &WKWebView) {
     if drag::cancel(view) {
         stop_held(view);
     }
+    if held().iter().any(|h| h.view == address(view) && h.blocked) {
+        clear_held(view);
+    }
+}
+
+/// A dialog refused the release of the button held in `view`: keep the hold
+/// for [`release_blocked`], which runs once a dialog is answered.
+pub(crate) fn block_release(view: &WKWebView) {
+    if let Some(hold) = held().iter_mut().find(|h| h.view == address(view)) {
+        hold.blocked = true;
+    }
+}
+
+/// Sends the release a dialog blocked, if one is waiting.
+pub(crate) fn release_blocked(view: Retained<WKWebView>) {
+    let waiting = held()
+        .iter_mut()
+        .find(|h| h.view == address(&view) && h.blocked)
+        .map(|h| h.blocked = false)
+        .is_some();
+    if !waiting {
+        return;
+    }
+    let gone = view.clone();
+    release(view, move |r| {
+        // Not delivered: the button must not stay down.
+        if r.is_err() {
+            forget(&gone);
+        }
+    });
 }
 
 /// The person pressed the left button in a page and has not released it.
@@ -635,6 +668,7 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
                 at,
                 seen: false,
                 stopped: false,
+                blocked: false,
             });
         }
         NSEventType::LeftMouseUp => clear_held(view),
