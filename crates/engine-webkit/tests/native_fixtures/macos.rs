@@ -83,6 +83,7 @@ pub(super) fn run() {
             select_option_chooses_by_value_or_label_with_change_events(&engine).await;
             upload::exercise_upload(&engine).await;
             dialogs_block_the_page_until_answered(&engine).await;
+            a_refused_call_focuses_nothing(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             network::requests_are_recorded_as_on_chromium(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
@@ -614,6 +615,67 @@ async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine) {
     );
     assert!(engine.capabilities().contains(&Capability::Dialogs));
     println!("dialogs_block_the_page_until_answered passed");
+}
+
+/// A refused call's first script does nothing after the answer, though
+/// WebKit still runs it (#323). The views are parked in a window: in none,
+/// a page gets no focus events.
+async fn a_refused_call_focuses_nothing(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    context.park_for_input();
+    let tab = context
+        .open_tab(Some(&fixture_url("dialogs.html")))
+        .await
+        .unwrap();
+    let mut events = context.events().unwrap();
+    let page = context.snapshot(&tab).await.unwrap().text;
+    let named = |name: &str| {
+        let line = page.lines().find(|l| l.contains(&format!("\"{name}\"")));
+        ref_of(line.unwrap()).to_owned()
+    };
+
+    // A click, since a call that types waits on the busy page to mark the
+    // agent's input before it sends its first script.
+    context.click(&tab, &named("Busy")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = context.click(&tab, &named("Field")).await;
+    assert!(
+        matches!(&refused, Err(EngineError::DialogOpen(d)) if d.message == "Busy"),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        next_dialog_event(&mut events).await,
+        TabEventKind::DialogOpened(_)
+    ));
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(
+        !after.contains("focused"),
+        "the refused click focused: {after}"
+    );
+    context.click(&tab, &named("Field")).await.unwrap();
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(after.contains("focused"), "no focus event at all: {after}");
+
+    // A dialog the first script itself opens ends a call that ran.
+    let greeting = context
+        .open_tab(Some(&fixture_url("dialog-on-paste.html")))
+        .await
+        .unwrap();
+    let page = context.snapshot(&greeting).await.unwrap().text;
+    let line = page.lines().find(|l| l.contains("\"Greet\""));
+    let ended = context
+        .type_text(&greeting, ref_of(line.unwrap()), "x")
+        .await;
+    assert!(
+        matches!(&ended, Err(EngineError::DialogOpened(d)) if d.message == "greeting"),
+        "{ended:?}"
+    );
+    context.answer_dialog(&greeting, true, None).await.unwrap();
+    context.close_tab(&greeting).await.unwrap();
+    context.close_tab(&tab).await.unwrap();
+    println!("a_refused_call_focuses_nothing passed");
 }
 
 /// The content process ending with a dialog open: the dialog closes, and

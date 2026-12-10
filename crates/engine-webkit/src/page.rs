@@ -358,13 +358,13 @@ pub(crate) fn input(
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
 ) {
-    input_reporting(view, None, reference, action, reply);
+    input_asking(view, None, reference, action, reply);
 }
 
 /// [`input`] as a call's first stage: the call begins once the page runs
 /// its script, not when AppKit hands it over. A refused call's script still
-/// runs once the dialog is answered, as WebKit queued it: it scrolls to and
-/// focuses the element, and the caller's later stages send nothing.
+/// runs once the dialog is answered, as WebKit queued it: it does nothing,
+/// and the caller's later stages send nothing.
 pub(crate) fn first_input(
     view: &WKWebView,
     begin: dialog::Begin,
@@ -372,13 +372,13 @@ pub(crate) fn first_input(
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
 ) {
-    let reporting = begin.on_page(view.mtm());
-    input_reporting(view, Some(reporting), reference, action, reply);
+    let asking = begin.on_page(view);
+    input_asking(view, Some(asking), reference, action, reply);
 }
 
-fn input_reporting(
+fn input_asking(
     view: &WKWebView,
-    reporting: Option<dialog::Reporting>,
+    asking: Option<dialog::Asking>,
     reference: String,
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
@@ -405,11 +405,20 @@ fn input_reporting(
         Action::Focus => ("focus", serde_json::json!([number])),
         Action::Select => ("fill", serde_json::json!([number])),
     };
-    // The script's report goes before anything it does.
-    let report = reporting.as_ref().map(dialog::Reporting::report);
-    let script = report.unwrap_or_default() + &dom_call(operation, &argument.to_string());
+    let mut script = dom_call(operation, &argument.to_string());
+    // The question goes before anything the script does.
+    if let Some(asking) = &asking {
+        let refused = serde_json::json!({
+            "status": "rejected",
+            "reason": "a dialog opened before the call ran",
+        });
+        script = format!(
+            "{} ? JSON.stringify({refused}) : {script}",
+            asking.refused()
+        );
+    }
     evaluate_script(view, &script, move |result| {
-        drop(reporting);
+        drop(asking);
         reply(result.and_then(|json| input_result(&json, reference, previously_issued)));
     });
 }
