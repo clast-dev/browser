@@ -57,15 +57,29 @@ async fn wait_for<T>(
     label: &str,
     mut check: impl FnMut(&mut AsyncApp) -> Option<T>,
 ) -> T {
+    wait_until(cx, label, |cx| check(cx).ok_or_else(String::new)).await
+}
+
+/// [`wait_for`] with a reason for each miss; a timeout names the last one.
+async fn wait_until<T>(
+    cx: &mut AsyncApp,
+    label: &str,
+    mut check: impl FnMut(&mut AsyncApp) -> Result<T, String>,
+) -> T {
+    let mut missing = String::new();
     for _ in 0..400 {
-        if let Some(value) = check(cx) {
-            return value;
+        match check(cx) {
+            Ok(value) => return value,
+            Err(why) => missing = why,
         }
         cx.background_executor()
             .timer(Duration::from_millis(25))
             .await;
     }
-    panic!("timed out waiting for {label}");
+    if missing.is_empty() {
+        panic!("timed out waiting for {label}");
+    }
+    panic!("timed out waiting for {label}: {missing}");
 }
 
 fn key(window: &NSWindow, text: &str, code: u16, modifiers: NSEventModifierFlags) {
@@ -280,18 +294,31 @@ impl Env {
     }
 
     async fn wait_for_address(&self, cx: &mut AsyncApp) {
-        wait_for(cx, "the address input to accept text", |cx| {
+        wait_until(cx, "the address input to accept text", |cx| {
             if !self.address_has_focus(cx) {
-                return None;
+                return Err("the address bar has no focus".into());
             }
-            let responder = self.native.firstResponder()?;
+            let responder = self
+                .native
+                .firstResponder()
+                .ok_or_else(|| "the window has no first responder".to_string())?;
             if !responder.respondsToSelector(sel!(selectedRange)) {
-                return None;
+                return Err(format!(
+                    "the first responder {} takes no text",
+                    responder.class().name().to_string_lossy()
+                ));
             }
             // SAFETY: The address's NSTextInputClient implements selectedRange.
             let selection: NSRange = unsafe { msg_send![&responder, selectedRange] };
             let text = cx.read_entity(&self.shell, |shell, cx| shell.address_text(cx));
-            (selection == NSRange::new(0, text.encode_utf16().count())).then_some(())
+            let all = NSRange::new(0, text.encode_utf16().count());
+            if selection == all {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the selection is {selection:?}, not all of {text:?}"
+                ))
+            }
         })
         .await;
     }
