@@ -88,6 +88,28 @@ define_class!(
 
     unsafe impl NSObjectProtocol for DialogDelegate {}
 
+    impl DialogDelegate {
+        /// WebKit's private question for the menu a context click opens. One
+        /// the agent's Control-click asked for would open on the person's
+        /// screen.
+        #[unsafe(method(_webView:getContextMenuFromProposedMenu:forElement:userInfo:completionHandler:))]
+        fn context_menu(
+            &self,
+            view: &WKWebView,
+            proposed: &AnyObject,
+            _: Option<&AnyObject>,
+            _: Option<&AnyObject>,
+            done: &block2::DynBlock<dyn Fn(*const AnyObject)>,
+        ) {
+            let menu = if crate::pointer::asks_for_menu(view) {
+                std::ptr::null()
+            } else {
+                std::ptr::from_ref(proposed)
+            };
+            done.call((menu,));
+        }
+    }
+
     unsafe impl WKUIDelegate for DialogDelegate {
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(

@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey, InspectOptions,
     InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
     RequestDetails, SameSite, TabEvent, TabEventKind, TabId, TabInfo, TrafficPoint,
 };
@@ -976,6 +976,19 @@ impl HostedViews {
                 revision: 0,
             });
         }
+        if matches!(&call.call, HostOp::ReleaseKeys) {
+            if let Some(tab) = tab {
+                if let Some(page) = &tab.page {
+                    ctx.release_keys(page).await?;
+                }
+                return Ok(Answer::live(tab.clone(), HostResult::Done));
+            }
+            return Ok(Answer {
+                state: None,
+                outcome: HostResult::Done,
+                revision: 0,
+            });
+        }
         let tab = tab.ok_or_else(|| EngineError::UnknownTab(call.tab.clone()))?;
         if matches!(&call.call, HostOp::CloseTab) {
             if let Some(page) = &tab.page {
@@ -1064,6 +1077,8 @@ impl HostedViews {
             HostOp::Click { .. }
             | HostOp::Type { .. }
             | HostOp::Press { .. }
+            | HostOp::KeyDown { .. }
+            | HostOp::KeyUp { .. }
             | HostOp::Fill { .. }
             | HostOp::FillLogin { .. }
             | HostOp::SelectOption { .. }
@@ -1154,6 +1169,16 @@ impl HostedViews {
             HostOp::Press { r#ref, key } => {
                 let key = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::KeyDown { key } => {
+                let key = HeldKey::parse(key, 0).map_err(EngineError::Engine)?;
+                ctx.key_down(page, &key).await?;
+                HostResult::Done
+            }
+            HostOp::KeyUp { key } => {
+                let key = HeldKey::parse(key, 0).map_err(EngineError::Engine)?;
+                ctx.key_up(page, &key).await?;
                 HostResult::Done
             }
             HostOp::Fill { r#ref, text } => HostResult::Filled {
@@ -1324,6 +1349,7 @@ impl HostedViews {
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::ReleasePointer
+            | HostOp::ReleaseKeys
             | HostOp::Wake
             | HostOp::Stop
             | HostOp::Console

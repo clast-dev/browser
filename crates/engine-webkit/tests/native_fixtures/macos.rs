@@ -24,6 +24,8 @@ mod console;
 mod drag;
 #[path = "full_page.rs"]
 mod full_page;
+#[path = "held_keys.rs"]
+mod held_keys;
 #[path = "../../../../tests/support/inspect.rs"]
 mod inspect;
 #[path = "keys.rs"]
@@ -97,6 +99,7 @@ pub(super) fn run() {
         pointer::exercise_pointer(mtm, &runtime, &run_loop);
         drag::exercise_drag(mtm, &runtime, &run_loop);
         keys::exercise_keys(mtm, &runtime, &run_loop);
+        held_keys::exercise_held_keys(mtm, &runtime, &run_loop);
         sign_in::exercise_sign_in(mtm, &runtime, &run_loop);
         full_page::exercise_full_page(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
@@ -940,6 +943,7 @@ async fn exercise(engine: WebKitEngine, urls: [String; 5]) {
         Capability::SnapshotRoot,
         Input,
         Capability::Press,
+        Capability::KeyHold,
         Capability::Fill,
         Capability::SelectOption,
         Capability::Paste,

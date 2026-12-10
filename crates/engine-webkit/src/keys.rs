@@ -1,13 +1,16 @@
-//! Native key and text input for `press` and `fill`. The events go straight
-//! to the tab's view, never through the window server, so the page sees
-//! trusted input while the person's frontmost app, key window and cursor
-//! stay as they are. The view needs no focus and its app no activation.
+//! Native key and text input for `press`, `key_down`, `key_up` and `fill`.
+//! The events go straight to the tab's view, never through the window
+//! server, so the page sees trusted input while the person's frontmost app,
+//! key window, keyboard and cursor stay as they are. The view needs no focus
+//! and its app no activation. A held key is recorded per view, and the held
+//! modifiers go into that view's later key and mouse events only.
 
-use clast_browser_engine::{ALT, CONTROL, Chord, META, Result, SHIFT};
+use clast_browser_engine::{ALT, CONTROL, Chord, HeldKey, Key, META, Result, SHIFT};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadOnly as _, msg_send};
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::ptr::{self, NonNull};
 
 use block2::RcBlock;
@@ -18,6 +21,7 @@ use objc2_web_kit::{
 };
 
 use crate::page::{engine as page_error, evaluate_script};
+use crate::pointer::address;
 
 /// `(DOM code, macOS virtual key code, characters, extra flags)` for keys
 /// whose characters are not the text they type.
@@ -44,8 +48,24 @@ const LETTERS: [u16; 26] = [
 ];
 const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
 
-/// The fields of the `NSEvent` a chord sends.
-#[derive(Debug, PartialEq)]
+/// Each modifier's bit, the macOS virtual key code of its left key, and the
+/// flag an event carries while it is down.
+const MODIFIERS: [(u8, u16, NSEventModifierFlags); 4] = [
+    (ALT, 58, NSEventModifierFlags::Option),
+    (CONTROL, 59, NSEventModifierFlags::Control),
+    (META, 55, NSEventModifierFlags::Command),
+    (SHIFT, 56, NSEventModifierFlags::Shift),
+];
+
+fn flags(modifiers: u8) -> NSEventModifierFlags {
+    MODIFIERS
+        .iter()
+        .filter(|m| modifiers & m.0 != 0)
+        .fold(NSEventModifierFlags::empty(), |flags, m| flags | m.2)
+}
+
+/// The fields of the `NSEvent` a key sends.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NativeKey {
     pub code: u16,
     pub characters: String,
@@ -53,20 +73,9 @@ pub(crate) struct NativeKey {
     pub flags: NSEventModifierFlags,
 }
 
-pub(crate) fn native(chord: &Chord) -> NativeKey {
-    let modifiers = chord.modifiers(true);
-    let mut flags = NSEventModifierFlags::empty();
-    for (bit, flag) in [
-        (ALT, NSEventModifierFlags::Option),
-        (CONTROL, NSEventModifierFlags::Control),
-        (META, NSEventModifierFlags::Command),
-        (SHIFT, NSEventModifierFlags::Shift),
-    ] {
-        if modifiers & bit != 0 {
-            flags |= flag;
-        }
-    }
-    let key = &chord.key;
+/// `key` while `modifiers` are down.
+fn native(key: &Key, modifiers: u8) -> NativeKey {
+    let mut flags = flags(modifiers);
     if let Some(&(_, code, characters, function)) = NAMED.iter().find(|n| n.0 == key.code.as_str())
     {
         if function {
@@ -95,7 +104,12 @@ pub(crate) fn native(chord: &Chord) -> NativeKey {
     } else {
         DIGITS[usize::from(c as u8 - b'0')]
     };
-    let unmodified = key.key.clone();
+    // A held Shift capitalises a letter parsed without it.
+    let unmodified = if modifiers & SHIFT != 0 {
+        key.key.to_ascii_uppercase()
+    } else {
+        key.key.clone()
+    };
     // Control turns a letter into its control character, which AppKit's
     // key bindings read (Control+A moves to the line's start).
     let characters = if modifiers & CONTROL != 0 && lower.is_ascii_lowercase() {
@@ -111,9 +125,23 @@ pub(crate) fn native(chord: &Chord) -> NativeKey {
     }
 }
 
+/// A held key going down or up, with `modifiers` down after the change. A
+/// modifier key has no characters.
+fn held_native(held: &HeldKey, modifiers: u8) -> NativeKey {
+    match MODIFIERS.iter().find(|m| m.0 == held.modifier) {
+        Some(&(_, code, _)) => NativeKey {
+            code,
+            characters: String::new(),
+            unmodified: String::new(),
+            flags: flags(modifiers),
+        },
+        None => native(&held.key, modifiers),
+    }
+}
+
 /// `Mod+A` on macOS: a menu shortcut, which the view never sees as one.
-fn selects_all(chord: &Chord) -> bool {
-    chord.modifiers(true) == META && chord.key.code == "KeyA"
+fn selects_all(key: &Key, modifiers: u8) -> bool {
+    modifiers == META && key.code == "KeyA"
 }
 
 /// Keeps the latest trusted keydown, so that its `defaultPrevented` can be
@@ -151,16 +179,19 @@ pub(crate) fn install(config: &WKWebViewConfiguration) {
 /// events and scripts to it in order, so its answer follows the events.
 const SETTLE: &str = "'settled'";
 
-/// Presses `chord` in the view's focused element. `ready` runs right
-/// before the keydown, after the arming script: an error sends no key.
-pub(crate) fn press(
+/// Sends `key`'s keydown, `kind` [`NSEventType::FlagsChanged`] for a
+/// modifier. With `select_all`, an unhandled ⌘A then selects all, as the Edit
+/// menu would. `ready` runs right before the event, after the arming script:
+/// an error sends no key. `done` gets the event, in flight until [`finish`],
+/// and whether the page answered after it.
+fn go_down(
     view: Retained<WKWebView>,
-    chord: Chord,
+    key: NativeKey,
+    kind: NSEventType,
+    select_all: bool,
     ready: impl FnOnce(&WKWebView) -> Result<()> + 'static,
-    done: impl FnOnce(Result<()>) + 'static,
+    done: impl FnOnce(Result<(Retained<NSEvent>, Result<()>)>) + 'static,
 ) {
-    let select_all = selects_all(&chord);
-    let key = native(&chord);
     let arm = if select_all { ARM } else { SETTLE };
     evaluate_script(&view.clone(), arm, move |armed| {
         if let Err(e) = armed.and_then(|_| ready(&view)) {
@@ -170,7 +201,7 @@ pub(crate) fn press(
         // A keydown handler's dialog ends the call; the select-all below
         // would then come after the answer, as input nobody waits for.
         let dialogs = crate::dialog::opened_count(&view);
-        let down_event = match send(&view, &key, NSEventType::KeyDown) {
+        let down_event = match send(&view, &key, kind) {
             Ok(event) => event,
             Err(e) => {
                 done(Err(e));
@@ -191,6 +222,35 @@ pub(crate) fn press(
                     let _: () = msg_send![&*view, selectAll: None::<&AnyObject>];
                 }
             }
+            done(Ok((down_event, down.map(drop))));
+        });
+    });
+}
+
+/// Presses `chord` in the view's focused element, with the view's held
+/// modifiers down too. `ready` runs right before the keydown: an error sends
+/// no key.
+pub(crate) fn press(
+    view: Retained<WKWebView>,
+    chord: Chord,
+    ready: impl FnOnce(&WKWebView) -> Result<()> + 'static,
+    done: impl FnOnce(Result<()>) + 'static,
+) {
+    let modifiers = chord.modifiers(true) | held_modifiers(&view);
+    let select_all = selects_all(&chord.key, modifiers);
+    let key = native(&chord.key, modifiers);
+    let (target, sent) = (view.clone(), key.clone());
+    go_down(
+        target,
+        sent,
+        NSEventType::KeyDown,
+        select_all,
+        ready,
+        move |down| {
+            let (down_event, answered) = match down {
+                Ok(down) => down,
+                Err(e) => return done(Err(e)),
+            };
             // The key comes up even when the page failed to answer.
             let up = send(&view, &key, NSEventType::KeyUp);
             // WebKit's answer to each key event, and so any re-send, comes
@@ -199,10 +259,142 @@ pub(crate) fn press(
                 let mut events = vec![down_event];
                 events.extend(up.as_ref().ok().cloned());
                 finish(&events);
-                done(down.and(up.map(|_| ())).and(settled).map(|_| ()));
+                done(answered.and(up.map(|_| ())).and(settled.map(drop)));
             });
-        });
+        },
+    );
+}
+
+thread_local! {
+    /// The keys left down in each view (its address), in press order.
+    static HELD: RefCell<HashMap<usize, Vec<HeldKey>>> = RefCell::default();
+}
+
+fn modifiers_of(keys: &[HeldKey]) -> u8 {
+    keys.iter().fold(0, |m, k| m | k.modifier)
+}
+
+pub(crate) fn held_modifiers(view: &WKWebView) -> u8 {
+    // A tab can outlive this thread's storage when the process ends.
+    HELD.try_with(|held| {
+        held.borrow()
+            .get(&address(view))
+            .map_or(0, |keys| modifiers_of(keys))
+    })
+    .unwrap_or_default()
+}
+
+/// The flags a mouse event of `view` carries for its held modifiers.
+pub(crate) fn held_flags(view: &WKWebView) -> NSEventModifierFlags {
+    flags(held_modifiers(view))
+}
+
+/// Presses `key` in the view's focused element and leaves it down. `ready`
+/// as for [`press`].
+pub(crate) fn down(
+    view: Retained<WKWebView>,
+    key: HeldKey,
+    ready: impl FnOnce(&WKWebView) -> Result<()> + 'static,
+    done: impl FnOnce(Result<()>) + 'static,
+) {
+    let modifiers = held_modifiers(&view) | key.modifier;
+    let kind = if key.modifier == 0 {
+        NSEventType::KeyDown
+    } else {
+        NSEventType::FlagsChanged
+    };
+    let native = held_native(&key, modifiers);
+    let select_all = key.modifier == 0 && selects_all(&key.key, modifiers);
+    let record = move |view: &WKWebView| {
+        ready(view)?;
+        // Recorded first: a send that fails still gets the key released.
+        HELD.with_borrow_mut(|held| held.entry(address(view)).or_default().push(key));
+        Ok(())
+    };
+    go_down(
+        view.clone(),
+        native,
+        kind,
+        select_all,
+        record,
+        move |down| match down {
+            Ok((event, answered)) => evaluate_script(&view, SETTLE, move |settled| {
+                finish(&[event]);
+                done(answered.and(settled.map(drop)));
+            }),
+            Err(e) => done(Err(e)),
+        },
+    );
+}
+
+/// Takes the held key `code` off the record and sends its release; `None`
+/// when the view does not hold it.
+fn let_up(view: &WKWebView, code: &str) -> Option<Result<Retained<NSEvent>>> {
+    let (key, modifiers) = HELD
+        .try_with(|held| {
+            let mut held = held.borrow_mut();
+            let keys = held.get_mut(&address(view))?;
+            let key = keys.remove(keys.iter().position(|k| k.key.code == code)?);
+            let modifiers = modifiers_of(keys);
+            if keys.is_empty() {
+                held.remove(&address(view));
+            }
+            Some((key, modifiers))
+        })
+        .ok()
+        .flatten()?;
+    let kind = if key.modifier == 0 {
+        NSEventType::KeyUp
+    } else {
+        NSEventType::FlagsChanged
+    };
+    Some(send(view, &held_native(&key, modifiers), kind))
+}
+
+/// Releases the held key `code`; done at once when the view no longer holds
+/// it.
+pub(crate) fn up(view: Retained<WKWebView>, code: &str, done: impl FnOnce(Result<()>) + 'static) {
+    match let_up(&view, code) {
+        Some(Ok(event)) => evaluate_script(&view, SETTLE, move |settled| {
+            finish(&[event]);
+            done(settled.map(drop));
+        }),
+        other => done(other.transpose().map(drop)),
+    }
+}
+
+fn last_held(view: &WKWebView) -> Option<String> {
+    HELD.try_with(|held| {
+        let held = held.borrow();
+        held.get(&address(view))?.last().map(|k| k.key.code.clone())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Releases every key held in `view`, the last pressed first, each once the
+/// page has the one before.
+pub(crate) fn release(view: Retained<WKWebView>, done: impl FnOnce(Result<()>) + 'static) {
+    let Some(code) = last_held(&view) else {
+        return done(Ok(()));
+    };
+    up(view.clone(), &code, move |released| match released {
+        Ok(()) => release(view, done),
+        Err(e) => {
+            release_now(&view);
+            done(Err(e));
+        }
     });
+}
+
+/// Releases every key held in `view` without waiting for the page: the view
+/// is about to detach or close, or a dialog blocks its page.
+pub(crate) fn release_now(view: &WKWebView) {
+    while let Some(code) = last_held(view) {
+        if let Some(Ok(event)) = let_up(view, &code) {
+            finish(&[event]);
+        }
+    }
 }
 
 /// Inserts `text` at the view's selection, as typing or a paste does.
@@ -288,7 +480,10 @@ fn send(view: &WKWebView, key: &NativeKey, kind: NSEventType) -> Result<Retained
     .ok_or_else(|| page_error("AppKit made no key event"))?;
     drop_resends();
     SENT.with_borrow_mut(|sent| sent.push(event.clone()));
-    if kind == NSEventType::KeyUp {
+    // WebKit reads from the flags whether a modifier went down or up.
+    if kind == NSEventType::FlagsChanged {
+        view.flagsChanged(&event);
+    } else if kind == NSEventType::KeyUp {
         view.keyUp(&event);
     // ⌘ shortcuts reach a view as key equivalents first; WebKit hands the
     // page those it does not perform back as ordinary key presses.
@@ -305,7 +500,29 @@ mod tests {
     use super::*;
 
     fn key(chord: &str) -> NativeKey {
-        native(&chord.parse().unwrap())
+        let chord: Chord = chord.parse().unwrap();
+        native(&chord.key, chord.modifiers(true))
+    }
+
+    fn selects(chord: &str) -> bool {
+        let chord: Chord = chord.parse().unwrap();
+        selects_all(&chord.key, chord.modifiers(true))
+    }
+
+    #[test]
+    fn held_modifiers_apply_to_later_keys_and_a_modifier_types_nothing() {
+        let a: Chord = "a".parse().unwrap();
+        let shifted = native(&a.key, SHIFT);
+        assert_eq!(shifted.characters, "A");
+        assert_eq!(shifted.flags, NSEventModifierFlags::Shift);
+        let shift = held_native(&HeldKey::parse("Shift", 0).unwrap(), SHIFT);
+        assert_eq!((shift.code, shift.characters.as_str()), (56, ""));
+        assert_eq!(shift.flags, NSEventModifierFlags::Shift);
+        let enter = held_native(&HeldKey::parse("Enter", 0).unwrap(), META);
+        assert_eq!(
+            (enter.code, enter.flags),
+            (36, NSEventModifierFlags::Command)
+        );
     }
 
     #[test]
@@ -338,9 +555,9 @@ mod tests {
 
     #[test]
     fn only_mod_a_selects_all() {
-        assert!(selects_all(&"Mod+A".parse().unwrap()));
-        assert!(selects_all(&"Meta+a".parse().unwrap()));
-        assert!(!selects_all(&"Mod+Shift+A".parse().unwrap()));
-        assert!(!selects_all(&"Control+A".parse().unwrap()));
+        assert!(selects("Mod+A"));
+        assert!(selects("Meta+a"));
+        assert!(!selects("Mod+Shift+A"));
+        assert!(!selects("Control+A"));
     }
 }

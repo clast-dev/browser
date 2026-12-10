@@ -489,9 +489,14 @@
 		markPassword(node);
 		if (operation === 'reach') return JSON.stringify({ status: 'ok' });
 		if (operation === 'click') {
+			// The modifiers `key_down` holds, which click() cannot carry.
+			const held = argument[1];
 			// SVG and MathML elements have no click().
-			if (node.click) node.click();
-			else node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+			if (node.click && !held) node.click();
+			else {
+				const event = { bubbles: true, cancelable: true, composed: true, ...held };
+				node.dispatchEvent(new MouseEvent('click', event));
+			}
 			return JSON.stringify({ status: 'ok' });
 		}
 		if (focused() !== node) {
