@@ -598,13 +598,13 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         capture(&native, "sessions-section");
         // #20: the hover card with the avatar, over the first Active row of
         // the default 960 × 640 window. A synthetic move leaves the person's
-        // cursor alone.
+        // cursor alone. Through the untyped handle (#271): the typed one
+        // holds `Root`, which the move reads.
         let hover = |cx: &mut AsyncApp, at: (f32, f32)| {
-            env.window
-                .update(cx, |_, window, cx| {
-                    window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
-                })
-                .unwrap();
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+            })
+            .unwrap();
         };
         hover(cx, (100., 397.));
         cx.background_executor()
