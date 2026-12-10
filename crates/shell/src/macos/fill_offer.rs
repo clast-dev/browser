@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clast_browser_sdk::Tab;
 use clast_browser_view::LoginForm;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use objc2::Message as _;
+use objc2_foundation::NSPoint;
+use tokio::sync::oneshot;
 
-use super::Shell;
+use super::page_slot::chrome_view;
+use super::{Shell, popup};
 use crate::logins::FillOffer;
 
 /// A tab's offer, shown while the tab is the window's and stays on the page
@@ -116,7 +120,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// The bar offering saved logins: one button per username.
+    /// The bar offering saved logins: a button for each of the first
+    /// usernames, and the rest in a "More…" menu so the bar keeps its width.
     pub(super) fn fill_offer_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pending = self.shown_fill()?;
         let offer = &pending.offer;
@@ -125,7 +130,8 @@ impl Shell {
         let id = SharedString::from(format!("fill-login-{serial}"));
         let theme = cx.theme();
         let single = offer.usernames.len() == 1;
-        let picks = offer.usernames.iter().enumerate().map(|(index, username)| {
+        let (buttons, rest) = split_picks(&offer.usernames);
+        let picks = buttons.iter().enumerate().map(|(index, username)| {
             let label: SharedString = if single {
                 "Fill".into()
             } else {
@@ -135,9 +141,38 @@ impl Shell {
             Button::new((id.clone(), index))
                 .primary()
                 .xsmall()
+                .max_w(px(PICK_MAX_WIDTH))
                 .label(label)
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.answer_fill_offer(serial, Some(&username), cx);
+                }))
+        });
+        let more = (!rest.is_empty()).then(|| {
+            let rest = rest.to_vec();
+            Button::new(SharedString::from(format!("{id}-more")))
+                .primary()
+                .xsmall()
+                .label("More…")
+                .on_click(cx.listener(move |_, click: &ClickEvent, window, cx| {
+                    // A native menu, as a GPUI one would draw under the page.
+                    let Some(view) = chrome_view(window) else {
+                        return;
+                    };
+                    // Below the click, ending at the bar's trailing edge.
+                    let right = view.bounds().size.width - BAR_INSET;
+                    let at = NSPoint::new(right, f64::from(click.position().y));
+                    let (picked, chosen) = oneshot::channel();
+                    popup::show_list(rest.clone(), view.retain(), at, picked);
+                    let rest = rest.clone();
+                    cx.spawn(async move |shell, cx| {
+                        let Ok(index) = chosen.await else {
+                            return;
+                        };
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.answer_fill_offer(serial, Some(&rest[index]), cx);
+                        });
+                    })
+                    .detach();
                 }))
         });
         Some(
@@ -182,11 +217,26 @@ impl Shell {
                                     shell.answer_fill_offer(serial, None, cx);
                                 })),
                         )
-                        .children(picks),
+                        .children(picks)
+                        .children(more),
                 )
                 .into_any_element(),
         )
     }
+}
+
+/// How many usernames get their own button; more go behind "More…".
+const SHOWN_PICKS: usize = 2;
+
+/// The bar's horizontal padding (`px_4`), where its More… menu ends.
+const BAR_INSET: f64 = 16.;
+
+/// The widest a username button gets; a longer name ends in an ellipsis.
+const PICK_MAX_WIDTH: f32 = 180.;
+
+/// The usernames shown as buttons, and the ones the "More…" menu lists.
+fn split_picks(usernames: &[String]) -> (&[String], &[String]) {
+    usernames.split_at(usernames.len().min(SHOWN_PICKS))
 }
 
 fn next_serial() -> u64 {
@@ -263,6 +313,19 @@ mod tests {
                 assert_eq!(tabs(shell), ["t2"]);
             })
             .unwrap();
+    }
+
+    /// The first two usernames get buttons and the rest go in the menu, so
+    /// the bar keeps its width however many logins the site has.
+    #[test]
+    fn many_usernames_go_behind_more() {
+        let names = |count: usize| -> Vec<String> { (0..count).map(|i| format!("u{i}")).collect() };
+        for (count, shown) in [(1, 1), (2, 2), (3, 2), (12, 2)] {
+            let usernames = names(count);
+            let (buttons, rest) = split_picks(&usernames);
+            assert_eq!(buttons, &usernames[..shown]);
+            assert_eq!(rest, &usernames[shown..]);
+        }
     }
 
     /// A new tab's form may be offered before the frame lists the tab; the
