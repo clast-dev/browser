@@ -91,6 +91,15 @@ async fn a_started_service_outlives_the_shell() {
     );
 }
 
+/// The daemon looks for the app beside itself (#23).
+#[test]
+fn the_app_is_built_beside_the_daemon() {
+    assert_eq!(
+        daemon::build_daemon().with_file_name("clast-browser-shell"),
+        Path::new(env!("CARGO_BIN_EXE_clast-browser-shell"))
+    );
+}
+
 #[tokio::test]
 async fn a_running_service_is_attached_not_started_again() {
     let (_daemon, endpoint) = daemon::start().await;

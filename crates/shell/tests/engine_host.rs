@@ -36,16 +36,7 @@ async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
 #[tokio::test]
 async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() {
     let _one = only_store_user().await;
-    let shell = env!("CARGO_BIN_EXE_clast-browser-shell");
     let (_daemon, endpoint) = daemon::start().await;
-    // The daemon looks for the app beside itself.
-    let beside = daemon::build_daemon().with_file_name("clast-browser-shell");
-    assert_eq!(
-        beside,
-        Path::new(shell),
-        "the app is built beside the daemon"
-    );
-
     let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
 
     let owner =

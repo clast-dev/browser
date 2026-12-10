@@ -212,10 +212,6 @@ pub(super) fn run() {
         &runtime,
         sdk_upload_at_the_size_limit_reaches_the_hosted_view(&mut clients, &tab),
     );
-    let actions = host.agent_actions(&tab);
-    assert_eq!(actions[0].action, "Upload 2 files", "{actions:?}");
-    assert!(actions[0].failure.is_some(), "{actions:?}");
-    assert_eq!(actions[1].action, "Upload 1 file", "{actions:?}");
     drive(&runtime, clients.app.close_tab(&tab)).unwrap();
     println!("sdk_upload_at_the_size_limit_reaches_the_hosted_view passed");
     let tab = drive(

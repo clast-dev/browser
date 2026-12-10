@@ -270,9 +270,8 @@ impl Shell {
     }
 
     /// Imports the selected profile's saved logins into the login store
-    /// (#103). Also used by the native shell check.
-    #[doc(hidden)]
-    pub fn start_password_import(&mut self, cx: &mut Context<Self>) {
+    /// (#103).
+    fn start_password_import(&mut self, cx: &mut Context<Self>) {
         if self.cookie_import.busy || self.password_import.busy {
             return;
         }
@@ -327,12 +326,6 @@ impl Shell {
         })
         .detach();
         cx.notify();
-    }
-
-    /// Reports the password import's result, for native checks.
-    #[doc(hidden)]
-    pub fn password_import_result(&self) -> Option<&Result<String, String>> {
-        self.password_import.result.as_ref()
     }
 
     /// Starts the selected import. Also used by the native shell check.
@@ -400,5 +393,131 @@ impl Shell {
     #[doc(hidden)]
     pub fn cookie_import_result(&self) -> Option<&Result<String, String>> {
         self.cookie_import.result.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use gpui::TestAppContext;
+    use rusqlite::Connection;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::logins::{Login, Site};
+    use crate::macos::passwords::marked::Marked;
+
+    struct FixtureKey;
+
+    impl KeySource for FixtureKey {
+        fn password(&self, browser: Browser) -> Result<Vec<u8>, String> {
+            assert_eq!(browser, Browser::Chrome);
+            Ok(b"fixture-safe-storage-password".to_vec())
+        }
+    }
+
+    /// A Chrome profile with one website login, one app login and one
+    /// never-saved site.
+    fn chrome_logins(support: &Path) -> Connection {
+        let chrome = support.join("Google/Chrome");
+        std::fs::create_dir_all(chrome.join("Default")).unwrap();
+        std::fs::write(
+            chrome.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}"#,
+        )
+        .unwrap();
+        let db = Connection::open(chrome.join("Default/Login Data")).unwrap();
+        // v10 fixture passwords under FixtureKey: `chrome-ada`.
+        db.execute_batch(
+            "CREATE TABLE logins(origin_url VARCHAR NOT NULL, action_url VARCHAR,
+               username_element VARCHAR, username_value VARCHAR, password_element VARCHAR,
+               password_value BLOB, signon_realm VARCHAR NOT NULL, date_created INTEGER NOT NULL,
+               blacklisted_by_user INTEGER NOT NULL, date_password_modified INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO logins VALUES
+               ('https://shop.clast.test/login', '', 'u', 'ada', 'p',
+                x'763130528b472cabea7a542dce92e47d940342', 'https://shop.clast.test/',
+                13300000000000000, 0, 13300000000000000),
+               ('android://hash@com.clast.app/', '', 'u', 'ada', 'p',
+                x'763130528b472cabea7a542dce92e47d940342', 'android://hash@com.clast.app/',
+                13300000000000000, 0, 0),
+               ('https://never.clast.test/', '', 'u', '', 'p', x'', 'https://never.clast.test/',
+                13300000000000000, 1, 0);",
+        )
+        .unwrap();
+        db
+    }
+
+    /// #103: Settings imports the profile's saved logins into the Keychain
+    /// store. A login edited here after the source's last change survives a
+    /// re-import; a later change in the source replaces it.
+    #[gpui::test]
+    fn password_import_keeps_a_newer_local_edit_and_takes_a_newer_source(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let support = tempfile::tempdir().unwrap();
+        let db = chrome_logins(support.path());
+        let marked = Marked::new("import");
+        let store = &marked.0;
+        let state = tempfile::tempdir().unwrap();
+        let preferences = Some(state.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.logins = store.clone();
+                shell.show_cookie_import_fixture(support.path(), Arc::new(FixtureKey), window, cx);
+            })
+            .unwrap();
+        let import = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| shell.start_password_import(cx))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, _| shell.password_import.result.clone())
+                .unwrap()
+                .expect("the import finished")
+                .unwrap()
+        };
+        let summary = |imported, kept| {
+            format!(
+                "Google Chrome · Personal: Imported {imported}. Kept {kept}. \
+                 Skipped 2 (1 never saved, 1 not a website)."
+            )
+        };
+        let ada = Login {
+            site: Site::parse("https://shop.clast.test").unwrap(),
+            username: "ada".into(),
+        };
+
+        assert_eq!(import(cx), summary(1, 0));
+        assert_eq!(store.list().unwrap(), vec![ada.clone()]);
+        assert_eq!(store.password(&ada).unwrap(), "chrome-ada");
+
+        // Edited here after the source's last change (2022): kept.
+        store.change(&ada, "ada", Some("edited-here")).unwrap();
+        assert_eq!(import(cx), summary(0, 1));
+        assert_eq!(store.password(&ada).unwrap(), "edited-here");
+
+        // Changed in the source after that edit: replaced.
+        let later = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        db.execute(
+            "UPDATE logins SET date_password_modified = ?1,
+               password_value = x'76313071dd060df1a8f18d81e5e93550b7cc8e8c4ab66fb466d3973cc69f222211729d'
+             WHERE origin_url = 'https://shop.clast.test/login'",
+            [((later + 11_644_473_600) * 1_000_000) as i64],
+        )
+        .unwrap();
+        assert_eq!(import(cx), summary(1, 0));
+        assert_eq!(store.password(&ada).unwrap(), "chrome-ada-newer");
+        assert_eq!(store.list().unwrap().len(), 1);
+        marked.close();
     }
 }

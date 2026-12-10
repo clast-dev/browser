@@ -43,10 +43,15 @@ clast-browser-engine = { workspace = true, features = ["fake"] }
 clast-browser-service.workspace = true
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSGraphicsContext", "NSRunningApplication", "NSScreen", "NSWorkspace", "libc"] }
-objc2-foundation = { workspace = true, features = ["block2", "NSDictionary", "NSNotification", "NSOperation"] }
-objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWebView"] }
+objc2-foundation = { workspace = true, features = ["block2", "NSDictionary", "NSNotification", "NSOperation", "NSUUID"] }
+objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWebsiteDataStore", "WKWebView"] }
 png.workspace = true
 rusqlite.workspace = true
+
+# Needs no window: WebKit only needs the main thread.
+[[test]]
+name = "site_cookies"
+harness = false
 
 # Window tests: `test = false` keeps them out of plain `cargo test`
 # (AGENTS.md, "Gates").
