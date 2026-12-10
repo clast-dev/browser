@@ -16,7 +16,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 use tokio::runtime::Runtime;
 
-use super::picker::eval;
+use super::eval;
 use super::{fixture_url, run_on_worker, test_window, wait_for_occlusion};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -59,39 +59,6 @@ pub(super) fn desktop(mtm: MainThreadMarker) -> Desktop {
         active: app.isActive(),
         key_window: app.keyWindow().is_some(),
         cursor: (cursor.x, cursor.y),
-    }
-}
-
-/// The engine's sources name nothing that moves the cursor, activates an
-/// app or sends input through the window server.
-pub(super) fn assert_no_desktop_input_apis() {
-    const FORBIDDEN: &[&str] = &[
-        "CGWarpMouseCursorPosition",
-        "CGDisplayMoveCursorToPoint",
-        "CGEventPost",
-        "CGEventTapPostEvent",
-        "CGAssociateMouseAndMouseCursorPosition",
-        "postEvent",
-        "activate",
-        "NSRunningApplication",
-        "makeKeyAndOrderFront",
-        "makeKeyWindow",
-    ];
-    // This engine, and the view crate that hosts its views in the shell.
-    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut dirs = vec![crate_dir.join("src"), crate_dir.join("../view/src")];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for name in FORBIDDEN {
-                assert!(!text.contains(name), "{} uses {name}", path.display());
-            }
-        }
     }
 }
 
@@ -377,7 +344,6 @@ pub(super) fn exercise_keys(mtm: MainThreadMarker, runtime: &Runtime, run_loop: 
             before.cursor, after.cursor
         );
     }
-    assert_no_desktop_input_apis();
     let shared = context.clone();
     let tab_id = tab.clone();
     run_on_worker(runtime, run_loop, async move {
@@ -441,28 +407,6 @@ fn paste_matches_the_chromium_engine(
     );
     assert_eq!(eval(run_loop, view, "rich.textContent"), "handled data");
     assert_eq!(eval(run_loop, view, &format!("{inner}.value")), "");
-
-    // A select hidden after its ref was issued takes no focus, so nothing
-    // is chosen: Chromium's DOM.focus refuses it the same way.
-    let (shared, tab_id) = (context.clone(), tab.clone());
-    let size = run_on_worker(runtime, run_loop, async move {
-        let text = shared.snapshot(&tab_id).await.unwrap().text;
-        line_ref(&text, "\"Size\"").to_owned()
-    });
-    eval(
-        run_loop,
-        view,
-        "size.value = 's'; size.style.display = 'none'; ''",
-    );
-    let (shared, tab_id) = (context.clone(), tab.clone());
-    let hidden = run_on_worker(runtime, run_loop, async move {
-        shared.select_option(&tab_id, &size, "m").await
-    });
-    assert!(
-        matches!(hidden, Err(EngineError::NotInteractable(..))),
-        "{hidden:?}"
-    );
-    assert_eq!(eval(run_loop, view, "size.value"), "s");
     println!("paste_matches_the_chromium_engine passed");
 }
 

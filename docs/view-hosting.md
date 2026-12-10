@@ -301,26 +301,29 @@ thread. The host sets its frame and can add it to its own `NSView` hierarchy
 or remove it. The context owns navigation and its delegate. Closing the tab
 detaches the view.
 
-From `browser/`, run
+Two programs run it. Both pump AppKit on the main thread and run engine
+calls on a Tokio worker. `context_fixtures` keeps its views in no window, so
+`cargo test --locked` runs it: it navigates, snapshots, captures a rendered
+PNG, clicks and types with the view unparented. Such a view gets script
+messages, timers and a call's typed input, but no focus events and no
+animation frames. `native_fixtures` needs the desktop:
 `cargo test --locked -p clast-browser-engine-webkit --test native_fixtures`
-in a logged-in macOS desktop session. The fixture pumps AppKit on the main
-thread and runs engine calls on a Tokio worker. It navigates, snapshots,
-captures a rendered PNG, clicks and types with the view unparented, visible
-in a host window and fully covered by a second opaque window. It checks
+in a logged-in macOS session drives the same page with the view visible in a
+host window and fully covered by a second opaque window. It checks
 `NSWindow.occlusionState` before and after the covered run, then verifies
 that closing the tab removed the view from the host.
 
 The native picker fixture delivers AppKit mouse events to the owned view and
 checks the resulting `Context::events` stream. It uses the same counter,
-pointer-events and modal fixtures as Chromium. The page-world probe checks
-that both the controller and its message handler are absent and that
-synthetic DOM input leaves the pick active.
+pointer-events and modal fixtures as Chromium. The page-world probe in
+`context_fixtures` checks that both the controller and its message handler
+are absent and that synthetic DOM input leaves the pick active.
 
 The native pointer fixture (#817) places points on `pointer.html` with the
 shared geometry scripts and sends AppKit mouse events straight to the view
 in a window that is not key: a dragged box reads back from the canvas as
-trusted, a hover and a click land on their points, and refusals name their
-cause. The fixture clicks a point clipped by two nested scrollports and
+trusted, and a hover and a click land on their points (`context_fixtures`
+checks that refusals name their cause). The fixture clicks a point clipped by two nested scrollports and
 checks wheel scrolling over both an inner scroller and page content.
 After placement scrolls, it gives WebKit a rendering update to refresh
 wheel hit regions before it maps and checks the final points. WebKit reads
