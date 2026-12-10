@@ -3650,6 +3650,9 @@ async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
     .await;
     let mut alice = service.workspace().await;
     let mut bob = service.workspace().await;
+    // Each session's browser is counted as soon as its page loads: the other
+    // one may sleep after 1 s while a loaded runner opens this page (#334).
+    let mut first = Vec::new();
     for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
         let tab = ws
             .open_tab(Some(&format!("{base}/storage.html?set={user}")))
@@ -3658,16 +3661,17 @@ async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
         let page = ws.snapshot(&tab).await.unwrap().content.text;
         let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
         assert!(page.contains(&signed_in), "{page}");
+        first.push(new_browser(&service, &first));
     }
-    let first = service.browsers();
-    assert_eq!(first.len(), 2, "one browser per session: {first:?}");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !service.browsers().is_empty() {
         assert!(Instant::now() < deadline, "the idle browsers never slept");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // A page that sets nothing reads each session's own account back.
+    // A page that sets nothing reads each session's own account back, each
+    // in a new browser of its own.
+    let mut seen = first.clone();
     for (ws, user) in [(&mut alice, "alice"), (&mut bob, "bob")] {
         let tab = ws
             .open_tab(Some(&format!("{base}/storage.html")))
@@ -3676,12 +3680,25 @@ async fn sessions_keep_their_own_logins_across_a_browser_sleep() {
         let page = ws.snapshot(&tab).await.unwrap().content.text;
         let signed_in = format!("cookies: [probe={user}] storage: [{user}]");
         assert!(page.contains(&signed_in), "{page}");
+        seen.push(new_browser(&service, &seen));
     }
-    let woken = service.browsers();
-    assert!(
-        woken.len() == 2 && woken.iter().all(|pid| !first.contains(pid)),
-        "{first:?} then {woken:?}"
+}
+
+/// The one browser running now that is not in `known`: the browser of the
+/// session whose page just loaded. A browser in `known` may have slept since.
+fn new_browser(service: &Service, known: &[u32]) -> u32 {
+    let running = service.browsers();
+    let new: Vec<u32> = running
+        .iter()
+        .copied()
+        .filter(|pid| !known.contains(pid))
+        .collect();
+    assert_eq!(
+        new.len(),
+        1,
+        "one browser per session: {running:?}, known {known:?}"
     );
+    new[0]
 }
 
 /// A workspace that stays asleep while another wakes a browser keeps its
