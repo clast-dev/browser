@@ -59,6 +59,10 @@ type Headers = Vec<(String, String)>;
 struct Entry {
     request: NetworkRequest,
     number: u64,
+    /// The tab's committed documents when it was sent: a subresource belongs
+    /// to the document committed then, even if a newer load was already on
+    /// its way.
+    revision: u64,
     main_frame: bool,
     document_url: Option<String>,
     redirected: bool,
@@ -174,6 +178,7 @@ impl Log {
                 messages: None,
             },
             number: self.recorded,
+            revision: self.revision.get(),
             main_frame: load.main_frame,
             document_url: load.document_url,
             redirected: false,
@@ -278,7 +283,11 @@ impl Log {
             .find(|entry| entry.request.id == id)
             .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
         let document = self.documents.iter().rev().find(|d| d.commits == revision);
-        let current = document.is_some_and(|document| entry.number >= document.number);
+        // A main-frame load is sent before it commits; anything else must
+        // have been sent while this document was the committed one.
+        let current = document.is_some_and(|document| {
+            entry.number >= document.number && (entry.main_frame || entry.revision == revision)
+        });
         let source = match &*entry.request.resource_type {
             _ if !current => {
                 return Err(unavailable(id, "it belongs to a document that is gone"));
@@ -881,6 +890,20 @@ mod tests {
             Source::Document
         ));
         assert!(log.body_target("3001", 2).is_ok());
+    }
+
+    #[test]
+    fn a_request_the_old_page_sent_during_a_navigation_stays_with_it() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        log.sent(main_load(2, "http://b/", "Document", true));
+        // The old page still loads while the new one is provisional.
+        log.sent(main_load(3, "http://a/late.js", "Script", false));
+        log.revision.set(2);
+        log.sent(main_load(4, "http://b/app.js", "Script", false));
+        assert!(log.body_target("3", 2).is_err());
+        assert!(log.body_target("4", 2).is_ok());
     }
 
     #[test]
