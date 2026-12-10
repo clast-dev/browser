@@ -18,6 +18,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSURL};
 use tokio::runtime::Runtime;
 
+#[path = "bodies.rs"]
+mod bodies;
 #[path = "console.rs"]
 mod console;
 #[path = "drag.rs"]
@@ -83,6 +85,7 @@ pub(super) fn run() {
             dialogs_block_the_page_until_answered(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             network::requests_are_recorded_as_on_chromium(&engine).await;
+            bodies::response_bodies_are_read_without_asking_again(&engine).await;
             snapshots_read_and_act_like_every_other_engine(&engine).await;
             let context = engine.create_context().await.unwrap();
             inspect::assert_inspects(&context, &fixture_url("inspect.html")).await;
@@ -1358,7 +1361,7 @@ async fn assert_locates(context: &impl Context, tab: &TabId, reference: &str) {
 }
 
 async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
-    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Network};
+    use Capability::{Budget, ChromiumRecord, ChromiumTrace};
 
     let artifacts = tempfile::tempdir().expect("create disposable artifact directory");
     let trace = artifacts.path().join("trace.json");
@@ -1369,7 +1372,11 @@ async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
     assert_unsupported(ChromiumRecord, context.record_stop(tab).await);
     assert!(!trace.exists() && !recording.exists());
 
-    assert_unsupported(Network, context.response_body(tab, "request", 10).await);
+    let unknown = context.response_body(tab, "request", 10).await.unwrap_err();
+    assert!(
+        matches!(unknown, EngineError::UnknownRequest(_)),
+        "{unknown}"
+    );
     assert_unsupported(Budget, context.usage().await);
     assert_unsupported(Budget, context.set_max_loaded_tabs(Some(1)));
 }

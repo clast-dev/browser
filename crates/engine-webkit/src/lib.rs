@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod backstage;
+mod bodies;
 mod console;
 mod cookies;
 mod dialog;
@@ -30,8 +31,9 @@ use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
     EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField,
-    MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded, RequestDetails, Result,
-    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile,
+    MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded, RequestDetails,
+    ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, Traffic,
+    TrafficPoint, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -1255,6 +1257,24 @@ impl Context for WebKitContext {
                 .ok_or(EngineError::Unsupported(Capability::Network))?,
             missed_events: false,
         })
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let id = request.to_owned();
+        let (target, _) =
+            lifecycle::network_record(self.id, tab, Capability::Network, move |net, _| {
+                net.body_target(&id)
+            })
+            .await?;
+        self.on_page(tab, "read a response body", move |view, _, reply| {
+            bodies::read(view, target, max_bytes, reply);
+        })
+        .await
     }
 
     async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {

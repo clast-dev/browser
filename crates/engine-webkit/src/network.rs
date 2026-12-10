@@ -20,6 +20,7 @@ use objc2_foundation::{
 use objc2_web_kit::WKWebView;
 
 use crate::RECORDS_KEPT;
+use crate::bodies::{Source, Target, unavailable};
 use crate::dialog::bounded;
 
 /// The newest requests since the tab opened, whichever document made them.
@@ -228,6 +229,38 @@ impl Log {
             requests: self.recorded,
             messages: 0,
         }
+    }
+
+    /// Where WebKit keeps the body of request `id`, if it keeps it at all: the
+    /// current document's bytes, or a subresource of that document. A fetch,
+    /// an XHR and anything from an earlier document are in neither.
+    fn body_target(&self, id: &str) -> Result<Target> {
+        let entry = self
+            .requests
+            .iter()
+            .rev()
+            .find(|entry| entry.request.id == id)
+            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
+        let document = self.requests.iter().rev().find(|entry| entry.main_frame);
+        let current = document.is_some_and(|document| entry.number >= document.number);
+        let source = match &*entry.request.resource_type {
+            _ if !current => {
+                return Err(unavailable(id, "it belongs to a document that is gone"));
+            }
+            "Document" if document.is_some_and(|d| d.number == entry.number) => Source::Document,
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" => Source::Subresource,
+            kind => {
+                return Err(unavailable(
+                    id,
+                    &format!("WebKit does not keep the response of a {kind} load"),
+                ));
+            }
+        };
+        Ok(Target {
+            request: id.into(),
+            url: entry.request.url.clone(),
+            source,
+        })
     }
 
     /// WebKit can use an id again, so only the hops that led to the newest
@@ -536,6 +569,10 @@ impl NetworkDelegate {
 
     pub(super) fn details(&self, request: &str) -> Result<RequestDetails> {
         self.ivars().borrow().details(request)
+    }
+
+    pub(super) fn body_target(&self, request: &str) -> Result<Target> {
+        self.ivars().borrow().body_target(request)
     }
 
     pub(super) fn point(&self, documents: u64) -> TrafficPoint {
