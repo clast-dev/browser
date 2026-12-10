@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityListRole, NSAppearance,
     NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSScrollView,
-    NSTextField, NSTrackingAreaOptions, NSView, NSWindow,
+    NSTextField, NSTrackingAreaOptions, NSView, NSWindow, NSWindowOcclusionState,
 };
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSString};
 use objc2_web_kit::WKWebView;
@@ -576,10 +576,32 @@ pub(crate) fn run() {
                 })
                 .unwrap();
             let native = chrome.window().unwrap();
-            // An occluded GPUI window does not draw. The active app can raise its
-            // windows at any time, so stay above normal ones.
+            // The active app can raise its windows at any time, so stay above
+            // normal ones.
             native.setLevel(NSFloatingWindowLevel);
             native.orderFrontRegardless();
+            // An occluded GPUI window does not draw, and takes no text until
+            // it has. While another app is full screen this one is on a Space
+            // nobody sees, so draw its frames here.
+            let occluded = native.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                    if !occluded
+                        .occlusionState()
+                        .contains(NSWindowOcclusionState::Visible)
+                    {
+                        // Not `window.update`, which holds the root view
+                        // that drawing renders.
+                        let _ = cx.update_window(*window, |_, window, cx| {
+                            window.draw(cx).clear(cx);
+                        });
+                    }
+                }
+            })
+            .detach();
             let env = Env {
                 window,
                 shell,
