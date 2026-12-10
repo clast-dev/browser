@@ -24,6 +24,7 @@
 	long.onclick = () => record('long ' + prompt('Long?', 'z'.repeat(10000)).length);
 	slow.onclick = () => setTimeout(() => record('slow ' + confirm('Slow?')), 600);
 	field.onmouseup = () => record('mouseup');
+	field.onfocus = () => record('focused');
 	later.onclick = () => setTimeout(() => record('timer ' + confirm('From a timer')), 100);
 	// A page asks to confirm leaving only after the person touched it, and
 	// only once a handler is set.

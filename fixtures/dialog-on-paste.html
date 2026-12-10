@@ -2,6 +2,7 @@
 <title>Dialogs mid-call</title>
 <input id="field" aria-label="Field" />
 <input id="keys" aria-label="Keys" value="hello" />
+<input id="greet" aria-label="Greet" />
 <p id="log"></p>
 <script>
 	const record = (line) => (log.textContent += ' ' + line);
@@ -11,4 +12,6 @@
 	// A ⌘A keydown opens a dialog without preventing the select-all.
 	keys.addEventListener('keydown', (e) => e.metaKey && alert('selecting'));
 	keys.addEventListener('select', () => record('selected'));
+	// A focus handler's dialog, opened by a call's own first script.
+	greet.onfocus = () => alert('greeting');
 </script>
