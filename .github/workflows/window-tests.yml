@@ -34,16 +34,25 @@ jobs:
       skip: ${{ steps.last.outputs.skip }}
       since: ${{ steps.last.outputs.since }}
     steps:
-      # The commit the last finished run on main tested. A scheduled run
-      # skips when it is this commit; a run on demand always tests.
+      # The commit of the newest run on main whose `window` job finished
+      # (passed or failed); a run whose job was skipped or never started
+      # tested nothing. A scheduled run skips when main is still that
+      # commit; a run on demand always tests.
       - name: Last tested commit
         id: last
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          since=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/window-tests.yml/runs?branch=main&per_page=30" \
-            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"pull_request\"
-              and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty")
+          since=
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/window-tests.yml/runs?branch=main&per_page=30" \
+            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"pull_request\"
+              and .status == \"completed\") | \"\(.id) \(.head_sha)\"")
+          while read -r id sha; do
+            [ -n "$id" ] || continue
+            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+              --jq '[.jobs[] | select(.name == "window" and (.conclusion == "success" or .conclusion == "failure"))] | length')
+            if [ "$ran" -gt 0 ]; then since=$sha; break; fi
+          done <<< "$runs"
           echo "since=$since" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$since" = "$GITHUB_SHA" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
