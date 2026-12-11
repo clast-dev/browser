@@ -113,6 +113,7 @@ impl WebKitEngine {
         Capability::Console,
         Capability::Network,
         Capability::RequestDetails,
+        Capability::ResponseBody,
         Capability::Traffic,
     ];
 }

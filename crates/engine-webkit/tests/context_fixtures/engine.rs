@@ -70,6 +70,7 @@ pub(super) async fn exercise_engine(engine: WebKitEngine) {
         Capability::Console,
         Capability::Network,
         Capability::RequestDetails,
+        Capability::ResponseBody,
         Capability::Traffic,
     ];
     let advertised = engine.capabilities();

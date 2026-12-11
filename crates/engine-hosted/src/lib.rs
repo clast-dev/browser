@@ -102,6 +102,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::ResponseBody,
     Capability::Traffic,
     Capability::Pick,
     Capability::Markers,
@@ -872,6 +873,7 @@ impl Shared {
                 | Capability::SelectTab
                 | Capability::SnapshotRoot
                 | Capability::RequestDetails
+                | Capability::ResponseBody
                 | Capability::Traffic
         ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
         if declared && !host.capabilities.contains(&capability) {
@@ -1340,7 +1342,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Console => Capability::Console,
         O::Network => Capability::Network,
         O::RequestDetails { .. } => Capability::RequestDetails,
-        O::ResponseBody { .. } => Capability::Network,
+        O::ResponseBody { .. } => Capability::ResponseBody,
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,

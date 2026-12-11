@@ -366,6 +366,10 @@ and mouse events and its `click` calls only. The native fixture checks that
 another tab and a person's key press do not see it, and that a Control-click
 opens no menu.
 
+It also declares `response_body`, apart from `network`: a host from before
+that call cannot parse it, so the service answers `unsupported` itself for a
+host that does not declare it.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

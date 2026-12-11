@@ -153,15 +153,10 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     .await;
 }
 
-async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
-    let (mut calls, sender) = Host::connect(
-        &env.socket,
-        &env.host_token(token),
-        "webkit",
-        &["open", "network", "traffic"],
-    )
-    .await
-    .unwrap();
+async fn webkit_traffic_host(env: &Env, token: &str, caps: &[&str]) -> JoinHandle<()> {
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(token), "webkit", caps)
+        .await
+        .unwrap();
     tokio::spawn(async move {
         while let Some(call) = calls.next_call().await.unwrap() {
             let point = HostTrafficPoint {
@@ -202,7 +197,7 @@ async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
 async fn webkit_traffic_cursors_are_tab_scoped() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let host = webkit_traffic_host(&env, &token).await;
+    let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
     let mut agent = env.client(&token).await;
     let first = agent.open_tab(None).await.unwrap();
     let other = agent.open_tab(None).await.unwrap();
@@ -228,7 +223,8 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
 async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsupported() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let host = webkit_traffic_host(&env, &token).await;
+    let caps = ["open", "network", "traffic", "response_body"];
+    let host = webkit_traffic_host(&env, &token, &caps).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
     let body = agent.response_body(&tab, "1", None).await.unwrap();
@@ -241,6 +237,20 @@ async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsuppo
             .code(),
         Some(ErrorCode::Unsupported)
     );
+    host.abort();
+}
+
+/// A host from before the call cannot parse it, so it never gets it.
+#[tokio::test]
+async fn a_host_that_does_not_declare_response_bodies_is_not_sent_one() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let refused = agent.response_body(&tab, "1", None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+    assert!(!host.is_finished(), "the host connection stays up");
     host.abort();
 }
 
