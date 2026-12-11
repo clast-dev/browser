@@ -11,7 +11,9 @@ Work the page in Clast Browser through its MCP server, registered as
 prefix (`mcp__clast-browser__open` in Claude Code); read each tool's schema
 before calling it, and `browser_help` for steps, keys and notes.
 
-If no Clast Browser tools are loaded, stop and tell the user to connect this
+Some hosts defer MCP tools until searched (Claude Code's tool search): search
+for `clast-browser` (or `browser`) tools and load them first. Only if that
+finds none, stop and tell the user to connect this
 agent in Clast Browser under Settings > Agent apps (or, without the Mac app,
 `claude mcp add`, `codex mcp add` or `agy mcp add clast-browser -- clast-browser mcp`),
 then start a new session.

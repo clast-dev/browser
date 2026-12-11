@@ -635,8 +635,8 @@ agent also loads it on its own when asked to view a page. It is the skill in
 [`skills/clast-browser/SKILL.md`](skills/clast-browser/SKILL.md).
 
 On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
-`~/.claude/skills/clast-browser/` for Claude Code, `~/.codex/skills/` for
-Codex and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
+`~/.claude/skills/clast-browser/` for Claude Code, `~/.agents/skills/` for
+Codex (read whatever `CODEX_HOME` is) and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
 a copy from another build shows Fix. Elsewhere, copy that directory into the
 agent's skills directory.
 

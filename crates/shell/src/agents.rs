@@ -63,12 +63,13 @@ impl Agent {
     }
 
     /// Where the agent reads the person's own skills, under the home
-    /// directory. Codex and Antigravity both also read `~/.agents/skills`;
-    /// a directory each keeps one agent's Remove from taking the other's.
+    /// directory. Codex reads `~/.agents/skills` whatever its `CODEX_HOME`
+    /// is. Antigravity reads it too but prefers its own directory on a
+    /// name clash, so each agent's Remove leaves the other's copy alone.
     fn skills_dir(self) -> &'static str {
         match self {
             Agent::Claude => ".claude/skills",
-            Agent::Codex => ".codex/skills",
+            Agent::Codex => ".agents/skills",
             Agent::Antigravity => ".gemini/config/skills",
         }
     }
@@ -1027,7 +1028,7 @@ esac
     fn connect_installs_the_skill_where_each_agent_reads_it() {
         for (agent, dir) in [
             (Agent::Claude, ".claude/skills"),
-            (Agent::Codex, ".codex/skills"),
+            (Agent::Codex, ".agents/skills"),
             (Agent::Antigravity, ".gemini/config/skills"),
         ] {
             let fx = fixture(&[agent], true);
