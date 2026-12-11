@@ -610,3 +610,105 @@ fn set_layer_color(view: &NSView, color: theme::Oklch, border: bool) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clast_browser_sdk::{Event, Tab};
+    use gpui::{EntityInputHandler as _, TestAppContext};
+    use tokio::sync::mpsc;
+
+    use super::super::Update;
+    use super::*;
+
+    /// #99: another client moves a background tab while the list is open: its
+    /// Tab row gives way to the History row, and comes back with the page.
+    #[gpui::test]
+    fn an_open_edit_follows_a_background_tab_between_tab_and_history_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let atlas = "http://notes.test/atlas";
+        let mut frame = Frame::default();
+        for tab in ["t1", "t2"] {
+            frame.apply(&Event::TabOpened {
+                tab: tab.into(),
+                identity: None,
+            });
+        }
+        let mut navigate = |url: &str, cx: &mut TestAppContext| {
+            frame.apply(&Event::UrlChanged {
+                tab: "t2".into(),
+                url: url.into(),
+            });
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |shell, _, _| shell.connected = true)
+            .unwrap();
+        navigate(atlas, cx);
+        window
+            .update(cx, |shell, window, cx| shell.focus_address(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.address.update(cx, |state, cx| {
+                    state.select_all(window, cx);
+                    state.replace_text_in_range(None, "atlas", window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(suggest::DEBOUNCE);
+        cx.run_until_parked();
+        let reply = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::History {
+                    reply: HistoryReply::Suggestions(reply),
+                    ..
+                } => Some(reply),
+                _ => None,
+            })
+            .expect("the edit reads history");
+        let visited = HistoryEntry {
+            id: "1".into(),
+            url: atlas.into(),
+            title: "Atlas field notes".into(),
+            at: 0,
+            agent: None,
+        };
+        assert!(reply.send(vec![visited]).is_ok(), "the edit still waits");
+        cx.run_until_parked();
+
+        let rows = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let edit = shell.address_suggestions.edit.as_ref().unwrap();
+                    edit.rows.clone()
+                })
+                .unwrap()
+        };
+        let tab_row = [Suggestion::Tab {
+            tab: Tab("t2".into()),
+            title: String::new(),
+            url: atlas.into(),
+        }];
+        let history_row = [Suggestion::History {
+            title: "Atlas field notes".into(),
+            url: atlas.into(),
+        }];
+        assert_eq!(rows(cx), tab_row, "an open page is offered as its tab");
+        navigate("http://notes.test/guide", cx);
+        assert_eq!(rows(cx), history_row);
+        navigate(atlas, cx);
+        assert_eq!(rows(cx), tab_row);
+    }
+}

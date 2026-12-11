@@ -12,10 +12,10 @@ use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSColor, NSColorPanel, NSColorSpace, NSControlStateValueOff, NSControlStateValueOn,
-    NSImageView, NSMenu, NSMenuItem,
+    NSImageView, NSMenu, NSMenuItem, NSView,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSString};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::watch::DriveCommand;
 use crate::drive::{MenuRow, color_components, color_value, menu_rows, view_rect};
@@ -123,6 +123,52 @@ pub(super) fn show(
         }
         Popup::Color { id, value, .. } => show_colors(id, &value, drive),
     }
+}
+
+/// Shows a menu of `titles` with its top right at `top_right` (from the
+/// top left of `view`), over the page, which hides a GPUI popover.
+/// `picked` gets the index the person chose once the menu closes, and
+/// nothing when they dismissed it.
+pub(super) fn show_list(
+    titles: Vec<String>,
+    view: Retained<NSView>,
+    top_right: NSPoint,
+    picked: oneshot::Sender<usize>,
+) {
+    let menu = move || {
+        let mtm = MainThreadMarker::new().expect("menus open on AppKit's thread");
+        let picker = Picker::new(mtm);
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        for (index, title) in titles.iter().enumerate() {
+            let item = menu_item(mtm, title);
+            // SAFETY: `pick:` is the picker's own method, taking the item.
+            unsafe {
+                item.setAction(Some(sel!(pick:)));
+                item.setTarget(Some(&picker));
+            }
+            item.setTag(index as isize);
+            menu.addItem(&item);
+        }
+        let x = (top_right.x - menu.size().width).max(0.);
+        let y = if view.isFlipped() {
+            top_right.y
+        } else {
+            view.bounds().size.height - top_right.y
+        };
+        MENU.set(Some(menu.clone()));
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(&view));
+        MENU.set(None);
+        if let Some(index) = picker.ivars().chosen.get() {
+            let _ = picked.send(index as usize);
+        }
+    };
+    DUE.set(Some(Box::new(menu)));
+    DispatchQueue::main().exec_async(|| {
+        if let Some(menu) = DUE.take() {
+            menu();
+        }
+    });
 }
 
 /// The menu for `rows` over the select at `rect` (CSS pixels) of the page

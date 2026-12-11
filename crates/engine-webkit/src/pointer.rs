@@ -18,10 +18,10 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSProcessInfo};
 use objc2_web_kit::WKWebView;
 
-use crate::drag;
 use crate::page::{
     engine as page_error, evaluate_async_script, evaluate_script, ref_number, was_issued,
 };
+use crate::{drag, keys};
 
 /// The input path every refusal names.
 const INPUT: &str = "native";
@@ -197,6 +197,22 @@ thread_local! {
     /// [`send`] acknowledged: only a later one acknowledges the next.
     static ACKED: std::cell::RefCell<std::collections::HashMap<usize, (String, u64)>> =
         std::cell::RefCell::default();
+    /// The views (their addresses) whose last press was a Control-press of
+    /// this module: a context menu they ask for next is the agent's.
+    static CONTROL_PRESSED: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::default();
+}
+
+/// A press arrived in `view`; the person's takes the next context menu back.
+pub(crate) fn note_press(view: &WKWebView, event: &NSEvent) {
+    if event.eventNumber() != EVENT_NUMBER {
+        CONTROL_PRESSED.with_borrow_mut(|c| c.remove(&address(view)));
+    }
+}
+
+/// Whether the context menu `view` is about to open came from the agent.
+pub(crate) fn asks_for_menu(view: &WKWebView) -> bool {
+    CONTROL_PRESSED.with_borrow(|c| c.contains(&address(view)))
 }
 /// A round trip through the page's process, for an event the page may not
 /// report (a wheel).
@@ -606,6 +622,7 @@ pub(crate) fn forget(view: &WKWebView) {
     // A view going away takes its acknowledged events with it; a later
     // view at the same address starts fresh.
     let _ = ACKED.try_with(|a| a.borrow_mut().remove(&view));
+    let _ = CONTROL_PRESSED.try_with(|c| c.borrow_mut().remove(&view));
 }
 
 fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
@@ -646,10 +663,11 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
         1.0
     };
     let click_count = isize::from(!hover);
+    let flags = keys::held_flags(view);
     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         kind,
         point,
-        NSEventModifierFlags::empty(),
+        flags,
         NSProcessInfo::processInfo().systemUptime(),
         window,
         None,
@@ -662,6 +680,14 @@ fn dispatch(view: &WKWebView, mouse: Mouse) -> Result<()> {
     match kind {
         NSEventType::LeftMouseDown => {
             drag::pressed(view);
+            // A Control-press asks the page's context menu to open.
+            CONTROL_PRESSED.with_borrow_mut(|c| {
+                if flags.contains(NSEventModifierFlags::Control) {
+                    c.insert(address(view));
+                } else {
+                    c.remove(&address(view));
+                }
+            });
             clear_held(view);
             held().push(Hold {
                 view: address(view),
@@ -726,6 +752,7 @@ unsafe extern "C" {
         wheel3: i32,
     ) -> *mut CGEvent;
     fn CGEventSetLocation(event: *mut CGEvent, location: CGPoint);
+    fn CGEventSetFlags(event: *mut CGEvent, flags: u64);
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
 }
@@ -742,12 +769,17 @@ fn wheel(view: &WKWebView, at: [f64; 2], [dx, dy]: [f64; 2]) -> Result<()> {
     // A wheel turned down (positive DOM `deltaY`) is a negative Core
     // Graphics delta.
     let (x, y) = (-dx.round() as i32, -dy.round() as i32);
-    let event = wheel_event(point, x, y)?;
+    let event = wheel_event(point, x, y, keys::held_flags(view))?;
     view.scrollWheel(&event);
     Ok(())
 }
 
-fn wheel_event(point: NSPoint, x: i32, y: i32) -> Result<Retained<NSEvent>> {
+fn wheel_event(
+    point: NSPoint,
+    x: i32,
+    y: i32,
+    flags: NSEventModifierFlags,
+) -> Result<Retained<NSEvent>> {
     const PIXEL: u32 = 0;
     // SAFETY: a pure query of the display configuration.
     let height = unsafe { CGDisplayBounds(CGMainDisplayID()).size.y };
@@ -758,6 +790,10 @@ fn wheel_event(point: NSPoint, x: i32, y: i32) -> Result<Retained<NSEvent>> {
     }
     // SAFETY: `event` is a live CGEvent; NSEvent retains what it wraps.
     let ns: Option<Retained<NSEvent>> = unsafe {
+        // Without this the event takes the person's own modifiers. Core
+        // Graphics and AppKit number the flags alike. 0x100 is the
+        // non-coalesced bit a new event carries.
+        CGEventSetFlags(event, 0x100 | flags.0 as u64);
         // An event made this way has no window, so AppKit reads its
         // location as the point in a window: put the view's window point
         // there. Core Graphics counts from the top of the main display,

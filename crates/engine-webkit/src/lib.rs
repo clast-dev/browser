@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod backstage;
+mod bodies;
 mod console;
 mod cookies;
 mod dialog;
@@ -29,9 +30,10 @@ use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
-    EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginBinding, LoginField,
-    MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded, RequestDetails, Result,
-    Screenshot, SelectedOption, TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile,
+    EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
+    LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
+    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    Traffic, TrafficPoint, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -95,6 +97,7 @@ impl WebKitEngine {
         Capability::SnapshotRoot,
         Capability::Input,
         Capability::Press,
+        Capability::KeyHold,
         Capability::Fill,
         Capability::SelectOption,
         Capability::Paste,
@@ -110,6 +113,7 @@ impl WebKitEngine {
         Capability::Console,
         Capability::Network,
         Capability::RequestDetails,
+        Capability::ResponseBody,
         Capability::Traffic,
     ];
 }
@@ -418,13 +422,15 @@ impl WebKitContext {
         .await
     }
 
-    /// [`Self::on_page`] for a button release: with a dialog open it does
-    /// not reach the blocked page, so the hold stays until a dialog's answer
-    /// sends the release, and input after it starts with the button up.
+    /// [`Self::on_page`] for a release: with a dialog open it may not reach
+    /// the blocked page, so `blocked` decides what happens to the hold: a
+    /// button's waits for the dialog's answer to send it, held keys go at
+    /// once. Either way input after the answer starts with nothing held.
     async fn on_page_releasing<T: Send + 'static>(
         &self,
         tab: &TabId,
         operation: &'static str,
+        blocked: fn(&WKWebView),
         work: impl FnOnce(
             &WKWebView,
             &Retained<navigation::NavigationDelegate>,
@@ -433,16 +439,15 @@ impl WebKitContext {
         + 'static,
     ) -> Result<T> {
         let start = dialog::Start::default();
-        let block = pointer::block_release;
-        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), block, work);
+        let page = lifecycle::on_page(self.id, tab, operation, start.clone(), blocked, work);
         let released = dialog::until_opened(self.shown(tab), start, page).await;
         if matches!(
             released,
             Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_))
         ) {
             // The release may not have reached AppKit before the dialog
-            // ended it: the hold waits for the answer, which sends it.
-            lifecycle::on_view(self.id, tab, pointer::block_release);
+            // ended it.
+            lifecycle::on_view(self.id, tab, blocked);
         }
         released
     }
@@ -521,7 +526,8 @@ impl WebKitContext {
             });
         };
         if matches!(mouse, Mouse::Up(_)) {
-            self.on_page_releasing(tab, "mouse", work).await
+            self.on_page_releasing(tab, "mouse", pointer::block_release, work)
+                .await
         } else {
             self.on_page(tab, "mouse", work).await
         }
@@ -532,11 +538,16 @@ impl WebKitContext {
     /// has already released it; so has one whose page a dialog blocks,
     /// without the page seeing the release.
     pub async fn release_pointer(&self, tab: &TabId) -> Result<()> {
-        self.on_page_releasing(tab, "release pointer", |view, _, reply| {
-            pointer::release(view.retain(), move |r| {
-                let _ = reply.send(r);
-            });
-        })
+        self.on_page_releasing(
+            tab,
+            "release pointer",
+            pointer::block_release,
+            |view, _, reply| {
+                pointer::release(view.retain(), move |r| {
+                    let _ = reply.send(r);
+                });
+            },
+        )
         .await
     }
 
@@ -804,7 +815,8 @@ impl Context for WebKitContext {
                         return;
                     }
                     ensure_window(windowed, &view);
-                    page::input(&view, r, Action::Click, move |r| {
+                    let click = Action::Click(keys::held_modifiers(&view));
+                    page::input(&view, r, click, move |r| {
                         let _ = reply.send(r);
                     });
                 },
@@ -886,6 +898,68 @@ impl Context for WebKitContext {
             }
         })
         .await
+    }
+
+    async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        let (held, windowed) = (key.clone(), self.windowed());
+        let pressed = self
+            .agent_input(tab, "key down", move |view, _, begin, reply| {
+                ensure_window(windowed, view);
+                let (view, since) = (view.retain(), Since::now(view));
+                let ready = move |view: &WKWebView| {
+                    if since.dialog_opened() {
+                        return Err(EngineError::Engine("a dialog ended the key down".into()));
+                    }
+                    ensure_window(windowed, view);
+                    Ok(())
+                };
+                begin.now();
+                keys::down(view, held, ready, move |r| {
+                    let _ = reply.send(r);
+                });
+            })
+            .await;
+        if pressed.is_err() {
+            // The key may have reached the page before the call failed.
+            let code = key.key.code.clone();
+            lifecycle::on_view(self.id, tab, move |view| {
+                keys::up(view.retain(), &code, |_| {});
+            });
+        }
+        pressed
+    }
+
+    async fn key_up(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        let code = key.key.code.clone();
+        self.staged(tab, "key up", move |view, _, begin, reply| {
+            begin.now();
+            keys::up(view.retain(), &code, move |r| {
+                let _ = reply.send(r);
+            });
+        })
+        .await
+    }
+
+    async fn release_keys(&self, tab: &TabId) -> Result<()> {
+        // The button first: it comes up with the modifiers still held.
+        let button = self.release_pointer(tab).await;
+        let keys = self
+            .on_page_releasing(tab, "release keys", keys::release_now, |view, _, reply| {
+                keys::release(view.retain(), move |r| {
+                    let _ = reply.send(r);
+                });
+            })
+            .await;
+        match button.and(keys) {
+            // A tab that is gone holds nothing, and a dialog leaves nothing
+            // held either: the releases are sent without the page's answer.
+            Err(
+                EngineError::UnknownTab(_)
+                | EngineError::DialogOpen(_)
+                | EngineError::DialogOpened(_),
+            ) => Ok(()),
+            released => released,
+        }
     }
 
     /// Selects the field's text and replaces it with native text input, so
@@ -1255,6 +1329,32 @@ impl Context for WebKitContext {
                 .ok_or(EngineError::Unsupported(Capability::Network))?,
             missed_events: false,
         })
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let id = request.to_owned();
+        let (target, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::Network, move |net, revision| {
+                net.body_target(&id, revision)
+            })
+            .await?;
+        let passwords = passwords.values();
+        self.on_page(tab, "read a response body", move |view, delegate, reply| {
+            bodies::read(
+                view,
+                target,
+                delegate.revision_cell(),
+                passwords,
+                max_bytes,
+                reply,
+            );
+        })
+        .await
     }
 
     async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {

@@ -2663,6 +2663,18 @@ fn start_test_service(
     Arc<clast_browser_service::Service<clast_browser_engine::fake::FakeEngine>>,
     Endpoint,
 ) {
+    start_test_service_with(dir, clast_browser_engine::fake::FakeEngine)
+}
+
+#[cfg(test)]
+fn start_test_service_with<E: clast_browser_engine::Engine>(
+    dir: &std::path::Path,
+    engine: E,
+) -> (
+    tokio::runtime::Runtime,
+    Arc<clast_browser_service::Service<E>>,
+    Endpoint,
+) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let endpoint = Endpoint {
         socket: dir.join("browser.sock"),
@@ -2670,10 +2682,7 @@ fn start_test_service(
         token: None,
         host_token: None,
     };
-    let (service, owner) = clast_browser_service::Service::new(
-        clast_browser_engine::fake::FakeEngine,
-        dir.join("files"),
-    );
+    let (service, owner) = clast_browser_service::Service::new(engine, dir.join("files"));
     std::fs::write(dir.join("owner-token"), owner).unwrap();
     runtime.block_on(async {
         let listener = tokio::net::UnixListener::bind(&endpoint.socket).unwrap();
@@ -3660,6 +3669,167 @@ mod tests {
                 assert_eq!(shell.signin_request(), None);
             });
         });
+    }
+
+    /// An in-process service whose profile host is the app's own `serve`,
+    /// and the owner's connection to it.
+    fn start_profile_host<E: clast_browser_engine::Engine>(
+        dir: &std::path::Path,
+        engine: E,
+    ) -> (
+        tokio::runtime::Runtime,
+        Arc<clast_browser_service::Service<E>>,
+        Endpoint,
+        clast_browser_sdk::Client,
+    ) {
+        let (runtime, service, endpoint) = start_test_service_with(dir, engine);
+        let owner = runtime.block_on(async {
+            let profile = endpoint.attach_profile().await.unwrap();
+            // A refusal never reads the store.
+            let store = StoreId::parse(&"1".repeat(32)).unwrap();
+            tokio::spawn(site_signin::serve(profile, store));
+            endpoint.journal().await.unwrap()
+        });
+        (runtime, service, endpoint, owner)
+    }
+
+    /// Shows in `window` the requests the profile host holds, as its
+    /// connection does.
+    fn show_requests(
+        cx: &mut gpui::TestAppContext,
+        window: gpui::WindowHandle<Shell>,
+        runtime: &tokio::runtime::Runtime,
+    ) {
+        let mut waiting = site_signin::requests();
+        let requests = runtime.block_on(async {
+            let held = waiting.wait_for(|requests| !requests.is_empty());
+            let held = tokio::time::timeout(std::time::Duration::from_secs(5), held).await;
+            held.expect("the host holds the request").unwrap().clone()
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let update = Update::Pairing(PairingUpdate::SigninRequests(requests));
+                shell.update(update, window, cx);
+            })
+            .unwrap();
+    }
+
+    /// Refuses at the window's prompt and hands the answer to the host, as
+    /// the connection does.
+    fn refuse(
+        cx: &mut gpui::TestAppContext,
+        window: gpui::WindowHandle<Shell>,
+        commands: &mut mpsc::Receiver<Command>,
+        runtime: &tokio::runtime::Runtime,
+        endpoint: &Endpoint,
+        owner: &mut clast_browser_sdk::Client,
+    ) {
+        window
+            .update(cx, |shell, _, cx| shell.answer_signin(None, cx))
+            .unwrap();
+        let answer = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::Pairing(answer @ PairingCommand::AnswerSignin { .. }) => Some(answer),
+                _ => None,
+            })
+            .expect("the window answers the prompt");
+        runtime.block_on(answer.run(owner, endpoint)).unwrap();
+    }
+
+    /// #161: the profile host passes a login fill's agent, site, project and
+    /// saved logins to the prompt, which waits for the person. A refusal
+    /// there reaches the agent, for a fill and for a site sign-in. One test,
+    /// because the host's waiting requests are the process's.
+    #[gpui::test]
+    fn a_profile_hosts_prompt_waits_and_a_refusal_reaches_the_agent(cx: &mut gpui::TestAppContext) {
+        use clast_browser_engine::fake::{CookieEngine, FakeJars, FakeLogins, LoginEngine};
+        use clast_browser_sdk::{Client, ErrorCode, Event, LoginField};
+
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let logins = FakeLogins::default();
+        logins.save("https://example.test", "example.test", "ada", "secret");
+        let (runtime, _service, endpoint, mut owner) =
+            start_profile_host(dir.path(), LoginEngine(logins));
+        let (mut agent, tab, field) = runtime.block_on(async {
+            let grant = owner.create_workspace().await.unwrap();
+            let client = |token| Client::connect(&endpoint.socket, token);
+            let mut host = client(&grant.host_token).await.unwrap();
+            let joins = client(&grant.host_token).await.unwrap();
+            let mut joins = joins.subscribe().await.unwrap();
+            host.set_profile_joinable("Clast Browser").await.unwrap();
+            let (socket, workspace) = (endpoint.socket.clone(), grant.workspace);
+            let joining = tokio::spawn(async move {
+                let mut pairing = Client::pair(&socket).await.unwrap();
+                pairing
+                    .request_join_from(&workspace, "Fill agent", Some("/work/app"))
+                    .await
+                    .unwrap()
+            });
+            let request = loop {
+                if let Some(Event::JoinRequested { request, .. }) = joins.next().await.unwrap() {
+                    break request;
+                }
+            };
+            host.allow_join(request, JoinScope::ThisTime).await.unwrap();
+            let mut agent = client(&joining.await.unwrap().token).await.unwrap();
+            let page = "https://example.test/login";
+            let tab = agent.open_tab(Some(page)).await.unwrap();
+            let text = agent.snapshot(&tab).await.unwrap().content.text;
+            let field = text.split("[ref=").nth(1).unwrap();
+            let field = field.split(']').next().unwrap().to_owned();
+            (agent, tab, field)
+        });
+        let filling = runtime.spawn(async move { agent.fill_login(&tab, &field).await });
+        show_requests(cx, window, &runtime);
+        let shown = window
+            .update(cx, |shell, _, _| shell.login_fill_request())
+            .unwrap();
+        assert_eq!(
+            shown,
+            Some(LoginFillPrompt {
+                agent: "Fill agent".into(),
+                site: "example.test".into(),
+                project: Some("/work/app".into()),
+                usernames: vec!["ada".into()],
+                approved: None,
+                field: LoginField::Password,
+            })
+        );
+        assert!(!filling.is_finished(), "the fill was answered unasked");
+        refuse(cx, window, &mut commands, &runtime, &endpoint, &mut owner);
+        let refused = runtime.block_on(filling).unwrap().unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::SigninDenied));
+        // Ends the first host before the next registers.
+        drop(runtime);
+
+        // A site sign-in needs an engine that copies cookies.
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _service, endpoint, mut owner) =
+            start_profile_host(dir.path(), CookieEngine(FakeJars::default()));
+        let (workspace, mut agent) = runtime.block_on(async {
+            let grant = owner.create_workspace().await.unwrap();
+            let agent = Client::connect(&endpoint.socket, &grant.token).await;
+            (grant.workspace, agent.unwrap())
+        });
+        let asking =
+            runtime.spawn(async move { agent.request_site_signin("example.test", None).await });
+        show_requests(cx, window, &runtime);
+        let shown = window
+            .update(cx, |shell, _, _| shell.signin_request())
+            .unwrap();
+        assert_eq!(shown, Some((workspace, "example.test".to_owned(), None)));
+        assert!(!asking.is_finished(), "the request was answered unasked");
+        refuse(cx, window, &mut commands, &runtime, &endpoint, &mut owner);
+        let denied = runtime.block_on(asking).unwrap().unwrap_err();
+        assert_eq!(denied.code(), Some(ErrorCode::SigninDenied));
     }
 
     /// #105: the prompt shows the reported project and offers to approve

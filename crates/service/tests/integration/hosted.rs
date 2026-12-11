@@ -11,8 +11,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResult, HostSender,
-    HostTrafficPoint, ViewState,
+    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
+    HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
@@ -153,15 +153,10 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     .await;
 }
 
-async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
-    let (mut calls, sender) = Host::connect(
-        &env.socket,
-        &env.host_token(token),
-        "webkit",
-        &["open", "network", "traffic"],
-    )
-    .await
-    .unwrap();
+async fn webkit_traffic_host(env: &Env, token: &str, caps: &[&str]) -> JoinHandle<()> {
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(token), "webkit", caps)
+        .await
+        .unwrap();
     tokio::spawn(async move {
         while let Some(call) = calls.next_call().await.unwrap() {
             let point = HostTrafficPoint {
@@ -172,6 +167,17 @@ async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
             };
             let result = match call.call {
                 HostOp::OpenTab { .. } => HostResult::Done,
+                HostOp::ResponseBody { request, max_bytes } => {
+                    assert_eq!((&*request, max_bytes), ("1", 1 << 20));
+                    HostResult::ResponseBody {
+                        body: Box::new(HostResponseBody {
+                            url: "http://shop.test/app.js".into(),
+                            text: Some("window.app = 1;".into()),
+                            base64: None,
+                            truncated: false,
+                        }),
+                    }
+                }
                 HostOp::TrafficPoint => HostResult::TrafficPoint { point },
                 HostOp::TrafficSince { .. } => HostResult::TrafficSince {
                     requests: Vec::new(),
@@ -191,7 +197,7 @@ async fn webkit_traffic_host(env: &Env, token: &str) -> JoinHandle<()> {
 async fn webkit_traffic_cursors_are_tab_scoped() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let host = webkit_traffic_host(&env, &token).await;
+    let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
     let mut agent = env.client(&token).await;
     let first = agent.open_tab(None).await.unwrap();
     let other = agent.open_tab(None).await.unwrap();
@@ -214,20 +220,15 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
 }
 
 #[tokio::test]
-async fn webkit_without_body_or_script_capture_reports_unsupported() {
+async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsupported() {
     let env = start().await;
     let token = env.hosted_workspace().await;
-    let host = webkit_traffic_host(&env, &token).await;
+    let caps = ["open", "network", "traffic", "response_body"];
+    let host = webkit_traffic_host(&env, &token, &caps).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    assert_eq!(
-        agent
-            .response_body(&tab, "1", None)
-            .await
-            .unwrap_err()
-            .code(),
-        Some(ErrorCode::Unsupported)
-    );
+    let body = agent.response_body(&tab, "1", None).await.unwrap();
+    assert_eq!(body.text.unwrap().text, "window.app = 1;");
     assert_eq!(
         agent
             .scripts(&tab, ScriptsQuery::default())
@@ -236,6 +237,20 @@ async fn webkit_without_body_or_script_capture_reports_unsupported() {
             .code(),
         Some(ErrorCode::Unsupported)
     );
+    host.abort();
+}
+
+/// A host from before the call cannot parse it, so it never gets it.
+#[tokio::test]
+async fn a_host_that_does_not_declare_response_bodies_is_not_sent_one() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let refused = agent.response_body(&tab, "1", None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+    assert!(!host.is_finished(), "the host connection stays up");
     host.abort();
 }
 

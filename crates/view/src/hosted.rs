@@ -12,9 +12,10 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, InspectOptions,
-    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
-    RequestDetails, SameSite, TabEvent, TabEventKind, TabId, TabInfo, TrafficPoint,
+    BodyContent, Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey,
+    InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
+    NetworkRequest as Request, Refusal, RequestDetails, SameSite, TabEvent, TabEventKind, TabId,
+    TabInfo, TrafficPoint,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -22,8 +23,8 @@ use clast_browser_engine_webkit::{
 };
 use clast_browser_sdk::host::{
     DialogKind, HostBriefRequest, HostCall, HostCalls, HostConsoleMessage, HostDialog,
-    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResult,
-    HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
+    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResponseBody,
+    HostResult, HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
     SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
@@ -976,6 +977,19 @@ impl HostedViews {
                 revision: 0,
             });
         }
+        if matches!(&call.call, HostOp::ReleaseKeys) {
+            if let Some(tab) = tab {
+                if let Some(page) = &tab.page {
+                    ctx.release_keys(page).await?;
+                }
+                return Ok(Answer::live(tab.clone(), HostResult::Done));
+            }
+            return Ok(Answer {
+                state: None,
+                outcome: HostResult::Done,
+                revision: 0,
+            });
+        }
         let tab = tab.ok_or_else(|| EngineError::UnknownTab(call.tab.clone()))?;
         if matches!(&call.call, HostOp::CloseTab) {
             if let Some(page) = &tab.page {
@@ -1029,6 +1043,26 @@ impl HostedViews {
                     details: Box::new(request_details(details)),
                 })
             }
+            HostOp::ResponseBody { request, max_bytes } => {
+                let page = tab
+                    .page
+                    .as_ref()
+                    .ok_or_else(|| EngineError::UnknownRequest(request.clone()))?;
+                let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
+                let body = ctx.response_body(page, request, max).await?;
+                let (text, base64) = match body.content {
+                    BodyContent::Text(text) => (Some(text), None),
+                    BodyContent::Binary(bytes) => (None, Some(STANDARD.encode(bytes))),
+                };
+                Some(HostResult::ResponseBody {
+                    body: Box::new(HostResponseBody {
+                        url: body.url,
+                        text,
+                        base64,
+                        truncated: body.truncated,
+                    }),
+                })
+            }
             HostOp::TrafficPoint => {
                 let point = match &tab.page {
                     Some(page) => traffic_point(ctx.traffic_point(page).await?),
@@ -1064,6 +1098,8 @@ impl HostedViews {
             HostOp::Click { .. }
             | HostOp::Type { .. }
             | HostOp::Press { .. }
+            | HostOp::KeyDown { .. }
+            | HostOp::KeyUp { .. }
             | HostOp::Fill { .. }
             | HostOp::FillLogin { .. }
             | HostOp::SelectOption { .. }
@@ -1154,6 +1190,16 @@ impl HostedViews {
             HostOp::Press { r#ref, key } => {
                 let key = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::KeyDown { key } => {
+                let key = HeldKey::parse(key, 0).map_err(EngineError::Engine)?;
+                ctx.key_down(page, &key).await?;
+                HostResult::Done
+            }
+            HostOp::KeyUp { key } => {
+                let key = HeldKey::parse(key, 0).map_err(EngineError::Engine)?;
+                ctx.key_up(page, &key).await?;
                 HostResult::Done
             }
             HostOp::Fill { r#ref, text } => HostResult::Filled {
@@ -1324,6 +1370,7 @@ impl HostedViews {
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::ReleasePointer
+            | HostOp::ReleaseKeys
             | HostOp::Wake
             | HostOp::Stop
             | HostOp::Console
@@ -1331,6 +1378,7 @@ impl HostedViews {
             | HostOp::DeleteCookies { .. }
             | HostOp::Network
             | HostOp::RequestDetails { .. }
+            | HostOp::ResponseBody { .. }
             | HostOp::TrafficPoint
             | HostOp::TrafficSince { .. }
             | HostOp::BriefTraffic

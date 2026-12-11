@@ -939,7 +939,8 @@ the tab.
 `Client::key_down`/`key_up`, MCP: `key_down`/`key_up`; the CLI has no such
 commands, as each invocation is its own connection and ends its hold). A key is a letter, a digit, a named key or a modifier (`Alt`,
 `Control`, `Meta`, `Shift`). A held modifier applies to the keys pressed
-after it, so `Shift` then `a` types `A`. A key already held, a key not held
+after it, so `Shift` then `a` types `A`, and to later clicks and pointer
+input. A key already held, a key not held
 and a key that with the held modifiers makes a refused chord (copy, cut,
 paste, `Shift` with a digit) are `bad_request`.
 
@@ -951,8 +952,14 @@ anything runs; reads still work. A hold ends after 30 seconds without
 a person takes the tab (the keys are released first, then the lease starts).
 Arming the element picker releases the tab's hold too, and while it runs any
 connection but the one that armed it, or that holds the tab with `takeover`,
-answers `picker_active`; a pick ends on a click, a cancel or a navigation. Chromium only: hosted WebKit does not
-declare `key_hold` and answers `unsupported`. Workflows have no key hold step.
+answers `picker_active`; a pick ends on a click, a cancel or a navigation.
+Chromium and hosted WebKit hold keys. A host does when it declares
+`key_hold`; otherwise, and on Firefox, both calls answer `unsupported`. Hosted
+WebKit also releases held keys when the tab's view moves into or out of a
+window, as when you show another tab; a later `key_up` of such a key succeeds.
+Its held keys are the tab's own: other tabs and your typing never see them,
+and a Control-click reaches the page without opening a menu on your screen.
+Workflows have no key hold step.
 A pointer button held with `pointer` `down` ([Pointer](#pointer)) is part of
 the same hold: it keeps the tab's input with the connection, shares the 30
 second deadline and is released with the keys.
@@ -1111,7 +1118,7 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
   mapped point. An `up` that opens a dialog ends the hold too: if its move
   opened it, the button goes up once the dialog is answered, and on hosted
   WebKit an HTML drag then ends without a drop. On hosted WebKit, detaching
-  the view releases its button.
+  the view releases its button and held keys.
   A later move that expected it held answers `interrupted`. If the host
   disconnects with a possible press, the service asks the replacement host
   to release it before reopening the tab. Held modifiers apply on Chromium.
@@ -1436,10 +1443,23 @@ streamed body may have only a type or size. WebKit supplies response headers,
 including `Set-Cookie` when available, and leaves out the initiating script.
 Cached loads can also lack the original headers, body or timing.
 Unloading a WebKit view drops its details and keeps its request list.
-`response_body`, `network_messages` and `scripts` return `unsupported` in
-hosted WebKit. The resource delegate supplies no response bytes or WebSocket
-frames. WebKit's in-process inspector testing API shares debugger state with
-the person's inspector.
+`response_body` in hosted WebKit reads what WebKit itself still holds, without
+a new request: the original bytes of the tab's current document, and its
+scripts, style sheets, images, fonts and media. The page cannot see or change
+those, and Web Inspector is not used, so the person's own inspector stays as it
+was. It does not return the response of a `fetch` or XHR, a request of a
+document that is gone, anything a frame inside the page loaded, a load that
+failed or has not finished, or a page restored by back or forward from WebKit's
+cache; those answer that the body is not
+available. A reply on a large page costs a copy of the page's cached resources,
+and one that WebKit already freed is also not available. The text is hidden as
+in Chromium.
+
+`network_messages` and `scripts` return `unsupported` in hosted WebKit. The
+resource delegate supplies no WebSocket frames, and a script's source comes only
+as a response body, without the list of inline, removed or dynamic scripts that
+Chromium reports. WebKit's in-process inspector testing API shares debugger
+state with the person's inspector, so it is not used.
 
 ### Requests since an action
 

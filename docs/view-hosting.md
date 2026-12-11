@@ -301,26 +301,29 @@ thread. The host sets its frame and can add it to its own `NSView` hierarchy
 or remove it. The context owns navigation and its delegate. Closing the tab
 detaches the view.
 
-From `browser/`, run
+Two programs run it. Both pump AppKit on the main thread and run engine
+calls on a Tokio worker. `context_fixtures` keeps its views in no window, so
+`cargo test --locked` runs it: it navigates, snapshots, captures a rendered
+PNG, clicks and types with the view unparented. Such a view gets script
+messages, timers and a call's typed input, but no focus events and no
+animation frames. `native_fixtures` needs the desktop:
 `cargo test --locked -p clast-browser-engine-webkit --test native_fixtures`
-in a logged-in macOS desktop session. The fixture pumps AppKit on the main
-thread and runs engine calls on a Tokio worker. It navigates, snapshots,
-captures a rendered PNG, clicks and types with the view unparented, visible
-in a host window and fully covered by a second opaque window. It checks
+in a logged-in macOS session drives the same page with the view visible in a
+host window and fully covered by a second opaque window. It checks
 `NSWindow.occlusionState` before and after the covered run, then verifies
 that closing the tab removed the view from the host.
 
 The native picker fixture delivers AppKit mouse events to the owned view and
 checks the resulting `Context::events` stream. It uses the same counter,
-pointer-events and modal fixtures as Chromium. The page-world probe checks
-that both the controller and its message handler are absent and that
-synthetic DOM input leaves the pick active.
+pointer-events and modal fixtures as Chromium. The page-world probe in
+`context_fixtures` checks that both the controller and its message handler
+are absent and that synthetic DOM input leaves the pick active.
 
 The native pointer fixture (#817) places points on `pointer.html` with the
 shared geometry scripts and sends AppKit mouse events straight to the view
 in a window that is not key: a dragged box reads back from the canvas as
-trusted, a hover and a click land on their points, and refusals name their
-cause. The fixture clicks a point clipped by two nested scrollports and
+trusted, and a hover and a click land on their points (`context_fixtures`
+checks that refusals name their cause). The fixture clicks a point clipped by two nested scrollports and
 checks wheel scrolling over both an inner scroller and page content.
 After placement scrolls, it gives WebKit a rendering update to refresh
 wheel hit regions before it maps and checks the final points. WebKit reads
@@ -355,6 +358,17 @@ AppKit releases the button before removing the view from its parent or
 window. After host loss, the service queues `release_pointer` for any tab
 whose press may still be held, ahead of the reopens. The release succeeds
 when the replacement has no view for that tab yet.
+
+It also declares `key_hold`: `key_down` and `key_up` carry one key's name, and
+`release_keys` releases every held key under the same rules as
+`release_pointer`, after it. A held modifier goes into that view's later key
+and mouse events and its `click` calls only. The native fixture checks that
+another tab and a person's key press do not see it, and that a Control-click
+opens no menu.
+
+It also declares `response_body`, apart from `network`: a host from before
+that call cannot parse it, so the service answers `unsupported` itself for a
+host that does not declare it.
 
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
@@ -658,7 +672,9 @@ two contexts parked under a screen-saver-level opaque window hold 5 timer
 ticks/s and 20 frames/s in every 10 s window, fetch over HTTP, render a
 non-flat screenshot and take a click and typing with no key window. Showing
 one moves its view into a window and keeps its page state, and the process
-is never activated. It runs 10 s by default;
+is never activated. That a tab gets every switch (`hidden_throttling()`
+reports full) needs no window: `context_fixtures` checks it. `hidden_host`
+runs 10 s by default;
 `CLAST_HIDDEN_SECONDS=600 CLAST_NATIVE_WINDOW_LIMIT_SECS=900` is the ticket's
 10-minute soak, over the 600 s a test may keep the desktop by default. User
 idle, display sleep and a locked screen are checked by hand.
@@ -723,9 +739,11 @@ state directory names the store of each running workspace before an app opens
 it. A workspace ends with its service, so the next service, also after a kill,
 has an app delete every store it finds there. While the file cannot be
 written, only a running app is told, and a store can stay on disk. An app
-answers `forget` before the store is gone, so the service asks twice, the
-second time when an app registers again; a store that WebKit keeps both times
-stays on disk too.
+answers `forget` with `gone` only once WebKit removed the store, and with
+`kept` when it could not within 20 s; the service drops a store from the file
+only on `gone`. A store an app kept is tried again by the next app, when it
+registers. The service tells the app apart from ending the session, so a slow
+removal holds up no end.
 
 `crates/service/tests/integration/webkit.rs` covers the handoff, the second handoff and
 `forget` with a stand-in app, and `crates/service/tests/integration/spaces.rs` the stores

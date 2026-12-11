@@ -1,14 +1,10 @@
 //! Watching and driving tabs from the Browser sessions sidebar against
 //! a real service. Set `CLAST_SHELL_CAPTURE_DIR` for screenshots.
 
-use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::rc::Rc;
 use std::time::Duration;
 
-use block2::RcBlock;
 use clast_browser_sdk::{Client, Endpoint, SessionInfo, Tab, WorkspaceEngine};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{Shell, host_workspace, open_shell};
@@ -16,12 +12,16 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSImageView,
-    NSMenu, NSMenuDidBeginTrackingNotification, NSScreen, NSView, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSView,
+    NSWindow,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+#[path = "menu_keys.rs"]
+mod menu_keys;
+use menu_keys::type_into_next_menu;
 
 struct Env<'a> {
     window: WindowHandle<Root>,
@@ -544,70 +544,6 @@ async fn page_text(
         .unwrap()
 }
 
-/// Once, when the next menu starts tracking: records its items (checked,
-/// disabled and indented ones marked) and queues `keys` on the app's event
-/// queue, where the menu reads them as typed.
-fn type_into_next_menu(
-    window: &NSWindow,
-    keys: &'static [(&'static str, u16)],
-) -> Rc<RefCell<Vec<String>>> {
-    let (items, seen) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
-    let (shown, number) = (items.clone(), window.windowNumber());
-    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
-        // SAFETY: AppKit lends the notification for the call.
-        let menu = unsafe { note.as_ref() }.object();
-        let Some(menu) = menu.and_then(|m| m.downcast::<NSMenu>().ok()) else {
-            return;
-        };
-        if seen.replace(true) {
-            return;
-        }
-        for item in menu.itemArray() {
-            let checked = if item.state() == NSControlStateValueOn {
-                "✓ "
-            } else {
-                ""
-            };
-            let indent = "  ".repeat(usize::try_from(item.indentationLevel()).unwrap_or(0));
-            let disabled = if item.isEnabled() { "" } else { " (disabled)" };
-            let title = item.title();
-            shown
-                .borrow_mut()
-                .push(format!("{checked}{indent}{title}{disabled}"));
-        }
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-        for (text, code) in keys {
-            let chars = NSString::from_str(text);
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                NSEventType::KeyDown,
-                NSPoint::ZERO,
-                NSEventModifierFlags::empty(),
-                0.,
-                number,
-                None,
-                &chars,
-                &chars,
-                false,
-                *code,
-            )
-            .unwrap();
-            app.postEvent_atStart(&event, false);
-        }
-    });
-    // SAFETY: AppKit posts the notification on the main thread, where the
-    // block's state lives; the observer stays for the test process.
-    let observer = unsafe {
-        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-            Some(NSMenuDidBeginTrackingNotification),
-            None,
-            None,
-            &block,
-        )
-    };
-    std::mem::forget(observer);
-    items
-}
-
 fn capture(window: &NSWindow, name: &str) {
     let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
         return;
@@ -662,13 +598,13 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         capture(&native, "sessions-section");
         // #20: the hover card with the avatar, over the first Active row of
         // the default 960 × 640 window. A synthetic move leaves the person's
-        // cursor alone.
+        // cursor alone. Through the untyped handle (#271): the typed one
+        // holds `Root`, which the move reads.
         let hover = |cx: &mut AsyncApp, at: (f32, f32)| {
-            env.window
-                .update(cx, |_, window, cx| {
-                    window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
-                })
-                .unwrap();
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+            })
+            .unwrap();
         };
         hover(cx, (100., 397.));
         cx.background_executor()
@@ -1027,9 +963,14 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     // wait until it closes: the person's keys come from AppKit's
     // notification that it opened, through the app's queue as from a
     // keyboard. Typing selects the item by its title, Return picks it.
-    let items = type_into_next_menu(&native, &[("l", 37), ("\r", 36)]);
+    let items = type_into_next_menu(&native, &[("l", 37)], "Lemon");
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    // Opening the menu gets its own, longer wait than the page's.
+    wait_for(cx, "the select's menu", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
     let (back, picked) = page_text(&env, back, &tab, "picked Lemon").await;
     let shown = items.take();
     assert_eq!(

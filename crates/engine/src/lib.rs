@@ -146,6 +146,10 @@ pub enum Capability {
     /// Read what one request sent and got back besides the response body
     /// ([`Context::request_details`]).
     RequestDetails,
+    /// Answer [`Context::response_body`] as a hosted app: hosts declare it
+    /// apart from [`Capability::Network`] because hosts from before the call
+    /// cannot parse it. The service still checks `Network` for the call.
+    ResponseBody,
     /// Read a tab's requests since a point ([`Context::network_since`]).
     /// Some engines also report messages ([`Context::network_messages`]).
     Traffic,
@@ -218,6 +222,7 @@ impl Capability {
             Capability::Console => "console",
             Capability::Network => "network",
             Capability::RequestDetails => "request_details",
+            Capability::ResponseBody => "response_body",
             Capability::Traffic => "traffic",
             Capability::Scripts => "scripts",
             Capability::ChromiumTrace => "chromium_trace",

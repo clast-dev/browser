@@ -399,6 +399,21 @@ pub enum HostOp {
         r#ref: Option<String>,
         key: String,
     },
+    /// Presses `key`, one key or modifier as [`Op::KeyDown`] writes it, and
+    /// leaves it down in the focused element: later keys and pointer events
+    /// carry a held modifier. Hosts that declare `key_hold`.
+    KeyDown {
+        key: String,
+    },
+    /// Releases a key [`HostOp::KeyDown`] left down; [`HostResult::Done`]
+    /// also when the host holds it no longer. Hosts that declare `key_hold`.
+    KeyUp {
+        key: String,
+    },
+    /// Releases every held key, the last pressed first. Safe to repeat,
+    /// including before a tab exists on a replacement host. Hosts that
+    /// declare `key_hold`.
+    ReleaseKeys,
     /// Replaces the field's value; answers [`HostResult::Filled`]. Hosts
     /// that declare `fill`.
     Fill {
@@ -487,6 +502,10 @@ pub enum HostOp {
     Network,
     RequestDetails {
         request: String,
+    },
+    ResponseBody {
+        request: String,
+        max_bytes: u64,
     },
     TrafficPoint,
     TrafficSince {
@@ -622,6 +641,22 @@ impl std::fmt::Debug for HostRequestDetails {
     }
 }
 
+/// A raw response body for the service, which redacts and bounds it. Text is
+/// UTF-8; anything else is base64.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostResponseBody {
+    pub url: String,
+    pub text: Option<String>,
+    pub base64: Option<String>,
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for HostResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostResponseBody([redacted])")
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostRequestStep {
     pub method: String,
@@ -688,6 +723,8 @@ impl HostOp {
                 | HostOp::Click { .. }
                 | HostOp::Type { .. }
                 | HostOp::Press { .. }
+                | HostOp::KeyDown { .. }
+                | HostOp::KeyUp { .. }
                 | HostOp::Fill { .. }
                 | HostOp::FillLogin { .. }
                 | HostOp::SelectOption { .. }
@@ -742,6 +779,9 @@ pub enum HostResult {
     },
     RequestDetails {
         details: Box<HostRequestDetails>,
+    },
+    ResponseBody {
+        body: Box<HostResponseBody>,
     },
     TrafficPoint {
         point: HostTrafficPoint,

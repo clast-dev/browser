@@ -6,6 +6,31 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{fixture_url, ref_of};
 
+pub(super) async fn an_unparented_view_caps_large_outgoing_request_bodies(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let url = crate::request_fixture::api().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        while context.tab_info(&tab).await.unwrap().title != "Sent" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let log = context.network(&tab).await.unwrap();
+        let long = log
+            .entries
+            .iter()
+            .find(|row| row.url.ends_with("/api/long"))
+            .unwrap();
+        let details = context.request_details(&tab, &long.id).await.unwrap();
+        let body = details.steps[0].body.as_ref().unwrap();
+        assert_eq!(body.size, Some(70_000));
+        assert!(body.truncated);
+        assert_eq!(body.bytes.as_deref().map(<[u8]>::len), Some(64 << 10));
+    })
+    .await
+    .expect("unparented WebKit recorded the request");
+    println!("an_unparented_view_caps_large_outgoing_request_bodies passed");
+}
+
 /// Serves the fixture at `/`, and what it asks for.
 async fn serve() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -21,21 +21,33 @@ struct Placed {
     revision: u64,
 }
 
-/// Queues cleanup ahead of later input when a gesture or release is
-/// dropped. Explicit holds use the host's last dispatched position.
-struct Release<'a> {
+/// Queues cleanup ahead of later input when a gesture, release or key press
+/// is dropped. Explicit holds use the host's last dispatched position.
+pub(crate) struct Release<'a> {
     ctx: &'a HostedContext,
     tab: &'a TabId,
     cleanup: Option<Cleanup>,
 }
 
-enum Cleanup {
+pub(crate) enum Cleanup {
     Gesture([f64; 2]),
     Hold,
+    /// The key a `key_down` may have left down.
+    Key(String),
+    /// Every held key.
+    Keys,
 }
 
-impl Release<'_> {
-    fn disarm(mut self) {
+impl<'a> Release<'a> {
+    pub(crate) fn new(ctx: &'a HostedContext, tab: &'a TabId, cleanup: Cleanup) -> Self {
+        Self {
+            ctx,
+            tab,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
         self.cleanup = None;
     }
 }
@@ -55,6 +67,8 @@ impl Drop for Release<'_> {
                 }
             }
             Some(Cleanup::Hold) => wire::HostOp::ReleasePointer,
+            Some(Cleanup::Key(key)) => wire::HostOp::KeyUp { key },
+            Some(Cleanup::Keys) => wire::HostOp::ReleaseKeys,
             None => return,
         };
         self.ctx.release_soon(self.tab, op);
@@ -74,12 +88,15 @@ pub(crate) fn reattached() -> EngineError {
 }
 
 impl HostedContext {
-    pub(crate) async fn wait_for_pointer_release(&self, tab: &TabId, queued: Queued) -> Result<()> {
-        let release = Release {
-            ctx: self,
-            tab,
-            cleanup: Some(Cleanup::Hold),
-        };
+    /// Waits for a queued release, which `cleanup` repeats if it is dropped
+    /// or fails.
+    pub(crate) async fn wait_for_release(
+        &self,
+        tab: &TabId,
+        queued: Queued,
+        cleanup: Cleanup,
+    ) -> Result<()> {
+        let release = Release::new(self, tab, cleanup);
         self.wait(queued, None).await?;
         release.disarm();
         Ok(())
@@ -404,7 +421,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use clast_browser_engine::{Area, Context};
+    use clast_browser_engine::{Area, Context, HeldKey};
 
     use super::*;
     use crate::{HostSession, Timing, ref_suffix};
@@ -967,6 +984,67 @@ mod tests {
         drop(call.begin().unwrap());
         session.reply(call.id, 1, done());
         release.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_keys_are_released_after_the_button_and_a_failed_press_is_undone() {
+        let caps = ["open", "pointer", "pointer_hold", "key_hold"];
+        let (ctx, mut session, tab, r) = with_tab_on(&caps).await;
+        let shift = HeldKey::parse("Shift", 0).unwrap();
+        let down = tokio::spawn({
+            let (ctx, tab, shift) = (ctx.clone(), tab.clone(), shift.clone());
+            async move { ctx.key_down(&tab, &shift).await }
+        });
+        assert_eq!(
+            answer(&mut session, done()).await,
+            wire::HostOp::KeyDown {
+                key: "Shift".into()
+            }
+        );
+        down.await.unwrap().unwrap();
+        hold_at(&ctx, &mut session, &tab, &r).await;
+
+        let release = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), tab.clone());
+            async move { ctx.release_keys(&tab).await }
+        });
+        assert_eq!(
+            answer(&mut session, done()).await,
+            wire::HostOp::ReleasePointer
+        );
+        assert_eq!(
+            answer(&mut session, done()).await,
+            wire::HostOp::ReleaseKeys
+        );
+        release.await.unwrap().unwrap();
+        // Confirmed released: nothing more is sent.
+        ctx.release_keys(&tab).await.unwrap();
+
+        let failing = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), tab.clone());
+            async move { ctx.key_down(&tab, &shift).await }
+        });
+        let failed = wire::HostOutcome::Error(wire::ErrorBody {
+            code: wire::ErrorCode::Engine,
+            message: "no key event".into(),
+        });
+        answer(&mut session, failed).await;
+        failing.await.unwrap().unwrap_err();
+        assert_eq!(
+            answer(&mut session, done()).await,
+            wire::HostOp::KeyUp {
+                key: "Shift".into()
+            }
+        );
+
+        // A replacement host releases before it reopens.
+        drop(session);
+        let declared: Vec<_> = caps.iter().map(|&c| c.into()).collect();
+        let mut replacement = ctx.attach("webkit", &declared).unwrap();
+        assert_eq!(
+            replacement.next_call().await.unwrap().call,
+            wire::HostOp::ReleaseKeys
+        );
     }
 
     #[tokio::test]

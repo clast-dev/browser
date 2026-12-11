@@ -249,11 +249,22 @@ async fn host_views(
     }
 }
 
+/// How the stand-in app does with a store it is told to remove.
+#[derive(Clone, Copy)]
+enum Removing {
+    Gone,
+    /// WebKit keeps it.
+    Kept,
+    /// Gone after this long.
+    After(Duration),
+}
+
 /// The running Mac app: hosts what it is handed until dropped.
 struct App {
     /// Every store it was handed, in order.
     handed: Arc<Mutex<Vec<String>>>,
     forgot: Arc<Mutex<Vec<String>>>,
+    removing: Arc<Mutex<Removing>>,
     running: JoinHandle<()>,
 }
 
@@ -280,6 +291,8 @@ impl App {
         let socket = dir.join("browser.sock");
         let (handed, forgot) = (Arc::<Mutex<Vec<_>>>::default(), Arc::default());
         let (taken, removed) = (handed.clone(), Arc::clone(&forgot));
+        let removing = Arc::new(Mutex::new(Removing::Gone));
+        let how = removing.clone();
         let running = tokio::spawn(async move {
             // Aborted with the app, which drops its host connections.
             let mut hosts = tokio::task::JoinSet::new();
@@ -289,28 +302,46 @@ impl App {
                 let mut line = String::new();
                 BufReader::new(read).read_line(&mut line).await.unwrap();
                 let words: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
-                match words.as_slice() {
+                let reply: &[u8] = match words.as_slice() {
                     [verb, token, store] if verb == "host" => {
                         taken.lock().unwrap().push(store.clone());
                         let views = Host::connect(&socket, token, "webkit", declared)
                             .await
                             .unwrap();
                         hosts.spawn(host_views(views, stores.clone(), store.clone()));
+                        b"ok\n"
                     }
                     [verb, store] if verb == "forget" => {
                         let removed: &Mutex<Vec<String>> = &removed;
                         removed.lock().unwrap().push(store.clone());
+                        let how = *how.lock().unwrap();
+                        match how {
+                            Removing::Gone => b"gone\n",
+                            Removing::Kept => b"kept\n",
+                            Removing::After(after) => {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(after).await;
+                                    let _ = write.write_all(b"gone\n").await;
+                                });
+                                continue;
+                            }
+                        }
                     }
                     other => panic!("an unexpected request: {other:?}"),
-                }
-                write.write_all(b"ok\n").await.unwrap();
+                };
+                write.write_all(reply).await.unwrap();
             }
         });
         Self {
             handed,
             forgot,
+            removing,
             running,
         }
+    }
+
+    fn removing(&self, how: Removing) {
+        *self.removing.lock().unwrap() = how;
     }
 
     fn handed(&self) -> Vec<String> {
@@ -730,6 +761,78 @@ async fn a_workspace_that_cannot_be_written_down_still_loses_its_store() {
     owner.end_session(&grant.workspace).await.unwrap();
     eventually("the app removed the store", || async {
         app.forgot() == app.handed()
+    })
+    .await;
+}
+
+/// #255: a store stays listed until an app says it is gone. One the app
+/// could not remove is tried again by the next app; one it removed leaves
+/// the list while that app keeps running.
+#[tokio::test]
+async fn a_store_stays_listed_until_an_app_removed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let app = App::start(dir.path());
+    app.removing(Removing::Kept);
+    let mut owner = daemon.client(&daemon.owner).await;
+    let kept = owner.create_webkit_workspace().await.unwrap();
+    owner.end_session(&kept.workspace).await.unwrap();
+    let [kept_store] = app.handed().try_into().unwrap();
+    eventually("the app was told", || async { !app.forgot().is_empty() }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        spaces_file(dir.path()).contains(&kept_store),
+        "a store WebKit kept stays listed"
+    );
+
+    app.removing(Removing::Gone);
+    let gone = owner.create_webkit_workspace().await.unwrap();
+    owner.end_session(&gone.workspace).await.unwrap();
+    let gone_store = app.handed().pop().unwrap();
+    eventually("a removed store leaves the list", || async {
+        !spaces_file(dir.path()).contains(&gone_store)
+    })
+    .await;
+    assert!(spaces_file(dir.path()).contains(&kept_store));
+    assert_eq!(
+        app.forgot(),
+        [kept_store.clone(), gone_store],
+        "the same app does not try the kept one again"
+    );
+
+    drop(app);
+    let app = App::start(dir.path());
+    let profile = daemon.client(&daemon.owner).await;
+    let _profile = profile.attach_profile().await.unwrap();
+    eventually("the next app removed the kept one", || async {
+        !spaces_file(dir.path()).contains(&kept_store)
+    })
+    .await;
+    assert_eq!(app.forgot(), [kept_store]);
+}
+
+/// #255: ending a session does not wait for its store's removal, and the
+/// store stays listed until the removal is done.
+#[tokio::test]
+async fn a_slow_removal_holds_up_no_session_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path()).await;
+    let app = App::start(dir.path());
+    app.removing(Removing::After(Duration::from_secs(3)));
+    let mut owner = daemon.client(&daemon.owner).await;
+    let grant = owner.create_webkit_workspace().await.unwrap();
+    let [store] = app.handed().try_into().unwrap();
+    let ending = std::time::Instant::now();
+    owner.end_session(&grant.workspace).await.unwrap();
+    assert!(
+        ending.elapsed() < Duration::from_secs(2),
+        "the end waited {:?}",
+        ending.elapsed()
+    );
+    eventually("the app was told", || async { !app.forgot().is_empty() }).await;
+    assert!(spaces_file(dir.path()).contains(&store));
+    eventually("the removed store leaves the list", || async {
+        !spaces_file(dir.path()).contains(&store)
     })
     .await;
 }

@@ -168,6 +168,7 @@ impl HostedContext {
                 closes: false,
                 awaits_pick: false,
                 releases_pointer: false,
+                releases_keys: false,
                 dialogs_opened: 0,
                 outgoing: Some(outgoing),
             },

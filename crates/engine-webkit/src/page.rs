@@ -10,8 +10,9 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    Area, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
-    PageSnapshot, Result, SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    ALT, Area, CONTROL, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located,
+    LoginField, META, PageSnapshot, Result, SHIFT, SelectedOption, describe_expression,
+    inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -334,7 +335,8 @@ enum InputResult {
 
 /// What [`input`] does to the element.
 pub(crate) enum Action {
-    Click,
+    /// Click it, with these held modifiers.
+    Click(u8),
     /// Check that a click would reach it and focus it if it can take
     /// focus, so a focus handler runs before the click is sent.
     Reach,
@@ -356,13 +358,13 @@ pub(crate) fn input(
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
 ) {
-    input_reporting(view, None, reference, action, reply);
+    input_asking(view, None, reference, action, reply);
 }
 
 /// [`input`] as a call's first stage: the call begins once the page runs
 /// its script, not when AppKit hands it over. A refused call's script still
-/// runs once the dialog is answered, as WebKit queued it: it scrolls to and
-/// focuses the element, and the caller's later stages send nothing.
+/// runs once the dialog is answered, as WebKit queued it: it does nothing,
+/// and the caller's later stages send nothing.
 pub(crate) fn first_input(
     view: &WKWebView,
     begin: dialog::Begin,
@@ -370,13 +372,13 @@ pub(crate) fn first_input(
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
 ) {
-    let reporting = begin.on_page(view.mtm());
-    input_reporting(view, Some(reporting), reference, action, reply);
+    let asking = begin.on_page(view);
+    input_asking(view, Some(asking), reference, action, reply);
 }
 
-fn input_reporting(
+fn input_asking(
     view: &WKWebView,
-    reporting: Option<dialog::Reporting>,
+    asking: Option<dialog::Asking>,
     reference: String,
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
@@ -388,17 +390,35 @@ fn input_reporting(
     let previously_issued = was_issued(view, number);
     let (operation, argument) = match &action {
         Action::Type(text) => ("type", serde_json::json!([number, text])),
-        Action::Click => ("click", serde_json::json!([number])),
+        Action::Click(0) => ("click", serde_json::json!([number])),
+        &Action::Click(held) => (
+            "click",
+            serde_json::json!([number, {
+                "altKey": held & ALT != 0,
+                "ctrlKey": held & CONTROL != 0,
+                "metaKey": held & META != 0,
+                "shiftKey": held & SHIFT != 0,
+            }]),
+        ),
         Action::Reach => ("reach", serde_json::json!([number])),
         Action::FocusSelect => ("select_focus", serde_json::json!([number])),
         Action::Focus => ("focus", serde_json::json!([number])),
         Action::Select => ("fill", serde_json::json!([number])),
     };
-    // The script's report goes before anything it does.
-    let report = reporting.as_ref().map(dialog::Reporting::report);
-    let script = report.unwrap_or_default() + &dom_call(operation, &argument.to_string());
+    let mut script = dom_call(operation, &argument.to_string());
+    // The question goes before anything the script does.
+    if let Some(asking) = &asking {
+        let refused = serde_json::json!({
+            "status": "rejected",
+            "reason": "a dialog opened before the call ran",
+        });
+        script = format!(
+            "{} ? JSON.stringify({refused}) : {script}",
+            asking.refused()
+        );
+    }
     evaluate_script(view, &script, move |result| {
-        drop(reporting);
+        drop(asking);
         reply(result.and_then(|json| input_result(&json, reference, previously_issued)));
     });
 }

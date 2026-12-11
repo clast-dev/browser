@@ -19,19 +19,22 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason, ConsoleMessage,
-    Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER,
-    ElementShot, Engine, EngineError, InspectOptions, InspectTarget, Inspected, Level, LoadState,
-    Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame,
-    Pointer, Recorded, Refusal, RequestDetails, RequestStep, Result, Screenshot, SelectedOption,
-    SentBody, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver,
-    TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
+    Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
+    EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions, InspectTarget,
+    Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep, ResponseBody,
+    Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint, UploadFile,
+    Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod cookies;
 mod pointer;
+
+use pointer::{Cleanup, Release};
 
 pub use cookies::{key_of_wire, wire_key};
 
@@ -45,6 +48,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::SnapshotRoot,
     Capability::Input,
     Capability::Press,
+    Capability::KeyHold,
     Capability::Fill,
     Capability::FillLogin,
     Capability::SelectOption,
@@ -86,6 +90,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::SnapshotRoot,
     Capability::Input,
     Capability::Press,
+    Capability::KeyHold,
     Capability::Fill,
     Capability::FillLogin,
     Capability::SelectOption,
@@ -97,6 +102,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::ResponseBody,
     Capability::Traffic,
     Capability::Pick,
     Capability::Markers,
@@ -211,6 +217,11 @@ impl OutgoingCall {
             return None;
         }
         h.writing_since = Some(Instant::now());
+        if matches!(self.call, wire::HostOp::KeyDown { .. })
+            && let Ok(t) = st.tab(&TabId(self.tab.clone()))
+        {
+            t.key_press = Some(self.id);
+        }
         if let wire::HostOp::Mouse { event } = &self.call
             && let Ok(t) = st.tab(&TabId(self.tab.clone()))
         {
@@ -370,6 +381,9 @@ struct Tab {
     /// A press that may have reached the native view, until a later release
     /// is confirmed. Preserved across host loss.
     pointer_press: Option<u64>,
+    /// The last `key_down` that may have reached the native view, until a
+    /// later release of all keys is confirmed. Preserved across host loss.
+    key_press: Option<u64>,
 }
 
 impl Tab {
@@ -396,6 +410,7 @@ impl Tab {
             pointer_held: false,
             release_owed: false,
             pointer_press: None,
+            key_press: None,
         }
     }
 
@@ -445,6 +460,7 @@ struct Pending {
     /// A successful start needs a picker result unless it already arrived.
     awaits_pick: bool,
     releases_pointer: bool,
+    releases_keys: bool,
     /// The tab's count of reported dialogs when the call was queued.
     dialogs_opened: u64,
     /// The call while it waits to be written. Held here, not in the queue, so
@@ -688,7 +704,12 @@ impl HostedContext {
             tab.pointer_held &= pointer_hold;
             // `pointer_press` has it released below.
             tab.release_owed = false;
-            reopen.push((id.clone(), tab.url.clone(), tab.pointer_press.is_some()));
+            reopen.push((
+                id.clone(),
+                tab.url.clone(),
+                tab.pointer_press.is_some(),
+                tab.key_press.is_some(),
+            ));
         }
         // First of all: no page loads with a cookie that was to be gone.
         let forgets = self.forget_first(&mut st);
@@ -696,13 +717,19 @@ impl HostedContext {
         // Cleanup is safe before the replacement has opened any tabs. It
         // must precede even the reopens, which can execute page handlers.
         if pointer_hold {
-            for (tab, _, pressed) in &reopen {
+            for (tab, _, pressed, _) in &reopen {
                 if *pressed {
                     let _ = self.enqueue(&mut st, tab, wire::HostOp::ReleasePointer);
                 }
             }
         }
-        for (tab, url, _) in reopen {
+        // A host without `key_hold` refuses this, and holds no key.
+        for (tab, _, _, pressed) in &reopen {
+            if *pressed {
+                let _ = self.enqueue(&mut st, tab, wire::HostOp::ReleaseKeys);
+            }
+        }
+        for (tab, url, _, _) in reopen {
             st.next_call += 1;
             let id = st.next_call;
             let claim = Claim::default();
@@ -729,6 +756,7 @@ impl HostedContext {
                     closes: false,
                     awaits_pick: false,
                     releases_pointer: false,
+                    releases_keys: false,
                     dialogs_opened: 0,
                     outgoing: Some(outgoing),
                 },
@@ -835,6 +863,7 @@ impl Shared {
                 | Capability::Inspect
                 | Capability::Locate
                 | Capability::Press
+                | Capability::KeyHold
                 | Capability::Fill
                 | Capability::FillLogin
                 | Capability::SelectOption
@@ -844,6 +873,7 @@ impl Shared {
                 | Capability::SelectTab
                 | Capability::SnapshotRoot
                 | Capability::RequestDetails
+                | Capability::ResponseBody
                 | Capability::Traffic
         ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
         if declared && !host.capabilities.contains(&capability) {
@@ -933,6 +963,7 @@ impl Shared {
                     event: wire::MouseEvent::Up { .. }
                 }
         );
+        let releases_keys = matches!(op, wire::HostOp::ReleaseKeys);
         let call = OutgoingCall {
             id,
             tab: tab.0.clone(),
@@ -956,6 +987,7 @@ impl Shared {
                 closes,
                 awaits_pick,
                 releases_pointer,
+                releases_keys,
                 dialogs_opened,
                 outgoing: Some(call),
             },
@@ -1299,6 +1331,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Snapshot { root: Some(_), .. } => Capability::SnapshotRoot,
         O::Click { .. } | O::Type { .. } => Capability::Input,
         O::Press { .. } => Capability::Press,
+        O::KeyDown { .. } | O::KeyUp { .. } | O::ReleaseKeys => Capability::KeyHold,
         O::Fill { .. } => Capability::Fill,
         O::BindLogin { .. } | O::FillLogin { .. } => Capability::FillLogin,
         O::SelectOption { .. } => Capability::SelectOption,
@@ -1309,6 +1342,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Console => Capability::Console,
         O::Network => Capability::Network,
         O::RequestDetails { .. } => Capability::RequestDetails,
+        O::ResponseBody { .. } => Capability::ResponseBody,
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
@@ -1328,6 +1362,7 @@ fn unrun(e: EngineError, capability: Capability) -> EngineError {
     match capability {
         Capability::Input
         | Capability::Press
+        | Capability::KeyHold
         | Capability::Fill
         | Capability::SelectOption
         | Capability::Paste
@@ -1506,6 +1541,12 @@ impl HostSession {
                 && t.pointer_press.is_some_and(|press| press < id)
             {
                 t.pointer_press = None;
+            }
+            if p.releases_keys
+                && matches!(&outcome, wire::HostOutcome::Result(wire::HostResult::Done))
+                && t.key_press.is_some_and(|press| press < id)
+            {
+                t.key_press = None;
             }
             if p.awaits_pick && matches!(outcome, wire::HostOutcome::Result(_)) {
                 t.picking = true;
@@ -1987,6 +2028,25 @@ impl Context for HostedContext {
         self.input_call(tab, op).await.map(|_| ())
     }
 
+    async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        self.lacks(Capability::KeyHold)?;
+        let name = key.name().to_owned();
+        // A call that failed or was given up may still have left it down.
+        let release = Release::new(self, tab, Cleanup::Key(name.clone()));
+        self.input_call(tab, wire::HostOp::KeyDown { key: name })
+            .await?;
+        release.disarm();
+        Ok(())
+    }
+
+    async fn key_up(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
+        self.lacks(Capability::KeyHold)?;
+        let key = key.name().to_owned();
+        self.input_call(tab, wire::HostOp::KeyUp { key })
+            .await
+            .map(|_| ())
+    }
+
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         self.lacks(Capability::Fill)?;
         let op = wire::HostOp::Fill {
@@ -2122,17 +2182,28 @@ impl Context for HostedContext {
     }
 
     async fn release_keys(&self, tab: &TabId) -> Result<()> {
-        let queued = {
+        // Queued together, the button first: it comes up with the modifiers
+        // still held.
+        let (button, keys) = {
             let mut st = self.shared.lock();
             let Ok(state) = st.tab(tab) else {
                 return Ok(());
             };
-            if !std::mem::take(&mut state.pointer_held) {
-                return Ok(());
-            }
-            self.enqueue(&mut st, tab, wire::HostOp::ReleasePointer)?
+            let button = std::mem::take(&mut state.pointer_held);
+            let keys = state.key_press.is_some();
+            let button = button.then(|| self.enqueue(&mut st, tab, wire::HostOp::ReleasePointer));
+            let keys = keys.then(|| self.enqueue(&mut st, tab, wire::HostOp::ReleaseKeys));
+            (button, keys)
         };
-        self.wait_for_pointer_release(tab, queued).await
+        let button = match button {
+            Some(queued) => self.wait_for_release(tab, queued?, Cleanup::Hold).await,
+            None => Ok(()),
+        };
+        let keys = match keys {
+            Some(queued) => self.wait_for_release(tab, queued?, Cleanup::Keys).await,
+            None => Ok(()),
+        };
+        button.and(keys)
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
@@ -2231,6 +2302,38 @@ impl Context for HostedContext {
                 entries: requests.into_iter().map(request_from_wire).collect(),
                 missed_events,
             }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let op = wire::HostOp::ResponseBody {
+            request: request.into(),
+            max_bytes: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+        };
+        match self.call(tab, op).await?.result {
+            wire::HostResult::ResponseBody { body } => {
+                let body = *body;
+                let content = match (body.text, body.base64) {
+                    (Some(text), _) => BodyContent::Text(text),
+                    (None, Some(base64)) => BodyContent::Binary(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(base64)
+                            .map_err(|e| EngineError::Engine(format!("response body: {e}")))?,
+                    ),
+                    (None, None) => BodyContent::Text(String::new()),
+                };
+                Ok(ResponseBody {
+                    url: body.url,
+                    content,
+                    truncated: body.truncated,
+                })
+            }
             other => Err(unexpected(&other)),
         }
     }

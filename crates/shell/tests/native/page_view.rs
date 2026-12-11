@@ -35,8 +35,11 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+#[path = "menu_keys.rs"]
+mod menu_keys;
 #[path = "traffic_evidence.rs"]
 mod traffic_evidence;
+use menu_keys::type_into_next_menu;
 
 // Chrome geometry in points from the window's top-left corner, with the
 // sidebar expanded: a 44-point header beside a 200-point sidebar.
@@ -56,6 +59,8 @@ const ACTIVITY_FROM_RIGHT: f64 = 122.;
 // top: below the panel header and the active tab's title, clear of the
 // card's buttons.
 const NOTE_CARD: (f64, f64) = (80., 150.);
+// The fill bar's More… button, from the window's trailing edge.
+const FILL_MORE: (f64, f64) = (32., 56.);
 // On a tab without notes: the Other tabs header below the empty-panel
 // hint, and its first card once expanded.
 const OTHER_TABS_Y: f64 = 170.;
@@ -1670,6 +1675,20 @@ async fn a_login_form_offers_saved_logins(
         username: "ada@example.com".into(),
     };
     store.save(&ada, "saved-ada").unwrap();
+    // More logins than the bar has buttons for (#158): the bar keeps its
+    // width and lists the rest under More…, which the capture shows.
+    let more = [
+        "margaret.hamilton.apollo.guidance@example.com",
+        "radia@example.com",
+        "zuse@example.com",
+    ];
+    for username in more {
+        let login = Login {
+            site: site.clone(),
+            username: username.into(),
+        };
+        store.save(&login, "saved-more").unwrap();
+    }
     // Grace's login comes from a Chrome profile's import (#103) and fills
     // like one saved here.
     assert_eq!(import_chrome_login(&store, &fixtures.url("sign-in")), 1);
@@ -1696,7 +1715,11 @@ async fn a_login_form_offers_saved_logins(
         offer,
         (
             format!("{} · Fill a saved login:", fixtures.base),
-            vec!["ada@example.com".to_owned(), "grace@example.com".to_owned()],
+            ["ada@example.com", "grace@example.com"]
+                .into_iter()
+                .chain(more)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
         )
     );
     let native = window
@@ -1751,6 +1774,30 @@ async fn a_login_form_offers_saved_logins(
         cx.read_entity(shell, |shell, _| shell.fill_offer())
     })
     .await;
+    // A login past the first two fills from the More… menu (#158).
+    let view = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    // The menu is native, so it shows over the page; typing picks the
+    // first login by its title.
+    let items = type_into_next_menu(&native, &[("m", 46)], more[0]);
+    let width = view.bounds().size.width;
+    click_toolbar(cx, window, &view, (width - FILL_MORE.0, FILL_MORE.1)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let filled = javascript(&page, values).await;
+        if filled == format!("{} saved-more", more[0]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the More… pick did not fill the form: {filled}"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+    assert_eq!(*items.borrow(), more, "the menu lists the logins past two");
     javascript(&page, &toggle(true)).await;
     wait_for(cx, "the offer to go with its form", |cx| {
         cx.read_entity(shell, |shell, _| shell.fill_offer().is_none().then_some(()))

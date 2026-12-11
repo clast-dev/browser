@@ -126,6 +126,8 @@ fn describe(op: &HostOp) -> Option<String> {
         HostOp::Fill { text, .. } => format!("Fill in {}", characters(text)),
         HostOp::Paste { text, .. } => format!("Paste {}", characters(text)),
         HostOp::Press { key, .. } => format!("Press {key}"),
+        HostOp::KeyDown { key } => format!("Hold {key}"),
+        HostOp::KeyUp { key } => format!("Let go of {key}"),
         HostOp::SelectOption { .. } => "Choose an option".into(),
         HostOp::UploadChunk { count, .. } => upload(*count),
         HostOp::Upload { files, .. } => upload(files.len()),
@@ -189,6 +191,8 @@ fn failure_text(code: ErrorCode) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clast_browser_sdk::host::HostFile;
+
     use super::*;
 
     fn click() -> HostOp {
@@ -224,6 +228,42 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].action, "Upload 2 files");
         assert_eq!(recent[0].failure.as_deref(), Some("not interactable"));
+    }
+
+    #[test]
+    fn a_sent_and_a_refused_upload_are_each_listed_with_their_file_count() {
+        let log = ActionLog::default();
+        let chunk = |count| HostOp::UploadChunk {
+            r#ref: "e1".into(),
+            upload: 1,
+            count,
+            file: 0,
+            data: "YQ==".into(),
+        };
+        let commit = HostOp::Upload {
+            r#ref: "e1".into(),
+            upload: 1,
+            files: vec![HostFile {
+                name: "limit.zip".into(),
+                mime: "application/zip".into(),
+                size: 1,
+            }],
+        };
+        log.record("t1", &chunk(1), None);
+        log.record("t1", &commit, None);
+        log.record("t1", &chunk(2), Some(ErrorCode::NotInteractable));
+        let recent = log.recent("t1");
+        let rows: Vec<_> = recent
+            .iter()
+            .map(|action| (action.action.as_str(), action.failure.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Upload 2 files", Some("not interactable")),
+                ("Upload 1 file", None),
+            ]
+        );
     }
 
     #[test]

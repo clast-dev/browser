@@ -25,6 +25,8 @@ use objc2::MainThreadMarker;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::instance::Removal;
+
 /// Hosts the WebKit workspace whose host token is `token`, with its site
 /// data in persistent store `store` when given: what the app does with the
 /// service's [`Request::Host`](crate::instance::Request::Host).
@@ -136,8 +138,9 @@ pub(super) fn backstaged(cx: &App, id: &str) -> Option<Rc<Backstage>> {
     cx.try_global::<Backstaged>()?.0.get(id).cloned()
 }
 
-/// Deletes persistent store `store`, whose workspace the service ended.
-pub(super) fn forget(cx: &mut App, runtime: &Handle, store: &str) {
+/// Deletes persistent store `store`, whose workspace the service ended,
+/// and reports through `removal` whether it is gone.
+pub(super) fn forget(cx: &mut App, runtime: &Handle, store: &str, removal: Removal) {
     let Some(store) = StoreId::parse(store) else {
         return;
     };
@@ -147,16 +150,18 @@ pub(super) fn forget(cx: &mut App, runtime: &Handle, store: &str) {
     }
     let runtime = runtime.clone();
     let mtm = MainThreadMarker::new().expect("the shell app runs on the main thread");
-    cx.spawn(async move |_| remove(&runtime, mtm, store).await)
+    cx.spawn(async move |_| removal.done(remove(&runtime, mtm, store).await))
         .detach();
 }
 
-async fn remove(runtime: &Handle, mtm: MainThreadMarker, store: StoreId) {
+/// Whether the store is gone.
+async fn remove(runtime: &Handle, mtm: MainThreadMarker, store: StoreId) -> bool {
     match runtime.spawn(AppKitHost::remove_store(mtm, store)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => true,
         Ok(Err(error)) => {
             eprintln!("clast-browser-shell: cannot delete a WebKit workspace's data: {error}");
+            false
         }
-        Err(_) => {}
+        Err(_) => false,
     }
 }
