@@ -1,7 +1,9 @@
 //! Connecting coding agents to this browser's MCP server: which agents are
 //! installed, whether each has the right `clast-browser` entry, and the
-//! changes that put it right. Everything goes through the agent's own CLI
-//! (`claude mcp`, `codex mcp`); their config files are never touched.
+//! changes that put it right. Every change goes through the agent's own CLI
+//! (`claude mcp`, `codex mcp`, `agy mcp`); their config files are never
+//! written. Antigravity's CLI has no `mcp get`, so its entry is read from
+//! the file `agy mcp` keeps.
 //!
 //! The right entry runs `<link> mcp`, where the link is
 //! `~/.local/bin/clast-browser`, which `scripts/mac-app-install.sh` points at
@@ -22,22 +24,26 @@ pub const SERVER: &str = "clast-browser";
 const TOKEN_ENV: &str = "CLAST_BROWSER_TOKEN";
 /// The link's directory, when set; otherwise `~/.local/bin`.
 pub const LINK_DIR_ENV: &str = "CLAST_BROWSER_LINK_DIR";
+/// Where `agy mcp` keeps its servers, under the home directory.
+const ANTIGRAVITY_CONFIG: &str = ".gemini/config/mcp_config.json";
 
 /// A coding agent with an `mcp` subcommand. Add a variant here, then
-/// teach `Agent::get`, `Agent::add` and `Agent::remove` its CLI.
+/// teach `Agent::get_args`, `Agent::add_args` and `Agent::remove_args` its CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
+    pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 
     pub fn label(self) -> &'static str {
         match self {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
+            Agent::Antigravity => "Antigravity",
         }
     }
 
@@ -45,20 +51,24 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Antigravity => "agy",
         }
     }
 
-    fn get_args(self) -> &'static [&'static str] {
+    /// The `mcp get` call, or `None` for Antigravity, whose entry is read
+    /// from `ANTIGRAVITY_CONFIG`.
+    fn get_args(self) -> Option<&'static [&'static str]> {
         match self {
-            Agent::Claude => &["mcp", "get", SERVER],
-            Agent::Codex => &["mcp", "get", SERVER, "--json"],
+            Agent::Claude => Some(&["mcp", "get", SERVER]),
+            Agent::Codex => Some(&["mcp", "get", SERVER, "--json"]),
+            Agent::Antigravity => None,
         }
     }
 
     fn add_args(self, link: &Path) -> Vec<OsString> {
         let head: &[&str] = match self {
             Agent::Claude => &["mcp", "add", "-s", "user", SERVER, "--"],
-            Agent::Codex => &["mcp", "add", SERVER, "--"],
+            Agent::Codex | Agent::Antigravity => &["mcp", "add", SERVER, "--"],
         };
         let mut args: Vec<OsString> = head.iter().map(OsString::from).collect();
         args.push(link.into());
@@ -70,8 +80,7 @@ impl Agent {
         match self {
             // No scope: the CLI removes the entry from whichever scope
             // `mcp get` found it in (user, local or project).
-            Agent::Claude => &["mcp", "remove", SERVER],
-            Agent::Codex => &["mcp", "remove", SERVER],
+            Agent::Claude | Agent::Codex | Agent::Antigravity => &["mcp", "remove", SERVER],
         }
     }
 
@@ -79,6 +88,7 @@ impl Agent {
         match self {
             Agent::Claude => parse_claude(output),
             Agent::Codex => parse_codex(output),
+            Agent::Antigravity => None,
         }
     }
 }
@@ -323,7 +333,10 @@ fn status(agent: Agent, env: &Env) -> Status {
     let Some(program) = env.find(agent.program()) else {
         return Status::NotDetected;
     };
-    let out = match env.run(&program, agent.get_args()) {
+    let Some(get_args) = agent.get_args() else {
+        return antigravity_status(env);
+    };
+    let out = match env.run(&program, get_args) {
         Ok(out) => out,
         Err(error) => return Status::Unknown(error),
     };
@@ -342,6 +355,22 @@ fn status(agent: Agent, env: &Env) -> Status {
             "could not read `{} mcp get` output",
             agent.program()
         )),
+    }
+}
+
+/// Antigravity's entry, from the file `agy mcp` keeps. A missing or empty
+/// file has no servers.
+fn antigravity_status(env: &Env) -> Status {
+    let path = env.home.join(ANTIGRAVITY_CONFIG);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Status::NotRegistered,
+        Err(e) => return Status::Unknown(format!("could not read {}: {e}", path.display())),
+    };
+    match parse_antigravity(&text) {
+        Ok(Some(entry)) => with_link(judge(&entry, &env.link), env),
+        Ok(None) => Status::NotRegistered,
+        Err(()) => Status::Unknown(format!("could not read {}", path.display())),
     }
 }
 
@@ -486,6 +515,40 @@ fn parse_codex(text: &str) -> Option<Entry> {
     })
 }
 
+/// `~/.gemini/config/mcp_config.json`: `mcpServers` maps each name to its
+/// `command`, `args`, `env` and `disabled`; an HTTP server has `serverUrl`
+/// instead of a command. `Ok(None)` when the server is not there.
+fn parse_antigravity(text: &str) -> Result<Option<Entry>, ()> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+    let Some(server) = value.get("mcpServers").and_then(|s| s.get(SERVER)) else {
+        return Ok(None);
+    };
+    Ok(Some(Entry {
+        command: server
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        args: server
+            .get("args")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        env: server
+            .get("env")
+            .and_then(|v| v.as_object())
+            .into_iter()
+            .flat_map(|map| map.keys().cloned())
+            .collect(),
+        disabled: server.get("disabled").and_then(|v| v.as_bool()) == Some(true),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +624,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_antigravity_config() {
+        // As `agy mcp add -e CLAST_BROWSER_TOKEN=abc clast-browser -- '/a b/clast-browser' mcp`
+        // and `agy mcp disable clast-browser` leave it.
+        let text = "{\n  \"mcpServers\": {\n    \"clast-browser\": {\n      \"args\": [\n        \"mcp\"\n      ],\n      \"command\": \"/a b/clast-browser\",\n      \"disabled\": true,\n      \"env\": {\n        \"CLAST_BROWSER_TOKEN\": \"abc\"\n      }\n    }\n  }\n}\n";
+        let mut off = entry("/a b/clast-browser", &["mcp"], &["CLAST_BROWSER_TOKEN"]);
+        off.disabled = true;
+        assert_eq!(parse_antigravity(text), Ok(Some(off)));
+        let http = "{\"mcpServers\":{\"clast-browser\":{\"serverUrl\":\"https://x/mcp\"}}}";
+        assert_eq!(parse_antigravity(http), Ok(Some(entry("", &[], &[]))));
+        // `agy` leaves an empty file before its first server, and this after
+        // removing the last one.
+        assert_eq!(parse_antigravity(""), Ok(None));
+        assert_eq!(parse_antigravity("{\n  \"mcpServers\": {}\n}\n"), Ok(None));
+        assert_eq!(parse_antigravity("{\"mcpServers\":"), Err(()));
+    }
+
+    #[test]
     fn actions_follow_status() {
         let report = |status, link_ready| Report {
             agent: Agent::Claude,
@@ -633,6 +713,38 @@ add) shift 2; name=$1; shift; envj=null
 esac
 "#;
 
+    /// `agy` has no `mcp get`; it keeps its servers in `ANTIGRAVITY_CONFIG`
+    /// and rejects flags after the server name.
+    const AGY: &str = r#"#!/bin/sh
+s="$HOME/.gemini/config/mcp_config.json"
+[ "$1" = mcp ] || exit 2
+case "$2" in
+remove) [ "$3" = clast-browser ] && [ $# = 3 ] || exit 2
+  grep -q clast-browser "$s" 2>/dev/null || { echo "Error: MCP server \"$3\" not found" >&2; exit 1; }
+  echo '{"mcpServers":{}}' > "$s";;
+add) shift 2; envj="{}"
+  while [ $# -gt 0 ]; do case "$1" in
+    -e) envj="{\"${2%%=*}\":\"${2#*=}\"}"; shift 2;;
+    -*) exit 2;;
+    *) break;; esac; done
+  [ "$1" = clast-browser ] || exit 2; shift
+  [ "$1" = -- ] && shift
+  case "$1" in -*) exit 2;; esac
+  cmd=$1; shift; a=""; for x in "$@"; do a="$a${a:+,}\"$x\""; done
+  mkdir -p "${s%/*}"
+  printf '{"mcpServers":{"clast-browser":{"command":"%s","args":[%s],"env":%s,"disabled":false}}}' "$cmd" "$a" "$envj" > "$s";;
+*) exit 2;;
+esac
+"#;
+
+    /// Where the stand-in for `agent` keeps its entry.
+    fn store(env: &Env, agent: Agent) -> PathBuf {
+        match agent {
+            Agent::Antigravity => env.home.join(ANTIGRAVITY_CONFIG),
+            _ => env.home.join(format!("{}.store", agent.program())),
+        }
+    }
+
     struct Fixture {
         _dir: tempfile::TempDir,
         env: Env,
@@ -655,6 +767,7 @@ esac
             let body = match agent {
                 Agent::Claude => CLAUDE,
                 Agent::Codex => CODEX,
+                Agent::Antigravity => AGY,
             };
             script(&bin.join(agent.program()), body);
         }
@@ -680,22 +793,22 @@ esac
 
     /// Registers an entry through the stub's own `add`, as a user would.
     fn seed(fx: &Fixture, agent: Agent, command: &str, token: bool) {
+        let pin = |flag: &'static str| -> Vec<&'static str> {
+            if token {
+                vec![flag, "CLAST_BROWSER_TOKEN=old"]
+            } else {
+                Vec::new()
+            }
+        };
         let mut args: Vec<OsString> = match agent {
-            Agent::Claude => vec!["mcp", "add", "-s", "user", SERVER],
-            Agent::Codex => vec!["mcp", "add", SERVER],
+            Agent::Claude => [vec!["mcp", "add", "-s", "user", SERVER], pin("-e")].concat(),
+            Agent::Codex => [vec!["mcp", "add", SERVER], pin("--env")].concat(),
+            // Antigravity takes flags only before the name.
+            Agent::Antigravity => [vec!["mcp", "add"], pin("-e"), vec![SERVER]].concat(),
         }
         .into_iter()
         .map(Into::into)
         .collect();
-        if token {
-            args.extend(
-                match agent {
-                    Agent::Claude => ["-e", "CLAST_BROWSER_TOKEN=old"],
-                    Agent::Codex => ["--env", "CLAST_BROWSER_TOKEN=old"],
-                }
-                .map(OsString::from),
-            );
-        }
         args.extend(["--".into(), command.into(), "mcp".into()]);
         let out = fx.env.run(&fx.bin.join(agent.program()), &args).unwrap();
         assert!(out.status.success());
@@ -727,8 +840,7 @@ esac
 
             act(agent, Action::Connect, &fx.env).unwrap();
 
-            let stored =
-                fs::read_to_string(fx.env.home.join(format!("{}.store", agent.program()))).unwrap();
+            let stored = fs::read_to_string(store(&fx.env, agent)).unwrap();
             assert!(stored.contains(fx.env.link.to_str().unwrap()), "{stored}");
             assert!(!stored.contains(TOKEN_ENV), "{stored}");
             let after = state(&fx, agent);
@@ -784,6 +896,39 @@ esac
         );
         act(Agent::Codex, Action::Fix, &fx.env).unwrap();
         assert_eq!(state(&fx, Agent::Codex).status, Status::Current);
+    }
+
+    #[test]
+    fn fix_turns_a_disabled_antigravity_entry_back_on() {
+        let fx = fixture(&[Agent::Antigravity], true);
+        act(Agent::Antigravity, Action::Connect, &fx.env).unwrap();
+        let config = store(&fx.env, Agent::Antigravity);
+        let on = fs::read_to_string(&config).unwrap();
+        fs::write(
+            &config,
+            on.replace("\"disabled\":false", "\"disabled\":true"),
+        )
+        .unwrap();
+        assert_eq!(
+            state(&fx, Agent::Antigravity).status,
+            Status::NeedsFix(vec![Problem::Disabled])
+        );
+        act(Agent::Antigravity, Action::Fix, &fx.env).unwrap();
+        assert_eq!(state(&fx, Agent::Antigravity).status, Status::Current);
+    }
+
+    #[test]
+    fn an_unreadable_antigravity_config_is_unknown() {
+        let fx = fixture(&[Agent::Antigravity], true);
+        let config = store(&fx.env, Agent::Antigravity);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "{not json").unwrap();
+        let report = state(&fx, Agent::Antigravity);
+        assert!(
+            matches!(report.status, Status::Unknown(ref e) if e.contains("mcp_config.json")),
+            "{report:?}"
+        );
+        assert!(report.actions().is_empty());
     }
 
     #[test]
