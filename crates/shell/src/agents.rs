@@ -12,6 +12,10 @@
 //! An entry for any other program, or one pinning `CLAST_BROWSER_TOKEN` (a
 //! token a reinstall invalidates; joining the window needs none), is wrong.
 //!
+//! Next to the entry, Connect and Fix write the `/clast-browser` skill
+//! (`skills/clast-browser/SKILL.md`, built in) into the agent's own skills
+//! directory, and Remove deletes it. A missing or older copy needs Fix.
+//!
 //! The functions block on child processes; run them off the UI thread.
 
 use std::ffi::OsString;
@@ -26,6 +30,9 @@ const TOKEN_ENV: &str = "CLAST_BROWSER_TOKEN";
 pub const LINK_DIR_ENV: &str = "CLAST_BROWSER_LINK_DIR";
 /// Where `agy mcp` keeps its servers, under the home directory.
 const ANTIGRAVITY_CONFIG: &str = ".gemini/config/mcp_config.json";
+/// The `/clast-browser` skill: open a page in a tab of its own and watch
+/// it for notes.
+pub const SKILL: &str = include_str!("../../../skills/clast-browser/SKILL.md");
 
 /// A coding agent with an `mcp` subcommand. Add a variant here, then
 /// teach `Agent::get_args`, `Agent::add_args` and `Agent::remove_args` its CLI.
@@ -52,6 +59,18 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Antigravity => "agy",
+        }
+    }
+
+    /// Where the agent reads the person's own skills, under the home
+    /// directory. Codex reads `~/.agents/skills` whatever its `CODEX_HOME`
+    /// is. Antigravity reads it too but prefers its own directory on a
+    /// name clash, so each agent's Remove leaves the other's copy alone.
+    fn skills_dir(self) -> &'static str {
+        match self {
+            Agent::Claude => ".claude/skills",
+            Agent::Codex => ".agents/skills",
+            Agent::Antigravity => ".gemini/config/skills",
         }
     }
 
@@ -215,6 +234,41 @@ impl Env {
         std::os::unix::fs::symlink(bundled, &self.link).map_err(fail)
     }
 
+    fn skill_file(&self, agent: Agent) -> PathBuf {
+        self.home
+            .join(agent.skills_dir())
+            .join(SERVER)
+            .join("SKILL.md")
+    }
+
+    fn skill_current(&self, agent: Agent) -> bool {
+        std::fs::read_to_string(self.skill_file(agent)).is_ok_and(|text| text == SKILL)
+    }
+
+    fn write_skill(&self, agent: Agent) -> Result<(), String> {
+        let file = self.skill_file(agent);
+        let fail = |e: std::io::Error| format!("could not write {}: {e}", file.display());
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        std::fs::write(&file, SKILL).map_err(fail)
+    }
+
+    /// Deletes the skill file, and its directory once empty; anything else
+    /// the person put there stays.
+    fn remove_skill(&self, agent: Agent) -> Result<(), String> {
+        let file = self.skill_file(agent);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("could not delete {}: {e}", file.display())),
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        Ok(())
+    }
+
     /// What the link reports for `--version`: the build it runs.
     fn build(&self) -> Option<String> {
         let out = self.run(&self.link, &["--version"]).ok()?;
@@ -246,6 +300,8 @@ pub enum Problem {
     Disabled,
     /// Runs the link, which is missing or points at a deleted app.
     MissingLink,
+    /// The `/clast-browser` skill is missing or from another build.
+    Skill,
 }
 
 impl Problem {
@@ -261,6 +317,7 @@ impl Problem {
             }
             Problem::Disabled => "It is turned off, so the agent never starts it".into(),
             Problem::MissingLink => "The link it runs is missing".into(),
+            Problem::Skill => "The /clast-browser skill is missing or out of date".into(),
         }
     }
 }
@@ -322,7 +379,7 @@ impl Report {
 pub fn report(agent: Agent, env: &Env) -> Report {
     Report {
         agent,
-        status: status(agent, env),
+        status: with_skill(status(agent, env), agent, env),
         link: env.link.clone(),
         link_ready: env.link_ready(),
         build: env.build(),
@@ -392,6 +449,21 @@ fn with_link(status: Status, env: &Env) -> Status {
     }
 }
 
+/// A registered entry without this build's skill needs Fix.
+fn with_skill(status: Status, agent: Agent, env: &Env) -> Status {
+    if env.skill_current(agent) {
+        return status;
+    }
+    match status {
+        Status::Current => Status::NeedsFix(vec![Problem::Skill]),
+        Status::NeedsFix(mut problems) => {
+            problems.push(Problem::Skill);
+            Status::NeedsFix(problems)
+        }
+        other => other,
+    }
+}
+
 fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
@@ -419,7 +491,7 @@ pub fn judge(entry: &Entry, link: &Path) -> Status {
 }
 
 /// Runs `action` through the agent's CLI. Fix removes the entry, then adds
-/// the right one.
+/// the right one. Connect and Fix also write the skill; Remove deletes it.
 pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
     let program = env
         .find(agent.program())
@@ -444,14 +516,23 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
     match action {
         Action::Connect => {
             env.ensure_link()?;
-            add()
+            add()?;
+            env.write_skill(agent)
         }
         Action::Fix => {
             env.ensure_link()?;
-            remove()?;
-            add()
+            // A right entry stays, with the options the person added to it
+            // (`--engine`, Codex's `env_vars`); only the skill is rewritten.
+            if status(agent, env) != Status::Current {
+                remove()?;
+                add()?;
+            }
+            env.write_skill(agent)
         }
-        Action::Remove => remove(),
+        Action::Remove => {
+            remove()?;
+            env.remove_skill(agent)
+        }
     }
 }
 
@@ -855,9 +936,10 @@ esac
             let fx = fixture(&[agent], true);
             seed(&fx, agent, fx.env.link.to_str().unwrap(), true);
             let wrong = state(&fx, agent);
+            // An entry added by hand comes without the skill.
             assert_eq!(
                 wrong.status,
-                Status::NeedsFix(vec![Problem::PinnedToken]),
+                Status::NeedsFix(vec![Problem::PinnedToken, Problem::Skill]),
                 "{agent:?}"
             );
             assert_eq!(wrong.actions(), [Action::Fix, Action::Remove]);
@@ -875,7 +957,11 @@ esac
             seed(&fx, agent, cargo, true);
             assert_eq!(
                 state(&fx, agent).status,
-                Status::NeedsFix(vec![Problem::Command(cargo.into()), Problem::PinnedToken]),
+                Status::NeedsFix(vec![
+                    Problem::Command(cargo.into()),
+                    Problem::PinnedToken,
+                    Problem::Skill
+                ]),
                 "{agent:?}"
             );
             act(agent, Action::Fix, &fx.env).unwrap();
@@ -938,7 +1024,60 @@ esac
             act(agent, Action::Connect, &fx.env).unwrap();
             act(agent, Action::Remove, &fx.env).unwrap();
             assert_eq!(state(&fx, agent).status, Status::NotRegistered, "{agent:?}");
+            assert!(!fx.env.skill_file(agent).parent().unwrap().exists());
         }
+    }
+
+    #[test]
+    fn connect_installs_the_skill_where_each_agent_reads_it() {
+        for (agent, dir) in [
+            (Agent::Claude, ".claude/skills"),
+            (Agent::Codex, ".agents/skills"),
+            (Agent::Antigravity, ".gemini/config/skills"),
+        ] {
+            let fx = fixture(&[agent], true);
+            act(agent, Action::Connect, &fx.env).unwrap();
+            let file = fx.env.home.join(dir).join("clast-browser/SKILL.md");
+            assert_eq!(fs::read_to_string(file).unwrap(), SKILL, "{agent:?}");
+        }
+        assert!(SKILL.starts_with("---\nname: clast-browser\n"));
+    }
+
+    #[test]
+    fn fix_replaces_an_older_skill_and_keeps_the_entry() {
+        let fx = fixture(&[Agent::Claude], true);
+        act(Agent::Claude, Action::Connect, &fx.env).unwrap();
+        // The person's own option, which a re-add would drop.
+        let store = store(&fx.env, Agent::Claude);
+        let entry = fs::read_to_string(&store).unwrap();
+        fs::write(
+            &store,
+            entry.replace("Args: mcp", "Args: mcp --engine firefox"),
+        )
+        .unwrap();
+        fs::write(fx.env.skill_file(Agent::Claude), "an older build's skill").unwrap();
+        let stale = state(&fx, Agent::Claude);
+        assert_eq!(stale.status, Status::NeedsFix(vec![Problem::Skill]));
+        assert_eq!(stale.actions(), [Action::Fix, Action::Remove]);
+
+        act(Agent::Claude, Action::Fix, &fx.env).unwrap();
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+        assert!(
+            fs::read_to_string(&store)
+                .unwrap()
+                .contains("--engine firefox")
+        );
+    }
+
+    #[test]
+    fn remove_keeps_other_files_in_the_skill_directory() {
+        let fx = fixture(&[Agent::Codex], true);
+        act(Agent::Codex, Action::Connect, &fx.env).unwrap();
+        let dir = fx.env.skill_file(Agent::Codex).parent().unwrap().to_owned();
+        fs::write(dir.join("notes.md"), "mine").unwrap();
+        act(Agent::Codex, Action::Remove, &fx.env).unwrap();
+        assert!(!fx.env.skill_file(Agent::Codex).exists());
+        assert_eq!(fs::read_to_string(dir.join("notes.md")).unwrap(), "mine");
     }
 
     #[test]
@@ -1006,7 +1145,10 @@ esac
         std::os::unix::fs::symlink("/gone/clast-browser", &fx.env.link).unwrap();
         seed(&fx, Agent::Codex, fx.env.link.to_str().unwrap(), false);
         let broken = state(&fx, Agent::Codex);
-        assert_eq!(broken.status, Status::NeedsFix(vec![Problem::MissingLink]));
+        assert_eq!(
+            broken.status,
+            Status::NeedsFix(vec![Problem::MissingLink, Problem::Skill])
+        );
         // Without a copy to link, only Remove; the view warns about the link.
         assert_eq!(broken.actions(), [Action::Remove]);
         assert!(!broken.link_ready);

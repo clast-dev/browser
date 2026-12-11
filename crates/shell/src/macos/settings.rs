@@ -894,7 +894,7 @@ impl Shell {
                     .text_size(theme::TEXT_XS)
                     .text_color(theme::FG_3)
                     .child(
-                        "Connect registers this app's clast-browser mcp with the agent through its own CLI.",
+                        "Connect registers this app's clast-browser mcp with the agent through its own CLI and installs the /clast-browser skill.",
                     ),
             )
             .into_any_element()
