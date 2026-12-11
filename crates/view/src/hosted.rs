@@ -12,9 +12,10 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey, InspectOptions,
-    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, Refusal,
-    RequestDetails, SameSite, TabEvent, TabEventKind, TabId, TabInfo, TrafficPoint,
+    BodyContent, Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey,
+    InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
+    NetworkRequest as Request, Refusal, RequestDetails, SameSite, TabEvent, TabEventKind, TabId,
+    TabInfo, TrafficPoint,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -22,8 +23,8 @@ use clast_browser_engine_webkit::{
 };
 use clast_browser_sdk::host::{
     DialogKind, HostBriefRequest, HostCall, HostCalls, HostConsoleMessage, HostDialog,
-    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResult,
-    HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
+    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResponseBody,
+    HostResult, HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
     SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
@@ -1042,6 +1043,26 @@ impl HostedViews {
                     details: Box::new(request_details(details)),
                 })
             }
+            HostOp::ResponseBody { request, max_bytes } => {
+                let page = tab
+                    .page
+                    .as_ref()
+                    .ok_or_else(|| EngineError::UnknownRequest(request.clone()))?;
+                let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
+                let body = ctx.response_body(page, request, max).await?;
+                let (text, base64) = match body.content {
+                    BodyContent::Text(text) => (Some(text), None),
+                    BodyContent::Binary(bytes) => (None, Some(STANDARD.encode(bytes))),
+                };
+                Some(HostResult::ResponseBody {
+                    body: Box::new(HostResponseBody {
+                        url: body.url,
+                        text,
+                        base64,
+                        truncated: body.truncated,
+                    }),
+                })
+            }
             HostOp::TrafficPoint => {
                 let point = match &tab.page {
                     Some(page) => traffic_point(ctx.traffic_point(page).await?),
@@ -1357,6 +1378,7 @@ impl HostedViews {
             | HostOp::DeleteCookies { .. }
             | HostOp::Network
             | HostOp::RequestDetails { .. }
+            | HostOp::ResponseBody { .. }
             | HostOp::TrafficPoint
             | HostOp::TrafficSince { .. }
             | HostOp::BriefTraffic

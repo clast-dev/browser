@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 mod backstage;
+mod bodies;
 mod console;
 mod cookies;
 mod dialog;
@@ -31,8 +32,8 @@ use clast_browser_engine::{
     Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
     EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
-    RequestDetails, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo, Traffic,
-    TrafficPoint, UploadFile,
+    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
+    Traffic, TrafficPoint, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -112,6 +113,7 @@ impl WebKitEngine {
         Capability::Console,
         Capability::Network,
         Capability::RequestDetails,
+        Capability::ResponseBody,
         Capability::Traffic,
     ];
 }
@@ -1327,6 +1329,32 @@ impl Context for WebKitContext {
                 .ok_or(EngineError::Unsupported(Capability::Network))?,
             missed_events: false,
         })
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let id = request.to_owned();
+        let (target, passwords) =
+            lifecycle::network_record(self.id, tab, Capability::Network, move |net, revision| {
+                net.body_target(&id, revision)
+            })
+            .await?;
+        let passwords = passwords.values();
+        self.on_page(tab, "read a response body", move |view, delegate, reply| {
+            bodies::read(
+                view,
+                target,
+                delegate.revision_cell(),
+                passwords,
+                max_bytes,
+                reply,
+            );
+        })
+        .await
     }
 
     async fn request_details(&self, tab: &TabId, request: &str) -> Result<RequestDetails> {

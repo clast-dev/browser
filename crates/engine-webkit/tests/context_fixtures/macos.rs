@@ -8,6 +8,8 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::NSRunLoop;
 
+#[path = "bodies.rs"]
+mod bodies;
 #[path = "callbacks.rs"]
 mod callbacks;
 #[path = "console.rs"]
@@ -78,6 +80,7 @@ pub(super) fn run() {
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             network::requests_are_recorded_as_on_chromium(&engine).await;
             network::an_unparented_view_caps_large_outgoing_request_bodies(&engine).await;
+            bodies::response_bodies_are_read_without_asking_again(&engine).await;
             tabs::snapshots_read_and_act_like_every_other_engine(&engine).await;
             let context = engine.create_context().await.unwrap();
             inspect::assert_inspects(&context, &fixture_url("inspect.html")).await;

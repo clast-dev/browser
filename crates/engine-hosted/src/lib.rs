@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason, ConsoleMessage,
-    Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, EVENT_BUFFER,
-    ElementShot, Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Level,
-    LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot, PickedRefs,
-    PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep, Result, Screenshot,
-    SelectedOption, SentBody, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage,
-    from_page_json,
+    Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
+    EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions, InspectTarget,
+    Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep, ResponseBody,
+    Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint, UploadFile,
+    Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -102,6 +102,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::ResponseBody,
     Capability::Traffic,
     Capability::Pick,
     Capability::Markers,
@@ -872,6 +873,7 @@ impl Shared {
                 | Capability::SelectTab
                 | Capability::SnapshotRoot
                 | Capability::RequestDetails
+                | Capability::ResponseBody
                 | Capability::Traffic
         ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
         if declared && !host.capabilities.contains(&capability) {
@@ -1340,6 +1342,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Console => Capability::Console,
         O::Network => Capability::Network,
         O::RequestDetails { .. } => Capability::RequestDetails,
+        O::ResponseBody { .. } => Capability::ResponseBody,
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
@@ -2299,6 +2302,38 @@ impl Context for HostedContext {
                 entries: requests.into_iter().map(request_from_wire).collect(),
                 missed_events,
             }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn response_body(
+        &self,
+        tab: &TabId,
+        request: &str,
+        max_bytes: usize,
+    ) -> Result<ResponseBody> {
+        let op = wire::HostOp::ResponseBody {
+            request: request.into(),
+            max_bytes: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+        };
+        match self.call(tab, op).await?.result {
+            wire::HostResult::ResponseBody { body } => {
+                let body = *body;
+                let content = match (body.text, body.base64) {
+                    (Some(text), _) => BodyContent::Text(text),
+                    (None, Some(base64)) => BodyContent::Binary(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(base64)
+                            .map_err(|e| EngineError::Engine(format!("response body: {e}")))?,
+                    ),
+                    (None, None) => BodyContent::Text(String::new()),
+                };
+                Ok(ResponseBody {
+                    url: body.url,
+                    content,
+                    truncated: body.truncated,
+                })
+            }
             other => Err(unexpected(&other)),
         }
     }

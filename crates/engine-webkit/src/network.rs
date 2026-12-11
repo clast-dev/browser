@@ -3,9 +3,10 @@
 //! this process, so the page can neither see nor change the record. On a
 //! WebKit without it, reading the requests is unsupported.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque, hash_map::RandomState};
 use std::hash::BuildHasher;
+use std::rc::Rc;
 
 use clast_browser_engine::{
     BriefRequest, BriefTraffic, EngineError, NetworkRequest, Recorded, RequestDetails, RequestStep,
@@ -20,6 +21,7 @@ use objc2_foundation::{
 use objc2_web_kit::WKWebView;
 
 use crate::RECORDS_KEPT;
+use crate::bodies::{Source, Target, unavailable};
 use crate::dialog::bounded;
 
 /// The newest requests since the tab opened, whichever document made them.
@@ -31,8 +33,21 @@ pub(super) struct Log {
     log: u32,
     recorded: u64,
     kept_bytes: usize,
+    /// The tab's count of committed documents, which the navigation delegate
+    /// keeps.
+    revision: Rc<Cell<u64>>,
+    /// The newest main-frame loads, apart from the bounded request list, so
+    /// the current document stays known after its entry was dropped.
+    documents: VecDeque<Document>,
 }
 
+/// A main-frame load: the one that commits as revision `commits`.
+struct Document {
+    commits: u64,
+    number: u64,
+}
+
+const MAX_DOCUMENTS: usize = 64;
 const MAX_RUNNING: usize = 10 * RECORDS_KEPT;
 const MAX_DETAILS: usize = 8 << 20;
 const MAX_HEADERS: usize = 8 << 10;
@@ -44,10 +59,20 @@ type Headers = Vec<(String, String)>;
 struct Entry {
     request: NetworkRequest,
     number: u64,
+    /// The tab's committed documents when it was sent: a subresource belongs
+    /// to the document committed then, even if a newer load was already on
+    /// its way.
+    revision: u64,
     main_frame: bool,
+    /// Sent by the top frame, whose documents the revision counts. A child
+    /// frame can change document without it.
+    top_frame: bool,
     document_url: Option<String>,
     redirected: bool,
     observed_start: bool,
+    /// WebKit reported its end. Kept apart from the running set, which is
+    /// bounded and can forget a load that still runs.
+    ended: bool,
     details: Option<Detail>,
 }
 
@@ -90,6 +115,7 @@ struct Load {
     url: String,
     resource_type: &'static str,
     main_frame: bool,
+    top_frame: bool,
     document_url: Option<String>,
     details: Detail,
 }
@@ -102,6 +128,8 @@ impl Default for Log {
             log: RandomState::new().hash_one(0) as u32,
             recorded: 0,
             kept_bytes: 0,
+            revision: Rc::default(),
+            documents: VecDeque::new(),
         }
     }
 }
@@ -134,6 +162,19 @@ impl Log {
             self.kept_bytes -= details.size();
         }
         self.recorded += 1;
+        if load.main_frame {
+            if self.documents.len() == MAX_DOCUMENTS {
+                // Loads that never committed go first: the shown document
+                // stays however many of them pile up after it.
+                let shown = self.revision.get();
+                let at = self.documents.iter().position(|d| d.commits != shown);
+                self.documents.remove(at.unwrap_or(0));
+            }
+            self.documents.push_back(Document {
+                commits: self.revision.get() + 1,
+                number: self.recorded,
+            });
+        }
         self.kept_bytes += load.details.size();
         self.requests.push_back(Entry {
             request: NetworkRequest {
@@ -148,10 +189,13 @@ impl Log {
                 messages: None,
             },
             number: self.recorded,
+            revision: self.revision.get(),
             main_frame: load.main_frame,
+            top_frame: load.top_frame,
             document_url: load.document_url,
             redirected: false,
             observed_start: true,
+            ended: false,
             details: Some(load.details),
         });
         self.trim_details();
@@ -194,6 +238,7 @@ impl Log {
         let id = load.id;
         let finished = load.details.started;
         if !self.running.contains(&id) {
+            let main_frame = load.main_frame;
             self.sent(Load {
                 details: Detail {
                     incomplete: true,
@@ -204,12 +249,18 @@ impl Log {
             if let Some(entry) = self.requests.back_mut() {
                 entry.observed_start = false;
             }
+            // A document seen only as it finished (from the disk cache) has
+            // already committed: it is the one shown now, not the next.
+            if main_frame && let Some(document) = self.documents.back_mut() {
+                document.commits = self.revision.get();
+            }
         }
         self.running.remove(&id);
         // None for one that the list dropped while it ran.
         let Some(entry) = self.latest(id) else {
             return;
         };
+        entry.ended = true;
         if let Some(failure) = failure {
             entry.request.failure = Some(bounded(&failure));
         }
@@ -228,6 +279,64 @@ impl Log {
             requests: self.recorded,
             messages: 0,
         }
+    }
+
+    /// Where WebKit keeps the body of request `id`, if it keeps it at all: the
+    /// current document's bytes, or a subresource of that document. A fetch,
+    /// an XHR and anything from an earlier document are in neither.
+    ///
+    /// `revision` is the tab's committed documents now: the document is the
+    /// newest main-frame load that committed as it, so a same-document change
+    /// of the address does not matter and the request list's bound does not
+    /// either.
+    fn body_target(&self, id: &str, revision: u64) -> Result<Target> {
+        let entry = self
+            .requests
+            .iter()
+            .rev()
+            .find(|entry| entry.request.id == id)
+            .ok_or_else(|| EngineError::UnknownRequest(id.into()))?;
+        let document = self.documents.iter().rev().find(|d| d.commits == revision);
+        // A main-frame load is sent before it commits; anything else must
+        // have been sent while this document was the committed one.
+        let current = document.is_some_and(|document| {
+            entry.number >= document.number && (entry.main_frame || entry.revision == revision)
+        });
+        let source = match &*entry.request.resource_type {
+            _ if !current => {
+                return Err(unavailable(id, "it belongs to a document that is gone"));
+            }
+            // WebKit keeps no bytes for a failed load; the archive could
+            // answer with another request's response for the same address.
+            _ if entry.request.failure.is_some() => {
+                return Err(unavailable(id, "the load failed"));
+            }
+            // Likewise for one still loading: the archive holds only
+            // finished responses, possibly another request's.
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" if !entry.ended => {
+                return Err(unavailable(id, "the load has not finished"));
+            }
+            // A child frame's document can change while the tab's revision
+            // stays, and the archive then holds the new document's response
+            // for the address.
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" if !entry.top_frame => {
+                return Err(unavailable(id, "a frame inside the page loaded it"));
+            }
+            "Document" if document.is_some_and(|d| d.number == entry.number) => Source::Document,
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" => Source::Subresource,
+            kind => {
+                return Err(unavailable(
+                    id,
+                    &format!("WebKit does not keep the response of a {kind} load"),
+                ));
+            }
+        };
+        Ok(Target {
+            request: id.into(),
+            url: entry.request.url.clone(),
+            source,
+            revision,
+        })
     }
 
     /// WebKit can use an id again, so only the hops that led to the newest
@@ -310,20 +419,21 @@ fn load(info: &NSObject) -> Load {
             msg_send![info, originalHTTPMethod],
         )
     };
-    let main_frame = kind == 3
-        && info.respondsToSelector(sel!(frame))
+    let top_frame = info.respondsToSelector(sel!(frame))
         && info.respondsToSelector(sel!(parentFrame))
         && unsafe {
             let frame: Option<Retained<NSObject>> = msg_send![info, frame];
             let parent: Option<Retained<NSObject>> = msg_send![info, parentFrame];
             frame.is_some() && parent.is_none()
         };
+    let main_frame = kind == 3 && top_frame;
     Load {
         id,
         method: method.map_or_else(|| "GET".into(), |m| m.to_string()),
         url: address(url.as_deref()),
         resource_type: resource_type(kind),
         main_frame,
+        top_frame,
         document_url: None,
         details: Detail {
             started: event_time(info),
@@ -499,7 +609,11 @@ define_class!(
 impl NetworkDelegate {
     /// Records the requests of `view`, which keeps only a weak reference.
     /// `None` when this WebKit has no resource load delegate.
-    pub(super) fn install(mtm: MainThreadMarker, view: &WKWebView) -> Option<Retained<Self>> {
+    pub(super) fn install(
+        mtm: MainThreadMarker,
+        view: &WKWebView,
+        revision: Rc<Cell<u64>>,
+    ) -> Option<Retained<Self>> {
         if !view.respondsToSelector(sel!(_setResourceLoadDelegate:)) {
             return None;
         }
@@ -515,7 +629,11 @@ impl NetworkDelegate {
         {
             return None;
         }
-        let this = Self::alloc(mtm).set_ivars(RefCell::default());
+        let log = Log {
+            revision,
+            ..Log::default()
+        };
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(log));
         // SAFETY: the view responds to this setter, which takes an object
         // whose delegate methods are all optional.
         unsafe {
@@ -536,6 +654,10 @@ impl NetworkDelegate {
 
     pub(super) fn details(&self, request: &str) -> Result<RequestDetails> {
         self.ivars().borrow().details(request)
+    }
+
+    pub(super) fn body_target(&self, request: &str, revision: u64) -> Result<Target> {
+        self.ivars().borrow().body_target(request, revision)
     }
 
     pub(super) fn point(&self, documents: u64) -> TrafficPoint {
@@ -628,6 +750,7 @@ mod tests {
             url: url.into(),
             resource_type: "Fetch",
             main_frame: false,
+            top_frame: true,
             document_url: None,
             details: Detail::default(),
         }
@@ -762,6 +885,143 @@ mod tests {
         assert!(matches!(
             log.details("1"),
             Err(EngineError::UnknownRequest(_))
+        ));
+    }
+
+    fn main_load(id: u64, url: &str, kind: &'static str, main_frame: bool) -> Load {
+        Load {
+            resource_type: kind,
+            main_frame,
+            ..load(id, url)
+        }
+    }
+
+    /// A script the current page loaded to the end.
+    fn finished(log: &mut Log, id: u64, url: &str) {
+        log.sent(main_load(id, url, "Script", false));
+        log.ended(main_load(id, url, "Script", false), None, None);
+    }
+
+    #[test]
+    fn a_script_a_child_frame_loaded_has_no_body() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        let frame = |id| Load {
+            top_frame: false,
+            ..main_load(id, "http://a/app.js", "Script", false)
+        };
+        log.sent(frame(2));
+        log.ended(frame(2), None, None);
+        assert!(log.body_target("2", 1).is_err());
+    }
+
+    #[test]
+    fn a_script_still_loading_has_no_body_even_when_its_address_loaded_elsewhere() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        finished(&mut log, 2, "http://a/app.js");
+        log.sent(main_load(3, "http://a/app.js", "Script", false));
+        assert!(log.body_target("2", 1).is_ok());
+        assert!(log.body_target("3", 1).is_err());
+    }
+
+    #[test]
+    fn the_document_outlives_its_dropped_request_and_follows_commits() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        finished(&mut log, 2, "http://a/app.js");
+        let script = log.body_target("2", 1).unwrap();
+        assert!(matches!(script.source, Source::Subresource));
+        assert_eq!(script.revision, 1);
+        // The bounded list drops the document's own entry.
+        for id in 3..3 + RECORDS_KEPT as u64 {
+            log.sent(main_load(id, "http://a/x", "Image", false));
+        }
+        assert!(log.requests.iter().all(|entry| !entry.main_frame));
+        finished(&mut log, 2000, "http://a/late.js");
+        assert!(log.body_target("2000", 1).is_ok());
+        // A later commit makes it another document.
+        log.sent(main_load(3000, "http://a/next", "Document", true));
+        log.revision.set(2);
+        finished(&mut log, 3001, "http://a/next.js");
+        assert!(log.body_target("2000", 2).is_err());
+        assert!(matches!(
+            log.body_target("3000", 2).unwrap().source,
+            Source::Document
+        ));
+        assert!(log.body_target("3001", 2).is_ok());
+    }
+
+    #[test]
+    fn a_request_the_old_page_sent_during_a_navigation_stays_with_it() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        log.sent(main_load(2, "http://b/", "Document", true));
+        // The old page still loads while the new one is provisional.
+        finished(&mut log, 3, "http://a/late.js");
+        log.revision.set(2);
+        finished(&mut log, 4, "http://b/app.js");
+        assert!(log.body_target("3", 2).is_err());
+        assert!(log.body_target("4", 2).is_ok());
+    }
+
+    #[test]
+    fn a_failed_load_has_no_body_even_when_its_address_loaded_elsewhere() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        log.ended(main_load(2, "http://a/app.js", "Script", false), None, None);
+        log.sent(main_load(3, "http://a/app.js", "Script", false));
+        log.ended(
+            main_load(3, "http://a/app.js", "Script", false),
+            None,
+            Some("refused".into()),
+        );
+        assert!(log.body_target("2", 1).is_ok());
+        assert!(log.body_target("3", 1).is_err());
+    }
+
+    #[test]
+    fn the_shown_document_outlives_navigations_that_never_commit() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        for id in 2..2 + MAX_DOCUMENTS as u64 {
+            log.sent(main_load(id, "http://a/refused", "Document", true));
+        }
+        finished(&mut log, 500, "http://a/app.js");
+        assert!(log.body_target("500", 1).is_ok());
+    }
+
+    #[test]
+    fn a_document_seen_only_as_it_finished_is_the_committed_one() {
+        let mut log = Log::default();
+        // The disk cache reports the load only at its end, after the commit.
+        log.revision.set(1);
+        log.ended(main_load(1, "http://a/", "Document", true), None, None);
+        finished(&mut log, 2, "http://a/app.js");
+        assert!(matches!(
+            log.body_target("1", 1).unwrap().source,
+            Source::Document
+        ));
+        assert!(log.body_target("2", 1).is_ok());
+    }
+
+    #[test]
+    fn a_navigation_that_never_commits_leaves_the_document_alone() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        finished(&mut log, 2, "http://a/app.js");
+        log.sent(main_load(3, "http://a/refused", "Document", true));
+        assert!(log.body_target("2", 1).is_ok());
+        assert!(matches!(
+            log.body_target("1", 1).unwrap().source,
+            Source::Document
         ));
     }
 }

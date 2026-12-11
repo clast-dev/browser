@@ -70,6 +70,7 @@ pub(super) async fn exercise_engine(engine: WebKitEngine) {
         Capability::Console,
         Capability::Network,
         Capability::RequestDetails,
+        Capability::ResponseBody,
         Capability::Traffic,
     ];
     let advertised = engine.capabilities();
@@ -440,7 +441,7 @@ async fn assert_locates(context: &impl Context, tab: &TabId, reference: &str) {
 }
 
 async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
-    use Capability::{Budget, ChromiumRecord, ChromiumTrace, Network};
+    use Capability::{Budget, ChromiumRecord, ChromiumTrace};
 
     let artifacts = tempfile::tempdir().expect("create disposable artifact directory");
     let trace = artifacts.path().join("trace.json");
@@ -451,7 +452,11 @@ async fn assert_unsupported_operations(context: &impl Context, tab: &TabId) {
     assert_unsupported(ChromiumRecord, context.record_stop(tab).await);
     assert!(!trace.exists() && !recording.exists());
 
-    assert_unsupported(Network, context.response_body(tab, "request", 10).await);
+    let unknown = context.response_body(tab, "request", 10).await.unwrap_err();
+    assert!(
+        matches!(unknown, EngineError::UnknownRequest(_)),
+        "{unknown}"
+    );
     assert_unsupported(Budget, context.usage().await);
     assert_unsupported(Budget, context.set_max_loaded_tabs(Some(1)));
 }

@@ -204,7 +204,7 @@ impl Tab {
             delegate.observe(&view);
             (view, delegate, console, passwords)
         };
-        let network = NetworkDelegate::install(mtm, &view);
+        let network = NetworkDelegate::install(mtm, &view, delegate.revision_cell());
         let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
         // SAFETY: the view and its weak UI delegate, retained by this tab,
         // stay on the AppKit thread.
