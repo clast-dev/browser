@@ -4,6 +4,7 @@
 //! shows for it. A nightly is offered nightlies, an alpha alphas, and a
 //! release only releases; a local build names no channel and never checks.
 
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -11,6 +12,10 @@ use serde_json::Value;
 /// The repository's releases, newest first. One page holds every channel:
 /// only one nightly exists at a time (`docs/releases.md`).
 pub const FEED: &str = "https://api.github.com/repos/clast-dev/browser/releases?per_page=100";
+/// The only origin a GitHub token is sent to.
+const GITHUB_API: &str = "https://api.github.com/";
+/// Where the GitHub CLI may live: an app opened from Finder has no shell `PATH`.
+const GH: [&str; 3] = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 /// Points the check at another feed of the same shape, for tests.
 pub const FEED_ENV: &str = "CLAST_BROWSER_UPDATE_FEED";
 /// How often a running window checks again.
@@ -133,6 +138,9 @@ pub struct Download {
     pub name: String,
     pub zip: String,
     pub sums: String,
+    /// The URLs are GitHub API asset URLs, read with a token: the release
+    /// came from a private repository.
+    pub private: bool,
 }
 
 /// The Mac app's asset name for a release label (`docs/releases.md`).
@@ -140,24 +148,60 @@ pub fn mac_asset(label: &str) -> String {
     format!("Clast-Browser-{label}-macos-arm64.zip")
 }
 
-fn download(release: &Value, label: &str) -> Option<Download> {
+fn download(release: &Value, label: &str, private: bool) -> Option<Download> {
     let name = mac_asset(label);
+    // A private repository's browser URLs need a browser session; its API
+    // asset URLs take the token.
+    let field = if private {
+        "url"
+    } else {
+        "browser_download_url"
+    };
     let url = |wanted: &str| {
         release["assets"].as_array()?.iter().find_map(|asset| {
-            (asset["name"].as_str()? == wanted)
-                .then(|| asset["browser_download_url"].as_str().map(str::to_owned))?
+            (asset["name"].as_str()? == wanted).then(|| asset[field].as_str().map(str::to_owned))?
         })
     };
     Some(Download {
         zip: url(&name)?,
         sums: url("SHA256SUMS")?,
         name,
+        private,
     })
 }
 
-/// The newest published release of `channel` in a GitHub releases list.
-/// Drafts never count, nor, for the release channel, a prerelease.
-pub fn newest(feed: &str, channel: Channel) -> Result<Option<Release>, String> {
+/// A GitHub token for `url`, only when it is GitHub's API: `GH_TOKEN` or
+/// `GITHUB_TOKEN`, else the GitHub CLI's login (`gh auth token`).
+pub fn github_token(url: &str) -> Option<String> {
+    if !url.starts_with(GITHUB_API) {
+        return None;
+    }
+    let env = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok());
+    let gh = GH.into_iter().filter_map(|gh| {
+        let out = Command::new(gh)
+            .args(["auth", "token", "--hostname", "github.com"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then_some(String::from_utf8(out.stdout).ok()?)
+    });
+    env.chain(gh)
+        .map(|token| token.trim().to_owned())
+        .find(|token| !token.is_empty())
+}
+
+/// Finds the token for a URL; [`github_token`] outside tests.
+type Token<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The newest published release of `channel` in a GitHub releases list,
+/// read from a `private` repository or a public one. Drafts never count,
+/// nor, for the release channel, a prerelease.
+pub fn newest(feed: &str, channel: Channel, private: bool) -> Result<Option<Release>, String> {
     let releases: Vec<Value> =
         serde_json::from_str(feed).map_err(|error| format!("unreadable release list: {error}"))?;
     Ok(releases
@@ -169,7 +213,7 @@ pub fn newest(feed: &str, channel: Channel) -> Result<Option<Release>, String> {
         .filter_map(|release| {
             let build = Build::from_tag(release["tag_name"].as_str()?)?;
             let page = release["html_url"].as_str()?.to_owned();
-            let download = download(release, &build.label);
+            let download = download(release, &build.label, private);
             (build.channel == channel).then_some(Release {
                 build,
                 page,
@@ -188,27 +232,46 @@ pub fn feed_url() -> String {
 }
 
 /// Reads the feed at `url` and returns the newest release of the installed
-/// build's channel when it is newer. Blocks: run it off the UI thread.
+/// build's channel when it is newer. A private repository's list answers
+/// 404 without a token; the check then asks again with [`github_token`].
+/// Blocks: run it off the UI thread.
 pub fn check(installed: &Build, url: &str) -> Result<Option<Release>, String> {
+    check_with(installed, url, &github_token)
+}
+
+fn check_with(installed: &Build, url: &str, token: Token) -> Result<Option<Release>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .build()
         .into();
-    let reply = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(code) => format!("the release list answered HTTP {code}"),
-            error => error.to_string(),
-        })?;
+    let read = |token: Option<&str>| {
+        let mut request = agent
+            .get(url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        request.call()
+    };
+    let (reply, private) = match read(None) {
+        Err(ureq::Error::StatusCode(404)) => match token(url) {
+            Some(token) => (read(Some(&token)), true),
+            None => (Err(ureq::Error::StatusCode(404)), false),
+        },
+        reply => (reply, false),
+    };
+    let reply = reply.map_err(|error| match error {
+        ureq::Error::StatusCode(code) => format!("the release list answered HTTP {code}"),
+        error => error.to_string(),
+    })?;
     let feed = reply
         .into_body()
         .with_config()
         .limit(MAX_FEED_BYTES)
         .read_to_string()
         .map_err(|error| error.to_string())?;
-    Ok(newest(&feed, installed.channel)?.filter(|release| release.build.newer_than(installed)))
+    Ok(newest(&feed, installed.channel, private)?
+        .filter(|release| release.build.newer_than(installed)))
 }
 
 /// The SHA-256 that `sums` lists for `name`, in the format `shasum -a 256`
@@ -231,9 +294,20 @@ pub fn fetch_app(
     dir: &std::path::Path,
     progress: &dyn Fn(u64, Option<u64>),
 ) -> Result<std::path::PathBuf, String> {
+    fetch_app_with(download, dir, progress, &github_token)
+}
+
+fn fetch_app_with(
+    download: &Download,
+    dir: &std::path::Path,
+    progress: &dyn Fn(u64, Option<u64>),
+    token: Token,
+) -> Result<std::path::PathBuf, String> {
     use sha2::{Digest as _, Sha256};
     use std::io::{Read as _, Write as _};
 
+    // A redirect drops the token: ureq forwards no Authorization header by
+    // default, and GitHub's redirect to the asset's storage needs none.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(TIMEOUT))
         .timeout_recv_response(Some(TIMEOUT))
@@ -241,7 +315,16 @@ pub fn fetch_app(
         .build()
         .into();
     let get = |url: &str, what: &str| {
-        agent.get(url).call().map_err(|error| match error {
+        let mut request = agent.get(url);
+        if download.private {
+            let token = token(url).ok_or_else(|| {
+                format!("{what}: the release is private; sign in with `gh auth login`")
+            })?;
+            request = request
+                .header("Accept", "application/octet-stream")
+                .header("Authorization", format!("Bearer {token}"));
+        }
+        request.call().map_err(|error| match error {
             ureq::Error::StatusCode(code) => format!("{what} answered HTTP {code}"),
             error => format!("{what}: {error}"),
         })
@@ -617,7 +700,11 @@ mod tests {
             release("v0.1.10", false, false),
             release("v0.1.0-preview.633078a", false, true),
         ]);
-        let pick = |channel| newest(&list, channel).unwrap().map(|r| r.build.label);
+        let pick = |channel| {
+            newest(&list, channel, false)
+                .unwrap()
+                .map(|r| r.build.label)
+        };
         assert_eq!(
             pick(Channel::Nightly).as_deref(),
             Some("0.1.0-nightly.20261207.abc1234")
@@ -625,13 +712,13 @@ mod tests {
         assert_eq!(pick(Channel::Alpha).as_deref(), Some("0.2.0-alpha.3"));
         // The draft v0.3.0 and the prerelease v0.2.0 do not count.
         assert_eq!(pick(Channel::Release).as_deref(), Some("0.1.10"));
-        let alpha = newest(&list, Channel::Alpha).unwrap().unwrap();
+        let alpha = newest(&list, Channel::Alpha, false).unwrap().unwrap();
         assert_eq!(
             alpha.page,
             "https://github.com/clast-dev/browser/releases/tag/v0.2.0-alpha.3"
         );
-        assert_eq!(newest("[]", Channel::Release), Ok(None));
-        assert!(newest(r#"{"message":"Not Found"}"#, Channel::Release).is_err());
+        assert_eq!(newest("[]", Channel::Release, false), Ok(None));
+        assert!(newest(r#"{"message":"Not Found"}"#, Channel::Release, false).is_err());
     }
 
     /// Serves `body` with `status` to each request.
@@ -642,6 +729,15 @@ mod tests {
 
     /// Serves each path's status and body, 404 for others; returns the origin.
     fn serve_paths(paths: Vec<(&'static str, &'static str, Vec<u8>)>) -> String {
+        serve_private(paths, None)
+    }
+
+    /// [`serve_paths`], answering 404 to requests without `token`, when
+    /// given, as GitHub does for a private repository.
+    fn serve_private(
+        paths: Vec<(&'static str, &'static str, Vec<u8>)>,
+        token: Option<&'static str>,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -651,12 +747,19 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
-                while reader.read_line(&mut line).unwrap() > 2 {
+                let mut signed_in = token.is_none();
+                loop {
                     line.clear();
+                    if reader.read_line(&mut line).unwrap() <= 2 {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap_or_default();
+                    signed_in |= name.eq_ignore_ascii_case("authorization")
+                        && token.is_some_and(|token| value.trim() == format!("Bearer {token}"));
                 }
                 let (status, body) = paths
                     .iter()
-                    .find(|(p, ..)| *p == path)
+                    .find(|(p, ..)| signed_in && *p == path)
                     .map_or(("404 Not Found", &[][..]), |(_, s, b)| (*s, &b[..]));
                 let _ = write!(
                     stream,
@@ -676,7 +779,7 @@ mod tests {
                 .iter()
                 .map(|name| {
                     format!(
-                        r#"{{"name":"{name}","browser_download_url":"https://dl.test/{name}"}}"#
+                        r#"{{"name":"{name}","url":"https://api.test/{name}","browser_download_url":"https://dl.test/{name}"}}"#
                     )
                 })
                 .collect();
@@ -686,26 +789,35 @@ mod tests {
             )
         };
         let zip = "Clast-Browser-0.1.0-alpha.2-macos-arm64.zip";
-        let found = newest(
-            &assets(&[
-                "clast-browser-0.1.0-alpha.2-linux-x86_64.tar.gz",
-                zip,
-                "SHA256SUMS",
-            ]),
-            Channel::Alpha,
-        )
-        .unwrap()
-        .unwrap();
+        let all = assets(&[
+            "clast-browser-0.1.0-alpha.2-linux-x86_64.tar.gz",
+            zip,
+            "SHA256SUMS",
+        ]);
+        let found = |private| newest(&all, Channel::Alpha, private).unwrap().unwrap();
         assert_eq!(
-            found.download,
+            found(false).download,
             Some(Download {
                 name: zip.to_owned(),
                 zip: format!("https://dl.test/{zip}"),
                 sums: "https://dl.test/SHA256SUMS".to_owned(),
+                private: false,
+            })
+        );
+        // A private repository's assets download through the API.
+        assert_eq!(
+            found(true).download,
+            Some(Download {
+                name: zip.to_owned(),
+                zip: format!("https://api.test/{zip}"),
+                sums: "https://api.test/SHA256SUMS".to_owned(),
+                private: true,
             })
         );
         for partial in [&[zip][..], &["SHA256SUMS"][..], &[][..]] {
-            let found = newest(&assets(partial), Channel::Alpha).unwrap().unwrap();
+            let found = newest(&assets(partial), Channel::Alpha, false)
+                .unwrap()
+                .unwrap();
             assert_eq!(found.download, None, "{partial:?}");
         }
     }
@@ -743,6 +855,7 @@ mod tests {
             name: name.to_owned(),
             zip: format!("{origin}/{name}"),
             sums: format!("{origin}/SHA256SUMS"),
+            private: false,
         };
         let dir = tempfile::tempdir().unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
@@ -782,6 +895,7 @@ mod tests {
                 name: "a.zip".to_owned(),
                 zip: "https://example.test/a.zip".to_owned(),
                 sums: "https://example.test/SHA256SUMS".to_owned(),
+                private: false,
             }),
         };
         let mut updates = Updates::new(Build::installed("0.1.0-alpha.1+633078a"));
@@ -896,11 +1010,67 @@ mod tests {
     }
 
     #[test]
-    fn a_private_or_missing_feed_fails_the_check() {
+    fn a_missing_feed_fails_the_check() {
+        // Not GitHub's API, so no token is looked up or sent.
         let url = serve("404 Not Found", r#"{"message":"Not Found"}"#.to_owned());
         assert_eq!(
             check(&installed("0.1.0+633078a"), &url),
             Err("the release list answered HTTP 404".to_owned())
+        );
+        assert_eq!(github_token(&url), None);
+    }
+
+    #[test]
+    fn a_private_repository_updates_with_a_token() {
+        use sha2::{Digest as _, Sha256};
+
+        let label = "0.1.0-nightly.20261211.abc1234";
+        let zip = mac_asset(label);
+        let app = b"pretend this is a private zip".to_vec();
+        let sum: String = Sha256::digest(&app)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let assets = serve_private(
+            vec![
+                ("/assets/1", "200 OK", app.clone()),
+                (
+                    "/assets/2",
+                    "200 OK",
+                    format!("{sum}  {zip}\n").into_bytes(),
+                ),
+            ],
+            Some("t0k"),
+        );
+        let list = format!(
+            r#"[{{"tag_name":"v{label}","draft":false,"prerelease":true,"html_url":"https://x.test","assets":[{{"name":"{zip}","url":"{assets}/assets/1","browser_download_url":"https://x.test/{zip}"}},{{"name":"SHA256SUMS","url":"{assets}/assets/2","browser_download_url":"https://x.test/SHA256SUMS"}}]}}]"#
+        );
+        let origin = serve_private(
+            vec![("/releases", "200 OK", list.into_bytes())],
+            Some("t0k"),
+        );
+        let url = format!("{origin}/releases");
+        let old = installed("0.1.0-nightly.20261210.09de9b9");
+        let signed_out = |_: &str| None;
+        let signed_in = |_: &str| Some("t0k".to_owned());
+
+        assert_eq!(
+            check_with(&old, &url, &signed_out),
+            Err("the release list answered HTTP 404".to_owned())
+        );
+        let download = check_with(&old, &url, &signed_in)
+            .unwrap()
+            .and_then(|release| release.download)
+            .unwrap();
+        assert!(download.private);
+        assert_eq!(download.zip, format!("{assets}/assets/1"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = fetch_app_with(&download, dir.path(), &|_, _| {}, &signed_in).unwrap();
+        assert_eq!(std::fs::read(fetched).unwrap(), app);
+        assert_eq!(
+            fetch_app_with(&download, dir.path(), &|_, _| {}, &signed_out),
+            Err("SHA256SUMS: the release is private; sign in with `gh auth login`".to_owned())
         );
     }
 
