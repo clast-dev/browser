@@ -26,6 +26,7 @@ Then add the MCP server to your agent:
 ```sh
 claude mcp add browser -- clast-browser mcp   # Claude Code
 codex mcp add browser -- clast-browser mcp    # Codex
+agy mcp add browser -- clast-browser mcp      # Antigravity
 ```
 
 The first browser tool call starts the service and downloads the pinned
@@ -617,6 +618,7 @@ between untrusted-page-content markers.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
 - Codex: `codex mcp add browser -- clast-browser mcp`
+- Antigravity: `agy mcp add browser -- clast-browser mcp`
 - Visible on macOS: add `--mode visible` or set `CLAST_BROWSER_MODE=visible`.
   With `own-space` instead of `visible`, the agent asks for its
   [project's own space](#a-projects-own-space) rather than your window.
