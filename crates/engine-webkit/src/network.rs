@@ -64,6 +64,9 @@ struct Entry {
     /// its way.
     revision: u64,
     main_frame: bool,
+    /// Sent by the top frame, whose documents the revision counts. A child
+    /// frame can change document without it.
+    top_frame: bool,
     document_url: Option<String>,
     redirected: bool,
     observed_start: bool,
@@ -112,6 +115,7 @@ struct Load {
     url: String,
     resource_type: &'static str,
     main_frame: bool,
+    top_frame: bool,
     document_url: Option<String>,
     details: Detail,
 }
@@ -187,6 +191,7 @@ impl Log {
             number: self.recorded,
             revision: self.revision.get(),
             main_frame: load.main_frame,
+            top_frame: load.top_frame,
             document_url: load.document_url,
             redirected: false,
             observed_start: true,
@@ -311,6 +316,12 @@ impl Log {
             "Script" | "Stylesheet" | "Image" | "Font" | "Media" if !entry.ended => {
                 return Err(unavailable(id, "the load has not finished"));
             }
+            // A child frame's document can change while the tab's revision
+            // stays, and the archive then holds the new document's response
+            // for the address.
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" if !entry.top_frame => {
+                return Err(unavailable(id, "a frame inside the page loaded it"));
+            }
             "Document" if document.is_some_and(|d| d.number == entry.number) => Source::Document,
             "Script" | "Stylesheet" | "Image" | "Font" | "Media" => Source::Subresource,
             kind => {
@@ -408,20 +419,21 @@ fn load(info: &NSObject) -> Load {
             msg_send![info, originalHTTPMethod],
         )
     };
-    let main_frame = kind == 3
-        && info.respondsToSelector(sel!(frame))
+    let top_frame = info.respondsToSelector(sel!(frame))
         && info.respondsToSelector(sel!(parentFrame))
         && unsafe {
             let frame: Option<Retained<NSObject>> = msg_send![info, frame];
             let parent: Option<Retained<NSObject>> = msg_send![info, parentFrame];
             frame.is_some() && parent.is_none()
         };
+    let main_frame = kind == 3 && top_frame;
     Load {
         id,
         method: method.map_or_else(|| "GET".into(), |m| m.to_string()),
         url: address(url.as_deref()),
         resource_type: resource_type(kind),
         main_frame,
+        top_frame,
         document_url: None,
         details: Detail {
             started: event_time(info),
@@ -738,6 +750,7 @@ mod tests {
             url: url.into(),
             resource_type: "Fetch",
             main_frame: false,
+            top_frame: true,
             document_url: None,
             details: Detail::default(),
         }
@@ -887,6 +900,20 @@ mod tests {
     fn finished(log: &mut Log, id: u64, url: &str) {
         log.sent(main_load(id, url, "Script", false));
         log.ended(main_load(id, url, "Script", false), None, None);
+    }
+
+    #[test]
+    fn a_script_a_child_frame_loaded_has_no_body() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        let frame = |id| Load {
+            top_frame: false,
+            ..main_load(id, "http://a/app.js", "Script", false)
+        };
+        log.sent(frame(2));
+        log.ended(frame(2), None, None);
+        assert!(log.body_target("2", 1).is_err());
     }
 
     #[test]

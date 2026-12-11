@@ -1448,7 +1448,9 @@ a new request: the original bytes of the tab's current document, and its
 scripts, style sheets, images, fonts and media. The page cannot see or change
 those, and Web Inspector is not used, so the person's own inspector stays as it
 was. It does not return the response of a `fetch` or XHR, a request of a
-document that is gone, or a frame's document; those answer that the body is not
+document that is gone, anything a frame inside the page loaded, a load that
+failed or has not finished, or a page restored by back or forward from WebKit's
+cache; those answer that the body is not
 available. A reply on a large page costs a copy of the page's cached resources,
 and one that WebKit already freed is also not available. The text is hidden as
 in Chromium.
