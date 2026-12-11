@@ -59,14 +59,16 @@ jobs:
         timeout-minutes: 10
         run: cargo run -q --locked --bin clast-browser -- serve --install
 
-      # Nine of the thirteen programs pass here. The other four fail only on
-      # the hosted Mac (macOS 26, three runs on #277) and stay in the
-      # maintainer's daily run of all window tests:
+      # Seven of the thirteen programs pass here. The other six fail only on
+      # the hosted Mac (macOS 26, runs on #277) and stay in the maintainer's
+      # daily run of all window tests:
       # - native_fixtures: a drag ends early (drag.rs).
       # - engine_host and profile_store: WebKit 26 keeps cookies differently.
       # - page_view: a tab has no live view in the runner's session.
+      # - address_suggestions and tab_sleep: the runner draws too slowly for
+      #   their waits, now and then.
       - name: Window tests that pass on a hosted Mac
         run: >-
           cargo run -q --manifest-path scripts/check/Cargo.toml -- window
-          address_suggestions embedded_view hidden_host login_fill menu_bar
-          sessions settings_view spaces tab_sleep
+          embedded_view hidden_host login_fill menu_bar sessions
+          settings_view spaces
