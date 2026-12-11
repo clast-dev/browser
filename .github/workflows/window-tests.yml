@@ -1,0 +1,74 @@
+name: Window tests
+
+# The window tests that pass on a GitHub-hosted Mac (#277). It runs on
+# demand, and on a pull request that changes this file.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/window-tests.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    name: window
+    # Fork code stays off the free macOS minutes this repository runs on.
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    # macOS 15's WebKit resolves no `*.localhost` host and keeps no cookie
+    # in a persistent store the way the tests expect (first run on #277).
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the toolchain and components.
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Restore Cargo registry, build outputs and Chromium
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: window-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
+
+      - name: Session
+        run: |
+          sw_vers
+          system_profiler SPDisplaysDataType | sed -n '1,30p' || true
+          who
+
+      # A test that needs Chromium fails while the service still downloads it.
+      - name: Pinned Chromium
+        timeout-minutes: 10
+        run: cargo run -q --locked --bin clast-browser -- serve --install
+
+      # Seven of the thirteen programs pass here. The other six fail only on
+      # the hosted Mac (macOS 26, runs on #277) and stay in the maintainer's
+      # daily run of all window tests:
+      # - native_fixtures: a drag ends early (drag.rs).
+      # - engine_host and profile_store: WebKit 26 keeps cookies differently.
+      # - page_view: a tab has no live view in the runner's session.
+      # - address_suggestions and tab_sleep: the runner draws too slowly for
+      #   their waits, now and then.
+      - name: Window tests that pass on a hosted Mac
+        run: >-
+          cargo run -q --manifest-path scripts/check/Cargo.toml -- window
+          embedded_view hidden_host login_fill menu_bar sessions
+          settings_view spaces
