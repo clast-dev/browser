@@ -625,6 +625,21 @@ between untrusted-page-content markers.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
 
+### The `/clast-browser` command
+
+`/clast-browser <url> [what to check]` (`$clast-browser` in Codex) has the
+agent open the page in a new tab of its own, claim the tab's
+[notes](#notes) and watch for them until you are done, with the recipe from
+[Waiting for notes in any harness](#waiting-for-notes-in-any-harness). The
+agent also loads it on its own when asked to view a page. It is the skill in
+[`skills/clast-browser/SKILL.md`](skills/clast-browser/SKILL.md).
+
+On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
+`~/.claude/skills/clast-browser/` for Claude Code, `~/.codex/skills/` for
+Codex and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
+a copy from another build shows Fix. Elsewhere, copy that directory into the
+agent's skills directory.
+
 Visible mode asks Clast Browser to open a window without taking focus when
 no host is connected. It waits up to 60 seconds in total for the window and
 the [join flow](#joining-by-approval). If the app cannot open, the person
