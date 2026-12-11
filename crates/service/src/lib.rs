@@ -5449,7 +5449,8 @@ impl<E: Engine> Service<E> {
 
     /// Tells the running app to delete WebKit workspace `ws`'s store, after
     /// any handoff under way: an app it reached has opened the store first.
-    /// With no app running the next one is told.
+    /// With no app running the next one is told. The removal runs on its
+    /// own: a slow one holds up no session's end.
     async fn forget_store(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
         let Some(store) = &ws.webkit_store else {
             return;
@@ -5458,13 +5459,17 @@ impl<E: Engine> Service<E> {
         let listed = ws.space.is_some()
             || webkit_host::persistent_stores() && self.spaces.end_workspace(store).is_ok();
         if listed {
-            return self.forget_deleted(false).await;
+            if let Some(service) = self.me.upgrade() {
+                tokio::spawn(async move { service.forget_deleted(false).await });
+            }
+            return;
         }
         // Not written down, but no later service opens this store: the
         // running app can remove it now.
         let launcher = lock(&self.webkit).clone();
         if let Some(launcher) = launcher {
-            launcher.forget(store).await;
+            let store = store.clone();
+            tokio::spawn(async move { launcher.forget(&store).await });
         }
     }
 

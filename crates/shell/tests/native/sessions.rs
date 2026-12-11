@@ -598,13 +598,13 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         capture(&native, "sessions-section");
         // #20: the hover card with the avatar, over the first Active row of
         // the default 960 × 640 window. A synthetic move leaves the person's
-        // cursor alone.
+        // cursor alone. Through the untyped handle (#271): the typed one
+        // holds `Root`, which the move reads.
         let hover = |cx: &mut AsyncApp, at: (f32, f32)| {
-            env.window
-                .update(cx, |_, window, cx| {
-                    window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
-                })
-                .unwrap();
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+            })
+            .unwrap();
         };
         hover(cx, (100., 397.));
         cx.background_executor()
@@ -963,9 +963,14 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     // wait until it closes: the person's keys come from AppKit's
     // notification that it opened, through the app's queue as from a
     // keyboard. Typing selects the item by its title, Return picks it.
-    let items = type_into_next_menu(&native, &[("l", 37), ("\r", 36)]);
+    let items = type_into_next_menu(&native, &[("l", 37)], "Lemon");
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.0);
+    // Opening the menu gets its own, longer wait than the page's.
+    wait_for(cx, "the select's menu", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
     let (back, picked) = page_text(&env, back, &tab, "picked Lemon").await;
     let shown = items.take();
     assert_eq!(

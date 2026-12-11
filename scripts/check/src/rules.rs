@@ -121,9 +121,11 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
             windows.push("hidden_host".to_owned());
             ("window test support", MAC)
         }
-        ["tests", "support", "inspect.rs" | "parity.rs"] | ["fixtures", ..] => {
+        // WebKit runs them in `context_fixtures`, part of a Mac's plain tests.
+        ["tests", "support", "inspect.rs" | "parity.rs"] => ("engine test support", MAC),
+        ["fixtures", ..] => {
             windows.push("native_fixtures".to_owned());
-            ("test pages and engine test support", 0)
+            ("test pages", 0)
         }
         ["tests", "support", "build_daemon.rs"] | ["crates", "shell", "tests", "support", ..] => {
             windows.push("engine_host".to_owned());
@@ -142,6 +144,9 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
             windows.extend(own.map(|p| p.name.clone()));
             match own {
                 Some(_) => ("window test", MAC),
+                // Its tests need no window and no `target_os` line, and only
+                // a Mac builds them.
+                None if *krate == "engine-webkit" => ("test", MAC),
                 None => ("test", 0),
             }
         }
@@ -486,7 +491,6 @@ mod tests {
                 "native_fixtures",
             ),
             ("tests/support/window_lock.rs", "hidden_host"),
-            ("tests/support/parity.rs", "native_fixtures"),
             ("fixtures/drag.html", "native_fixtures"),
             ("crates/shell/tests/support/daemon.rs", "engine_host"),
         ] {
@@ -502,6 +506,17 @@ mod tests {
             "tests/support/service_state.rs",
         ] {
             assert!(windows(&[path]).is_empty(), "{path}");
+        }
+        // WebKit's windowless tests and the support they include need no
+        // window program, but still a Mac.
+        for path in [
+            "crates/engine-webkit/tests/context_fixtures/dialogs.rs",
+            "tests/support/parity.rs",
+            "tests/support/inspect.rs",
+        ] {
+            let plan = plan_for(&[path]);
+            assert!(plan.windows.is_empty(), "{path}");
+            assert_eq!(split(&plan, LINUX).1, ["macos"], "{path}");
         }
     }
 

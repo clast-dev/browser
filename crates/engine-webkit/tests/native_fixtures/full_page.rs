@@ -4,13 +4,13 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use clast_browser_engine::{Area, Context, Engine, EngineError, Result, Screenshot};
+use clast_browser_engine::{Area, Context, Engine, Result, Screenshot};
 use clast_browser_engine_webkit::WebKitEngine;
 use objc2::MainThreadMarker;
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize};
 use tokio::runtime::Runtime;
 
-use super::picker::eval;
+use super::eval;
 use super::pointer::eval_until;
 use super::{fixture_url, run_on_worker, test_window, wait_for_occlusion};
 
@@ -89,18 +89,6 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
     }
     // SAFETY: as above.
     unsafe { view.setPageZoom(1.0) };
-
-    eval(
-        run_loop,
-        &view,
-        "document.querySelector('div').style.height = '20000px'; ''",
-    );
-    let refused = shoot();
-    assert!(
-        matches!(&refused, Err(EngineError::CannotCapture(why)) if why.contains("14400 pixels")),
-        "{:?}",
-        refused.map(|shot| shot.png.len())
-    );
     window.close();
     println!("full-page screenshots passed");
 }

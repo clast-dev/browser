@@ -189,7 +189,6 @@ impl Tab {
             config.setWebsiteDataStore(&context.store);
             crate::keys::install(&config);
             crate::pointer::install(&config);
-            dialog::install_begun(&config);
             let missing = crate::unthrottle::configure(&config);
             let picker = Picker::install(&config, id.clone(), context.events.downgrade());
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());

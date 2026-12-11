@@ -5,21 +5,47 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
-    NSMenuDidBeginTrackingNotification, NSWindow,
+    NSApplication, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification, NSWindow,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSString};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSPoint, NSRunLoop, NSString, NSTimer,
+};
+
+/// A key down on the app's event queue, where an open menu reads it.
+fn post_key(window: isize, text: &str, code: u16) {
+    let chars = NSString::from_str(text);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        NSEventModifierFlags::empty(),
+        0.,
+        window,
+        None,
+        &chars,
+        &chars,
+        false,
+        code,
+    )
+    .unwrap();
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap())
+        .postEvent_atStart(&event, false);
+}
 
 /// Once, when the next menu starts tracking: records its items (checked,
-/// disabled and indented ones marked) and queues `keys` on the app's event
-/// queue, where the menu reads them as typed.
+/// disabled and indented ones marked), types `keys` into it, and presses
+/// Return once it highlights `pick`. A Return typed along with the keys can
+/// confirm the item the menu opened on. A menu that does not highlight
+/// `pick` within 10 s is closed.
 pub fn type_into_next_menu(
     window: &NSWindow,
     keys: &'static [(&'static str, u16)],
+    pick: &'static str,
 ) -> Rc<RefCell<Vec<String>>> {
     let (items, seen) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
     let (shown, number) = (items.clone(), window.windowNumber());
@@ -45,23 +71,29 @@ pub fn type_into_next_menu(
                 .borrow_mut()
                 .push(format!("{checked}{indent}{title}{disabled}"));
         }
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
         for (text, code) in keys {
-            let chars = NSString::from_str(text);
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                NSEventType::KeyDown,
-                NSPoint::ZERO,
-                NSEventModifierFlags::empty(),
-                0.,
-                number,
-                None,
-                &chars,
-                &chars,
-                false,
-                *code,
-            )
-            .unwrap();
-            app.postEvent_atStart(&event, false);
+            post_key(number, text, *code);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let confirm = RcBlock::new(move |timer: NonNull<NSTimer>| {
+            let highlighted = menu.highlightedItem().map(|item| item.title().to_string());
+            if highlighted.as_deref() == Some(pick) {
+                println!("the menu highlights {pick}: Return");
+                post_key(number, "\r", 36);
+            } else if Instant::now() < deadline {
+                return;
+            } else {
+                eprintln!("the menu highlighted {highlighted:?}, never {pick}");
+                menu.cancelTracking();
+            }
+            // SAFETY: AppKit lends the timer for the call.
+            unsafe { timer.as_ref() }.invalidate();
+        });
+        // SAFETY: the timer fires on the main thread, where the menu stays,
+        // and only while a menu tracks.
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(0.01, true, &confirm);
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         }
     });
     // SAFETY: AppKit posts the notification on the main thread, where the
