@@ -125,6 +125,24 @@ jobs:
             echo "::error::CI's push run on $sha is '$conclusion'. Release a commit whose CI passed."
             exit 1
           fi
+          # An alpha or release also needs a passing `window` job of the
+          # Window tests workflow on main at this commit (#277). A skipped
+          # daily run also concludes success, so check the job itself.
+          if [ "$CHANNEL" != nightly ]; then
+            # Filtered here, not with `status=`, which can miss recent runs.
+            window_runs="repos/$GITHUB_REPOSITORY/actions/workflows/window-tests.yml/runs?branch=main&head_sha=$sha&per_page=20"
+            passed=
+            for id in $(gh api "$window_runs" --jq '.workflow_runs[]
+                | select(.event != "pull_request" and .conclusion == "success") | .id'); do
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+                --jq '.jobs[] | select(.name == "window" and .conclusion == "success") | .id')
+              [ -z "$passed" ] || break
+            done
+            if [ -z "$passed" ]; then
+              echo "::error::No passing window job on $sha. Run Actions → Window tests on main, then release again."
+              exit 1
+            fi
+          fi
           {
             echo "version=$version"
             echo "label=$label"
@@ -209,9 +227,10 @@ jobs:
 
       # Some native window tests depend on the desktop session's window
       # occlusion, so a release runs none and checks that the packaged app
-      # opens. PRs run only a risky area's window tests (AGENTS.md); until
-      # #277 exists, nightlies ship without a full window run, and other
-      # releases need one on a maintainer's Mac.
+      # opens. PRs run only a risky area's window tests (AGENTS.md). The
+      # prepare job requires the hosted window tests on an alpha's or
+      # release's commit; the programs the hosted Mac cannot run still need
+      # a maintainer's Mac (docs/releases.md).
       - name: Open the packaged app
         run: |
           unpacked="$RUNNER_TEMP/smoke"

@@ -1,8 +1,14 @@
 name: Window tests
 
-# The window tests that pass on a GitHub-hosted Mac (#277). It runs on
-# demand, and on a pull request that changes this file.
+# The window tests that pass on a GitHub-hosted Mac (#277). It runs daily on
+# `main` when `main` moved since the last run, on demand, and on a pull
+# request that changes this file. A failure on `main` opens or updates one
+# issue. Alpha and release runs need a passing `window` job on their commit
+# (release.yml); run this workflow on `main` to get one.
 on:
+  schedule:
+    # 02:41 UTC, before the nightly release at 03:17.
+    - cron: '41 2 * * *'
   workflow_dispatch:
   pull_request:
     branches: [main]
@@ -11,16 +17,53 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main may gate a release; let it finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  changed:
+    name: changed
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.last.outputs.skip }}
+      since: ${{ steps.last.outputs.since }}
+    steps:
+      # The commit of the newest run on main whose `window` job finished
+      # (passed or failed); a run whose job was skipped or never started
+      # tested nothing. A scheduled run skips when main is still that
+      # commit; a run on demand always tests.
+      - name: Last tested commit
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/window-tests.yml/runs?branch=main&per_page=30" \
+            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"pull_request\"
+              and .status == \"completed\") | \"\(.id) \(.head_sha)\"")
+          while read -r id sha; do
+            [ -n "$id" ] || continue
+            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+              --jq '[.jobs[] | select(.name == "window" and (.conclusion == "success" or .conclusion == "failure"))] | length')
+            if [ "$ran" -gt 0 ]; then since=$sha; break; fi
+          done <<< "$runs"
+          echo "since=$since" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$since" = "$GITHUB_SHA" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "main is still $GITHUB_SHA, which the last run tested; nothing to run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   window:
     name: window
-    # Fork code stays off the free macOS minutes this repository runs on.
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: changed
+    # Fork code stays off the macOS minutes this repository runs on.
+    if: ${{ needs.changed.outputs.skip != 'true' && !github.event.pull_request.head.repo.fork }}
     # macOS 15's WebKit resolves no `*.localhost` host and keeps no cookie
     # in a persistent store the way the tests expect (first run on #277).
     runs-on: macos-26
@@ -68,7 +111,65 @@ jobs:
       # - address_suggestions and tab_sleep: the runner draws too slowly for
       #   their waits, now and then.
       - name: Window tests that pass on a hosted Mac
-        run: >-
-          cargo run -q --manifest-path scripts/check/Cargo.toml -- window
-          embedded_view hidden_host login_fill menu_bar sessions
-          settings_view spaces
+        run: |
+          set -o pipefail
+          cargo run -q --manifest-path scripts/check/Cargo.toml -- window \
+            embedded_view hidden_host login_fill menu_bar sessions \
+            settings_view spaces 2>&1 | tee "$RUNNER_TEMP/window.log"
+
+      # The failed programs and tests, for the issue the report job writes.
+      - name: Failed tests
+        id: failed
+        if: failure()
+        run: |
+          {
+            echo 'list<<END_OF_FAILED'
+            # Cargo's closing list names each failed program; libtest names
+            # failed tests, and every panic names its file and line.
+            grep -E '^ +`(-p [^ ]+ )?--test [a-z_]+`$|^test .* \.\.\. FAILED$|panicked at [^ ]+:[0-9]+:[0-9]+:$' \
+              "$RUNNER_TEMP/window.log" \
+              | sed -E 's/^ +`(-p [^ ]+ )?--test ([a-z_]+)`$/- program `\2`/
+                s/^test (.*) \.\.\. FAILED$/- test `\1`/
+                s/.*panicked at ([^ ]+:[0-9]+):[0-9]+:$/- panic at `\1`/' \
+              | sort -u | head -n 50 || true
+            echo 'END_OF_FAILED'
+          } >> "$GITHUB_OUTPUT"
+    outputs:
+      failed: ${{ steps.failed.outputs.list }}
+
+  # A failed run on main opens one issue, or comments on the one still open.
+  report:
+    name: report
+    needs: [changed, window]
+    if: ${{ failure() && needs.window.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SINCE: ${{ needs.changed.outputs.since }}
+          FAILED: ${{ needs.window.outputs.failed }}
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          compare="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$SINCE...$GITHUB_SHA"
+          if [ -n "$SINCE" ] && [ "$SINCE" != "$GITHUB_SHA" ]; then
+            range="Commits since the last tested one: [\`${SINCE:0:7}...${GITHUB_SHA:0:7}\`]($compare)"
+          else
+            range="Commit: \`$GITHUB_SHA\` (no other tested commit to compare)"
+          fi
+          body=$(printf 'Window tests failed on `main` at `%s`.\n\n%s\n\nFailed:\n%s\n\nRun: %s\n' \
+            "$GITHUB_SHA" "$range" "${FAILED:-- see the run log}" "$run_url")
+          title="Window tests fail on main"
+          gh label create window-tests --color D93F0B \
+            --description "A daily window test run on main failed" 2>/dev/null || true
+          issue=$(gh issue list --state open --label window-tests --search "in:title \"$title\"" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --label window-tests,bug --body "$body"
+          fi

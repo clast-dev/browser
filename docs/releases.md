@@ -107,9 +107,12 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
 4. It runs no native window test; some depend on the desktop session's window
-   occlusion. PRs run only a risky area's window tests (`AGENTS.md`). Until
-   #277 exists, nightlies ship without a full window run, and other releases
-   need one on a maintainer's Mac.
+   occlusion. PRs run only a risky area's window tests (`AGENTS.md`). An
+   alpha or release needs a passing `window` job of the Window tests workflow
+   on `main` at its commit: the daily run gives one when `main` has not moved
+   since, otherwise run **Actions → Window tests** on `main` first. The
+   programs that workflow leaves out still need a maintainer's Mac. A nightly
+   needs no window run.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
    commit. It verifies the app's signature, and for the release channel the

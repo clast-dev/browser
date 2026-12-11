@@ -57,10 +57,13 @@ New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
 Window tests open real windows on a Mac. Run all of them with `-- window`, one
 with `-- window page_view`. `test = false` in the crate's `Cargo.toml` keeps
 them out of plain `cargo test`, and the lint check still compiles them
-(`cargo clippy --locked --test '*'`). All of them belong to a daily run on
-`main` and to releases (#277, not built yet). Until it exists, a maintainer's
-Mac runs `-- window` once a day and before each release except a nightly,
-never as part of a PR or a queue run.
+(`cargo clippy --locked --test '*'`). The Window tests workflow
+(`.github/workflows/window-tests.yml`) runs the programs that pass on a
+GitHub-hosted Mac daily on `main` when `main` moved, opens or updates one
+`window-tests` issue when they fail, and must pass on an alpha's or release's
+commit. The programs it names as left out still run on a maintainer's Mac
+(`-- window`) once a day and before each release except a nightly, never as
+part of a PR or a queue run.
 
 Each window test waits for the desktop itself (`tests/support/window_lock.rs`),
 so checkouts can run tests at the same time. A test that keeps the desktop for
