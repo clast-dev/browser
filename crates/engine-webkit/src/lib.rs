@@ -1347,7 +1347,7 @@ impl Context for WebKitContext {
             bodies::read(
                 view,
                 target,
-                delegate.revision(),
+                delegate.revision_cell(),
                 passwords,
                 max_bytes,
                 reply,

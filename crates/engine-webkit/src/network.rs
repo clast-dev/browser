@@ -296,6 +296,11 @@ impl Log {
             _ if !current => {
                 return Err(unavailable(id, "it belongs to a document that is gone"));
             }
+            // WebKit keeps no bytes for a failed load; the archive could
+            // answer with another request's response for the same address.
+            _ if entry.request.failure.is_some() => {
+                return Err(unavailable(id, "the load failed"));
+            }
             "Document" if document.is_some_and(|d| d.number == entry.number) => Source::Document,
             "Script" | "Stylesheet" | "Image" | "Font" | "Media" => Source::Subresource,
             kind => {
@@ -908,6 +913,22 @@ mod tests {
         log.sent(main_load(4, "http://b/app.js", "Script", false));
         assert!(log.body_target("3", 2).is_err());
         assert!(log.body_target("4", 2).is_ok());
+    }
+
+    #[test]
+    fn a_failed_load_has_no_body_even_when_its_address_loaded_elsewhere() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        log.ended(main_load(2, "http://a/app.js", "Script", false), None, None);
+        log.sent(main_load(3, "http://a/app.js", "Script", false));
+        log.ended(
+            main_load(3, "http://a/app.js", "Script", false),
+            None,
+            Some("refused".into()),
+        );
+        assert!(log.body_target("2", 1).is_ok());
+        assert!(log.body_target("3", 1).is_err());
     }
 
     #[test]

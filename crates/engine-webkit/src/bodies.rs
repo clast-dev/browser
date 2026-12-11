@@ -9,6 +9,7 @@
 //! XHR response is in neither place.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use clast_browser_engine::{BodyContent, EngineError, ResponseBody, Result};
@@ -52,7 +53,7 @@ pub(super) fn unavailable(request: &str, why: &str) -> EngineError {
 pub(super) fn read(
     view: &WKWebView,
     target: Target,
-    revision: u64,
+    revision: Rc<Cell<u64>>,
     passwords: Vec<String>,
     max_bytes: usize,
     reply: oneshot::Sender<Result<ResponseBody>>,
@@ -68,7 +69,10 @@ pub(super) fn read(
         )));
         return;
     }
-    if revision != target.revision {
+    // The read is asynchronous, so a navigation can commit before WebKit
+    // answers; the bytes are then the next document's.
+    let left = move || revision.get() != target.revision;
+    if left() {
         let _ = reply.send(Err(unavailable(
             &target.request,
             "the tab left that document",
@@ -81,6 +85,7 @@ pub(super) fn read(
         // SAFETY: WebKit supplies live objects for the duration of this block.
         let (data, error) = unsafe { (data.as_ref(), error.as_ref()) };
         let result = match (data, error) {
+            _ if left() => Err(unavailable(&target.request, "the tab left that document")),
             (_, Some(error)) => Err(unavailable(
                 &target.request,
                 &error.localizedDescription().to_string(),
