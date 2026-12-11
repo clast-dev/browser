@@ -67,6 +67,9 @@ struct Entry {
     document_url: Option<String>,
     redirected: bool,
     observed_start: bool,
+    /// WebKit reported its end. Kept apart from the running set, which is
+    /// bounded and can forget a load that still runs.
+    ended: bool,
     details: Option<Detail>,
 }
 
@@ -187,6 +190,7 @@ impl Log {
             document_url: load.document_url,
             redirected: false,
             observed_start: true,
+            ended: false,
             details: Some(load.details),
         });
         self.trim_details();
@@ -251,6 +255,7 @@ impl Log {
         let Some(entry) = self.latest(id) else {
             return;
         };
+        entry.ended = true;
         if let Some(failure) = failure {
             entry.request.failure = Some(bounded(&failure));
         }
@@ -300,6 +305,11 @@ impl Log {
             // answer with another request's response for the same address.
             _ if entry.request.failure.is_some() => {
                 return Err(unavailable(id, "the load failed"));
+            }
+            // Likewise for one still loading: the archive holds only
+            // finished responses, possibly another request's.
+            "Script" | "Stylesheet" | "Image" | "Font" | "Media" if !entry.ended => {
+                return Err(unavailable(id, "the load has not finished"));
             }
             "Document" if document.is_some_and(|d| d.number == entry.number) => Source::Document,
             "Script" | "Stylesheet" | "Image" | "Font" | "Media" => Source::Subresource,
@@ -873,12 +883,29 @@ mod tests {
         }
     }
 
+    /// A script the current page loaded to the end.
+    fn finished(log: &mut Log, id: u64, url: &str) {
+        log.sent(main_load(id, url, "Script", false));
+        log.ended(main_load(id, url, "Script", false), None, None);
+    }
+
+    #[test]
+    fn a_script_still_loading_has_no_body_even_when_its_address_loaded_elsewhere() {
+        let mut log = Log::default();
+        log.sent(main_load(1, "http://a/", "Document", true));
+        log.revision.set(1);
+        finished(&mut log, 2, "http://a/app.js");
+        log.sent(main_load(3, "http://a/app.js", "Script", false));
+        assert!(log.body_target("2", 1).is_ok());
+        assert!(log.body_target("3", 1).is_err());
+    }
+
     #[test]
     fn the_document_outlives_its_dropped_request_and_follows_commits() {
         let mut log = Log::default();
         log.sent(main_load(1, "http://a/", "Document", true));
         log.revision.set(1);
-        log.sent(main_load(2, "http://a/app.js", "Script", false));
+        finished(&mut log, 2, "http://a/app.js");
         let script = log.body_target("2", 1).unwrap();
         assert!(matches!(script.source, Source::Subresource));
         assert_eq!(script.revision, 1);
@@ -887,12 +914,12 @@ mod tests {
             log.sent(main_load(id, "http://a/x", "Image", false));
         }
         assert!(log.requests.iter().all(|entry| !entry.main_frame));
-        log.sent(main_load(2000, "http://a/late.js", "Script", false));
+        finished(&mut log, 2000, "http://a/late.js");
         assert!(log.body_target("2000", 1).is_ok());
         // A later commit makes it another document.
         log.sent(main_load(3000, "http://a/next", "Document", true));
         log.revision.set(2);
-        log.sent(main_load(3001, "http://a/next.js", "Script", false));
+        finished(&mut log, 3001, "http://a/next.js");
         assert!(log.body_target("2000", 2).is_err());
         assert!(matches!(
             log.body_target("3000", 2).unwrap().source,
@@ -908,9 +935,9 @@ mod tests {
         log.revision.set(1);
         log.sent(main_load(2, "http://b/", "Document", true));
         // The old page still loads while the new one is provisional.
-        log.sent(main_load(3, "http://a/late.js", "Script", false));
+        finished(&mut log, 3, "http://a/late.js");
         log.revision.set(2);
-        log.sent(main_load(4, "http://b/app.js", "Script", false));
+        finished(&mut log, 4, "http://b/app.js");
         assert!(log.body_target("3", 2).is_err());
         assert!(log.body_target("4", 2).is_ok());
     }
@@ -939,7 +966,7 @@ mod tests {
         for id in 2..2 + MAX_DOCUMENTS as u64 {
             log.sent(main_load(id, "http://a/refused", "Document", true));
         }
-        log.sent(main_load(500, "http://a/app.js", "Script", false));
+        finished(&mut log, 500, "http://a/app.js");
         assert!(log.body_target("500", 1).is_ok());
     }
 
@@ -949,7 +976,7 @@ mod tests {
         // The disk cache reports the load only at its end, after the commit.
         log.revision.set(1);
         log.ended(main_load(1, "http://a/", "Document", true), None, None);
-        log.sent(main_load(2, "http://a/app.js", "Script", false));
+        finished(&mut log, 2, "http://a/app.js");
         assert!(matches!(
             log.body_target("1", 1).unwrap().source,
             Source::Document
@@ -962,7 +989,7 @@ mod tests {
         let mut log = Log::default();
         log.sent(main_load(1, "http://a/", "Document", true));
         log.revision.set(1);
-        log.sent(main_load(2, "http://a/app.js", "Script", false));
+        finished(&mut log, 2, "http://a/app.js");
         log.sent(main_load(3, "http://a/refused", "Document", true));
         assert!(log.body_target("2", 1).is_ok());
         assert!(matches!(
