@@ -521,8 +521,12 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
         }
         Action::Fix => {
             env.ensure_link()?;
-            remove()?;
-            add()?;
+            // A right entry stays, with the options the person added to it
+            // (`--engine`, Codex's `env_vars`); only the skill is rewritten.
+            if status(agent, env) != Status::Current {
+                remove()?;
+                add()?;
+            }
             env.write_skill(agent)
         }
         Action::Remove => {
@@ -1040,9 +1044,17 @@ esac
     }
 
     #[test]
-    fn fix_replaces_an_older_skill() {
+    fn fix_replaces_an_older_skill_and_keeps_the_entry() {
         let fx = fixture(&[Agent::Claude], true);
         act(Agent::Claude, Action::Connect, &fx.env).unwrap();
+        // The person's own option, which a re-add would drop.
+        let store = store(&fx.env, Agent::Claude);
+        let entry = fs::read_to_string(&store).unwrap();
+        fs::write(
+            &store,
+            entry.replace("Args: mcp", "Args: mcp --engine firefox"),
+        )
+        .unwrap();
         fs::write(fx.env.skill_file(Agent::Claude), "an older build's skill").unwrap();
         let stale = state(&fx, Agent::Claude);
         assert_eq!(stale.status, Status::NeedsFix(vec![Problem::Skill]));
@@ -1050,6 +1062,11 @@ esac
 
         act(Agent::Claude, Action::Fix, &fx.env).unwrap();
         assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+        assert!(
+            fs::read_to_string(&store)
+                .unwrap()
+                .contains("--engine firefox")
+        );
     }
 
     #[test]
