@@ -170,6 +170,16 @@ impl NotesUi {
             }
         }
         let active = &next.active()?.tab;
+        if previous.active().is_none_or(|tab| &tab.tab != active)
+            && self.edit.as_ref().is_some_and(|edit| {
+                next.notes()
+                    .items()
+                    .iter()
+                    .any(|note| note.note == edit.note && note.tab != active.0)
+            })
+        {
+            self.others = true;
+        }
         let editor = self.editors.get(&active.0)?;
         if previous.active().is_some_and(|tab| &tab.tab == active)
             && matches!(

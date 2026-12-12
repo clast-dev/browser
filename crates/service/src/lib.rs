@@ -2166,6 +2166,7 @@ impl<E: Engine> Service<E> {
         }
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
+            lock(&w.notes).disconnected(conn);
             w.pairing.closed(conn, &|e| w.events.send(e));
             w.uploads.closed(conn);
             self.release_holds(w, conn).await;
@@ -4360,8 +4361,8 @@ impl<E: Engine> Service<E> {
             }
             Op::NoteList { drafts, revisions } => {
                 let mut store = lock(&entry.notes);
-                if !revisions {
-                    for note in store.deliver_legacy(epoch) {
+                if !revisions && *access != Access::Host {
+                    for note in store.deliver_legacy(epoch, conn) {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
@@ -4403,7 +4404,8 @@ impl<E: Engine> Service<E> {
             .map_err(Failure::from),
             Op::NoteAck { note } | Op::NoteAckAt { note, .. } => {
                 let mut store = lock(&entry.notes);
-                let (picked, changed) = store.acknowledge(epoch, &note, expected)?;
+                let revision = expected.or_else(|| store.delivered_revision(epoch, &note, conn));
+                let (picked, changed) = store.acknowledge(epoch, &note, revision)?;
                 if changed {
                     entry.events.send(note_changed(&picked));
                 }
@@ -4419,7 +4421,12 @@ impl<E: Engine> Service<E> {
             }
             Op::NoteAnswer { note, text } | Op::NoteAnswerAt { note, text, .. } => {
                 check_text(&text)?;
-                let target = lock(&entry.notes).target(epoch, &note, expected)?;
+                let target = {
+                    let mut store = lock(&entry.notes);
+                    let revision =
+                        expected.or_else(|| store.delivered_revision(epoch, &note, conn));
+                    store.target(epoch, &note, revision)?
+                };
                 let (answer, png) = note_capture(ws.as_ref(), &target, text).await?;
                 let mut store = lock(&entry.notes);
                 let note = store.answer(epoch, &note, &target, answer, png)?;

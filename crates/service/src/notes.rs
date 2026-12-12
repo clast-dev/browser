@@ -101,17 +101,20 @@ struct Entry {
     /// Bumped by every change, so an answer whose capture outlived one
     /// does not overwrite it.
     version: u64,
+    /// Connections that received this revision without a precondition.
+    legacy_readers: std::collections::HashSet<u64>,
 }
 
 impl Entry {
     fn advance_request(&mut self) {
+        self.legacy_readers.clear();
+        self.note.legacy_locked = false;
         self.note.request_revision = Some(self.note.request_revision.unwrap_or_default() + 1);
         self.version += 1;
     }
 
     fn require_revision(&self, expected: Option<u64>) -> Result<(), ErrorBody> {
-        if expected == self.note.request_revision || (expected.is_none() && self.note.legacy_locked)
-        {
+        if expected.is_some() && expected == self.note.request_revision {
             return Ok(());
         }
         Err(ErrorBody {
@@ -201,6 +204,7 @@ impl Notes {
             pinned,
             answer: None,
             version: 0,
+            legacy_readers: Default::default(),
         });
         Ok(note)
     }
@@ -232,16 +236,30 @@ impl Notes {
 
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
-    pub(crate) fn deliver_legacy(&mut self, epoch: u32) -> Vec<String> {
+    pub(crate) fn deliver_legacy(&mut self, epoch: u32, conn: u64) -> Vec<String> {
         self.at(epoch);
         self.items
             .iter_mut()
-            .filter(|e| e.note.status != NoteStatus::Draft && !e.note.legacy_locked)
-            .map(|e| {
-                e.note.legacy_locked = true;
-                e.note.note.clone()
+            .filter(|e| e.note.status != NoteStatus::Draft)
+            .filter_map(|e| {
+                e.legacy_readers.insert(conn);
+                let already_locked = std::mem::replace(&mut e.note.legacy_locked, true);
+                (!already_locked).then(|| e.note.note.clone())
             })
             .collect()
+    }
+
+    pub(crate) fn delivered_revision(&mut self, epoch: u32, id: &str, conn: u64) -> Option<u64> {
+        let e = self.entry(epoch, id).ok()?;
+        e.note
+            .request_revision
+            .filter(|_| e.legacy_readers.contains(&conn))
+    }
+
+    pub(crate) fn disconnected(&mut self, conn: u64) {
+        for entry in &mut self.items {
+            entry.legacy_readers.remove(&conn);
+        }
     }
 
     pub(crate) fn edit(

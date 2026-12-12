@@ -1937,7 +1937,8 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    request revision before acting. Listing or claiming a tab leaves the
    note open. If the revision changed, read it again before pickup.
    An older agent that reads without revision support locks the delivered
-   text against edits. On older services that omit `request_revision`,
+   text against edits. That agent must read it again on a new connection
+   or after the person reopens it. On older services that omit `request_revision`,
    use `acknowledge_note` and `answer_note` and leave editing disabled.
 5. After its fix shows in the tab, the agent calls `answer_note_at` with
    the same request revision.
@@ -2026,7 +2027,9 @@ The line is `note<TAB>ID<TAB>TAB<TAB>open<TAB>REVISION`. With `--json` it is
 `{"event":"note_changed","note":"n1","tab":"t1","status":"open","request_revision":2}`.
 Older services omit the revision in both formats. It
 keeps running and reconnects by itself after a restart of the service or the
-shell. Since it cannot know what changed while it was away, it then prints a
+shell. On connection the list shows the latest open revision of each note.
+It supersedes earlier events queued during that read. Since the watch cannot
+recover intermediate edits made while disconnected, it then prints a
 `notes_missed` line (also after a lag); read `notes` then. `--once` exits 0
 after its first line. `--tab` watches one tab.
 

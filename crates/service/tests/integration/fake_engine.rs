@@ -1166,6 +1166,22 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     );
     assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
     assert!(person.acknowledge_note(id).await.is_err());
+    let mut host = tokio::io::BufReader::new(
+        tokio::net::UnixStream::connect(&running.socket)
+            .await
+            .unwrap(),
+    );
+    let hello = json!({"type":"hello","protocol":PROTOCOL_VERSION,"token":grant.host_token});
+    let refresh = json!({"type":"request","id":1,"op":{"op":"note_list","drafts":true}});
+    host.get_mut()
+        .write_all(format!("{hello}\n{refresh}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut replies = String::new();
+    host.read_line(&mut replies).await.unwrap();
+    host.read_line(&mut replies).await.unwrap();
+    assert!(replies.contains("private edit"));
+    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
     let mut raw = tokio::io::BufReader::new(
         tokio::net::UnixStream::connect(&running.socket)
             .await
@@ -1187,9 +1203,31 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     assert!(locked.legacy_locked);
     assert_eq!(locked.status, NoteStatus::Open);
     assert!(person.edit_note(id, revision, "too late").await.is_err());
+    assert!(
+        person.acknowledge_note(id).await.is_err(),
+        "another reader did not receive this revision"
+    );
+    let ack = json!({"type":"request","id":2,"op":{"op":"note_ack","note":id}});
+    raw.get_mut()
+        .write_all(format!("{ack}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    raw.read_line(&mut line).await.unwrap();
+    assert!(line.contains("acknowledged"), "{line}");
+    person.resolve_note(id).await.unwrap();
+    person.reopen_note(id).await.unwrap();
+    let late = json!({"type":"request","id":3,"op":{"op":"note_ack","note":id}});
+    raw.get_mut()
+        .write_all(format!("{late}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    raw.read_line(&mut line).await.unwrap();
+    assert!(line.contains("note_state"), "{line}");
     assert_eq!(
-        person.acknowledge_note(id).await.unwrap().status,
-        NoteStatus::Acknowledged
+        person.list_notes(false).await.unwrap()[0].status,
+        NoteStatus::Open
     );
     let follow = person.follow_up_note(id, "unsent").await.unwrap();
     assert_eq!(follow.status, NoteStatus::Draft);
