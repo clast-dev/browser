@@ -623,6 +623,11 @@ async fn click_toolbar(
     chrome: &NSView,
     (x, y): (f64, f64),
 ) {
+    wait_for_next_frame(cx, window).await;
+    click(chrome, x, y);
+}
+
+async fn wait_for_next_frame(cx: &mut AsyncApp, window: ShellWindow) {
     let (painted, receive) = oneshot::channel();
     window
         .update(cx, |_, window, _| {
@@ -632,7 +637,6 @@ async fn click_toolbar(
         })
         .unwrap();
     receive.await.unwrap();
-    click(chrome, x, y);
 }
 
 async fn hosted_page_navigation_updates_shell_chrome(
@@ -1232,9 +1236,23 @@ async fn notes_follow_the_active_tab(
     // Reload restores the picked heading. A new answer should pair the
     // current element with the original, even after the viewport fallback.
     let id = note.clone();
+    let reload = first.clone();
     agent = runtime
         .spawn(async move {
-            agent.reload(&first).await.unwrap();
+            agent.reload(&reload).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    // Keep the text anchor intact while making the returned image distinct.
+    let page = mounted(cx, window).unwrap();
+    javascript(
+        &page,
+        "document.querySelector('h1').style.color = 'teal'; 'ok'",
+    )
+    .await;
+    agent = runtime
+        .spawn(async move {
             let item = agent
                 .list_notes(false)
                 .await
@@ -1257,7 +1275,7 @@ async fn notes_follow_the_active_tab(
             let notes = shell.frame().notes();
             let answer = notes.items().first()?.answer.as_ref()?;
             (!answer.element_missing
-                && notes.capture(&note).is_some()
+                && notes.capture(&note)? != &original
                 && notes.pinned_capture(&note) == Some(&original))
             .then_some(())
         })
@@ -1270,6 +1288,11 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     capture_note_state(cx, &native, "note-paired").await;
+    note_captures_open_in_the_viewer(cx, window, shell, &chrome, &native).await;
+    assert!(
+        opened(cx).is_none(),
+        "thumbnail clicks leave the card collapsed"
+    );
     // Pick a plain heading, then remove it while the composer is open.
     let page = mounted(cx, window).unwrap();
     click(
@@ -1343,6 +1366,134 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     println!("ok notes_follow_the_active_tab");
+}
+
+async fn note_captures_open_in_the_viewer(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    chrome: &NSView,
+    native: &NSWindow,
+) {
+    let width = chrome.bounds().size.width;
+    let notes_width = ((width - SIDEBAR_WIDTH - 2. * PAGE_INSET) * 0.42).min(320.);
+    // Both thumbnails are in the first collapsed card, below the note text.
+    let thumbnails_y = 230.;
+    let before = (width - PAGE_INSET - 0.75 * notes_width, thumbnails_y);
+    let after = (width - PAGE_INSET - 0.25 * notes_width, thumbnails_y);
+    let label = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_label());
+    let zoom = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_zoom());
+    let plain = NSEventModifierFlags::empty();
+    let arrow = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+    let page = mounted(cx, window).unwrap();
+    javascript(&page, "window.viewerClicks = 0; document.addEventListener('click', () => window.viewerClicks++); 'ok'").await;
+
+    wait_for_next_frame(cx, window).await;
+    click(chrome, before.0, before.1);
+    let fit = wait_for(cx, "the Original thumbnail to open Before at Fit", |cx| {
+        let fit = zoom(cx)?;
+        (label(cx) == Some("Before")).then_some(fit)
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-before").await;
+    wait_for(cx, "WebKit is covered by the viewer", |_| {
+        page.isHiddenOrHasHiddenAncestor().then_some(())
+    })
+    .await;
+    click(chrome, width / 2., 300.);
+    assert_eq!(javascript(&page, "String(window.viewerClicks)").await, "0");
+
+    click(chrome, width - 210., 26.);
+    wait_for(cx, "Actual size button", |cx| {
+        (zoom(cx)? == 1.).then_some(())
+    })
+    .await;
+    key(native, "l", 37, NSEventModifierFlags::Command);
+    key(native, "+", 69, NSEventModifierFlags::NumericPad);
+    let enlarged = wait_for(cx, "+ to zoom in", |cx| {
+        let zoom = zoom(cx)?;
+        (zoom > 1.).then_some(zoom)
+    })
+    .await;
+    key(native, "-", 78, NSEventModifierFlags::NumericPad);
+    wait_for(cx, "- to zoom out", |cx| {
+        (zoom(cx)? < enlarged).then_some(())
+    })
+    .await;
+    key(native, "0", 29, plain);
+    wait_for(cx, "0 to restore the fit scale", |cx| {
+        ((zoom(cx)? - fit).abs() < 0.001).then_some(())
+    })
+    .await;
+    key(native, "+", 69, NSEventModifierFlags::NumericPad);
+    wait_for(cx, "zoom beyond the fitted image", |cx| {
+        (zoom(cx)? > fit).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-zoomed").await;
+
+    key(native, "\u{f703}", 124, arrow);
+    wait_for(cx, "Right Arrow to switch to After", |cx| {
+        (label(cx) == Some("After") && zoom(cx).is_some()).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-after").await;
+    key(native, "\u{f702}", 123, arrow);
+    wait_for(cx, "Left Arrow to switch back to Before", |cx| {
+        (label(cx) == Some("Before")).then_some(())
+    })
+    .await;
+    key(native, "\u{1b}", 53, plain);
+    wait_for(cx, "Escape to dismiss the viewer", |cx| {
+        label(cx).is_none().then_some(())
+    })
+    .await;
+
+    wait_for_next_frame(cx, window).await;
+    key(native, "\r", 36, plain);
+    wait_for(cx, "Enter to reopen the Original thumbnail", |cx| {
+        (label(cx) == Some("Before")).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    key(native, "\u{1b}", 53, plain);
+    wait_for_next_frame(cx, window).await;
+    key(native, "\t", 48, plain);
+    wait_for_next_frame(cx, window).await;
+    key(native, "\r", 36, plain);
+    wait_for(cx, "Tab and Enter to open Returned", |cx| {
+        (label(cx) == Some("After")).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    key(native, "\u{1b}", 53, plain);
+    wait_for_next_frame(cx, window).await;
+    click(chrome, after.0, after.1);
+    wait_for(cx, "the Returned thumbnail to open After", |cx| {
+        (label(cx) == Some("After") && zoom(cx).is_some()).then_some(())
+    })
+    .await;
+    key(native, "\u{1b}", 53, plain);
+    wait_for(cx, "Escape to dismiss the reopened viewer", |cx| {
+        label(cx).is_none().then_some(())
+    })
+    .await;
+
+    wait_for_next_frame(cx, window).await;
+    key(native, "\r", 36, plain);
+    wait_for(cx, "Enter to reopen the focused Returned thumbnail", |cx| {
+        (label(cx) == Some("After")).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    key(native, "\u{1b}", 53, plain);
+    wait_for(cx, "Escape to close the keyboard-opened viewer", |cx| {
+        label(cx).is_none().then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    assert!(!page.isHiddenOrHasHiddenAncestor());
+    println!("ok note_captures_open_in_the_viewer");
 }
 
 async fn capture_note_state(cx: &mut AsyncApp, native: &NSWindow, name: &str) {
