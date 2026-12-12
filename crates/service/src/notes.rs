@@ -101,9 +101,31 @@ struct Entry {
     /// Bumped by every change, so an answer whose capture outlived one
     /// does not overwrite it.
     version: u64,
+    /// Connections that received this revision without a precondition.
+    legacy_readers: std::collections::HashSet<u64>,
 }
 
 impl Entry {
+    fn advance_request(&mut self) {
+        self.legacy_readers.clear();
+        self.note.legacy_locked = false;
+        self.note.request_revision = Some(self.note.request_revision.unwrap_or_default() + 1);
+        self.version += 1;
+    }
+
+    fn require_revision(&self, expected: Option<u64>) -> Result<(), ErrorBody> {
+        if expected.is_some() && expected == self.note.request_revision {
+            return Ok(());
+        }
+        Err(ErrorBody {
+            code: ErrorCode::NoteState,
+            message: format!(
+                "read notes again and use the current request_revision for {}",
+                self.note.note
+            ),
+        })
+    }
+
     fn anchor(&self) -> Anchor {
         Anchor {
             element: self.element.clone(),
@@ -170,6 +192,8 @@ impl Notes {
         self.next += 1;
         note.note = format!("n{}", self.next);
         note.status = NoteStatus::Draft;
+        note.request_revision = Some(1);
+        note.legacy_locked = false;
         note.screenshot = pinned.is_some();
         note.answer = None;
         self.items.push(Entry {
@@ -180,6 +204,7 @@ impl Notes {
             pinned,
             answer: None,
             version: 0,
+            legacy_readers: Default::default(),
         });
         Ok(note)
     }
@@ -194,7 +219,7 @@ impl Notes {
             .filter(|e| tab.is_none_or(|tab| e.note.tab == tab))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
-                e.version += 1;
+                e.advance_request();
                 e.note.clone()
             })
             .collect()
@@ -207,6 +232,84 @@ impl Notes {
             .filter(|e| drafts || e.note.status != NoteStatus::Draft)
             .map(|e| e.note.clone())
             .collect()
+    }
+
+    /// Old readers have no way to detect a later edit. Lock before returning
+    /// the text, under the same mutex as the list snapshot.
+    pub(crate) fn deliver_legacy(&mut self, epoch: u32, conn: u64) -> Vec<String> {
+        self.at(epoch);
+        self.items
+            .iter_mut()
+            .filter(|e| e.note.status != NoteStatus::Draft)
+            .filter_map(|e| {
+                e.legacy_readers.insert(conn);
+                let already_locked = std::mem::replace(&mut e.note.legacy_locked, true);
+                (!already_locked).then(|| e.note.note.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn delivered_revision(&mut self, epoch: u32, id: &str, conn: u64) -> Option<u64> {
+        let e = self.entry(epoch, id).ok()?;
+        e.note
+            .request_revision
+            .filter(|_| e.legacy_readers.contains(&conn))
+    }
+
+    pub(crate) fn disconnected(&mut self, conn: u64) {
+        for entry in &mut self.items {
+            entry.legacy_readers.remove(&conn);
+        }
+    }
+
+    pub(crate) fn edit(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: u64,
+        text: String,
+    ) -> Result<(Note, bool), ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        e.require_revision(Some(revision))?;
+        if e.note.legacy_locked || !matches!(e.note.status, NoteStatus::Draft | NoteStatus::Open) {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!(
+                    "note {id} is no longer editable; keep the changes as a private follow-up"
+                ),
+            });
+        }
+        let changed = e.note.text != text;
+        if changed {
+            e.note.text = text;
+            e.advance_request();
+        }
+        Ok((e.note.clone(), changed && e.note.status == NoteStatus::Open))
+    }
+
+    pub(crate) fn follow_up(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        text: String,
+    ) -> Result<Note, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        let mut note = e.note.clone();
+        note.text = text;
+        let tab = e.tab.clone();
+        let place = (e.element.clone(), e.dom.clone());
+        let pinned = e.pinned.clone();
+        self.create(epoch, note, tab, place, pinned)
+    }
+
+    pub(crate) fn acknowledge(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: Option<u64>,
+    ) -> Result<(Note, bool), ErrorBody> {
+        self.entry(epoch, id)?.require_revision(revision)?;
+        self.step(epoch, id, &[NoteStatus::Open], NoteStatus::Acknowledged)
     }
 
     fn entry(&mut self, epoch: u32, id: &str) -> Result<&mut Entry, ErrorBody> {
@@ -242,14 +345,32 @@ impl Notes {
         }
         check(&e.note, from, to)?;
         e.note.status = to;
-        e.version += 1;
+        if to == NoteStatus::Open {
+            e.advance_request();
+        } else {
+            e.version += 1;
+        }
         Ok((e.note.clone(), true))
     }
 
     /// Where an answer must look for the note's element; fails when the
     /// note cannot be answered now.
-    pub(crate) fn target(&mut self, epoch: u32, id: &str) -> Result<Target, ErrorBody> {
+    pub(crate) fn target(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: Option<u64>,
+    ) -> Result<Target, ErrorBody> {
         let e = self.entry(epoch, id)?;
+        e.require_revision(revision)?;
+        if e.note.status == NoteStatus::Open {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!(
+                    "acknowledge note {id} at its current request_revision before answering"
+                ),
+            });
+        }
         check(&e.note, ANSWERABLE, NoteStatus::Answered)?;
         Ok(Target {
             tab: e.tab.clone(),
@@ -316,11 +437,7 @@ impl Notes {
 }
 
 /// Statuses an agent may answer from; answering again replaces the answer.
-const ANSWERABLE: &[NoteStatus] = &[
-    NoteStatus::Open,
-    NoteStatus::Acknowledged,
-    NoteStatus::Answered,
-];
+const ANSWERABLE: &[NoteStatus] = &[NoteStatus::Acknowledged, NoteStatus::Answered];
 
 fn check(note: &Note, from: &[NoteStatus], to: NoteStatus) -> Result<(), ErrorBody> {
     if from.contains(&note.status) {
@@ -677,6 +794,8 @@ mod tests {
     fn draft(notes: &mut Notes, epoch: u32) -> Note {
         let note = Note {
             note: String::new(),
+            request_revision: None,
+            legacy_locked: false,
             tab: "t1".into(),
             url: "http://a/".into(),
             revision: 1,
@@ -718,7 +837,10 @@ mod tests {
         let ack = &[NoteStatus::Open];
         let err = notes.step(0, &n.note, ack, NoteStatus::Acknowledged);
         assert_eq!(err.unwrap_err().code, ErrorCode::NoteState);
-        assert!(notes.target(0, &n.note).is_err(), "a draft has no answer");
+        assert!(
+            notes.target(0, &n.note, Some(1)).is_err(),
+            "a draft has no answer"
+        );
 
         assert_eq!(notes.send(0, None).len(), 1);
         assert!(notes.send(0, None).is_empty(), "sent once");
@@ -730,7 +852,7 @@ mod tests {
             .step(0, &n.note, ack, NoteStatus::Acknowledged)
             .unwrap();
         assert!(!changed, "acknowledging twice is harmless");
-        let target = notes.target(0, &n.note).unwrap();
+        let target = notes.target(0, &n.note, Some(2)).unwrap();
         let answered = notes
             .answer(0, &n.note, &target, answer(2), vec![1, 2])
             .unwrap();
@@ -764,8 +886,9 @@ mod tests {
         let mut notes = Notes::default();
         let n = draft(&mut notes, 0);
         notes.send(0, None);
-        let first = notes.target(0, &n.note).unwrap();
-        let second = notes.target(0, &n.note).unwrap();
+        notes.acknowledge(0, &n.note, Some(2)).unwrap();
+        let first = notes.target(0, &n.note, Some(2)).unwrap();
+        let second = notes.target(0, &n.note, Some(2)).unwrap();
         notes
             .answer(0, &n.note, &second, answer(2), vec![1])
             .unwrap();

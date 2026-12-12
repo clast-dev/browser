@@ -728,7 +728,13 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     assert_eq!(markers.missing, ids);
     assert_eq!(client.tab_info(&tab).await.unwrap().revision, revision);
 
-    client.send_notes().await.unwrap();
+    let request = client.send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    client
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
     // #821: in a new document the DOM anchor finds the element again.
     client
         .navigate(&tab, "http://fixture.test/a")
@@ -736,7 +742,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .unwrap();
     let markers = client.set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
-    let answer = client.answer_note(&note.note, "Still here").await.unwrap();
+    let answer = client
+        .answer_note_at(&note.note, request, "Still here")
+        .await
+        .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
     // #950: on another page, even another site's lookalike, the note is
     // elsewhere and cannot be answered there.
@@ -745,7 +754,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         let markers = client.set_note_markers(&tab, &ids).await.unwrap();
         assert_eq!(markers.elsewhere, ids, "{page}");
         assert!(markers.missing.is_empty(), "{page}");
-        let err = client.answer_note(&note.note, "Here?").await.unwrap_err();
+        let err = client
+            .answer_note_at(&note.note, request, "Here?")
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{page}");
         assert!(err.to_string().contains("http://fixture.test/a"), "{err}");
     }
@@ -757,7 +769,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .unwrap();
     let markers = client.set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.missing, ids);
-    let answer = client.answer_note(&note.note, "Removed it").await.unwrap();
+    let answer = client
+        .answer_note_at(&note.note, request, "Removed it")
+        .await
+        .unwrap();
     assert!(answer.answer.unwrap().element_missing);
     host.quit().await;
 }

@@ -786,7 +786,7 @@ impl Session {
                 self.markers.host_changed();
                 self.refresh_notes().await;
             }
-            Event::NoteChanged { .. } => self.refresh_notes().await,
+            Event::NoteChanged { .. } | Event::NoteLocked { .. } => self.refresh_notes().await,
             Event::TabClosed { tab } => {
                 self.frame.notes.closed(tab);
                 self.markers.set_asleep(&Tab(tab.clone()), false);

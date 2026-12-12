@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::fake::{DrivingEngine, FakeEngine};
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use clast_browser_sdk::host::{Host, HostCalls, HostOp, HostResult, HostSender};
@@ -3316,6 +3316,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
         listed.contains("the person wrote: make this button bigger"),
         "{listed}"
     );
+    assert!(listed.contains("request_revision: 2"), "{listed}");
     let (err, pinned) = agent
         .tool(
             "note_image",
@@ -3324,7 +3325,12 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
         .await;
     assert!(!err);
     assert!(png_size(&pinned).0 > 0);
-    let acked = agent.ok("note_ack", json!({ "note": note.note })).await;
+    let acked = agent
+        .ok(
+            "note_ack",
+            json!({ "note": note.note, "request_revision": 2 }),
+        )
+        .await;
     assert!(acked.contains("(acknowledged)"), "{acked}");
 
     // The agent's fix lands as a new document in the person's tab.
@@ -3334,7 +3340,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     let answered = agent
         .ok(
             "note_answer",
-            json!({ "note": note.note, "text": "made it bigger" }),
+            json!({ "note": note.note, "request_revision": 2, "text": "made it bigger" }),
         )
         .await;
     assert!(answered.contains("(answered)"), "{answered}");
@@ -3391,6 +3397,89 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     );
     let err = agent.err("note_ack", json!({ "note": "n99" })).await;
     assert!(err.starts_with("unknown_note: "), "{err}");
+}
+
+#[tokio::test]
+async fn note_tools_require_acknowledgement_of_the_current_request() {
+    let state = tempfile::tempdir().unwrap();
+    let socket = state.path().join("browser.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(
+        DrivingEngine(Default::default()),
+        state.path().join("files"),
+    );
+    tokio::spawn(service.serve(listener));
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut agent = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let revision = person.tab_info(&tab).await.unwrap().revision;
+    let note = person
+        .create_note(&tab, "e1", revision, "make it blue", false)
+        .await
+        .unwrap();
+    person.send_notes().await.unwrap();
+
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(listed.contains("request_revision: 2"), "{listed}");
+    person
+        .edit_note(&note.note, 2, "make it green")
+        .await
+        .unwrap();
+
+    for (tool, args) in [
+        ("note_ack", json!({ "note": note.note })),
+        (
+            "note_ack",
+            json!({ "note": note.note, "request_revision": 2 }),
+        ),
+        (
+            "note_answer",
+            json!({ "note": note.note, "request_revision": 2, "text": "made it blue" }),
+        ),
+        (
+            "note_answer",
+            json!({ "note": note.note, "request_revision": 3, "text": "made it green" }),
+        ),
+    ] {
+        let err = agent.err(tool, args).await;
+        assert!(err.starts_with("note_state: "), "{err}");
+        assert!(err.contains("request_revision"), "{err}");
+    }
+
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(listed.contains("request_revision: 3"), "{listed}");
+    assert!(
+        listed.contains("the person wrote: make it green"),
+        "{listed}"
+    );
+    let acked = agent
+        .ok(
+            "note_ack",
+            json!({ "note": note.note, "request_revision": 3 }),
+        )
+        .await;
+    assert!(acked.contains("(acknowledged)"), "{acked}");
+    let answered = agent
+        .ok(
+            "note_answer",
+            json!({ "note": note.note, "request_revision": 3, "text": "made it green" }),
+        )
+        .await;
+    assert!(answered.contains("(answered)"), "{answered}");
 }
 
 // #823: a claimed tab's notes reach the agent without polling.
@@ -3478,7 +3567,7 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
         json!({
             "jsonrpc": "2.0",
             "method": "notifications/clast/note_changed",
-            "params": { "note": mine.note, "tab": claimed.0, "status": "open" },
+            "params": { "note": mine.note, "tab": claimed.0, "status": "open", "request_revision": 2 },
         })
     );
     // Then the Claude Code channel event that starts the agent's turn.
@@ -3487,7 +3576,7 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
     assert_eq!(wake["method"], "notifications/claude/channel", "{wake}");
     assert_eq!(
         wake["params"]["meta"],
-        json!({ "note": mine.note, "tab": claimed.0, "status": "open" })
+        json!({ "note": mine.note, "tab": claimed.0, "status": "open", "request_revision": "2" })
     );
     assert!(
         wake["params"]["content"]
@@ -3495,12 +3584,30 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
             .is_some_and(|c| c.contains(&mine.note) && c.contains("notes")),
         "{wake}"
     );
+    person
+        .edit_note(&mine.note, 2, "make it wider")
+        .await
+        .unwrap();
+    let changed = agent.recv("note edit").await;
+    assert_eq!(changed["method"], "notifications/clast/note_changed");
+    assert_eq!(
+        changed["params"],
+        json!({ "note": mine.note, "tab": claimed.0, "status": "open", "request_revision": 3 })
+    );
+    let wake = agent.recv("note edit wake").await;
+    assert_eq!(wake["method"], "notifications/claude/channel");
+    assert_eq!(wake["params"]["meta"]["request_revision"], "3");
+    person
+        .edit_note(&mine.note, 3, "make it wider")
+        .await
+        .unwrap();
+
     // The agent's own acknowledgement is forwarded but wakes nobody.
     // Its reply and the notification may come in either order.
     let ack = agent
         .request(
             "tools/call",
-            json!({ "name": "note_ack", "arguments": { "note": mine.note } }),
+            json!({ "name": "note_ack", "arguments": { "note": mine.note, "request_revision": 3 } }),
         )
         .await;
     let (mut replied, mut forwarded) = (false, false);
@@ -3515,6 +3622,7 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
                 "{message}"
             );
             assert_eq!(message["params"]["status"], "acknowledged", "{message}");
+            assert_eq!(message["params"]["request_revision"], 3, "{message}");
             forwarded = true;
         }
     }

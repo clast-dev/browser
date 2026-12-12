@@ -2166,6 +2166,7 @@ impl<E: Engine> Service<E> {
         }
         if let Grant::Workspace(w, _) = &grant {
             w.events.claims.release_all(conn, |e| w.events.send(e));
+            lock(&w.notes).disconnected(conn);
             w.pairing.closed(conn, &|e| w.events.send(e));
             w.uploads.closed(conn);
             self.release_holds(w, conn).await;
@@ -3217,7 +3218,9 @@ impl<E: Engine> Service<E> {
             }
         }
         let page = match &op {
-            Op::NoteAnswer { note, .. } => lock(&ws.notes).client_tab(epoch, note),
+            Op::NoteAnswer { note, .. } | Op::NoteAnswerAt { note, .. } => {
+                lock(&ws.notes).client_tab(epoch, note)
+            }
             op => needs_page(op).map(|t| client_tab(t.to_owned(), epoch)),
         };
         let steps = receipts::acting_steps(&op);
@@ -3585,6 +3588,15 @@ impl<E: Engine> Service<E> {
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
+        let expected = match &op {
+            Op::NoteAckAt {
+                request_revision, ..
+            }
+            | Op::NoteAnswerAt {
+                request_revision, ..
+            } => Some(*request_revision),
+            _ => None,
+        };
         match op {
             Op::CreateWorkspace { .. }
             | Op::Settings
@@ -4347,9 +4359,35 @@ impl<E: Engine> Service<E> {
                 }
                 Ok(Reply::Notes { notes })
             }
-            Op::NoteList { drafts } => Ok(Reply::Notes {
-                notes: lock(&entry.notes).list(epoch, drafts),
-            }),
+            Op::NoteList { drafts, revisions } => {
+                let mut store = lock(&entry.notes);
+                if !revisions && *access != Access::Host {
+                    for note in store.deliver_legacy(epoch, conn) {
+                        entry.events.send(Event::NoteLocked { note });
+                    }
+                }
+                Ok(Reply::Notes {
+                    notes: store.list(epoch, drafts),
+                })
+            }
+            Op::NoteEdit {
+                note,
+                request_revision,
+                text,
+            } => {
+                check_text(&text)?;
+                let mut store = lock(&entry.notes);
+                let (saved, publish) = store.edit(epoch, &note, request_revision, text)?;
+                if publish {
+                    entry.events.send(note_changed(&saved));
+                }
+                Ok(Reply::Note(Box::new(saved)))
+            }
+            Op::NoteFollowUp { note, text } => {
+                check_text(&text)?;
+                let draft = lock(&entry.notes).follow_up(epoch, &note, text)?;
+                Ok(Reply::Note(Box::new(draft)))
+            }
             Op::SetNoteMarkers {
                 tab,
                 note_ids,
@@ -4364,8 +4402,14 @@ impl<E: Engine> Service<E> {
             )
             .await
             .map_err(Failure::from),
-            Op::NoteAck { note } => {
-                note_step(entry, epoch, &note, &[S::Open], S::Acknowledged).map_err(Failure::from)
+            Op::NoteAck { note } | Op::NoteAckAt { note, .. } => {
+                let mut store = lock(&entry.notes);
+                let revision = expected.or_else(|| store.delivered_revision(epoch, &note, conn));
+                let (picked, changed) = store.acknowledge(epoch, &note, revision)?;
+                if changed {
+                    entry.events.send(note_changed(&picked));
+                }
+                Ok(Reply::Note(Box::new(picked)))
             }
             Op::NoteResolve { note } => {
                 let from = &[S::Open, S::Acknowledged, S::Answered];
@@ -4375,9 +4419,14 @@ impl<E: Engine> Service<E> {
                 note_step(entry, epoch, &note, &[S::Answered, S::Resolved], S::Open)
                     .map_err(Failure::from)
             }
-            Op::NoteAnswer { note, text } => {
+            Op::NoteAnswer { note, text } | Op::NoteAnswerAt { note, text, .. } => {
                 check_text(&text)?;
-                let target = lock(&entry.notes).target(epoch, &note)?;
+                let target = {
+                    let mut store = lock(&entry.notes);
+                    let revision =
+                        expected.or_else(|| store.delivered_revision(epoch, &note, conn));
+                    store.target(epoch, &note, revision)?
+                };
                 let (answer, png) = note_capture(ws.as_ref(), &target, text).await?;
                 let mut store = lock(&entry.notes);
                 let note = store.answer(epoch, &note, &target, answer, png)?;
@@ -4756,6 +4805,8 @@ impl<E: Engine> Service<E> {
         };
         let note = Note {
             note: String::new(),
+            request_revision: None,
+            legacy_locked: false,
             tab: client_tab(tab, epoch),
             element: self.untrusted(
                 &snap.url,
@@ -7473,6 +7524,7 @@ fn note_step<C>(
 fn note_changed(note: &Note) -> Event {
     Event::NoteChanged {
         note: note.note.clone(),
+        request_revision: note.request_revision,
         status: note.status,
         tab: Some(note.tab.clone()),
     }
@@ -7976,6 +8028,10 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Evidence { .. }
         | Op::Subscribe
         | Op::NoteClaims { .. }
+        | Op::NoteEdit { .. }
+        | Op::NoteFollowUp { .. }
+        | Op::NoteAckAt { .. }
+        | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
@@ -8038,6 +8094,10 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::RunSaved { tab, .. } => tab.as_deref(),
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
+        | Op::NoteEdit { .. }
+        | Op::NoteFollowUp { .. }
+        | Op::NoteAckAt { .. }
+        | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
@@ -8148,6 +8208,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Workflow { .. }
         | Op::RunSaved { .. }
         | Op::Evidence { .. }
+        | Op::NoteEdit { .. }
+        | Op::NoteFollowUp { .. }
+        | Op::NoteAckAt { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
@@ -8155,7 +8218,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteReopen { .. }
         | Op::NoteImage { .. } => return None,
         Op::NoteCreate { .. } => Capability::Snapshot,
-        Op::NoteAnswer { .. } => Capability::Screenshot,
+        Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => Capability::Screenshot,
         Op::SetNoteMarkers { .. } => Capability::Markers,
         Op::OpenTab { .. }
         | Op::TabInfo { .. }

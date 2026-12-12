@@ -13,7 +13,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Shell, sidebar, theme};
+use super::{Shell, focus_chrome, sidebar, theme};
 use crate::{Action, Frame, NotesAction, PickerState};
 
 #[derive(Default)]
@@ -24,6 +24,7 @@ pub(super) struct NotesUi {
     editors: HashMap<String, Composer>,
     // An answer may be replaced while its capture is open.
     capture_focus: HashMap<String, [FocusHandle; 2]>,
+    edit: Option<NoteEdit>,
     images: HashMap<String, AnswerImage>,
     /// Originals stay cached across answer changes.
     pinned: HashMap<String, AnswerImage>,
@@ -32,6 +33,31 @@ pub(super) struct NotesUi {
 struct Composer {
     editor: Entity<TextareaState>,
     _events: Subscription,
+}
+
+struct NoteEdit {
+    note: String,
+    revision: u64,
+    input: Composer,
+    pending: bool,
+    error: Option<String>,
+}
+
+fn editable_revision(note: &Note) -> Option<u64> {
+    if note.legacy_locked || !matches!(note.status, NoteStatus::Draft | NoteStatus::Open) {
+        return None;
+    }
+    note.request_revision
+}
+
+fn edit_lock_reason(note: &Note) -> Option<&'static str> {
+    if note.legacy_locked {
+        Some("Read-only because an older agent received this note.")
+    } else if note.request_revision.is_none() {
+        Some("Update the browser service to edit this note.")
+    } else {
+        None
+    }
 }
 
 struct AnswerImage {
@@ -51,6 +77,20 @@ impl AnswerImage {
 }
 
 impl NotesUi {
+    pub(super) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Shell>) {
+        if let Some(error) = error {
+            if let Some(edit) = &mut self.edit {
+                edit.pending = false;
+                edit.error = Some(error);
+                edit.input
+                    .editor
+                    .update(cx, |input, cx| input.set_readonly(false, cx));
+            }
+        } else {
+            self.edit = None;
+        }
+    }
+
     pub(super) fn sync(
         &mut self,
         previous: &Frame,
@@ -58,6 +98,17 @@ impl NotesUi {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Option<FocusHandle> {
+        // A replaced browser context retires its notes. An invisible editor
+        // must not prevent starting a new edit in the replacement context.
+        if self.edit.as_ref().is_some_and(|edit| {
+            !next
+                .notes()
+                .items()
+                .iter()
+                .any(|note| note.note == edit.note)
+        }) {
+            self.edit = None;
+        }
         self.editors.retain(|id, _| {
             matches!(
                 next.notes().picker(&Tab(id.clone())),
@@ -119,6 +170,16 @@ impl NotesUi {
             }
         }
         let active = &next.active()?.tab;
+        if previous.active().is_none_or(|tab| &tab.tab != active)
+            && self.edit.as_ref().is_some_and(|edit| {
+                next.notes()
+                    .items()
+                    .iter()
+                    .any(|note| note.note == edit.note && note.tab != active.0)
+            })
+        {
+            self.others = true;
+        }
         let editor = self.editors.get(&active.0)?;
         if previous.active().is_some_and(|tab| &tab.tab == active)
             && matches!(
@@ -213,6 +274,11 @@ impl Shell {
         });
         let (on_tab, others) = notes.split(active.as_ref().map(|(tab, _)| tab));
         let queued = active.as_ref().map_or(0, |(tab, _)| notes.drafts_on(tab));
+        let editing_draft = self.notes.edit.as_ref().is_some_and(|edit| {
+            on_tab
+                .iter()
+                .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
+        });
         let send_tab = active.as_ref().map(|(tab, _)| tab.clone());
         let theme = cx.theme().clone();
         let composer = self.frame.active().and_then(|entry| {
@@ -247,7 +313,7 @@ impl Shell {
                             } else {
                                 format!("Send {queued} from this tab")
                             })
-                            .disabled(!self.can_act() || queued == 0)
+                            .disabled(!self.can_act() || queued == 0 || editing_draft)
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 if let Some(tab) = send_tab.clone() {
                                     shell.send(Action::Notes(NotesAction::Send(tab)), cx);
@@ -405,6 +471,163 @@ impl Shell {
         }
     }
 
+    fn begin_note_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notes.edit.is_some() || !self.can_act() {
+            return;
+        }
+        let Some(note) = self
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .find(|note| note.note == id)
+        else {
+            return;
+        };
+        let Some(revision) = editable_revision(note) else {
+            return;
+        };
+        let text = note.text.clone();
+        let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
+        let events = cx.subscribe(&editor, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.page_should_have_focus = false;
+        self.focus_page_on_mount = false;
+        focus_chrome(window);
+        editor.focus_handle(cx).focus(window, cx);
+        self.notes.edit = Some(NoteEdit {
+            note: id.to_owned(),
+            revision,
+            input: Composer {
+                editor,
+                _events: events,
+            },
+            pending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn submit_note_edit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
+        let Some(edit) = self.notes.edit.as_ref().filter(|edit| !edit.pending) else {
+            return;
+        };
+        let text = edit.input.editor.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let action = if follow_up {
+            NotesAction::FollowUp {
+                note: edit.note.clone(),
+                text,
+            }
+        } else {
+            NotesAction::Edit {
+                note: edit.note.clone(),
+                request_revision: edit.revision,
+                text,
+            }
+        };
+        if self.send(Action::Notes(action), cx)
+            && let Some(edit) = &mut self.notes.edit
+        {
+            edit.pending = true;
+            edit.error = None;
+            edit.input
+                .editor
+                .update(cx, |input, cx| input.set_readonly(true, cx));
+        }
+    }
+
+    fn note_editor(
+        &self,
+        note: &Note,
+        edit: &NoteEdit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let follow_up = editable_revision(note) != Some(edit.revision);
+        let explanation = edit_lock_reason(note).unwrap_or(match note.status {
+            NoteStatus::Acknowledged | NoteStatus::Answered | NoteStatus::Resolved => {
+                "An agent picked up this note. You can keep your changes in a private follow-up."
+            }
+            _ => "This note changed while you were editing. You can keep your changes in a private follow-up.",
+        });
+        let disabled = !self.can_act()
+            || edit.pending
+            || note.request_revision.is_none()
+            || edit.input.editor.read(cx).value().trim().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(follow_up, |editor| {
+                editor.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(explanation),
+                )
+            })
+            .child(
+                Textarea::new(&edit.input.editor)
+                    .accessibility_id("note-edit-text")
+                    .aria_label("Edited note text")
+                    .readonly(edit.pending)
+                    .h(px(76.))
+                    .w_full(),
+            )
+            .when_some(edit.error.clone(), |editor, error| {
+                editor.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new(if follow_up {
+                            "note-follow-up"
+                        } else {
+                            "note-save"
+                        })
+                        .accessibility_id(if follow_up {
+                            "note-follow-up"
+                        } else {
+                            "note-save"
+                        })
+                        .small()
+                        .primary()
+                        .label(if edit.pending {
+                            "Saving…"
+                        } else if follow_up {
+                            "Save as draft"
+                        } else {
+                            "Save"
+                        })
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.submit_note_edit(follow_up, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new("note-edit-cancel")
+                            .accessibility_id("note-edit-cancel")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(edit.pending)
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                if shell.notes.edit.as_ref().is_some_and(|edit| !edit.pending) {
+                                    shell.notes.edit = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+    }
+
     fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let status = match note.status {
             NoteStatus::Draft => "Private",
@@ -416,6 +639,8 @@ impl Shell {
         };
         let theme = cx.theme().clone();
         let id = note.note.clone();
+        let edit = self.notes.edit.as_ref().filter(|edit| edit.note == id);
+        let edit_id = id.clone();
         let resolved = note.status == NoteStatus::Resolved;
         let opened = self.frame.notes().opened() == Some(id.as_str());
         let loading = self.frame.notes().loading_images;
@@ -449,18 +674,20 @@ impl Shell {
                 theme.border
             })
             .rounded_md()
-            .cursor_pointer()
-            .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
-            // Opening a note shows its element; opening it again closes it.
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                if open.is_some()
-                    && !closed
-                    && shell.frame.active().is_none_or(|active| active.tab != tab)
-                {
-                    shell.send(Action::Select(tab.clone()), cx);
-                }
-                shell.send(Action::Notes(NotesAction::Open(open.clone())), cx);
-            }))
+            .when(edit.is_none(), |card| {
+                // Opening a note shows its element; opening it again closes it.
+                card.cursor_pointer()
+                    .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if open.is_some()
+                            && !closed
+                            && shell.frame.active().is_none_or(|active| active.tab != tab)
+                        {
+                            shell.send(Action::Select(tab.clone()), cx);
+                        }
+                        shell.send(Action::Notes(NotesAction::Open(open.clone())), cx);
+                    }))
+            })
             .child(
                 div()
                     .flex()
@@ -477,6 +704,22 @@ impl Shell {
                     .child(status)
                     .when(missing && !closed, |row| {
                         row.child(div().text_color(theme.danger).child("Element missing"))
+                    })
+                    .when(edit.is_none() && editable_revision(note).is_some(), |row| {
+                        let button = SharedString::from(format!("note-edit-{id}"));
+                        row.child(
+                            Button::new(button.clone())
+                                .accessibility_id(button)
+                                .small()
+                                .ghost()
+                                .ml_auto()
+                                .label("Edit")
+                                .disabled(!self.can_act() || self.notes.edit.is_some())
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    cx.stop_propagation();
+                                    shell.begin_note_edit(&edit_id, window, cx);
+                                })),
+                        )
                     }),
             )
             .child(
@@ -486,7 +729,24 @@ impl Shell {
                     .truncate()
                     .child(format!("{} · {title}", note.tab)),
             )
-            .child(div().text_sm().whitespace_normal().child(note.text.clone()))
+            .when(
+                edit.is_none_or(|edit| editable_revision(note) != Some(edit.revision)),
+                |card| card.child(div().text_sm().whitespace_normal().child(note.text.clone())),
+            )
+            .when_some(edit, |card, edit| {
+                card.child(self.note_editor(note, edit, cx))
+            })
+            .when_some(
+                edit_lock_reason(note).filter(|_| edit.is_none()),
+                |card, reason| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(reason),
+                    )
+                },
+            )
             .when(elsewhere, |card| {
                 card.child(
                     div()
