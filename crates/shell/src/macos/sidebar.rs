@@ -241,13 +241,16 @@ impl Shell {
             .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
             // A sleeping tab shows its last screenshot until selected (#671).
             .when(asleep, |row| row.opacity(0.55))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.send(Action::Select(select.clone()), cx);
-            }))
-            .child(favicon(tab, &label));
+            }));
+        let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
+            super::sidebar_hint::build(&tooltip, None, window, cx)
+        };
         let row = if self.sidebar_collapsed {
             row.justify_center()
+                .tooltip(title)
+                .child(favicon(tab, &label))
                 // Into the list's padding: further right, the chip or a badge
                 // covers the favicon's letter.
                 .children(chip.map(|chip| chip.w(px(18.)).absolute().top_0().left(px(-4.))))
@@ -263,20 +266,36 @@ impl Shell {
         } else {
             row.pl(px(8.))
                 .pr(px(3.))
-                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                .when(asleep, |row| {
-                    row.child(
-                        Icon::new(IconName::Moon)
-                            .size(px(12.))
-                            .text_color(theme::FG_3),
-                    )
-                })
-                .when(tab.loading, |row| row.child(activity_dot()))
-                .children(chip)
-                .when(claimant.is_some(), |row| row.child(claim_marker()))
-                .when(held, |row| row.child(held_marker()))
                 .child(
                     div()
+                        .id("title")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .tooltip(title)
+                        .child(favicon(tab, &label))
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .when(asleep, |row| {
+                            row.child(
+                                Icon::new(IconName::Moon)
+                                    .size(px(12.))
+                                    .text_color(theme::FG_3),
+                            )
+                        })
+                        .when(tab.loading, |row| row.child(activity_dot()))
+                        .children(chip)
+                        .when(claimant.is_some(), |row| row.child(claim_marker()))
+                        .when(held, |row| row.child(held_marker())),
+                )
+                .child(
+                    div()
+                        .id("close-hint")
+                        .tooltip(|window, cx| {
+                            super::sidebar_hint::build("Close tab (⌘W)", None, window, cx)
+                        })
                         .flex_shrink_0()
                         // The active row keeps its close button; others show it on hover.
                         .when(!active, |slot| {
@@ -289,8 +308,6 @@ impl Shell {
                                 .small()
                                 .size(px(22.))
                                 .icon(IconName::Close)
-                                .tooltip("Close tab (⌘W)")
-                                .tooltip_placement(Placement::Right)
                                 .accessibility_label(format!("Close {label}"))
                                 .disabled(!self.can_act())
                                 .on_click(cx.listener(

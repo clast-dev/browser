@@ -592,12 +592,12 @@ fn label(
     view.addSubview(&label);
 }
 
-fn native_color(color: theme::Oklch) -> Retained<NSColor> {
+pub(super) fn native_color(color: impl Into<gpui::Rgba>) -> Retained<NSColor> {
     let gpui::Rgba { r, g, b, a } = color.into();
     NSColor::colorWithSRGBRed_green_blue_alpha(r.into(), g.into(), b.into(), a.into())
 }
 
-fn set_layer_color(view: &NSView, color: theme::Oklch, border: bool) {
+pub(super) fn set_layer_color(view: &NSView, color: impl Into<gpui::Rgba>, border: bool) {
     let color = native_color(color).CGColor();
     // SAFETY: These are CALayer setters on a layer-backed view's main thread.
     unsafe {

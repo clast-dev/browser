@@ -20,6 +20,7 @@ mod sessions;
 mod settings;
 mod show;
 mod sidebar;
+mod sidebar_hint;
 mod site_import;
 mod site_signin;
 mod theme;

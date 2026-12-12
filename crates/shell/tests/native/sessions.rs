@@ -12,8 +12,8 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSView,
-    NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSTextField,
+    NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
@@ -139,6 +139,27 @@ fn watch_view(window: &NSWindow) -> Option<Retained<NSImageView>> {
             .or_else(|| subviews.iter().find_map(find))
     }
     find(window.contentView()?)
+}
+
+fn hint_text(view: &NSView) -> Vec<String> {
+    let mut hints = Vec::new();
+    for child in view.subviews().iter() {
+        if child.isHidden() {
+            continue;
+        }
+        if let Some(label) = child.downcast_ref::<NSTextField>() {
+            let text = label.stringValue().to_string();
+            if text.starts_with("Tabs:")
+                || text.starts_with("A long tab")
+                || text.starts_with("Close tab")
+                || text == "New tab"
+            {
+                hints.push(text);
+            }
+        }
+        hints.extend(hint_text(&child));
+    }
+    hints
 }
 
 /// A left mouse down at the middle of `view`, through the app's event
@@ -557,6 +578,84 @@ fn capture(window: &NSWindow, name: &str) {
     assert!(status.success(), "screencapture {name}: {status}");
 }
 
+// The capture fixture has three active rows, one settled row and a
+// 200-point sidebar. Move straight from the label to its close button.
+async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surface: &str) {
+    let (title, y) = if surface == "chromium" || surface == "empty" {
+        ("New tab", 86.)
+    } else {
+        ("A long tab", 118.)
+    };
+    let content = native.contentView().unwrap();
+    let hover = |cx: &mut AsyncApp, x, y| {
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.simulate_mouse_move(gpui::point(gpui::px(x), gpui::px(y)), cx);
+        })
+        .unwrap();
+    };
+    for (name, x, y, expected) in [
+        ("card", 143., 410., "Tabs:"),
+        ("title", 100., y, title),
+        ("close", 180., y, "Close tab (⌘W)"),
+    ] {
+        if surface == "empty" && name == "card" {
+            continue;
+        }
+        let focus = native.firstResponder();
+        hover(cx, x, y);
+        wait_for(cx, expected, |_| {
+            let hints = hint_text(&content);
+            (hints.len() == 1 && hints[0].starts_with(expected)).then_some(())
+        })
+        .await;
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        capture(native, &format!("{surface}-{name}"));
+        let hints = hint_text(&content);
+        assert_eq!(hints.len(), 1, "{surface}-{name}: {hints:?}");
+        assert!(hints[0].starts_with(expected));
+        assert_eq!(
+            native.firstResponder(),
+            focus,
+            "a hint never takes keyboard focus"
+        );
+        if name == "card" {
+            assert!(hints[0].contains("Age:"));
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: window.mouse_position(),
+                        delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            assert!(hint_text(&content).is_empty());
+        }
+    }
+    cx.update_window(env.window.into(), |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+    })
+    .unwrap();
+    assert!(hint_text(&content).is_empty(), "Escape dismisses the hint");
+    if surface == "webkit" {
+        hover(cx, 100., y);
+        wait_for(cx, "title before resizing", |_| {
+            (!hint_text(&content).is_empty()).then_some(())
+        })
+        .await;
+        native.setContentSize(objc2_foundation::NSSize::new(700., 640.));
+        wait_for(cx, "resize dismisses the hint", |_| {
+            hint_text(&content).is_empty().then_some(())
+        })
+        .await;
+    }
+    hover(cx, 600., 300.);
+}
+
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
     // An occluded GPUI window does not draw its frames.
@@ -612,8 +711,45 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
             .await;
         capture(&native, "session-hover-card");
         hover(cx, (600., 300.));
+        native.setContentSize(objc2_foundation::NSSize::new(720., 640.));
+        let socket = env.endpoint.socket.clone();
+        let token = cx.read_entity(&env.shell, |shell, _| {
+            shell.workspace_token().unwrap().to_owned()
+        });
+        let (mut client, live) = env.runtime.spawn(async move {
+            let mut client = Client::connect(socket, &token).await.unwrap();
+            let tab = client.open_tab(Some("data:text/html,<title>A long tab title for testing sidebar hover hints over a live page</title><h1>Live page</h1>")).await.unwrap();
+            (client, tab)
+        }).await.unwrap();
+        wait_for(cx, "background tab", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                shell
+                    .frame()
+                    .tabs()
+                    .iter()
+                    .find(|row| row.tab == live && !row.loading)
+                    .map(|_| ())
+            })
+        })
+        .await;
+        check_hints(cx, &env, &native, "home").await;
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, NSPoint::new(80., 640. - 118.), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, 1, 1, 1.,
+            ).unwrap();
+            app.sendEvent(&event);
+        }
+        wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
+        check_hints(cx, &env, &native, "webkit").await;
+        env.runtime
+            .spawn(async move { client.close_tab(&live).await.unwrap() })
+            .await
+            .unwrap();
+        native.setContentSize(objc2_foundation::NSSize::new(960., 640.));
     }
     if !capture_session {
+        check_hints(cx, &env, &native, "empty").await;
         env.act(cx, |shell, cx| shell.toggle_sessions(cx));
     }
 
@@ -642,6 +778,11 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         .timer(Duration::from_millis(300))
         .await;
     capture(&native, "watch-headless-tab");
+    if capture_session {
+        native.setContentSize(objc2_foundation::NSSize::new(720., 640.));
+        check_hints(cx, &env, &native, "chromium").await;
+        native.setContentSize(objc2_foundation::NSSize::new(960., 640.));
+    }
     let agent = {
         let (url, tab, mut agent) = (page("second"), tab.clone(), agent);
         env.runtime
@@ -1105,6 +1246,19 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         .await;
         pause(cx).await;
         capture(native, "tab-agents-rail");
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.simulate_mouse_move(gpui::point(gpui::px(26.), gpui::px(86.)), cx);
+        })
+        .unwrap();
+        wait_for(cx, "collapsed tab title", |_| {
+            (hint_text(&native.contentView().unwrap()) == ["New tab"]).then_some(())
+        })
+        .await;
+        capture(native, "rail-title");
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.simulate_mouse_move(gpui::point(gpui::px(600.), gpui::px(300.)), cx);
+        })
+        .unwrap();
 
         // The second agent's tab with every badge: it takes the tab's notes,
         // and the person takes the tab with the toolbar's hand.
