@@ -346,6 +346,13 @@ pub fn process_totals(stats: &Stats) -> (Option<f64>, Option<u64>) {
 /// the engine and says the values are estimates.
 pub fn totals(stats: &Stats) -> (String, String) {
     let Some(browser) = &stats.browser else {
+        if !stats.firefox_processes.is_empty() {
+            return (
+                "Firefox · partial".to_owned(),
+                "Open CPU details for measured Firefox processes. Renderer costs are unavailable."
+                    .to_owned(),
+            );
+        }
         return (
             "No agent browser running".to_owned(),
             "It starts with the next agent session".to_owned(),
@@ -785,6 +792,10 @@ mod tests {
 
     #[test]
     fn usage_process_totals_keep_known_costs_and_distinguish_absent_metrics() {
+        let hosted = stats(serde_json::json!({
+            "sessions": [], "firefox_processes":[{"pid":3,"kind":"host","cpu_percent":1.0}]
+        }));
+        assert_eq!(totals(&hosted).0, "Firefox · partial");
         let read = |rows: serde_json::Value| {
             process_totals(&stats(serde_json::json!({
                 "sessions": [], "browser": {"engine":"firefox", "processes":rows}

@@ -547,6 +547,13 @@ impl Client {
         &self.role
     }
 
+    /// The peer after the welcome handshake. Before accept, an inherited
+    /// listener on macOS can still identify its service manager.
+    #[cfg(target_os = "macos")]
+    pub fn peer_pid(&self) -> Option<u32> {
+        u32::try_from(self.writer.as_ref().peer_cred().ok()?.pid()?).ok()
+    }
+
     /// The notice the last request's response carried, such as
     /// [`Notice::Reloaded`] when the tab had been unloaded while idle and
     /// lost its page state. Cleared by every request and by this call.

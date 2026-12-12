@@ -291,12 +291,14 @@ impl FocusMonitor {
     pub(super) fn new(
         window: &Window,
         cx: AsyncApp,
-        sync: impl Fn(&mut Window, &mut App) + 'static,
+        sync: impl Fn(&mut Window, &mut App, bool) -> bool + 'static,
     ) -> Option<Self> {
         let window_number = chrome_view(window)?.window()?.windowNumber();
         let handle = window.window_handle();
-        let sync = Rc::new(move |cx: &mut AsyncApp| {
-            let _ = handle.update(cx, |_, window, cx| sync(window, cx));
+        let sync = Rc::new(move |cx: &mut AsyncApp, escape| {
+            handle
+                .update(cx, |_, window, cx| sync(window, cx, escape))
+                .unwrap_or(false)
         });
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
             // SAFETY: AppKit lends the event for the duration of this callback.
@@ -304,11 +306,18 @@ impl FocusMonitor {
             if event_ref.windowNumber() == window_number {
                 let mut cx = cx.clone();
                 // GPUI resolves its dispatch path before its own interceptors.
-                sync(&mut cx);
+                let escape =
+                    event_ref.r#type() == NSEventType::KeyDown && event_ref.keyCode() == 53;
+                if sync(&mut cx, escape) {
+                    return std::ptr::null_mut();
+                }
                 if event_ref.r#type() != NSEventType::KeyDown {
                     // Mouse events can change first responder during delivery.
                     let sync = sync.clone();
-                    cx.spawn(async move |cx| sync(cx)).detach();
+                    cx.spawn(async move |cx| {
+                        sync(cx, false);
+                    })
+                    .detach();
                 }
             }
             event.as_ptr()
@@ -317,7 +326,7 @@ impl FocusMonitor {
             | NSEventMask::LeftMouseDown
             | NSEventMask::RightMouseDown
             | NSEventMask::OtherMouseDown;
-        // SAFETY: The block returns the same live event it was passed.
+        // SAFETY: The block returns the same live event or consumes it with nil.
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }.map(Self)
     }
 }

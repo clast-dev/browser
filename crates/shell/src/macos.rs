@@ -396,7 +396,10 @@ async fn drive(
         // A stats read samples CPU for a second, so it runs beside the
         // loop, one at a time, and ends with this connection.
         let mut stats: Option<StatsRead> = None;
-        let service = crate::launch::peer_pid(&endpoint.socket).await;
+        let service = session
+            .requests
+            .peer_pid()
+            .and_then(usage::Process::identify);
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -840,14 +843,21 @@ impl Shell {
         });
         let address_keys = AddressSuggestions::intercept_keys(window, cx);
         let entity = cx.entity().downgrade();
-        let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx| {
-            let _ = entity.update(cx, |shell, cx| {
-                if shell.page.has_focus(window) {
-                    shell.dismiss_address_suggestions(cx);
-                    shell.page_should_have_focus = true;
-                    shell.focus.focus(window, cx);
-                }
-            });
+        let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx, escape| {
+            entity
+                .update(cx, |shell, cx| {
+                    if escape && shell.usage.open {
+                        shell.toggle_usage(cx);
+                        return true;
+                    }
+                    if shell.page.has_focus(window) {
+                        shell.dismiss_address_suggestions(cx);
+                        shell.page_should_have_focus = true;
+                        shell.focus.focus(window, cx);
+                    }
+                    false
+                })
+                .unwrap_or(false)
         });
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {

@@ -54,22 +54,54 @@ struct Counter {
 // instead of measuring the tiny interval between two windows' requests.
 static COUNTERS: LazyLock<Mutex<HashMap<u32, Counter>>> = LazyLock::new(Default::default);
 
-fn measure(counters: &mut HashMap<u32, Counter>, pid: u32, at: Instant) -> Cost {
-    let before = counters.get(&pid);
-    if let Some(last) = before
-        && at.duration_since(last.at) < Duration::from_secs(1)
-    {
-        return last.cost;
+#[derive(Clone, Copy)]
+pub(super) struct Process {
+    pid: u32,
+    start: u64,
+}
+
+impl Process {
+    pub(super) fn identify(pid: u32) -> Option<Self> {
+        if pid <= 1 || pid == std::process::id() {
+            return None;
+        }
+        Some(Self {
+            pid,
+            start: usage_info(pid)?.ri_proc_start_abstime,
+        })
     }
+}
+
+fn usage_info(pid: u32) -> Option<libc::rusage_info_v2> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: the output buffer matches the selected Darwin flavor.
     if unsafe { libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast()) }
         != 0
     {
-        return Cost::default();
+        return None;
     }
     // SAFETY: the kernel filled the buffer on success.
-    let info = unsafe { info.assume_init() };
+    Some(unsafe { info.assume_init() })
+}
+
+fn measure(
+    counters: &mut HashMap<u32, Counter>,
+    pid: u32,
+    expected: Option<u64>,
+    at: Instant,
+) -> Cost {
+    let before = counters.get(&pid);
+    if let Some(last) = before
+        && expected.is_none_or(|start| start == last.start)
+        && at.duration_since(last.at) < Duration::from_secs(1)
+    {
+        return last.cost;
+    }
+    let Some(info) = usage_info(pid)
+        .filter(|info| expected.is_none_or(|start| start == info.ri_proc_start_abstime))
+    else {
+        return Cost::default();
+    };
     let ticks = info.ri_user_time + info.ri_system_time;
     let start = info.ri_proc_start_abstime;
     // SAFETY: this clock takes no arguments and uses the same Mach ticks as rusage.
@@ -107,17 +139,16 @@ pub(super) struct Reading {
     cores: Option<usize>,
 }
 
-pub(super) fn sample(service: Option<u32>) -> Reading {
+pub(super) fn sample(service: Option<Process>) -> Reading {
     let mut counters = COUNTERS.lock().unwrap();
     let at = Instant::now();
     counters.retain(|_, old| at.duration_since(old.at) <= POLL_EVERY * 3);
     let pid = std::process::id();
     Reading {
         at,
-        app: measure(&mut counters, pid, at),
+        app: measure(&mut counters, pid, None, at),
         service: service
-            .filter(|other| *other != pid)
-            .map(|other| measure(&mut counters, other, at))
+            .map(|other| measure(&mut counters, other.pid, Some(other.start), at))
             .unwrap_or_default(),
         cores: std::thread::available_parallelism().ok().map(usize::from),
     }
@@ -161,29 +192,51 @@ impl Reading {
     }
 }
 
-fn engine_summary(stats: Option<&clast_browser_sdk::Stats>, at: Option<Instant>) -> String {
+fn engine_summary(
+    stats: Option<&clast_browser_sdk::Stats>,
+    at: Option<Instant>,
+    hosted_firefox: bool,
+) -> String {
     let (Some(stats), Some(at)) = (stats, at) else {
-        return "Engine CPU and RAM unavailable".into();
+        return if hosted_firefox {
+            "Firefox CPU, RAM and renderer unavailable"
+        } else {
+            "Engine CPU and RAM unavailable"
+        }
+        .into();
     };
-    let Some(browser) = &stats.browser else {
+    let mut lines = Vec::new();
+    if let Some(browser) = &stats.browser {
+        let (cpu, memory) = crate::sessions::process_totals(stats);
+        let engine = crate::sessions::engine_name(Some(&browser.engine));
+        lines.push(format!(
+            "{engine}   ·   {}   ·   {}",
+            Cost { cpu, memory }.summary(),
+            age(at)
+        ));
+    }
+    let rows = &stats.firefox_processes;
+    if hosted_firefox || !rows.is_empty() {
+        let cost = Cost {
+            cpu: rows
+                .iter()
+                .filter_map(|row| row.cpu_percent)
+                .reduce(|a, b| a + b),
+            memory: rows
+                .iter()
+                .filter_map(|row| row.memory_bytes)
+                .reduce(|a, b| a + b),
+        };
+        lines.push(format!(
+            "Firefox · Partial · {} · Renderer unavailable · {}",
+            cost.summary(),
+            age(at)
+        ));
+    }
+    if lines.is_empty() {
         return format!("No running agent engine reported · {}", age(at));
-    };
-    let (cpu, memory) = crate::sessions::process_totals(stats);
-    let cost = Cost { cpu, memory };
-    let engine = crate::sessions::engine_name(Some(&browser.engine));
-    let coverage = if browser.engine == "firefox"
-        && !browser.processes.iter().flatten().any(|row| {
-            row.kind == "renderer" && (row.cpu_percent.is_some() || row.memory_bytes.is_some())
-        }) {
-        " · Renderer unavailable"
-    } else {
-        ""
-    };
-    format!(
-        "{engine}   ·   {}   ·   {}{coverage}",
-        cost.summary(),
-        age(at)
-    )
+    }
+    lines.join("\n")
 }
 
 impl Shell {
@@ -284,7 +337,17 @@ impl Shell {
         );
         let app = reading.map(|r| r.app).unwrap_or_default();
         let service = reading.map(|r| r.service).unwrap_or_default();
-        let engine = engine_summary(self.sessions.stats.as_ref(), self.usage.engine_at);
+        let hosted_firefox = self
+            .sessions
+            .list
+            .iter()
+            .flatten()
+            .any(|s| s.engine.as_deref() == Some("firefox"));
+        let engine = engine_summary(
+            self.sessions.stats.as_ref(),
+            self.usage.engine_at,
+            hosted_firefox,
+        );
         div().id("usage-details").debug_selector(|| "usage-details".to_owned())
             .flex().flex_col().gap_1().px_4().py_3().bg(theme::SURFACE).border_b_1().border_color(theme::LINE)
             .text_size(theme::TEXT_SM).text_color(theme::FG)
@@ -344,12 +407,14 @@ mod tests {
             let stats =
                 serde_json::from_value(serde_json::json!({"browser":browser,"sessions":[]}))
                     .unwrap();
-            engine_summary(Some(&stats), Some(Instant::now()))
+            engine_summary(Some(&stats), Some(Instant::now()), false)
         };
         assert!(describe(serde_json::Value::Null).contains("No running"));
-        let firefox = describe(serde_json::json!({"engine":"firefox","processes":[
-            {"pid":1,"kind":"browser","cpu_percent":1.5}
-        ]}));
+        let stats = serde_json::from_value(serde_json::json!({"sessions":[], "firefox_processes":[
+            {"pid":3,"kind":"browser","cpu_percent":1.5}, {"pid":4,"kind":"host"}
+        ]}))
+        .unwrap();
+        let firefox = engine_summary(Some(&stats), Some(Instant::now()), true);
         assert!(firefox.contains("1.5%") && firefox.contains("Renderer unavailable"));
         for name in ["webkit", "firefox", "chromium"] {
             let line = describe(serde_json::json!({"engine":name,"processes":[]}));

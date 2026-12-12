@@ -102,6 +102,17 @@ async fn the_service_serves_the_socket_it_is_handed_and_leaves_it_for_the_next_s
     let status = ask(early, json!({ "type": "status" })).await;
     assert_eq!(status["type"], "status", "{status}");
     let token = std::fs::read_to_string(state.join("owner-token")).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let client = clast_browser_sdk::Client::connect(&socket, token.trim())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.peer_pid(),
+            first.id(),
+            "measure the daemon, not the listener's owner"
+        );
+    }
 
     // Unused, it exits; the socket stays, still accepting connections.
     assert!(exits(&mut first).await.success());

@@ -47,6 +47,8 @@ pub(crate) struct Launcher {
 /// SIGKILL, and the process is reaped.
 pub(crate) struct HostProcess {
     _kill: oneshot::Sender<()>,
+    pub(crate) pid: u32,
+    pub(crate) browser: Option<u32>,
 }
 
 impl Launcher {
@@ -79,6 +81,7 @@ impl Launcher {
         }
         let output = child.stdout.take().expect("piped");
         let (kill, killed) = oneshot::channel::<()>();
+        let pid = child.id().expect("newly spawned host");
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
@@ -86,7 +89,14 @@ impl Launcher {
             }
             exited();
         });
-        Ok((HostProcess { _kill: kill }, output))
+        Ok((
+            HostProcess {
+                _kill: kill,
+                pid,
+                browser: None,
+            },
+            output,
+        ))
     }
 }
 
@@ -95,17 +105,15 @@ pub(crate) async fn wait_for_start(
     hosted: &HostedContext,
     exited: &AtomicBool,
     within: Duration,
-) -> Result<(), ErrorBody> {
+) -> Result<Option<u32>, ErrorBody> {
     let mut status = String::new();
-    BufReader::new(output)
-        .read_line(&mut status)
-        .await
-        .map_err(|e| {
-            crate::err(
-                ErrorCode::Engine,
-                &format!("read Firefox install status: {e}"),
-            )
-        })?;
+    let mut pipe = BufReader::new(output);
+    pipe.read_line(&mut status).await.map_err(|e| {
+        crate::err(
+            ErrorCode::Engine,
+            &format!("read Firefox install status: {e}"),
+        )
+    })?;
     match status.trim_end() {
         "installed" => {}
         "" => {
@@ -125,7 +133,16 @@ pub(crate) async fn wait_for_start(
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Ok(())
+        // The host writes its child's PID before attaching. Missing
+        // telemetry must not hold up an otherwise working workspace.
+        let mut line = String::new();
+        let pid = match tokio::time::timeout(Duration::from_millis(100), pipe.read_line(&mut line))
+            .await
+        {
+            Ok(Ok(_)) => line.trim().parse::<u32>().ok().filter(|pid| *pid > 1),
+            _ => None,
+        };
+        Ok(pid)
     })
     .await
     .map_err(|_| {
@@ -180,6 +197,13 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         .await
         .map_err(|e| format!("firefox context: {e}"))?;
     let names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
+    // The service owns this private pipe. Report only the parent we launched.
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        firefox.pid().unwrap_or_default()
+    )
+    .map_err(|e| format!("send Firefox pid: {e}"))?;
     let (mut calls, sender) = Host::connect(socket, token, "firefox", &names)
         .await
         .map_err(|e| format!("attach: {e}"))?;
@@ -637,9 +661,9 @@ mod tests {
             result = &mut opening => panic!("workspace replied during installation: {result:?}"),
             () = tokio::time::sleep(within * 2) => {}
         }
-        host.write_all(b"installed\n").await.unwrap();
+        host.write_all(b"installed\n1234\n").await.unwrap();
         let _session = hosted.attach("firefox", &[]).unwrap();
-        opening.await.unwrap();
+        assert_eq!(opening.await.unwrap(), Some(1234));
     }
 
     #[tokio::test]
