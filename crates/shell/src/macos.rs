@@ -84,8 +84,8 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, submission_url};
 use crate::sleep::IdleTabs;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, PickerState,
-    Session, SessionEvent, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
+    PickerState, Session, SessionEvent, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -184,6 +184,7 @@ enum Update {
         show: bool,
     },
     Finished(Frame, Option<String>),
+    NoteEditFinished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
     /// The person signed in on the tab's page (#102).
     SignedIn(Tab, SignIn),
@@ -509,6 +510,10 @@ async fn drive(
                         }
                     };
                     let selected_from_chrome = matches!(action, Action::Select(_));
+                    let editing_note = matches!(
+                        action,
+                        Action::Notes(NotesAction::Edit { .. } | NotesAction::FollowUp { .. })
+                    );
                     if matches!(
                         action,
                         Action::Select(_) | Action::Open | Action::OpenUrl(_) | Action::Close(_)
@@ -523,7 +528,9 @@ async fn drive(
                         Err(error) => return Err(error),
                     };
                     let frame = session.frame().clone();
-                    if selected_from_chrome && error.is_none() {
+                    if editing_note {
+                        Update::NoteEditFinished(frame, error)
+                    } else if selected_from_chrome && error.is_none() {
                         Update::Selected(frame)
                     } else {
                         Update::Finished(frame, error)
@@ -1564,6 +1571,10 @@ impl Shell {
                 if error.is_some() {
                     self.error = error;
                 }
+                frame
+            }
+            Update::NoteEditFinished(frame, error) => {
+                self.notes.finish_edit(error, cx);
                 frame
             }
             Update::ViewChanged(tab) => {

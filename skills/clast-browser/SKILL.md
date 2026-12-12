@@ -52,10 +52,14 @@ read `notes`, and `claim` the tab again if the claim was lost.
 
 ## Handle a note
 
-1. Read it with `notes`, then `note_ack` it before you start.
+1. Read it with `notes`. Pass its `request_revision` to `note_ack` and wait for
+   success before acting. If the person saved an edit first, read the note
+   again and acknowledge the new revision. Omit the revision only when
+   an older service leaves it out of `notes`.
 2. Make the change the note asks for, or answer its question.
 3. Reload or navigate the tab so the change shows, then `note_answer` with
-   what you did; the service captures the element. A `wrong_page` answer
+   what you did and the same `request_revision`. The service captures the
+   element. A `wrong_page` answer
    means navigate back to the note's page first.
 4. Re-arm the watch.
 

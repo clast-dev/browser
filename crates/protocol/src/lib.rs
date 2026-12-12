@@ -1131,9 +1131,16 @@ pub enum Event {
     NoteChanged {
         note: String,
         status: NoteStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_revision: Option<u64>,
         /// The note's tab; absent from services before #823.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
+    },
+    /// An older reader received the text. Refresh edit availability without
+    /// notifying agents of another request.
+    NoteLocked {
+        note: String,
     },
     /// Host subscribers only: an agent asks to join under `name`, which it
     /// chose itself. Answer with [`Op::AnswerJoin`].
@@ -2017,6 +2024,29 @@ pub enum Op {
     NoteList {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drafts: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        revisions: bool,
+    },
+    /// Save a private or waiting note only if the editor is still current.
+    NoteEdit {
+        note: String,
+        request_revision: u64,
+        text: String,
+    },
+    /// Make a private draft on the same target without sending it.
+    NoteFollowUp {
+        note: String,
+        text: String,
+    },
+    /// Distinct operations prevent older daemons from ignoring a precondition.
+    NoteAckAt {
+        note: String,
+        request_revision: u64,
+    },
+    NoteAnswerAt {
+        note: String,
+        request_revision: u64,
+        text: String,
     },
     /// Replaces the markers on this tab with the requested notes. An empty
     /// list clears them. The service resolves the notes against the live page.
@@ -2789,6 +2819,13 @@ pub enum NoteStatus {
 pub struct Note {
     pub note: String,
     pub tab: String,
+    /// Version of the person's request, independent of the page revision.
+    /// Absent on daemons that cannot enforce conditional edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_revision: Option<u64>,
+    /// An older agent received the text without a revision precondition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_locked: bool,
     /// The document and revision the note was pinned on.
     pub url: String,
     pub revision: u64,
@@ -6616,9 +6653,45 @@ mod tests {
             r#"{"op":"note_image","note":"n1","image":"answer"}"#
         );
         assert_eq!(
-            serde_json::to_string(&Op::NoteList { drafts: false }).unwrap(),
+            serde_json::to_string(&Op::NoteList {
+                drafts: false,
+                revisions: false
+            })
+            .unwrap(),
             r#"{"op":"note_list"}"#
         );
+        // An older daemon must reject a conditional operation instead of
+        // executing its unconditional equivalent and ignoring the revision.
+        for (op, name) in [
+            (
+                Op::NoteAckAt {
+                    note: "n1".into(),
+                    request_revision: 3,
+                },
+                "note_ack_at",
+            ),
+            (
+                Op::NoteAnswerAt {
+                    note: "n1".into(),
+                    request_revision: 3,
+                    text: "done".into(),
+                },
+                "note_answer_at",
+            ),
+            (
+                Op::NoteEdit {
+                    note: "n1".into(),
+                    request_revision: 3,
+                    text: "edited".into(),
+                },
+                "note_edit",
+            ),
+        ] {
+            let wire = serde_json::to_value(&op).unwrap();
+            assert_eq!(wire["op"], name);
+            assert_eq!(wire["request_revision"], 3);
+            assert_eq!(serde_json::from_value::<Op>(wire).unwrap(), op);
+        }
         // A client that names no tab still sends every draft.
         let all: Op = serde_json::from_str(r#"{"op":"note_send"}"#).unwrap();
         assert!(matches!(all, Op::NoteSend { tab: None }));
@@ -6631,6 +6704,7 @@ mod tests {
         );
         let changed = Event::NoteChanged {
             note: "n1".into(),
+            request_revision: None,
             status: NoteStatus::Acknowledged,
             tab: Some("t1".into()),
         };

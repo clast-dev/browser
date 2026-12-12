@@ -1177,21 +1177,104 @@ async fn notes_follow_the_active_tab(
         .await;
     capture(&native, "notes-back-on-its-tab");
 
+    let save = chrome.bounds().size.width - 188.;
+    edit_note_text(cx, window, &chrome, "Discard this edit").await;
+    click_toolbar(
+        cx,
+        window,
+        &chrome,
+        (chrome.bounds().size.width - 137., 275.),
+    )
+    .await;
+    edit_note_text(cx, window, &chrome, "Inspect the counter title").await;
+    capture_note_state(cx, &native, "note-private-edit").await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.frame().notes().items()[0]
+            .text
+            .clone()),
+        "Check the counter heading"
+    );
+    click_toolbar(cx, window, &chrome, (save, 275.)).await;
+    wait_for(cx, "saving edits the private draft in place", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let item = shell.frame().notes().items().first()?;
+            (item.note == note
+                && item.status == NoteStatus::Draft
+                && item.text == "Inspect the counter title")
+                .then_some(())
+        })
+    })
+    .await;
+
     let original = cx.read_entity(shell, |shell, _| {
         shell.frame().notes().pinned_capture(&note).unwrap().clone()
     });
-    click(&chrome, right, 68.);
-    wait_for(cx, "sending publishes the draft", |cx| {
+    click_toolbar(cx, window, &chrome, (right, 68.)).await;
+    let waiting_revision = wait_for(cx, "sending publishes the draft", |cx| {
         cx.read_entity(shell, |shell, _| {
-            (shell.frame().notes().items().first()?.status == NoteStatus::Open).then_some(())
+            let item = shell.frame().notes().items().first()?;
+            (item.status == NoteStatus::Open).then_some(item.request_revision?)
         })
     })
     .await;
     capture_note_state(cx, &native, "note-waiting").await;
+
+    edit_note_text(cx, window, &chrome, "Inspect the heading after reload").await;
+    capture_note_state(cx, &native, "note-waiting-edit").await;
     let id = note.clone();
     agent = runtime
         .spawn(async move {
-            agent.acknowledge_note(&id).await.unwrap();
+            let current = agent.list_notes(false).await.unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].note, id);
+            assert_eq!(current[0].text, "Inspect the counter title");
+            assert_eq!(current[0].request_revision, Some(waiting_revision));
+            agent
+        })
+        .await
+        .unwrap();
+    click_toolbar(cx, window, &chrome, (save, 275.)).await;
+    let revision = wait_for(cx, "saving replaces the waiting request", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let item = shell.frame().notes().items().first()?;
+            (item.note == note
+                && item.status == NoteStatus::Open
+                && item.text == "Inspect the heading after reload")
+                .then_some(item.request_revision?)
+        })
+    })
+    .await;
+    assert_eq!(revision, waiting_revision + 1);
+
+    edit_note_text(cx, window, &chrome, "Check the counter button too").await;
+    let id = note.clone();
+    agent = runtime
+        .spawn(async move {
+            assert!(
+                agent
+                    .acknowledge_note_at(&id, waiting_revision)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                agent
+                    .answer_note_at(&id, waiting_revision, "Old request")
+                    .await
+                    .is_err()
+            );
+            let latest = agent
+                .list_notes(false)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|note| note.note == id)
+                .unwrap();
+            assert_eq!(latest.request_revision, Some(revision));
+            assert_eq!(latest.text, "Inspect the heading after reload");
+            agent
+                .acknowledge_note_at(&id, latest.request_revision.unwrap())
+                .await
+                .unwrap();
             agent
         })
         .await
@@ -1203,12 +1286,44 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
+    capture_note_state(cx, &native, "note-edit-pickup").await;
+    cx.read_entity(shell, |shell, _| {
+        let notes = shell.frame().notes().items();
+        assert_eq!(notes.len(), 1, "pickup does not create a follow-up");
+        assert_eq!(notes[0].text, "Inspect the heading after reload");
+    });
+    click_toolbar(cx, window, &chrome, (save, 361.)).await;
+    let follow_up = wait_for(
+        cx,
+        "only the explicit action saves a private follow-up",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                let item = notes.items().iter().find(|item| item.note != note)?;
+                (item.status == NoteStatus::Draft
+                    && item.text == "Check the counter button too"
+                    && item.tab == first.0
+                    && notes.pinned_capture(&item.note) == Some(&original))
+                .then(|| item.note.clone())
+            })
+        },
+    )
+    .await;
+    capture_note_state(cx, &native, "note-private-follow-up").await;
     capture_note_state(cx, &native, "note-picked-up").await;
     let id = note.clone();
     agent = runtime
         .spawn(async move {
+            assert!(
+                agent
+                    .list_notes(false)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|note| note.note != follow_up)
+            );
             agent
-                .answer_note(&id, "Removed the counter heading")
+                .answer_note_at(&id, revision, "Removed the counter heading")
                 .await
                 .unwrap();
             agent
@@ -1263,7 +1378,7 @@ async fn notes_follow_the_active_tab(
             assert_eq!(item.tab, first.0);
             assert_eq!(item.status, NoteStatus::Answered);
             agent
-                .answer_note(&id, "Restored the counter heading")
+                .answer_note_at(&id, revision, "Restored the counter heading")
                 .await
                 .unwrap();
             agent
@@ -1494,6 +1609,18 @@ async fn note_captures_open_in_the_viewer(
     wait_for_next_frame(cx, window).await;
     assert!(!page.isHiddenOrHasHiddenAncestor());
     println!("ok note_captures_open_in_the_viewer");
+}
+
+async fn edit_note_text(cx: &mut AsyncApp, window: ShellWindow, chrome: &NSView, text: &str) {
+    click_toolbar(cx, window, chrome, (chrome.bounds().size.width - 45., 147.)).await;
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let native = chrome.window().unwrap();
+    let mut clipboard = Clipboard::save();
+    clipboard.write(text);
+    key(&native, "a", 0, NSEventModifierFlags::Command);
+    key(&native, "v", 9, NSEventModifierFlags::Command);
 }
 
 async fn capture_note_state(cx: &mut AsyncApp, native: &NSWindow, name: &str) {

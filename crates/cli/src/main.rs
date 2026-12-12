@@ -71,7 +71,7 @@
 //!     # journal save: in workspace ID, on TAB or a new tab; with no --session,
 //!     # in a workspace of its own that ends afterwards
 //! clast-browser notes watch [--tab TAB] [--once] [--json]
-//!     # a line per note sent or reopened; see watch.rs
+//!     # a line per note request sent, edited or reopened; see watch.rs
 //! ```
 //!
 //! `journal save` names events by the ids `journal show --json` prints. It

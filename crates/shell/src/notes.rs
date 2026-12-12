@@ -22,6 +22,15 @@ pub enum NotesAction {
     },
     /// Sends the tab's drafts; other tabs' drafts stay queued (#955).
     Send(Tab),
+    Edit {
+        note: String,
+        request_revision: u64,
+        text: String,
+    },
+    FollowUp {
+        note: String,
+        text: String,
+    },
     Resolve(String),
     Reopen(String),
     /// Show a note's element: scroll to it and outline it while the note
@@ -524,6 +533,21 @@ impl Session {
             NotesAction::Send(tab) => {
                 self.requests.send_tab_notes(&tab).await?;
             }
+            NotesAction::Edit {
+                note,
+                request_revision,
+                text,
+            } => {
+                let result = self
+                    .requests
+                    .edit_note(&note, request_revision, &text)
+                    .await;
+                return self.finish_note_edit(result).await;
+            }
+            NotesAction::FollowUp { note, text } => {
+                let result = self.requests.follow_up_note(&note, &text).await;
+                return self.finish_note_edit(result).await;
+            }
             NotesAction::Resolve(id) => {
                 self.requests.resolve_note(&id).await?;
             }
@@ -533,6 +557,27 @@ impl Session {
         }
         self.refresh_notes().await;
         Ok(())
+    }
+
+    async fn finish_note_edit(&mut self, result: Result<Note>) -> Result<()> {
+        match result {
+            Ok(saved) => {
+                let notes = &mut self.frame.notes.notes;
+                if let Some(note) = notes.iter_mut().find(|note| note.note == saved.note) {
+                    *note = saved;
+                } else {
+                    notes.push(saved);
+                }
+                self.refresh_notes().await;
+                Ok(())
+            }
+            Err(error @ clast_browser_sdk::Error::Service(_)) => {
+                // The latest state explains a pickup or revision conflict.
+                self.refresh_notes().await;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn open_note(&mut self, id: Option<String>) {
@@ -886,6 +931,8 @@ mod tests {
                 text: "- button \"Confirm\"".into(),
             },
             text: "Check it".into(),
+            request_revision: Some(1),
+            legacy_locked: false,
             status: NoteStatus::Resolved,
             screenshot: true,
             answer: None,
@@ -968,6 +1015,8 @@ mod tests {
                 text: "- button \"Confirm\"".into(),
             },
             text: "Check it".into(),
+            request_revision: Some(1),
+            legacy_locked: false,
             status: NoteStatus::Answered,
             screenshot: false,
             answer: Some(answer.clone()),
@@ -1019,6 +1068,8 @@ mod tests {
                 text: "- button \"Confirm\"".into(),
             },
             text: "Check it".into(),
+            request_revision: Some(1),
+            legacy_locked: false,
             status,
             screenshot: false,
             answer: None,

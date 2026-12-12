@@ -1129,6 +1129,109 @@ async fn sending_one_tab_leaves_the_other_tabs_drafts() {
 }
 
 #[tokio::test]
+async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
+    let running = start().await;
+    let grant = Client::connect(&running.socket, &running.owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&running.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let page = person.snapshot(&tab).await.unwrap();
+    let draft = person
+        .create_note(&tab, "e1", page.revision, "original", false)
+        .await
+        .unwrap();
+    let id = &draft.note;
+    let edited = person
+        .edit_note(id, draft.request_revision.unwrap(), "private edit")
+        .await
+        .unwrap();
+    assert!(person.list_notes(false).await.unwrap().is_empty());
+    let published = person.send_notes().await.unwrap().remove(0);
+    let revision = published.request_revision.unwrap();
+    assert_ne!(published.request_revision, edited.request_revision);
+    assert!(
+        person
+            .edit_note(id, edited.request_revision.unwrap(), "late draft")
+            .await
+            .is_err()
+    );
+    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
+    assert!(person.acknowledge_note(id).await.is_err());
+    let mut raw = tokio::io::BufReader::new(
+        tokio::net::UnixStream::connect(&running.socket)
+            .await
+            .unwrap(),
+    );
+    let hello = json!({"type":"hello","protocol":PROTOCOL_VERSION,"token":grant.token});
+    let list = json!({"type":"request","id":1,"op":{"op":"note_list"}});
+    raw.get_mut()
+        .write_all(format!("{hello}\n{list}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    raw.read_line(&mut line).await.unwrap();
+    assert!(line.contains("welcome"));
+    line.clear();
+    raw.read_line(&mut line).await.unwrap();
+    assert!(line.contains("private edit"), "{line}");
+    let locked = person.list_notes(false).await.unwrap().remove(0);
+    assert!(locked.legacy_locked);
+    assert_eq!(locked.status, NoteStatus::Open);
+    assert!(person.edit_note(id, revision, "too late").await.is_err());
+    assert_eq!(
+        person.acknowledge_note(id).await.unwrap().status,
+        NoteStatus::Acknowledged
+    );
+    let follow = person.follow_up_note(id, "unsent").await.unwrap();
+    assert_eq!(follow.status, NoteStatus::Draft);
+    assert!(!follow.legacy_locked);
+    assert_eq!(follow.tab, draft.tab);
+    assert_eq!(person.list_notes(false).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_save_notifies_once_and_pickup_freezes_the_exact_request() {
+    let running = start().await;
+    let (mut client, mut events) = subscribed(&running).await;
+    let tab = client
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let page = client.snapshot(&tab).await.unwrap();
+    let draft = client
+        .create_note(&tab, "e1", page.revision, "a", false)
+        .await
+        .unwrap();
+    let id = &draft.note;
+    let sent = client.send_notes().await.unwrap().remove(0);
+    assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
+    let before = sent.request_revision.unwrap();
+    let saved = client.edit_note(id, before, "b").await.unwrap();
+    assert_eq!(saved.revision, page.revision);
+    let current = saved.request_revision.unwrap();
+    assert_eq!(current, before + 1);
+    assert_eq!(client.edit_note(id, current, "b").await.unwrap(), saved);
+    assert!(client.edit_note(id, before, "c").await.is_err());
+    assert!(client.acknowledge_note_at(id, before).await.is_err());
+    client.acknowledge_note_at(id, current).await.unwrap();
+    assert!(client.edit_note(id, current, "c").await.is_err());
+    assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
+    assert_eq!(
+        next_note(&mut events).await,
+        (id.clone(), NoteStatus::Acknowledged)
+    );
+}
+
+#[tokio::test]
 async fn drafts_wake_no_agent_until_the_person_sends_them() {
     let running = start().await;
     let (mut ws, mut events) = subscribed(&running).await;
@@ -1153,7 +1256,10 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
         next_note(&mut events).await,
         (note.note.clone(), NoteStatus::Open)
     );
-    let acked = ws.acknowledge_note(&note.note).await.unwrap();
+    let acked = ws
+        .acknowledge_note_at(&note.note, sent[0].request_revision.unwrap())
+        .await
+        .unwrap();
     assert_eq!(acked.status, NoteStatus::Acknowledged);
     assert_eq!(
         next_note(&mut events).await,

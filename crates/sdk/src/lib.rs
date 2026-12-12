@@ -2108,7 +2108,59 @@ impl Client {
 
     /// The workspace's notes, oldest first; drafts only with `drafts`.
     pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
-        self.notes(Op::NoteList { drafts }).await
+        self.notes(Op::NoteList {
+            drafts,
+            revisions: true,
+        })
+        .await
+    }
+
+    /// Save exactly the draft or waiting request the person read.
+    pub async fn edit_note(
+        &mut self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+    ) -> Result<Note> {
+        self.note(Op::NoteEdit {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Preserve unsent edits as a separate draft on the original target.
+    pub async fn follow_up_note(&mut self, note: &str, text: &str) -> Result<Note> {
+        self.note(Op::NoteFollowUp {
+            note: note.into(),
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Pick up this revision before acting. Refresh the list on a conflict.
+    pub async fn acknowledge_note_at(&mut self, note: &str, request_revision: u64) -> Result<Note> {
+        self.note(Op::NoteAckAt {
+            note: note.into(),
+            request_revision,
+        })
+        .await
+    }
+
+    /// Answer only the revision picked up by the agent.
+    pub async fn answer_note_at(
+        &mut self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+    ) -> Result<Note> {
+        self.note(Op::NoteAnswerAt {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
     }
 
     /// Shows this set of notes on the tab. Pass an empty slice to clear it.
@@ -2158,6 +2210,7 @@ impl Client {
         })
     }
 
+    /// Compatibility path for older daemons or a legacy-locked request.
     pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {
         let note = note.to_owned();
         self.note(Op::NoteAck { note }).await
@@ -3195,6 +3248,49 @@ mod tests {
             shown.contains("\n< hello\n  > subscribe\n> ok\n"),
             "{shown}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_does_not_imply_a_request_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            let welcome = ServerMessage::Welcome {
+                role: Role::Workspace {
+                    workspace: "w1".into(),
+                },
+            };
+            let send = |m: &ServerMessage| format!("{}\n", serde_json::to_string(m).unwrap());
+            write.write_all(send(&welcome).as_bytes()).await.unwrap();
+            let request: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["op"]["revisions"], true);
+            let note = serde_json::from_value(serde_json::json!({
+                "note":"n1", "tab":"t1", "url":"https://example.org/", "revision":7,
+                "ref":"e1", "element":{"origin":"example.org","nonce":"a","text":"button"},
+                "text":"Check", "status":"open"
+            }))
+            .unwrap();
+            let response = ServerMessage::Response {
+                id: request["id"].as_u64().unwrap(),
+                result: Outcome::Ok(Reply::Notes { notes: vec![note] }),
+                identity: None,
+                close_reason: None,
+                notice: None,
+            };
+            write.write_all(send(&response).as_bytes()).await.unwrap();
+        });
+        let mut client = Client::connect(&socket, "t").await.unwrap();
+        let notes = client.list_notes(false).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(notes[0].revision, 7);
+        assert_eq!(notes[0].request_revision, None);
+        assert!(!notes[0].legacy_locked);
     }
 
     /// A service from before #907 closes the connection on `report_context`

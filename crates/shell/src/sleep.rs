@@ -253,6 +253,8 @@ mod tests {
                 text: "button".into(),
             },
             text: "Check this".into(),
+            request_revision: Some(1),
+            legacy_locked: false,
             status: NoteStatus::Draft,
             screenshot: false,
             answer: None,

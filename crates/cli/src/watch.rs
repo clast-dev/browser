@@ -1,7 +1,7 @@
 //! `clast-browser notes watch [--tab TAB] [--once] [--json]` (#951): waits
-//! for the notes a person sends, in any harness. It prints one line per note
-//! that becomes `open` (sent or reopened), starting with the notes already
-//! open, and keeps running. `--once` exits 0 after the first line, for
+//! for the notes a person sends, in any harness. It prints one line per open
+//! request revision (sent, edited or reopened), starting with the notes
+//! already open, and keeps running. `--once` exits 0 after the first line, for
 //! harnesses that wake only when a command exits.
 //!
 //! It finds the agent's workspace the way the MCP server does:
@@ -11,7 +11,7 @@
 //! stay as they are. When the stream ends (a daemon or shell restart) it
 //! connects again and prints a `notes_missed` line: read `notes`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::Duration;
 
 use clast_browser_sdk::{
@@ -49,17 +49,24 @@ pub(crate) fn options(args: &[&str]) -> Option<Options> {
 
 /// One line for the agent; true when `--once` is done.
 enum Line<'a> {
-    Note(&'a str, &'a str),
+    Note(&'a str, &'a str, Option<u64>),
     Missed(&'a str),
 }
 
 impl Options {
     fn print(&self, line: Line) -> bool {
         let text = match (line, self.json) {
-            (Line::Note(note, tab), false) => format!("note\t{note}\t{tab}\topen"),
-            (Line::Note(note, tab), true) => {
-                json!({ "event": "note_changed", "note": note, "tab": tab, "status": "open" })
-                    .to_string()
+            (Line::Note(note, tab, None), false) => format!("note\t{note}\t{tab}\topen"),
+            (Line::Note(note, tab, Some(revision)), false) => {
+                format!("note\t{note}\t{tab}\topen\t{revision}")
+            }
+            (Line::Note(note, tab, revision), true) => {
+                let mut event =
+                    json!({ "event": "note_changed", "note": note, "tab": tab, "status": "open" });
+                if let Some(revision) = revision {
+                    event["request_revision"] = json!(revision);
+                }
+                event.to_string()
             }
             (Line::Missed(reason), false) => {
                 format!("notes_missed\t{reason}\tnotes may have changed unseen: read notes")
@@ -79,6 +86,49 @@ impl Options {
     fn wants(&self, tab: &str) -> bool {
         self.tab.as_deref().is_none_or(|t| t == tab)
     }
+
+    fn note(
+        &self,
+        seen: &mut Seen,
+        note: &str,
+        tab: &str,
+        status: NoteStatus,
+        revision: Option<u64>,
+    ) -> bool {
+        self.wants(tab)
+            && seen.observe(note, status, revision)
+            && status == NoteStatus::Open
+            && self.print(Line::Note(note, tab, revision))
+    }
+}
+
+#[derive(Default)]
+struct Seen(HashMap<String, Option<u64>>);
+
+impl Seen {
+    /// Remembers the latest revision across lists and streams. With an old
+    /// daemon, an open note can be recognised again only after it changes status.
+    fn observe(&mut self, note: &str, status: NoteStatus, revision: Option<u64>) -> bool {
+        match (self.0.entry(note.to_owned()), revision) {
+            (Entry::Vacant(entry), _) if revision.is_some() || status == NoteStatus::Open => {
+                entry.insert(revision);
+                true
+            }
+            (Entry::Occupied(mut entry), Some(revision))
+                if entry.get().is_none_or(|prior| prior < revision) =>
+            {
+                entry.insert(Some(revision));
+                true
+            }
+            (Entry::Occupied(entry), None)
+                if entry.get().is_none() && status != NoteStatus::Open =>
+            {
+                entry.remove();
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(crate) async fn run(endpoint: &Endpoint, options: &Options) -> Result<(), Error> {
@@ -86,21 +136,22 @@ pub(crate) async fn run(endpoint: &Endpoint, options: &Options) -> Result<(), Er
     let key = session_key(|name| std::env::var(name).ok());
     // The first connection's failure is the command's; later ones retry.
     let mut token = workspace(endpoint, key.as_deref()).await?;
-    let mut stream = watched(endpoint, &token, options).await?;
+    let mut seen = Seen::default();
+    let mut stream = watched(endpoint, &token, options, &mut seen).await?;
     if stream.is_none() {
         return Ok(());
     }
     let mut backoff = Duration::from_millis(100);
     loop {
         if let Some(events) = stream.take() {
-            if follow(events, options).await {
+            if follow(events, options, &mut seen).await {
                 return Ok(());
             }
             backoff = Duration::from_millis(100);
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
-        match watched(endpoint, &token, options).await {
+        match watched(endpoint, &token, options, &mut seen).await {
             Ok(None) => return Ok(()),
             Ok(Some(events)) => {
                 if options.print(Line::Missed("reconnected")) {
@@ -113,8 +164,11 @@ pub(crate) async fn run(endpoint: &Endpoint, options: &Options) -> Result<(), Er
                 if endpoint.token.is_some() {
                     return Err(e);
                 }
-                if let Ok(found) = workspace(endpoint, key.as_deref()).await {
+                if let Ok(found) = workspace(endpoint, key.as_deref()).await
+                    && found != token
+                {
                     token = found;
+                    seen = Seen::default();
                 }
             }
             Err(_) => {}
@@ -128,7 +182,8 @@ async fn watched(
     endpoint: &Endpoint,
     token: &str,
     options: &Options,
-) -> Result<Option<(Subscription, HashSet<String>)>, Error> {
+    seen: &mut Seen,
+) -> Result<Option<Subscription>, Error> {
     // Subscribed before the list, so no note sent in between is lost.
     let events = Client::connect(&endpoint.socket, token)
         .await?
@@ -138,34 +193,31 @@ async fn watched(
         .await?
         .list_notes(false)
         .await?;
-    let mut listed = HashSet::new();
     for note in notes {
-        if note.status == NoteStatus::Open && options.wants(&note.tab) {
-            if options.print(Line::Note(&note.note, &note.tab)) {
-                return Ok(None);
-            }
-            listed.insert(note.note);
+        if options.note(
+            seen,
+            &note.note,
+            &note.tab,
+            note.status,
+            note.request_revision,
+        ) {
+            return Ok(None);
         }
     }
-    Ok(Some((events, listed)))
+    Ok(Some(events))
 }
 
 /// Prints the stream's notes until it ends (false) or `--once` is done.
-/// `listed` are the notes already printed: their event from before the
-/// list, if any, is not printed again.
-async fn follow(
-    (mut events, mut listed): (Subscription, HashSet<String>),
-    options: &Options,
-) -> bool {
+async fn follow(mut events: Subscription, options: &Options, seen: &mut Seen) -> bool {
     loop {
         match events.next().await {
             Ok(Some(Event::NoteChanged {
                 note,
                 status,
                 tab: Some(tab),
-            })) if options.wants(&tab) => {
-                let again = listed.remove(&note);
-                if status == NoteStatus::Open && !again && options.print(Line::Note(&note, &tab)) {
+                request_revision,
+            })) => {
+                if options.note(seen, &note, &tab, status, request_revision) {
                     return true;
                 }
             }

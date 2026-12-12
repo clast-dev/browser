@@ -1928,8 +1928,19 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    Drafts stay private to the person until sent.
 2. `send_notes` sends every draft: each becomes `open` and sends
    `note_changed`.
-3. The agent lists the notes and acknowledges one (`acknowledged`).
-4. After its fix shows in the tab (a reload or navigation), the agent answers.
+3. The person can edit a draft or an open note with `edit_note` until an
+   agent picks it up. Save checks the `request_revision` from `list_notes`,
+   independent of the page revision. A changed open note wakes the agent
+   once. If pickup wins the race, the person can keep the unsent text as
+   a separate private draft with `follow_up_note`.
+4. The agent reads the note and calls `acknowledge_note_at` with that
+   request revision before acting. Listing or claiming a tab leaves the
+   note open. If the revision changed, read it again before pickup.
+   An older agent that reads without revision support locks the delivered
+   text against edits. On older services that omit `request_revision`,
+   use `acknowledge_note` and `answer_note` and leave editing disabled.
+5. After its fix shows in the tab, the agent calls `answer_note_at` with
+   the same request revision.
    The service finds the element again in the tab's current snapshot by its
    path: its line without the ref (`- button "Save"`) under its ancestors'
    lines (the document's own line, its title, left out), and its place among
@@ -1944,7 +1955,7 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    fragment or tracking parameters (`utm_*`, `gclid`, ...). On another page
    the answer fails with `wrong_page`, naming the note's URL, and captures
    nothing; navigate back, then answer.
-5. The person resolves the note, or reopens it (`open` again, keeping the
+6. The person resolves the note, or reopens it (`open` again, keeping the
    last answer).
 
 With the `markers` capability, `Client::set_note_markers(tab, note_ids)`
@@ -1975,7 +1986,8 @@ with a bot badge whose tooltip names the holder.
 The MCP server's `claim` and `release` use one such connection, named by the
 client and process (`claude-code (pid 4242)`), so a cancelled tool call never
 ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`
-notification with the note id, tab and status. When the agent may have missed
+notification with the note id, tab, status and request revision when available.
+When the agent may have missed
 some, it sends `notifications/clast/notes_missed` with the tabs and
 `claims_lost`: after a lag (it claims its tabs again first, to tell which it
 still holds), when more than 256 notifications wait unread, or when a closed
@@ -1983,11 +1995,11 @@ tab or the connection ended its claims. The agent then reads `notes`, and
 claims again after a loss.
 
 The server also declares the Claude Code channel capability
-(`experimental["claude/channel"]`). A note the person sends or reopens, and
+(`experimental["claude/channel"]`). A note the person sends, edits or reopens, and
 every `notes_missed`, is followed by a `notifications/claude/channel` event,
 so Claude Code starts a turn without chat input. The agent's own
-acknowledgements and answers send none. The event names only ids and
-statuses; the note's text still comes from `notes`. Other clients ignore it.
+acknowledgements and answers send none. The event includes ids, status and
+the request revision when available. Read the text with `notes`. Other clients ignore it.
 Custom channels are a development feature in Claude Code, enabled per
 session:
 
@@ -2008,9 +2020,11 @@ scripts), `clast-browser notes watch` waits for notes instead:
 clast-browser notes watch [--tab TAB] [--once] [--json]
 ```
 
-It prints one line per note that becomes `open`, sent or reopened, starting
-with the notes already open: `note<TAB>ID<TAB>TAB<TAB>open`, or with
-`--json` `{"event":"note_changed","note":ID,"tab":TAB,"status":"open"}`. It
+It prints one line per open request revision, starting with the notes already
+open. Sending, editing or reopening a note gives it a new request revision.
+The line is `note<TAB>ID<TAB>TAB<TAB>open<TAB>REVISION`. With `--json` it is
+`{"event":"note_changed","note":"n1","tab":"t1","status":"open","request_revision":2}`.
+Older services omit the revision in both formats. It
 keeps running and reconnects by itself after a restart of the service or the
 shell. Since it cannot know what changed while it was away, it then prints a
 `notes_missed` line (also after a lag); read `notes` then. `--once` exits 0

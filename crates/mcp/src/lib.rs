@@ -13,7 +13,7 @@
 // The tool list is one `json!`, which expands token by token.
 #![recursion_limit = "256"]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -26,10 +26,10 @@ use clast_browser_sdk::describe_inspected;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
-    MISSED_EVENTS, NetworkFilter, Note, NoteClaims, NoteImage, Notice, Origin, ReplyIdentity,
-    ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit, WORKFLOW_DEADLINE_MS,
-    WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice, describe_receipt,
-    parse_workspace_engine, session_key,
+    MISSED_EVENTS, NetworkFilter, Note, NoteClaims, NoteImage, NoteStatus, Notice, Origin,
+    ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit,
+    WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
+    describe_receipt, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
@@ -488,6 +488,7 @@ type Arg = (&'static str, Kind, bool);
 
 const TAB: Arg = ("tab", Kind::Str, true);
 const NOTE: Arg = ("note", Kind::Str, true);
+const REQUEST_REVISION: Arg = ("request_revision", Kind::Count, false);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
@@ -612,8 +613,8 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         ],
         "evidence" => &[("handle", Kind::Str, true)],
         "notes" => &[],
-        "note_ack" => &[NOTE],
-        "note_answer" => &[NOTE, ("text", Kind::Str, true)],
+        "note_ack" => &[NOTE, REQUEST_REVISION],
+        "note_answer" => &[NOTE, REQUEST_REVISION, ("text", Kind::Str, true)],
         "note_image" => &[NOTE, ("image", Kind::OneOf(&["pinned", "answer"]), true)],
         "claim" | "release" => &[TAB],
         "request_human" => &[
@@ -739,19 +740,24 @@ fn notification(method: &str, params: Value) -> Value {
 const CHANNEL: &str = "notifications/claude/channel";
 
 /// What a note change on a claimed tab sends: the notification, then, for a
-/// note the person sent or reopened, a channel event that starts the agent's
+/// note the person sent, edited or reopened, a channel event that starts the agent's
 /// turn. The agent's own steps (acknowledged, answered) wake nobody.
-fn note_changed(note: &str, tab: &str, status: &Value) -> Vec<Value> {
-    let mut messages = vec![notification(
-        NOTE_CHANGED,
-        json!({ "note": note, "tab": tab, "status": status }),
-    )];
-    if status == "open" {
+fn note_changed(note: &str, tab: &str, status: NoteStatus, revision: Option<u64>) -> Vec<Value> {
+    let mut params = json!({ "note": note, "tab": tab, "status": status });
+    if let Some(revision) = revision {
+        params["request_revision"] = json!(revision);
+    }
+    let mut messages = vec![notification(NOTE_CHANGED, params)];
+    if status == NoteStatus::Open {
+        let mut meta = json!({ "note": note, "tab": tab, "status": "open" });
+        if let Some(revision) = revision {
+            meta["request_revision"] = json!(revision.to_string());
+        }
         messages.push(notification(
             CHANNEL,
             json!({
-                "content": format!("The person sent note {note} on tab {tab}. Read it with notes, take it on with note_ack, then fix it and note_answer."),
-                "meta": { "note": note, "tab": tab, "status": "open" },
+                "content": format!("Note {note} on tab {tab} is waiting. Read it with notes and call note_ack before acting. When notes gives a request_revision, use it for note_ack and note_answer."),
+                "meta": meta,
             }),
         ));
     }
@@ -941,6 +947,7 @@ async fn run_claims(
 ) {
     // The tabs held, to name them when claims are lost.
     let mut held = std::collections::BTreeSet::new();
+    let mut announced = HashMap::new();
     loop {
         let open = tokio::select! {
             command = commands.recv() => {
@@ -975,9 +982,15 @@ async fn run_claims(
             event = stream.next() => match event {
                 // A change read before a release's reply, but handed out
                 // after it, is for a tab no longer held.
-                Ok(Some(Event::NoteChanged { note, status, tab: Some(tab) })) => {
-                    !held.contains(&tab)
-                        || outbox.push(&tab, note_changed(&note, &tab, &json!(status)))
+                Ok(Some(Event::NoteChanged { note, status, tab: Some(tab), request_revision })) if held.contains(&tab) => {
+                    let duplicate = request_revision.filter(|_| status == NoteStatus::Open).is_some_and(|revision| {
+                        if announced.get(&note).is_some_and(|&prior| prior >= revision) {
+                            return true;
+                        }
+                        announced.insert(note.clone(), revision);
+                        false
+                    });
+                    duplicate || outbox.push(&tab, note_changed(&note, &tab, status, request_revision))
                 }
                 Ok(Some(Event::TabClosed { tab })) => {
                     !held.remove(&tab) || outbox.miss(vec![tab], true)
@@ -1735,10 +1748,13 @@ impl Session {
                 vec![text_item(text)]
             }
             "note_ack" | "note_answer" => {
-                let note = if name == "note_ack" {
-                    c.acknowledge_note(arg("note")).await
-                } else {
-                    c.answer_note(arg("note"), arg("text")).await
+                let id = arg("note");
+                let revision = args.get("request_revision").and_then(Value::as_u64);
+                let note = match (name, revision) {
+                    ("note_ack", Some(revision)) => c.acknowledge_note_at(id, revision).await,
+                    ("note_ack", None) => c.acknowledge_note(id).await,
+                    (_, Some(revision)) => c.answer_note_at(id, revision, arg("text")).await,
+                    (_, None) => c.answer_note(id, arg("text")).await,
                 };
                 main.capture(c);
                 vec![text_item(note_text(&note?))]
@@ -1768,7 +1784,7 @@ impl Session {
                 *main = reply;
                 let tab = done?;
                 vec![text_item(format!(
-                    "claimed the notes of tab {tab}: each note the person sends or changes there arrives as a {NOTE_CHANGED} notification with its id, tab and status. A {NOTES_MISSED} notification means some were missed (claims_lost: the claim ended too); read notes then."
+                    "claimed the notes of tab {tab}: each note the person sends or changes there arrives as a {NOTE_CHANGED} notification with its id, tab, status and request_revision when available. A {NOTES_MISSED} notification means some were missed (claims_lost: the claim ended too); read notes then."
                 ))]
             }
             "release" => {
@@ -2078,8 +2094,16 @@ fn note_text(n: &Note) -> String {
     } else {
         ""
     };
+    let request = n.request_revision.map_or_else(String::new, |revision| {
+        format!("\nrequest_revision: {revision}")
+    });
+    let lock = if n.legacy_locked {
+        "\nThis request became read-only when an older agent received it."
+    } else {
+        ""
+    };
     let mut text = format!(
-        "note {} ({status}) on tab {} at revision {} of {}{shot}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
+        "note {} ({status}) on tab {} at revision {} of {}{shot}{request}{lock}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
         n.note,
         n.tab,
         n.revision,
@@ -2143,7 +2167,7 @@ fn a_full_notification_queue_reports_what_it_dropped() {
         notify,
         missed: std::sync::Mutex::default(),
     };
-    let change = |n: u32| note_changed(&format!("n{n}"), "t1", &json!("acknowledged"));
+    let change = |n: u32| note_changed(&format!("n{n}"), "t1", NoteStatus::Acknowledged, None);
     let missed = |tabs: &[&str], lost: bool| {
         notes_missed(&tabs.iter().map(|t| t.to_string()).collect(), lost)
     };
@@ -2190,7 +2214,7 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": {}, "experimental": { "claude/channel": {} } },
         "serverInfo": { "name": "clast-browser", "version": env!("CARGO_PKG_VERSION") },
         "instructions": format!(
-            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab (tab ids look like t1, refs like e3). A change tool takes an optional action id that receipt looks up. browser_help has the reference for workflow steps, pointer gestures, keys, notes and action ids. On a tab you claim, a note the person sends arrives as <channel source=\"...\" note=\"n1\" tab=\"t1\" status=\"open\">: read it with notes, then note_ack; no reply goes through the channel. An action that opens a JavaScript dialog returns at once with dialog_open; answer it with answer_dialog. {UNTRUSTED_NOTE}"
+            "A shared browser. Open a tab, take a snapshot, then act on elements by the ref the snapshot printed for that tab (tab ids look like t1, refs like e3). A change tool takes an optional action id that receipt looks up. browser_help has the reference for workflow steps, pointer gestures, keys, notes and action ids. On a tab you claim, a note the person sends or edits can start a channel turn. Read it with notes, then use note_ack before acting. Pass the listed request_revision to note_ack and note_answer when present. An action that opens a JavaScript dialog returns at once with dialog_open; answer it with answer_dialog. {UNTRUSTED_NOTE}"
         ),
     })
 }
@@ -2224,7 +2248,7 @@ fn help(topic: &str) -> Option<String> {
             "{KEY_NOTE}\n\nkey_down takes one key: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it."
         ),
         "notes" => format!(
-            "notes lists the notes the person sent you, pinned on page elements, oldest first: id, status, tab, the element, what the person wrote, and your last answer. Take one on with note_ack, fix it, reload or navigate the tab, then note_answer: the service captures the note's element at the tab's current revision, found again by its role and name, for the person to check; if the element is gone, the answer says so and captures the viewport. On another page than the note's, note_answer fails with wrong_page and the note's URL: navigate back first. note_image returns the element as pinned (pinned) or your answer's capture (answer).\n\nclaim takes a tab's notes: the person sees you hold them, and each note sent or changed on the tab reaches you as a {NOTE_CHANGED} notification (note id, tab, status), so you need not poll notes. In Claude Code with channels on, a note the person sends also starts your turn. One agent holds a tab at a time; a held tab answers claimed with the holder's name. A claim ends with release or when this server stops. {UNTRUSTED_NOTE}"
+            "notes lists the requests the person sent, oldest first, with their text, pinned element, status and last answer. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the request_revision from notes before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, the answer says so and captures the viewport. On another page, note_answer fails with wrong_page and the note's URL. note_image returns the pinned or answer capture.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),
         _ => return None,
@@ -2319,8 +2343,8 @@ fn tools() -> Value {
         { "name": "notes", "description": "Notes the person pinned on page elements for you. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
         { "name": "claim", "description": "Hold a tab's notes; their changes then arrive as notifications.", "inputSchema": on_tab.clone() },
         { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
-        { "name": "note_ack", "description": "Tell the person you took a note on.", "inputSchema": schema(json!({ "note": string }), &["note"]) },
-        { "name": "note_answer", "description": "Answer a note once the fix shows in its tab; the service captures its element.", "inputSchema": schema(json!({ "note": string, "text": string }), &["note", "text"]) },
+        { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting.", "inputSchema": schema(json!({ "note": string, "request_revision": count }), &["note"]) },
+        { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "text": string }), &["note", "text"]) },
         { "name": "note_image", "description": "PNG of a note's element as pinned, or your answer's capture.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "answer"] } }), &["note", "image"]) },
         {
             "name": "request_human",

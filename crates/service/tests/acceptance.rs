@@ -4346,25 +4346,42 @@ async fn an_answer_flags_an_element_that_is_gone() {
         .create_note(&tab, &link, snap.revision, "rename this", false)
         .await
         .unwrap();
-    ws.send_notes().await.unwrap();
+    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, request).await.unwrap();
 
     // #950: on another page the note is not missing; it is elsewhere.
     ws.navigate(&tab, &format!("{base}/other.html"))
         .await
         .unwrap();
-    let err = ws.answer_note(&note.note, "here?").await.unwrap_err();
+    let err = ws
+        .answer_note_at(&note.note, request, "here?")
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{err}");
     assert!(err.to_string().contains(&page), "{err}");
     ws.back(&tab).await.unwrap();
-    let answered = ws.answer_note(&note.note, "back").await.unwrap();
+    let answered = ws
+        .answer_note_at(&note.note, request, "back")
+        .await
+        .unwrap();
     assert!(!answered.answer.unwrap().element_missing);
 
     let snap = ws.snapshot(&tab).await.unwrap();
     ws.click(&tab, &ref_of(&snap.content.text, r#"button "Remove it""#))
         .await
         .unwrap();
-    ws.reopen_note(&note.note).await.unwrap();
-    let answered = ws.answer_note(&note.note, "removed it").await.unwrap();
+    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    let stale = ws
+        .answer_note_at(&note.note, request, "removed it")
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::NoteState));
+    let request = reopened.request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let answered = ws
+        .answer_note_at(&note.note, request, "removed it")
+        .await
+        .unwrap();
     let answer = answered.answer.expect("answered");
     assert!(answer.element_missing, "{answer:?}");
     assert!(answer.url.ends_with("/picked-div.html"), "{answer:?}");
@@ -4679,12 +4696,16 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert_eq!(note.r#ref, r#ref);
     assert!(note.screenshot);
 
-    ws.send_notes().await.unwrap();
-    let answer = ws.answer_note(&note.note, "Still here").await.unwrap();
+    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let answer = ws
+        .answer_note_at(&note.note, request, "Still here")
+        .await
+        .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
     ws.click(&tab, &remove).await.unwrap();
     let answer = ws
-        .answer_note(&note.note, "Removed it")
+        .answer_note_at(&note.note, request, "Removed it")
         .await
         .unwrap()
         .answer
@@ -4723,12 +4744,13 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         note.element.text,
         r#"div "Project settings" under heading "Projects""#
     );
-    ws.send_notes().await.unwrap();
+    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, request).await.unwrap();
 
     // The capture is the 200x50 div, not the viewport.
     let answer_is_the_div = async |ws: &mut Client, text: &str| {
         let answer = ws
-            .answer_note(&note.note, text)
+            .answer_note_at(&note.note, request, text)
             .await
             .unwrap()
             .answer
@@ -4753,7 +4775,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         .await
         .unwrap();
     let answer = ws
-        .answer_note(&note.note, "removed")
+        .answer_note_at(&note.note, request, "removed")
         .await
         .unwrap()
         .answer
@@ -4787,10 +4809,14 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
         .create_note(&tab, &r#ref, revision, "This one", false)
         .await
         .unwrap();
-    ws.send_notes().await.unwrap();
+    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, request).await.unwrap();
 
     ws.reload(&tab).await.unwrap();
-    let answer = ws.answer_note(&note.note, "reloaded").await.unwrap();
+    let answer = ws
+        .answer_note_at(&note.note, request, "reloaded")
+        .await
+        .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
 
     let snap = ws.snapshot(&tab).await.unwrap();
@@ -4800,7 +4826,10 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
     )
     .await
     .unwrap();
-    let answer = ws.answer_note(&note.note, "removed").await.unwrap();
+    let answer = ws
+        .answer_note_at(&note.note, request, "removed")
+        .await
+        .unwrap();
     assert!(
         answer.answer.unwrap().element_missing,
         "a lookalike inherited the note"

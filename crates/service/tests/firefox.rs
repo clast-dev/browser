@@ -280,9 +280,22 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
         .unwrap()
         .png;
     assert!(original.starts_with(b"\x89PNG\r\n\x1a\n"));
-    ws.send_tab_notes(&tab).await.unwrap();
-    ws.acknowledge_note(&note.note).await.unwrap();
-    let answered = ws.answer_note(&note.note, "Checked").await.unwrap();
+    let sent = ws.send_tab_notes(&tab).await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    ws.edit_note(&note.note, sent, "Check the revised button")
+        .await
+        .unwrap();
+    let stale = ws.acknowledge_note_at(&note.note, sent).await.unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::NoteState));
+    let latest = ws.list_notes(false).await.unwrap().remove(0);
+    assert_eq!(latest.text, "Check the revised button");
+    let current = latest.request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, current).await.unwrap();
+    let answered = ws
+        .answer_note_at(&note.note, current, "Checked")
+        .await
+        .unwrap();
     assert_eq!(answered.status, NoteStatus::Answered);
     assert!(!answered.answer.unwrap().element_missing);
     let returned = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();

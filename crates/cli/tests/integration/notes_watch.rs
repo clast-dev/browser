@@ -1,5 +1,5 @@
 //! #951: `notes watch` wakes an agent in any harness: it prints a line per
-//! note the person sends, `--once` exits on the first, and it survives a
+//! open request revision, `--once` exits on the first, and it survives a
 //! restart of the service.
 
 use std::path::{Path, PathBuf};
@@ -10,7 +10,9 @@ use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::{Client, Tab, session_key};
 use clast_browser_service::Service;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::task::{JoinHandle, JoinSet};
 
 /// A service on its own runtime, so stopping it closes every connection,
 /// as a daemon restart does.
@@ -124,19 +126,24 @@ async fn watch_prints_the_open_notes_then_each_note_sent() {
     let (mut child, mut lines) = watch(&state, &[("CLAST_BROWSER_TOKEN", &grant.token)], &[]);
     // A note sent before the watch started is still waiting.
     let first = line(&mut lines, Duration::from_secs(10)).await;
-    assert_eq!(first, format!("note\t{before}\t{}\topen", tab.0));
+    assert_eq!(first, format!("note\t{before}\t{}\topen\t2", tab.0));
     for _ in 0..3 {
         let note = send(&mut person, &tab).await;
         let got = line(&mut lines, Duration::from_secs(1)).await;
-        assert_eq!(got, format!("note\t{note}\t{}\topen", tab.0));
+        assert_eq!(got, format!("note\t{note}\t{}\topen\t2", tab.0));
     }
-    // An agent's acknowledgement is no news. (Reopening needs an answer,
-    // whose capture the fake engine cannot take; it is `open` again, the
-    // status every printed line has.)
-    person.acknowledge_note(&before).await.unwrap();
+    person.edit_note(&before, 2, "make it green").await.unwrap();
+    assert_eq!(
+        line(&mut lines, Duration::from_secs(1)).await,
+        format!("note\t{before}\t{}\topen\t3", tab.0)
+    );
+
+    // Saving unchanged text and acknowledging the request do not wake the watch.
+    person.edit_note(&before, 3, "make it green").await.unwrap();
+    person.acknowledge_note_at(&before, 3).await.unwrap();
     let next = send(&mut person, &tab).await;
     let got = line(&mut lines, Duration::from_secs(1)).await;
-    assert_eq!(got, format!("note\t{next}\t{}\topen", tab.0));
+    assert_eq!(got, format!("note\t{next}\t{}\topen\t2", tab.0));
     assert!(child.try_wait().unwrap().is_none(), "it keeps running");
 }
 
@@ -162,7 +169,10 @@ async fn once_exits_on_the_first_note() {
         serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
     assert_eq!(
         got,
-        serde_json::json!({ "event": "note_changed", "note": note, "tab": tab.0, "status": "open" })
+        serde_json::json!({
+            "event": "note_changed", "note": note, "tab": tab.0, "status": "open",
+            "request_revision": 2
+        })
     );
     let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
         .await
@@ -183,7 +193,7 @@ async fn once_exits_on_the_first_note() {
     assert!(child.try_wait().unwrap().is_none());
     let note = send(&mut person, &other).await;
     let got = line(&mut lines, Duration::from_secs(1)).await;
-    assert_eq!(got, format!("note\t{note}\t{}\topen", other.0));
+    assert_eq!(got, format!("note\t{note}\t{}\topen\t2", other.0));
     let status = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     assert!(status.expect("exits").unwrap().success());
 }
@@ -212,7 +222,7 @@ async fn watch_finds_the_harness_session_again_after_a_restart() {
     // No token: it resumes the harness session's workspace, as MCP does.
     let (mut child, mut lines) = watch(&state, &thread, &[]);
     let first = line(&mut lines, Duration::from_secs(10)).await;
-    assert_eq!(first, format!("note\t{before}\t{}\topen", tab.0));
+    assert_eq!(first, format!("note\t{before}\t{}\topen\t2", tab.0));
 
     drop(person);
     drop(daemon);
@@ -238,8 +248,76 @@ async fn watch_finds_the_harness_session_again_after_a_restart() {
         .unwrap();
     let note = send(&mut person, &tab).await;
     let got = line(&mut lines, Duration::from_secs(1)).await;
-    assert_eq!(got, format!("note\t{note}\t{}\topen", tab.0));
+    assert_eq!(got, format!("note\t{note}\t{}\topen\t2", tab.0));
     assert!(child.try_wait().unwrap().is_none());
+}
+
+/// A socket the watch can lose without losing its workspace or notes.
+fn relay(socket: &Path, service: PathBuf) -> JoinHandle<()> {
+    let relay = UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let (mut client, _) = relay.accept().await.unwrap();
+            let mut daemon = UnixStream::connect(&service).await.unwrap();
+            connections.spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+            });
+        }
+    })
+}
+
+#[tokio::test]
+async fn watch_reconnect_shows_only_the_new_request_revision_in_the_same_workspace() {
+    let (_dir, state) = state_dir();
+    let _daemon = Daemon::start(&state);
+    let service = state.join("browser.sock");
+    let grant = owner(&state).await.create_workspace().await.unwrap();
+    let mut person = Client::connect(&service, &grant.token).await.unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let edited = send(&mut person, &tab).await;
+    let unchanged = send(&mut person, &tab).await;
+
+    let socket = state.join("relay.sock");
+    let proxy = relay(&socket, service.clone());
+    let (_child, mut lines) = watch(
+        &state,
+        &[
+            ("CLAST_BROWSER_TOKEN", &grant.token),
+            ("CLAST_BROWSER_SOCKET", socket.to_str().unwrap()),
+        ],
+        &[],
+    );
+    for note in [&edited, &unchanged] {
+        assert_eq!(
+            line(&mut lines, Duration::from_secs(10)).await,
+            format!("note\t{note}\t{}\topen\t2", tab.0)
+        );
+    }
+
+    proxy.abort();
+    let _ = proxy.await;
+    std::fs::remove_file(&socket).unwrap();
+    person.edit_note(&edited, 2, "make it green").await.unwrap();
+    let proxy = relay(&socket, service);
+    assert_eq!(
+        line(&mut lines, Duration::from_secs(5)).await,
+        format!("note\t{edited}\t{}\topen\t3", tab.0)
+    );
+    let missed = line(&mut lines, Duration::from_secs(1)).await;
+    assert!(
+        missed.starts_with("notes_missed\treconnected\t"),
+        "{missed}"
+    );
+    let next = send(&mut person, &tab).await;
+    assert_eq!(
+        line(&mut lines, Duration::from_secs(1)).await,
+        format!("note\t{next}\t{}\topen\t2", tab.0)
+    );
+    proxy.abort();
 }
 
 #[tokio::test]

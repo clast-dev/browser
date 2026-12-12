@@ -289,7 +289,45 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         agent.list_notes(false).await.unwrap()[0].status,
         NoteStatus::Open
     );
-    agent.answer_note(&id, "Confirmed").await.unwrap();
+    let direct = agent.answer_note(&id, "Before pickup").await.unwrap_err();
+    assert_eq!(direct.code(), Some(ErrorCode::NoteState));
+    let first = agent.list_notes(false).await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    let mut person = Client::connect(&endpoint.socket, endpoint.host_token.as_deref().unwrap())
+        .await
+        .unwrap();
+    let saved = person
+        .edit_note(&id, first, "Check the revised confirmation")
+        .await
+        .unwrap();
+    let current = saved.request_revision.unwrap();
+    assert!(current > first);
+    let stale = agent.acknowledge_note_at(&id, first).await.unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::NoteState));
+    let stale = agent
+        .answer_note_at(&id, first, "Old request")
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::NoteState));
+    drop(agent);
+    let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
+    assert_eq!(agent.list_notes(false).await.unwrap()[0], saved);
+    let direct = agent
+        .answer_note_at(&id, current, "Before pickup")
+        .await
+        .unwrap_err();
+    assert_eq!(direct.code(), Some(ErrorCode::NoteState));
+    agent.acknowledge_note_at(&id, current).await.unwrap();
+    let late = person
+        .edit_note(&id, current, "Keep this private")
+        .await
+        .unwrap_err();
+    assert_eq!(late.code(), Some(ErrorCode::NoteState));
+    agent
+        .answer_note_at(&id, current, "Confirmed")
+        .await
+        .unwrap();
     until(&mut session, |frame, _| {
         frame.notes().capture(&id).is_some()
     })
@@ -337,7 +375,15 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             .frame()
             .note_elsewhere(&session.frame().notes().items()[0])
     );
-    let err = agent.answer_note(&id, "Here?").await.unwrap_err();
+    let reopened = agent.list_notes(false).await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    assert!(reopened > current);
+    agent.acknowledge_note_at(&id, reopened).await.unwrap();
+    let err = agent
+        .answer_note_at(&id, reopened, "Here?")
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::WrongPage), "{err}");
 
     // Go to page brings the tab back to the note's page and opens it.
@@ -354,7 +400,10 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             && !frame.note_elsewhere(note)
     })
     .await;
-    agent.answer_note(&id, "Confirmed again").await.unwrap();
+    agent
+        .answer_note_at(&id, reopened, "Confirmed again")
+        .await
+        .unwrap();
     // The new answer's image arrives after the list, off the request path.
     until(&mut session, |frame, _| {
         let note = &frame.notes().items()[0];
@@ -371,6 +420,18 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             .missing(&session.frame().notes().items()[0])
     );
     assert!(session.frame().notes().unavailable().is_none());
+    let follow = person
+        .follow_up_note(&id, "Keep this private")
+        .await
+        .unwrap();
+    assert_eq!(follow.status, NoteStatus::Draft);
+    assert!(follow.answer.is_none());
+    assert_eq!(agent.list_notes(false).await.unwrap().len(), 1);
+    let image = person
+        .note_image(&follow.note, clast_browser_sdk::NoteImage::Pinned)
+        .await
+        .unwrap();
+    assert_eq!(image.png, pinned.png);
 }
 
 #[tokio::test]
