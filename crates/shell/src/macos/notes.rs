@@ -409,7 +409,7 @@ impl Shell {
         let resolved = note.status == NoteStatus::Resolved;
         let opened = self.frame.notes().opened() == Some(id.as_str());
         let loading = self.frame.notes().loading_images;
-        let height = if opened { 64. } else { 48. };
+        let height = if opened { 180. } else { 96. };
         // On another page the element is not missing, only elsewhere (#950).
         let elsewhere = self.frame.note_elsewhere(note);
         let missing = !elsewhere && self.frame.notes().missing(note);
@@ -514,7 +514,7 @@ impl Shell {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .when(
-                        note.answer.as_ref().is_some_and(|a| a.element_missing),
+                        opened || note.answer.as_ref().is_some_and(|a| a.element_missing),
                         |row| row.flex_col(),
                     )
                     .child(thumbnail(
@@ -532,7 +532,7 @@ impl Shell {
                         row.child(thumbnail(
                             label,
                             self.notes.images.get(&id),
-                            if answer.element_missing { 96. } else { height },
+                            height,
                             loading,
                         ))
                     }),
@@ -607,6 +607,15 @@ fn thumbnail(
             "Capture unavailable"
         });
     };
+    // The PNG's IHDR dimensions reserve space without decoding offscreen images.
+    let ratio = match image.png.get(16..24) {
+        Some(&[a, b, c, d, e, f, g, h]) => {
+            let width = u32::from_be_bytes([a, b, c, d]);
+            let height = u32::from_be_bytes([e, f, g, h]);
+            width.max(1) as f32 / height.max(1) as f32
+        }
+        _ => 1.,
+    };
     let image = image.image.clone();
     // GPUI starts decoding in img's layout pass. Only lay out visible thumbnails.
     slot.child(
@@ -635,7 +644,8 @@ fn thumbnail(
             },
         )
         .w_full()
-        .h(px(height)),
+        .aspect_ratio(ratio)
+        .max_h(px(height)),
     )
 }
 

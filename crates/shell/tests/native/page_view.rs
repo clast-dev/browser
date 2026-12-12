@@ -1183,6 +1183,7 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
+    capture_note_state(cx, &native, "note-waiting").await;
     let id = note.clone();
     agent = runtime
         .spawn(async move {
@@ -1198,6 +1199,7 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
+    capture_note_state(cx, &native, "note-picked-up").await;
     let id = note.clone();
     agent = runtime
         .spawn(async move {
@@ -1225,12 +1227,7 @@ async fn notes_follow_the_active_tab(
         },
     )
     .await;
-    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
-        cx.background_executor()
-            .timer(Duration::from_millis(300))
-            .await;
-        capture(&native, "note-answered");
-    }
+    capture_note_state(cx, &native, "note-answered").await;
 
     // Reload restores the picked heading. A new answer should pair the
     // current element with the original, even after the viewport fallback.
@@ -1266,12 +1263,68 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
-    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
-        cx.background_executor()
-            .timer(Duration::from_millis(300))
-            .await;
-        capture(&native, "note-paired");
+    capture_note_state(cx, &native, "note-expanded").await;
+    click(&chrome, right, NOTE_CARD.1);
+    wait_for(cx, "close the note for side-by-side previews", |cx| {
+        opened(cx).is_none().then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-paired").await;
+    // Pick a plain heading, then remove it while the composer is open.
+    let page = mounted(cx, window).unwrap();
+    click(
+        &chrome,
+        chrome.bounds().size.width - PICK_FROM_RIGHT,
+        TOOLBAR_Y,
+    );
+    wait_for(cx, "pick for a text-only note", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            matches!(
+                frame.notes().picker(&frame.active()?.tab),
+                Some(PickerState::Picking)
+            )
+            .then_some(())
+        })
+    })
+    .await;
+    let center = javascript(&page, "(() => { const r = document.querySelector('h1').getBoundingClientRect(); return [r.x + 20, r.y + r.height / 2].join(','); })()").await;
+    let (x, y) = center.split_once(',').unwrap();
+    click(&page, x.parse().unwrap(), y.parse().unwrap());
+    wait_for(cx, "second note composer", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            matches!(
+                frame.notes().picker(&frame.active()?.tab),
+                Some(PickerState::Picked { .. })
+            )
+            .then_some(())
+        })
+    })
+    .await;
+    javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
+    {
+        let mut clipboard = Clipboard::save();
+        clipboard.write("The heading disappeared");
+        key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    key(&native, "\r", 36, NSEventModifierFlags::Command);
+    wait_for(cx, "failed WebKit capture keeps a text-only draft", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            let item = notes
+                .items()
+                .iter()
+                .find(|item| item.text == "The heading disappeared")?;
+            (item.status == NoteStatus::Draft
+                && !item.screenshot
+                && notes.pinned_capture(&item.note).is_none())
+            .then_some(())
+        })
+    })
+    .await;
+    println!("ok failed_webkit_capture_keeps_text_only_draft");
+    capture_note_state(cx, &native, "note-text-only").await;
 
     let closing = second.clone();
     runtime
@@ -1290,6 +1343,15 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     println!("ok notes_follow_the_active_tab");
+}
+
+async fn capture_note_state(cx: &mut AsyncApp, native: &NSWindow, name: &str) {
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(native, name);
+    }
 }
 
 fn has_marker_overlay(page: &WKWebView) -> bool {
