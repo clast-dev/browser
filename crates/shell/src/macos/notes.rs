@@ -23,7 +23,7 @@ pub(super) struct NotesUi {
     others: bool,
     editors: HashMap<String, Composer>,
     images: HashMap<String, AnswerImage>,
-    /// Pinned captures, shown when an open note's element is missing.
+    /// Originals stay cached across answer changes.
     pinned: HashMap<String, AnswerImage>,
 }
 
@@ -76,8 +76,6 @@ impl NotesUi {
                     .entry(note.note.clone())
                     .or_insert_with(|| AnswerImage::new(png));
             }
-        }
-        for note in next.notes().items() {
             if let Some(png) = next.notes().capture(&note.note) {
                 self.images
                     .entry(note.note.clone())
@@ -399,8 +397,9 @@ impl Shell {
 
     fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let status = match note.status {
-            NoteStatus::Draft => "Queued",
-            NoteStatus::Open | NoteStatus::Acknowledged => "Sent",
+            NoteStatus::Draft => "Private",
+            NoteStatus::Open => "Waiting",
+            NoteStatus::Acknowledged => "Picked up",
             NoteStatus::Answered => "Answered",
             NoteStatus::Resolved => "Resolved",
             _ => "Unknown",
@@ -409,15 +408,26 @@ impl Shell {
         let id = note.note.clone();
         let resolved = note.status == NoteStatus::Resolved;
         let opened = self.frame.notes().opened() == Some(id.as_str());
+        let loading = self.frame.notes().loading_images;
+        let height = if opened { 64. } else { 48. };
         // On another page the element is not missing, only elsewhere (#950).
         let elsewhere = self.frame.note_elsewhere(note);
         let missing = !elsewhere && self.frame.notes().missing(note);
-        let closed = !self.frame.tabs().iter().any(|open| open.tab.0 == note.tab);
+        let destination = self.frame.tabs().iter().find(|open| open.tab.0 == note.tab);
+        let closed = destination.is_none();
+        let title = destination.map_or("Tab closed", |entry| {
+            if entry.title.is_empty() {
+                &entry.url
+            } else {
+                &entry.title
+            }
+        });
         let open = (!opened).then(|| id.clone());
         let go_to = id.clone();
         let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -455,14 +465,16 @@ impl Shell {
                             .child(id.clone()),
                     )
                     .child(status)
-                    .when(missing, |row| {
-                        let label = if closed {
-                            "Tab closed"
-                        } else {
-                            "Element missing"
-                        };
-                        row.child(div().text_color(theme.danger).child(label))
+                    .when(missing && !closed, |row| {
+                        row.child(div().text_color(theme.danger).child("Element missing"))
                     }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(format!("{} · {title}", note.tab)),
             )
             .child(div().text_sm().whitespace_normal().child(note.text.clone()))
             .when(elsewhere, |card| {
@@ -478,7 +490,7 @@ impl Shell {
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("On {}", note.url)),
+                                .child(format!("Different page · {}", note.url)),
                         )
                         .child(
                             Button::new(SharedString::from(format!("note-go-{id}")))
@@ -495,33 +507,35 @@ impl Shell {
                         ),
                 )
             })
-            .when_some(
-                self.notes
-                    .pinned
-                    .get(&id)
-                    .filter(|_| opened && missing)
-                    .map(|pinned| pinned.image.clone()),
-                |card, image| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("The element when the note was written:"),
-                            )
-                            .child(
-                                img(image)
-                                    .w_full()
-                                    .max_h(px(180.))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded_sm(),
-                            ),
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(
+                        note.answer.as_ref().is_some_and(|a| a.element_missing),
+                        |row| row.flex_col(),
                     )
-                },
+                    .child(thumbnail(
+                        "Original",
+                        self.notes.pinned.get(&id),
+                        height,
+                        note.screenshot && loading,
+                    ))
+                    .when_some(note.answer.as_ref(), |row, answer| {
+                        let label = if answer.element_missing {
+                            "Returned · viewport"
+                        } else {
+                            "Returned"
+                        };
+                        row.child(thumbnail(
+                            label,
+                            self.notes.images.get(&id),
+                            if answer.element_missing { 96. } else { height },
+                            loading,
+                        ))
+                    }),
             )
             .when_some(note.answer.as_ref(), |card, answer| {
                 card.child(
@@ -538,21 +552,6 @@ impl Shell {
                                 .text_sm()
                                 .whitespace_normal()
                                 .child(answer.text.clone()),
-                        )
-                        .when_some(
-                            self.notes
-                                .images
-                                .get(&id)
-                                .map(|answer| answer.image.clone()),
-                            |answer, image| {
-                                answer.child(
-                                    img(image)
-                                        .w_full()
-                                        .max_h(px(180.))
-                                        .object_fit(ObjectFit::Contain)
-                                        .rounded_sm(),
-                                )
-                            },
                         )
                         .when(answer.element_missing, |answer| {
                             answer.child(
@@ -587,6 +586,59 @@ impl Shell {
             )
     }
 }
+
+fn thumbnail(
+    label: &'static str,
+    image: Option<&AnswerImage>,
+    height: f32,
+    loading: bool,
+) -> impl IntoElement {
+    let slot = div()
+        .flex()
+        .flex_col()
+        .flex_grow(1.)
+        .min_w_0()
+        .gap_1()
+        .child(label);
+    let Some(image) = image else {
+        return slot.child(if loading {
+            "Loading…"
+        } else {
+            "Capture unavailable"
+        });
+    };
+    let image = image.image.clone();
+    // GPUI starts decoding in img's layout pass. Only lay out visible thumbnails.
+    slot.child(
+        gpui::canvas(
+            move |bounds, window, cx| {
+                if !window.content_mask().bounds.intersects(&bounds) {
+                    return None;
+                }
+                let mut element = img(image)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .aspect_ratio(bounds.size.width / bounds.size.height)
+                    .object_fit(ObjectFit::Contain)
+                    .rounded_sm()
+                    .into_any_element();
+                element.layout_as_root(bounds.size.map(gpui::AvailableSpace::Definite), window, cx);
+                element.prepaint_at(bounds.origin, window, cx);
+                Some(element)
+            },
+            |bounds, element, window, cx| {
+                if let Some(mut element) = element {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        element.paint(window, cx);
+                    });
+                }
+            },
+        )
+        .w_full()
+        .h(px(height)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

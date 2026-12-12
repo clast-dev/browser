@@ -1004,8 +1004,10 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {
             let note = shell.frame().notes().items().first()?;
-            (note.status == NoteStatus::Draft && note.text == "Check the counter heading")
-                .then_some(())
+            (note.status == NoteStatus::Draft
+                && note.text == "Check the counter heading"
+                && shell.frame().notes().pinned_capture(&note.note).is_some())
+            .then_some(())
         })
     })
     .await;
@@ -1036,6 +1038,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
             .await;
     }
 
+    capture(&native, "note-private");
     // Opening the note scrolls back to its element and outlines it.
     javascript(&page, "document.body.insertAdjacentHTML('beforeend', '<div style=\"height: 3000px\"></div>'); scrollTo(0, 2000); String(scrollY)").await;
     click(
@@ -1169,6 +1172,106 @@ async fn notes_follow_the_active_tab(
         .timer(Duration::from_millis(300))
         .await;
     capture(&native, "notes-back-on-its-tab");
+
+    let original = cx.read_entity(shell, |shell, _| {
+        shell.frame().notes().pinned_capture(&note).unwrap().clone()
+    });
+    click(&chrome, right, 68.);
+    wait_for(cx, "sending publishes the draft", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().notes().items().first()?.status == NoteStatus::Open).then_some(())
+        })
+    })
+    .await;
+    let id = note.clone();
+    agent = runtime
+        .spawn(async move {
+            agent.acknowledge_note(&id).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the agent picked up the note", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().notes().items().first()?.status == NoteStatus::Acknowledged)
+                .then_some(())
+        })
+    })
+    .await;
+    let id = note.clone();
+    agent = runtime
+        .spawn(async move {
+            agent
+                .answer_note(&id, "Removed the counter heading")
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(
+        cx,
+        "the viewport answer appears beside the original",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                let item = notes.items().first()?;
+                (item.status == NoteStatus::Answered
+                    && item.answer.as_ref()?.element_missing
+                    && notes.capture(&note).is_some()
+                    && notes.pinned_capture(&note) == Some(&original))
+                .then_some(())
+            })
+        },
+    )
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(&native, "note-answered");
+    }
+
+    // Reload restores the picked heading. A new answer should pair the
+    // current element with the original, even after the viewport fallback.
+    let id = note.clone();
+    agent = runtime
+        .spawn(async move {
+            agent.reload(&first).await.unwrap();
+            let item = agent
+                .list_notes(false)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|item| item.note == id)
+                .unwrap();
+            assert_eq!(item.tab, first.0);
+            assert_eq!(item.status, NoteStatus::Answered);
+            agent
+                .answer_note(&id, "Restored the counter heading")
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "both element images after reload", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            let answer = notes.items().first()?.answer.as_ref()?;
+            (!answer.element_missing
+                && notes.capture(&note).is_some()
+                && notes.pinned_capture(&note) == Some(&original))
+            .then_some(())
+        })
+    })
+    .await;
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(&native, "note-paired");
+    }
 
     let closing = second.clone();
     runtime

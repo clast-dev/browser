@@ -55,7 +55,8 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                     return;
                 }
                 let button = if request.starts_with("GET /notes ") {
-                    "<button style='background:#d99a41'>Confirm purchase</button>"
+                    "<button style='background:#d99a41'>Confirm purchase</button>
+                     <button onclick='this.previousElementSibling.remove()'>Remove target</button>"
                 } else {
                     ""
                 };
@@ -158,11 +159,40 @@ async fn an_agent_opened_first_tab_starts_dev_server_discovery() {
 }
 
 #[tokio::test]
-async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() {
-    let (_daemon, endpoint) = start_daemon().await;
+async fn a_failed_send_keeps_a_text_only_draft_private() {
+    let (daemon, endpoint) = start_daemon().await;
     let base = fixtures(Arc::new(SlowPage::default())).await;
-    let token = endpoint.token.as_deref().unwrap();
     let mut session = Session::connect(&endpoint).await.unwrap();
+    let (tab, mut driver, remove) = pick_confirmation(&mut session, &endpoint, &base).await;
+    // The target disappears between picking and saving. The capture fails,
+    // but the picked reference still belongs to the same document.
+    driver.click(&tab, &remove).await.unwrap();
+    session
+        .act(Action::Notes(NotesAction::Queue {
+            tab: tab.clone(),
+            text: "Text only".into(),
+        }))
+        .await
+        .unwrap();
+    let draft = session.frame().notes().items()[0].clone();
+    assert_eq!(draft.text, "Text only");
+    assert!(!draft.screenshot);
+    drop(daemon);
+    assert!(
+        session
+            .act(Action::Notes(NotesAction::Send(tab)))
+            .await
+            .is_err()
+    );
+    assert_eq!(session.frame().notes().items(), &[draft]);
+    assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Draft);
+}
+
+async fn pick_confirmation(
+    session: &mut Session,
+    endpoint: &Endpoint,
+    base: &str,
+) -> (Tab, Client, String) {
     session.act(Action::Open).await.unwrap();
     let tab = session.frame().active().unwrap().tab.clone();
     let page = format!("{base}/notes");
@@ -170,7 +200,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .act(Action::Submit(tab.clone(), page.clone()))
         .await
         .unwrap();
-    until(&mut session, |frame, _| {
+    until(session, |frame, _| {
         frame
             .active()
             .is_some_and(|tab| !tab.loading && tab.url == page)
@@ -183,28 +213,42 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     let host = endpoint.host_token.as_deref().unwrap();
     let mut driver = Client::connect(&endpoint.socket, host).await.unwrap();
     let snap = driver.snapshot(&tab).await.unwrap();
-    let reference = snap
-        .content
-        .text
-        .lines()
-        .find(|line| line.contains("Confirm purchase"))
-        .unwrap()
-        .split_once("[ref=")
-        .unwrap()
-        .1
-        .split(']')
-        .next()
-        .unwrap();
+    let reference = |name: &str| {
+        snap.content
+            .text
+            .lines()
+            .find(|line| line.contains(name))
+            .unwrap()
+            .split_once("[ref=")
+            .unwrap()
+            .1
+            .split(']')
+            .next()
+            .unwrap()
+    };
     session
         .act(Action::Notes(NotesAction::StartPick(tab.clone())))
         .await
         .unwrap();
     driver.take_over(&tab).await.unwrap();
-    driver.click(&tab, reference).await.unwrap();
-    until(&mut session, |frame, _| {
+    driver
+        .click(&tab, reference("Confirm purchase"))
+        .await
+        .unwrap();
+    until(session, |frame, _| {
         matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))
     })
     .await;
+    (tab, driver, reference("Remove target").to_owned())
+}
+
+#[tokio::test]
+async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() {
+    let (_daemon, endpoint) = start_daemon().await;
+    let base = fixtures(Arc::new(SlowPage::default())).await;
+    let token = endpoint.token.as_deref().unwrap();
+    let mut session = Session::connect(&endpoint).await.unwrap();
+    let (tab, mut driver, _) = pick_confirmation(&mut session, &endpoint, &base).await;
     session
         .act(Action::Notes(NotesAction::Queue {
             tab: tab.clone(),
@@ -218,6 +262,12 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     drop(driver);
     assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Draft);
     let id = session.frame().notes().items()[0].note.clone();
+    until(&mut session, |frame, _| {
+        frame.notes().pinned_capture(&id).is_some()
+    })
+    .await;
+    assert_eq!(session.frame().notes().opened(), None);
+    let original = session.frame().notes().pinned_capture(&id).unwrap().clone();
     drop(session);
 
     let mut session = Session::connect(&endpoint).await.unwrap();
@@ -230,6 +280,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .await
         .unwrap();
     assert!(pinned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(*original, pinned.png);
     session
         .act(Action::Notes(NotesAction::Send(tab.clone())))
         .await
@@ -245,6 +296,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     .await;
     let notes = session.frame().notes();
     assert_eq!(notes.items()[0].status, NoteStatus::Answered);
+    assert_eq!(notes.pinned_capture(&id), Some(&original));
     assert!(
         notes
             .capture(&id)
