@@ -22,6 +22,8 @@ pub(super) struct NotesUi {
     /// The Other tabs group is expanded; it starts collapsed.
     others: bool,
     editors: HashMap<String, Composer>,
+    // An answer may be replaced while its capture is open.
+    capture_focus: HashMap<String, [FocusHandle; 2]>,
     images: HashMap<String, AnswerImage>,
     /// Originals stay cached across answer changes.
     pinned: HashMap<String, AnswerImage>,
@@ -35,11 +37,13 @@ struct Composer {
 struct AnswerImage {
     png: Arc<Vec<u8>>,
     image: Arc<Image>,
+    focus: FocusHandle,
 }
 
 impl AnswerImage {
-    fn new(png: &Arc<Vec<u8>>) -> Self {
+    fn new(png: &Arc<Vec<u8>>, focus: &FocusHandle) -> Self {
         Self {
+            focus: focus.clone(),
             png: png.clone(),
             image: Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone())),
         }
@@ -70,16 +74,22 @@ impl NotesUi {
                 .pinned_capture(id)
                 .is_some_and(|current| Arc::ptr_eq(&image.png, current))
         });
+        self.capture_focus
+            .retain(|id, _| next.notes().items().iter().any(|note| &note.note == id));
         for note in next.notes().items() {
+            let focus = self
+                .capture_focus
+                .entry(note.note.clone())
+                .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             if let Some(png) = next.notes().pinned_capture(&note.note) {
                 self.pinned
                     .entry(note.note.clone())
-                    .or_insert_with(|| AnswerImage::new(png));
+                    .or_insert_with(|| AnswerImage::new(png, &focus[0]));
             }
             if let Some(png) = next.notes().capture(&note.note) {
                 self.images
                     .entry(note.note.clone())
-                    .or_insert_with(|| AnswerImage::new(png));
+                    .or_insert_with(|| AnswerImage::new(png, &focus[1]));
             }
         }
         for entry in next.tabs() {
@@ -522,6 +532,9 @@ impl Shell {
                         self.notes.pinned.get(&id),
                         height,
                         note.screenshot && loading,
+                        note,
+                        false,
+                        cx,
                     ))
                     .when_some(note.answer.as_ref(), |row, answer| {
                         let label = if answer.element_missing {
@@ -534,6 +547,9 @@ impl Shell {
                             self.notes.images.get(&id),
                             height,
                             loading,
+                            note,
+                            true,
+                            cx,
                         ))
                     }),
             )
@@ -592,6 +608,9 @@ fn thumbnail(
     image: Option<&AnswerImage>,
     height: f32,
     loading: bool,
+    note: &Note,
+    after: bool,
+    cx: &mut Context<Shell>,
 ) -> impl IntoElement {
     let slot = div()
         .flex()
@@ -601,22 +620,45 @@ fn thumbnail(
         .gap_1()
         .child(label);
     let Some(image) = image else {
-        return slot.child(if loading {
-            "Loading…"
-        } else {
-            "Capture unavailable"
-        });
+        return slot
+            .child(if loading {
+                "Loading…"
+            } else {
+                "Capture unavailable"
+            })
+            .into_any_element();
     };
     // The PNG's IHDR dimensions reserve space without decoding offscreen images.
-    let ratio = match image.png.get(16..24) {
-        Some(&[a, b, c, d, e, f, g, h]) => {
-            let width = u32::from_be_bytes([a, b, c, d]);
-            let height = u32::from_be_bytes([e, f, g, h]);
-            width.max(1) as f32 / height.max(1) as f32
-        }
-        _ => 1.,
+    let ratio = match super::viewer::dimensions(&image.png) {
+        Ok((width, height)) => width as f32 / height as f32,
+        Err(message) => return slot.child(message).into_any_element(),
     };
+    let focus = image.focus.clone();
     let image = image.image.clone();
+    let id = note.note.clone();
+    let key_id = id.clone();
+    let side = if after { "after" } else { "before" };
+    let selector = format!("note-{side}-{id}");
+    let slot = slot
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .track_focus(&focus)
+        .cursor_pointer()
+        .rounded_sm()
+        .focus_visible(|s| s.bg(theme::SURFACE_3))
+        .hover(|s| s.text_color(theme::FG))
+        .on_key_down(
+            cx.listener(move |shell, key: &gpui::KeyDownEvent, window, cx| {
+                if matches!(key.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    shell.open_capture(&key_id, after, window, cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |shell, _, window, cx| {
+            cx.stop_propagation();
+            shell.open_capture(&id, after, window, cx);
+        }));
     // GPUI starts decoding in img's layout pass. Only lay out visible thumbnails.
     slot.child(
         gpui::canvas(
@@ -647,6 +689,33 @@ fn thumbnail(
         .aspect_ratio(ratio)
         .max_h(px(height)),
     )
+    .into_any_element()
+}
+
+impl Shell {
+    fn open_capture(&mut self, id: &str, after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .find(|note| note.note == id)
+        else {
+            return;
+        };
+        let images = [self.notes.pinned.get(id), self.notes.images.get(id)];
+        let Some(origin) = images[usize::from(after)] else {
+            return;
+        };
+        self.open_viewer(
+            note.text.clone(),
+            images.map(|image| image.map(|i| i.image.clone())),
+            after,
+            origin.focus.clone(),
+            window,
+            cx,
+        );
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ mod site_import;
 mod site_signin;
 mod theme;
 mod usage;
+mod viewer;
 mod watch;
 
 use std::path::PathBuf;
@@ -742,6 +743,7 @@ pub struct Shell {
     settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
+    viewer: Option<viewer::Viewer>,
     activity: ActivityUi,
     usage: usage::UsageUi,
     pairing: PairingUi,
@@ -846,6 +848,12 @@ impl Shell {
         let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx, escape| {
             entity
                 .update(cx, |shell, cx| {
+                    if shell.viewer.is_some() {
+                        if escape {
+                            shell.close_viewer(window, cx);
+                        }
+                        return escape;
+                    }
                     if escape && shell.usage.open {
                         shell.toggle_usage(cx);
                         return true;
@@ -940,6 +948,7 @@ impl Shell {
             settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
+            viewer: None,
             activity: ActivityUi::default(),
             usage: usage::UsageUi::default(),
             pairing: PairingUi::default(),
@@ -1633,12 +1642,14 @@ impl Shell {
                 return;
             }
             Update::Restarting => {
+                self.close_viewer(window, cx);
                 self.disconnect(None);
                 self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
             }
             Update::Disconnected(error) => {
+                self.close_viewer(window, cx);
                 self.disconnect(Some(error));
                 self.sync_joins(None, window, cx);
                 cx.notify();
@@ -1654,7 +1665,7 @@ impl Shell {
                     update,
                     WatchUpdate::Driving | WatchUpdate::Clicked | WatchUpdate::Dialog(..)
                 );
-                if landed && self.watch_view.page_has_keys() {
+                if landed && self.viewer.is_none() && self.watch_view.page_has_keys() {
                     focus_chrome(window);
                     let focus = self.page_keys.read(cx).focus.clone();
                     focus.focus(window, cx);
@@ -1683,6 +1694,9 @@ impl Shell {
             && let Some(index) = frame.tabs().iter().position(|tab| tab.tab == active.tab)
         {
             self.tab_scroll.scroll_to_item(index);
+        }
+        if selected {
+            self.close_viewer(window, cx);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
         let before: Vec<Tab> = self
@@ -1723,7 +1737,7 @@ impl Shell {
                 }
             }
         }
-        if let Some(focus) = note_focus {
+        if let Some(focus) = note_focus.filter(|_| self.viewer.is_none()) {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
             focus_chrome(window);
@@ -1761,7 +1775,11 @@ impl Shell {
         bounds: Bounds<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if !self.guest.layout(window, bounds, self.showing.as_mut()) {
+        let viewing = self.viewer.is_some();
+        if !self
+            .guest
+            .layout(window, bounds, self.showing.as_mut().filter(|_| !viewing))
+        {
             self.stop_showing();
             self.error =
                 Some("Could not watch the tab: AppKit input monitoring is unavailable.".into());
@@ -1771,7 +1789,7 @@ impl Shell {
         let watching = self.watching.is_some() || self.showing.is_some();
         let covered =
             self.frame.shows_new_tab() || self.settings_open() || self.history_open() || watching;
-        let frame = self.shown_frame().cloned();
+        let frame = self.shown_frame().filter(|_| !viewing).cloned();
         let drive = self.watch_drive().cloned();
         let driving = self.driving();
         self.watch_view
@@ -1779,14 +1797,14 @@ impl Shell {
         self.page_keys.update(cx, |keys, _| {
             keys.set_drive(drive.filter(|_| frame.is_some()))
         });
-        if let Err(error) = self.page.layout(window, bounds, active, covered) {
+        if let Err(error) = self.page.layout(window, bounds, active, covered || viewing) {
             self.inspection_failed(&error);
             cx.notify();
         }
         // A woken tab may fall back to Safari inspection. This rebuilds the
         // menus only when the checkmark changes.
         self.sync_menus(cx);
-        if self.page.is_mounted() {
+        if !viewing && self.page.is_mounted() {
             self.wake_on_selection = false;
             if self.focus_page_on_mount && (self.page.has_focus(window) || self.page.focus()) {
                 self.focus_page_on_mount = false;
@@ -2156,7 +2174,7 @@ fn connect_undo_menu() {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
         let back = active.is_some_and(|tab| tab.can_go_back);
@@ -2182,73 +2200,83 @@ impl Render for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(theme::TEXT_SM)
-            .key_context("BrowserShell")
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|shell, _: &FocusAddress, window, cx| shell.focus_address(window, cx)),
-            )
-            .on_action(cx.listener(|shell, _: &FocusPage, window, cx| shell.focus_page(window, cx)))
-            // Without a known agents' token (only CLAST_BROWSER_HOST_TOKEN
-            // was set) the item has no handler, so the menu shows it disabled.
-            .when(self.workspace_token.is_some(), |frame| {
-                frame.on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
-                    if let Some(token) = &shell.workspace_token {
-                        copy_token(&NSPasteboard::generalPasteboard(), token);
-                    }
-                }))
-            })
-            .when(self.connected, |frame| {
-                frame.on_action(cx.listener(|shell, _: &ManageApprovedAgents, _, cx| {
-                    shell.manage_approved_agents(cx);
-                }))
-            })
-            .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
-                // Native page clicks are delivered directly to WebKit. A
-                // click in GPUI chrome returns native input to GPUI.
-                shell.page_had_focus_on_mouse_down = shell.page_should_have_focus;
-                shell.page_should_have_focus = false;
-                shell.focus_page_on_mount = false;
-                focus_chrome(window);
-                shell.focus.focus(window, cx);
-            }))
-            .on_action(cx.listener(|shell, _: &NewTab, _, cx| {
-                if shell.send(Action::Open, cx) {
-                    shell.page_should_have_focus = false;
-                    shell.focus_page_on_mount = false;
-                }
-            }))
-            .on_action(cx.listener(|shell, _: &CloseTab, _, cx| {
-                if let Some(tab) = shell.frame.active() {
-                    shell.send(Action::Close(tab.tab.clone()), cx);
-                }
-            }))
-            .on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
-                shell.import_site_sign_in(cx);
-            }))
-            // Without a handler, AppKit shows the inspection menu items disabled.
-            .when(self.connected && active.is_some(), |frame| {
-                frame
-                    .on_action(cx.listener(|shell, _: &InspectPage, _, cx| shell.inspect_page(cx)))
+            // Modal input must not dispatch shell shortcuts or reset focus
+            // to the page when a viewer control receives a mouse press.
+            .when(self.viewer.is_none(), |root| {
+                root.key_context("BrowserShell")
+                    .on_action(cx.listener(|shell, _: &FocusAddress, window, cx| {
+                        shell.focus_address(window, cx)
+                    }))
                     .on_action(
-                        cx.listener(|shell, _: &ToggleInspection, _, cx| {
-                            shell.toggle_inspection(cx)
+                        cx.listener(|shell, _: &FocusPage, window, cx| {
+                            shell.focus_page(window, cx)
                         }),
                     )
+                    // Without a known agents' token (only CLAST_BROWSER_HOST_TOKEN
+                    // was set) the item has no handler, so the menu shows it disabled.
+                    .when(self.workspace_token.is_some(), |frame| {
+                        frame.on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
+                            if let Some(token) = &shell.workspace_token {
+                                copy_token(&NSPasteboard::generalPasteboard(), token);
+                            }
+                        }))
+                    })
+                    .when(self.connected, |frame| {
+                        frame.on_action(cx.listener(|shell, _: &ManageApprovedAgents, _, cx| {
+                            shell.manage_approved_agents(cx);
+                        }))
+                    })
+                    .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
+                        // Native page clicks are delivered directly to WebKit. A
+                        // click in GPUI chrome returns native input to GPUI.
+                        shell.page_had_focus_on_mouse_down = shell.page_should_have_focus;
+                        shell.page_should_have_focus = false;
+                        shell.focus_page_on_mount = false;
+                        focus_chrome(window);
+                        shell.focus.focus(window, cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &NewTab, _, cx| {
+                        if shell.send(Action::Open, cx) {
+                            shell.page_should_have_focus = false;
+                            shell.focus_page_on_mount = false;
+                        }
+                    }))
+                    .on_action(cx.listener(|shell, _: &CloseTab, _, cx| {
+                        if let Some(tab) = shell.frame.active() {
+                            shell.send(Action::Close(tab.tab.clone()), cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
+                        shell.import_site_sign_in(cx);
+                    }))
+                    // Without a handler, AppKit shows the inspection menu items disabled.
+                    .when(self.connected && active.is_some(), |frame| {
+                        frame
+                            .on_action(
+                                cx.listener(|shell, _: &InspectPage, _, cx| shell.inspect_page(cx)),
+                            )
+                            .on_action(cx.listener(|shell, _: &ToggleInspection, _, cx| {
+                                shell.toggle_inspection(cx)
+                            }))
+                    })
+                    .on_action(
+                        cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)),
+                    )
+                    .on_action(cx.listener(|shell, _: &ToggleUsage, _, cx| shell.toggle_usage(cx)))
+                    .capture_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                        if shell.usage.open && event.keystroke.key == "escape" {
+                            shell.toggle_usage(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
+                        shell.show_settings(window, cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &ToggleHistory, window, cx| {
+                        shell.toggle_history(window, cx);
+                    }))
             })
-            .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
-            .on_action(cx.listener(|shell, _: &ToggleUsage, _, cx| shell.toggle_usage(cx)))
-            .capture_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                if shell.usage.open && event.keystroke.key == "escape" {
-                    shell.toggle_usage(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
-                shell.show_settings(window, cx);
-            }))
-            .on_action(cx.listener(|shell, _: &ToggleHistory, window, cx| {
-                shell.toggle_history(window, cx);
-            }))
             // A resize keeps the pointer's events while it crosses the page.
             .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
                 shell.resize_sidebar(event, cx);
@@ -2517,6 +2545,7 @@ impl Render for Shell {
                             }),
                     ),
             )
+            .children(self.render_viewer(window, cx))
     }
 }
 
