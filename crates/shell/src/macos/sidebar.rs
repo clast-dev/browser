@@ -244,8 +244,9 @@ impl Shell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.send(Action::Select(select.clone()), cx);
             }));
+        let edge = self.sidebar_width();
         let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
-            super::sidebar_hint::build(&tooltip, None, window, cx)
+            super::sidebar_hint::build(&tooltip, None, edge, window, cx)
         };
         let row = if self.sidebar_collapsed {
             row.justify_center()
@@ -293,8 +294,10 @@ impl Shell {
                 .child(
                     div()
                         .id("close-hint")
-                        .tooltip(|window, cx| {
-                            super::sidebar_hint::build("Close tab (⌘W)", None, window, cx)
+                        .when(self.can_act(), |slot| {
+                            slot.tooltip(move |window, cx| {
+                                super::sidebar_hint::build("Close tab (⌘W)", None, edge, window, cx)
+                            })
                         })
                         .flex_shrink_0()
                         // The active row keeps its close button; others show it on hover.

@@ -141,6 +141,29 @@ fn watch_view(window: &NSWindow) -> Option<Retained<NSImageView>> {
     find(window.contentView()?)
 }
 
+fn click_at(native: &NSWindow, x: f64, y: f64) {
+    let height = native.contentView().unwrap().bounds().size.height;
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, NSPoint::new(x, height - y), NSEventModifierFlags::empty(), 0.,
+            native.windowNumber(), None, 1, 1, 1.,
+        ).unwrap();
+        app.sendEvent(&event);
+    }
+}
+
+fn mounted_hint(view: &NSView) -> Option<Retained<NSView>> {
+    let class = objc2::runtime::AnyClass::get(c"ClastSidebarHint")?;
+    view.subviews().iter().find_map(|child| {
+        if child.isKindOfClass(class) {
+            Some(child)
+        } else {
+            mounted_hint(&child)
+        }
+    })
+}
+
 fn hint_text(view: &NSView) -> Vec<String> {
     let mut hints = Vec::new();
     for child in view.subviews().iter() {
@@ -612,6 +635,9 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
             .timer(Duration::from_millis(150))
             .await;
         capture(native, &format!("{surface}-{name}"));
+        let frame = mounted_hint(&content).unwrap().frame();
+        assert!(frame.origin.x >= 200., "{name} covers the row: {frame:?}");
+        assert!(frame.origin.x + frame.size.width <= content.bounds().size.width);
         let hints = hint_text(&content);
         assert_eq!(hints.len(), 1, "{surface}-{name}: {hints:?}");
         assert!(hints[0].starts_with(expected));
@@ -626,7 +652,7 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
                 window.dispatch_event(
                     gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                         position: window.mouse_position(),
-                        delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+                        delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
                         ..Default::default()
                     }),
                     cx,
@@ -654,6 +680,10 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
         .await;
     }
     hover(cx, 600., 300.);
+    wait_for(cx, "native hint removed after pointer exit", |_| {
+        mounted_hint(&content).is_none().then_some(())
+    })
+    .await;
 }
 
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
@@ -716,11 +746,17 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         let token = cx.read_entity(&env.shell, |shell, _| {
             shell.workspace_token().unwrap().to_owned()
         });
-        let (mut client, live) = env.runtime.spawn(async move {
-            let mut client = Client::connect(socket, &token).await.unwrap();
-            let tab = client.open_tab(Some("data:text/html,<title>A long tab title for testing sidebar hover hints over a live page</title><h1>Live page</h1>")).await.unwrap();
-            (client, tab)
-        }).await.unwrap();
+        const PAGE: &str = "data:text/html,<title>A long tab title for testing sidebar hover hints \
+            over a live page</title><h1>Live page</h1>";
+        let (mut client, live) = env
+            .runtime
+            .spawn(async move {
+                let mut client = Client::connect(socket, &token).await.unwrap();
+                let tab = client.open_tab(Some(PAGE)).await.unwrap();
+                (client, tab)
+            })
+            .await
+            .unwrap();
         wait_for(cx, "background tab", |cx| {
             cx.read_entity(&env.shell, |shell, _| {
                 shell
@@ -733,13 +769,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         })
         .await;
         check_hints(cx, &env, &native, "home").await;
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-            let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-                kind, NSPoint::new(80., 640. - 118.), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, 1, 1, 1.,
-            ).unwrap();
-            app.sendEvent(&event);
-        }
+        click_at(&native, 80., 118.);
         wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
         check_hints(cx, &env, &native, "webkit").await;
         env.runtime
@@ -1219,17 +1249,7 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
     if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
         // Clicks a toolbar button, `x` points from the left: a shortcut does
         // not reach a window that is not key.
-        let click_toolbar = |x: f64| {
-            let height = native.contentView().unwrap().bounds().size.height;
-            let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-                    kind, NSPoint::new(x, height - 22.), NSEventModifierFlags::empty(), 0., native.windowNumber(), None, 1, 1, 1.,
-                )
-                .unwrap();
-                app.sendEvent(&event);
-            }
-        };
+        let click_toolbar = |x: f64| click_at(native, x, 22.);
         let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_secs(6));
         // The notice that an agent joined goes first.
         pause(cx).await;

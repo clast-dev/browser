@@ -673,6 +673,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let card = row.card.clone();
+        let edge = self.sidebar_width();
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
         let (end_tooltip, end_label) = if row.space {
@@ -698,6 +699,7 @@ impl Shell {
                 super::sidebar_hint::build(
                     &card.join("\n"),
                     avatar.as_deref().map(|shapes| (shapes, color)),
+                    edge,
                     window,
                     cx,
                 )
