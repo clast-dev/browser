@@ -713,9 +713,8 @@ impl Session {
                     }
                 }
                 completed = self.captures.jobs.join_next(), if !self.captures.jobs.is_empty() => {
-                    if self.finish_captures(completed.and_then(|done| done.ok())) {
-                        return Ok(SessionEvent::NoteImagesChanged);
-                    }
+                    self.finish_captures(completed.and_then(|done| done.ok()));
+                    return Ok(SessionEvent::NoteImagesChanged);
                 }
                 completed = self.dev_server_scan.join_next(), if !self.dev_server_scan.is_empty() => {
                     self.frame.dev_servers = match completed {

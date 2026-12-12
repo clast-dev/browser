@@ -147,9 +147,10 @@ pub(super) struct MarkerUpdate {
     reply: Result<NoteMarkers>,
 }
 
-/// Answer images fetched off the request connection. A connection error
+/// Note images fetched off the request connection. A connection error
 /// ends the batch and is shown; the next note refresh tries again.
 pub(super) struct CaptureUpdate {
+    pinned: Vec<(String, Arc<Vec<u8>>)>,
     captures: Vec<(String, u64, Capture)>,
     error: Option<clast_browser_sdk::Error>,
 }
@@ -220,9 +221,10 @@ pub struct NotesFrame {
     capture_epochs: HashMap<String, u64>,
     unavailable: Option<String>,
     images_unavailable: Option<String>,
+    pub(crate) loading_images: bool,
     /// The note whose element is shown and outlined ([`NotesAction::Open`]).
     opened: Option<String>,
-    /// The PNG kept when each opened note was pinned.
+    /// The immutable original, independent of later answers.
     pinned: HashMap<String, Arc<Vec<u8>>>,
 }
 
@@ -281,7 +283,7 @@ impl NotesFrame {
         self.opened.as_deref()
     }
 
-    /// The element's PNG from when the note was pinned, once it was opened.
+    /// The element's PNG from when the note was pinned.
     pub fn pinned_capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
         self.pinned.get(id)
     }
@@ -479,7 +481,7 @@ impl Session {
                 return Ok(());
             }
             NotesAction::Open(id) => {
-                self.open_note(id).await;
+                self.open_note(id);
                 return Ok(());
             }
             NotesAction::GoToPage(id) => {
@@ -491,7 +493,7 @@ impl Session {
                     self.frame.active = Some(tab.clone());
                     self.start_load(tab, crate::Navigation::Submit(url)).await?;
                     // The marker and outline return once the page loads.
-                    self.open_note(Some(id)).await;
+                    self.open_note(Some(id));
                 }
                 return Ok(());
             }
@@ -533,30 +535,13 @@ impl Session {
         Ok(())
     }
 
-    async fn open_note(&mut self, id: Option<String>) {
-        let notes = &mut self.frame.notes;
-        let pinned = id.as_ref().and_then(|id| {
-            notes
-                .notes
-                .iter()
-                .find(|note| &note.note == id && note.screenshot)
-                .filter(|_| !notes.pinned.contains_key(id))
-                .map(|note| note.note.clone())
-        });
+    fn open_note(&mut self, id: Option<String>) {
         self.markers.reveal.clone_from(&id);
-        notes.opened = id;
+        self.frame.notes.opened = id;
         self.schedule_markers();
-        // Shown in place of the element when it is gone; a failed fetch
-        // leaves the note without it, as a note pinned without one.
-        if let Some(id) = pinned
-            && let Ok(Screenshot { png, .. }) =
-                self.requests.note_image(&id, NoteImage::Pinned).await
-        {
-            self.frame.notes.pinned.insert(id, Arc::new(png));
-        }
     }
 
-    /// Re-read the note list. Answer images and markers follow in the
+    /// Re-read the note list. Images and markers follow in the
     /// background, so the request connection is free again right away.
     pub(super) async fn refresh_notes(&mut self) {
         match self.read_notes().await {
@@ -591,14 +576,23 @@ impl Session {
             return;
         }
         self.captures.stale = false;
-        let wanted = self.frame.notes.uncaptured();
-        if wanted.is_empty() {
+        let notes = &self.frame.notes;
+        let originals: Vec<_> = notes
+            .notes
+            .iter()
+            .filter(|note| note.screenshot && !notes.pinned.contains_key(&note.note))
+            .map(|note| note.note.clone())
+            .collect();
+        let wanted = notes.uncaptured();
+        if originals.is_empty() && wanted.is_empty() {
             return;
         }
+        self.frame.notes.loading_images = true;
         let socket = self.endpoint.socket.clone();
         let token = self.token.clone();
         self.captures.jobs.spawn(async move {
             let mut update = CaptureUpdate {
+                pinned: Vec::new(),
                 captures: Vec::new(),
                 error: None,
             };
@@ -609,6 +603,16 @@ impl Session {
                     return update;
                 }
             };
+            for id in originals {
+                match client.note_image(&id, NoteImage::Pinned).await {
+                    Ok(Screenshot { png, .. }) => update.pinned.push((id, Arc::new(png))),
+                    Err(clast_browser_sdk::Error::Service(_)) => {}
+                    Err(error) => {
+                        update.error = Some(error);
+                        return update;
+                    }
+                }
+            }
             for (id, answer, epoch) in wanted {
                 match client.note_image(&id, NoteImage::Answer).await {
                     Ok(Screenshot { png, .. }) => update.captures.push((
@@ -632,28 +636,38 @@ impl Session {
         });
     }
 
-    /// Keep the images whose answer is still current. Returns whether the
-    /// frame changed.
-    pub(super) fn finish_captures(&mut self, update: Option<CaptureUpdate>) -> bool {
+    /// Only keep images for current notes and answers.
+    pub(super) fn finish_captures(&mut self, update: Option<CaptureUpdate>) {
         let notes = &mut self.frame.notes;
-        let before = (notes.captures.len(), notes.images_unavailable.clone());
+        notes.loading_images = false;
         match update {
-            Some(CaptureUpdate { captures, error }) => {
+            Some(CaptureUpdate {
+                pinned,
+                captures,
+                error,
+            }) => {
+                for (id, png) in pinned {
+                    if notes
+                        .notes
+                        .iter()
+                        .any(|note| note.note == id && note.screenshot)
+                    {
+                        notes.pinned.insert(id, png);
+                    }
+                }
                 for (id, epoch, capture) in captures {
                     notes.accept_capture(id, epoch, capture);
                 }
                 notes.images_unavailable =
-                    error.map(|error| format!("Answer images are unavailable: {error}"));
+                    error.map(|error| format!("Note images are unavailable: {error}"));
             }
             None => {
-                notes.images_unavailable = Some("Answer images are unavailable.".into());
+                notes.images_unavailable = Some("Note images are unavailable.".into());
             }
         }
-        let changed = before != (notes.captures.len(), notes.images_unavailable.clone());
         if self.captures.stale {
             self.fetch_captures();
         }
-        changed
     }
 
     /// Record a change markers depend on and sync if nothing holds it back.

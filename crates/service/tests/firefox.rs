@@ -257,6 +257,49 @@ async fn an_agent_drives_a_page_in_firefox() {
     assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
+    use clast_browser_sdk::{NoteImage, NoteStatus};
+
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&page.content.text, "Add one");
+    let note = ws
+        .create_note(&tab, &button, page.revision, "Check the button", true)
+        .await
+        .unwrap();
+    assert_eq!(note.status, NoteStatus::Draft);
+    let original = ws
+        .note_image(&note.note, NoteImage::Pinned)
+        .await
+        .unwrap()
+        .png;
+    assert!(original.starts_with(b"\x89PNG\r\n\x1a\n"));
+    ws.send_tab_notes(&tab).await.unwrap();
+    ws.acknowledge_note(&note.note).await.unwrap();
+    let answered = ws.answer_note(&note.note, "Checked").await.unwrap();
+    assert_eq!(answered.status, NoteStatus::Answered);
+    assert!(!answered.answer.unwrap().element_missing);
+    let returned = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    assert!(returned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        ws.note_image(&note.note, NoteImage::Pinned)
+            .await
+            .unwrap()
+            .png,
+        original
+    );
+    assert_eq!(
+        ws.resolve_note(&note.note).await.unwrap().status,
+        NoteStatus::Resolved
+    );
+}
+
 /// Two harness processes with one session key, started together, both get
 /// a Firefox that is up: the second does not outrun the first's startup.
 #[tokio::test]
