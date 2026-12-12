@@ -172,7 +172,8 @@ fn hint_text(view: &NSView) -> Vec<String> {
         }
         if let Some(label) = child.downcast_ref::<NSTextField>() {
             let text = label.stringValue().to_string();
-            if text.starts_with("Tabs:")
+            if text.starts_with("Clast CPU")
+                || text.starts_with("Tabs:")
                 || text.starts_with("A long tab")
                 || text.starts_with("Close tab")
                 || text == "New tab"
@@ -686,6 +687,52 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
     .await;
 }
 
+async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine: &str) {
+    let content = native.contentView().unwrap();
+    let x = content.bounds().size.width - 178.;
+    cx.update_window(env.window.into(), |_, window, cx| {
+        window.simulate_mouse_move(gpui::point(gpui::px(x as f32), gpui::px(22.)), cx);
+    })
+    .unwrap();
+    let summary = wait_for(cx, "CPU gauge summary", |_| {
+        hint_text(&content)
+            .into_iter()
+            .find(|line| line.starts_with("Clast CPU"))
+    })
+    .await;
+    for label in ["App", "Service", "RAM", "Partial"] {
+        assert!(summary.contains(label), "{summary}");
+    }
+    assert!(!summary.contains("unavailable"), "{summary}");
+    let card = mounted_hint(&content).unwrap();
+    let frame = card.convertRect_toView(card.bounds(), Some(&content));
+    let top = if content.isFlipped() {
+        frame.origin.y
+    } else {
+        content.bounds().size.height - frame.origin.y - frame.size.height
+    };
+    assert!(top >= 44., "usage hint overlaps the toolbar at {top}");
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+    capture(native, &format!("usage-{engine}-hover"));
+    click_at(native, x, 22.);
+    cx.update_window(env.window.into(), |_, window, cx| {
+        window.simulate_mouse_move(gpui::point(gpui::px(500.), gpui::px(300.)), cx);
+    })
+    .unwrap();
+    cx.background_executor().timer(Duration::from_secs(2)).await;
+    capture(native, &format!("usage-{engine}-details"));
+    cx.update_window(env.window.into(), |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+    })
+    .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, &format!("usage-{engine}-closed"));
+}
+
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
     // An occluded GPUI window does not draw its frames.
@@ -772,6 +819,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         click_at(&native, 80., 118.);
         wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
         check_hints(cx, &env, &native, "webkit").await;
+        check_usage(cx, &env, &native, "webkit").await;
         env.runtime
             .spawn(async move { client.close_tab(&live).await.unwrap() })
             .await
@@ -811,6 +859,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     if capture_session {
         native.setContentSize(objc2_foundation::NSSize::new(720., 640.));
         check_hints(cx, &env, &native, "chromium").await;
+        check_usage(cx, &env, &native, "chromium").await;
         native.setContentSize(objc2_foundation::NSSize::new(960., 640.));
     }
     let agent = {

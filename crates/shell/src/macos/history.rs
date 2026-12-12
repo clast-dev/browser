@@ -95,6 +95,7 @@ impl Shell {
             return;
         }
         self.dismiss_address_suggestions(cx);
+        self.usage.open = false;
         self.stop_watching(cx);
         self.settings = None;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));

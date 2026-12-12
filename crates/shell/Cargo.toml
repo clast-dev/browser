@@ -23,6 +23,7 @@ url = "=2.5.9"
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 clast-browser-view.workspace = true
 psl = "=2.1.267"
 gpui = { package = "gpui-pre", version = "=0.3.12" }

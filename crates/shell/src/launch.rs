@@ -161,7 +161,7 @@ async fn answers(socket: &Path) -> bool {
 }
 
 /// The process serving `socket`, from the connection's peer credentials.
-async fn peer_pid(socket: &Path) -> Option<u32> {
+pub(crate) async fn peer_pid(socket: &Path) -> Option<u32> {
     let stream = UnixStream::connect(socket).await.ok()?;
     let pid = stream.peer_cred().ok()?.pid()?;
     u32::try_from(pid).ok()

@@ -202,6 +202,7 @@ impl Shell {
             return;
         }
         self.stop_watching(cx);
+        self.usage.open = false;
         self.history = None;
         let Some(state_dir) = self.preferences.clone() else {
             self.error = Some("Settings need the browser service's state directory.".into());

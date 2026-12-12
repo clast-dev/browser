@@ -88,7 +88,7 @@ pub(super) struct SessionsUi {
     /// did not answer.
     pub(super) list: Option<Vec<SessionInfo>>,
     pub(super) ended: Ended,
-    /// The last stats read, taken only while the section is open.
+    /// Shared by the sessions section and the toolbar details.
     pub(super) stats: Option<Stats>,
     /// The space whose delete waits for the person's confirmation.
     pub(super) deleting: Option<String>,
@@ -246,7 +246,7 @@ impl Shell {
     pub(super) fn refresh_sessions(&self) {
         if self.connected {
             let _ = self.actions.try_send(SessionCommand::Refresh.into());
-            if self.sessions.open {
+            if self.sessions.open || self.usage.open {
                 let _ = self.actions.try_send(SessionCommand::Stats.into());
             }
         }
