@@ -985,10 +985,10 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(
         cx,
-        "picked element opens the composer and narrows the page slot",
+        "the inline composer leaves the page at its original width",
         |cx| {
             (matches!(picking(cx), Some(PickerState::Picked { .. }))
-                && page.frame().size.width < original_width)
+                && page.frame().size.width == original_width)
                 .then_some(())
         },
     )
@@ -1007,6 +1007,27 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         clipboard.write("Check the counter heading");
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    let first = picking(cx).unwrap();
+    let point = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + 5, r.y + 5].join(','); })()").await;
+    let (x, y) = point.split_once(',').unwrap();
+    click(&page, x.parse().unwrap(), y.parse().unwrap());
+    wait_for(
+        cx,
+        "second click moves the note without activating the button",
+        |cx| {
+            let next = picking(cx)?;
+            (matches!(next, PickerState::Picked { .. }) && next != first).then_some(())
+        },
+    )
+    .await;
+    key(&native, "x", 7, NSEventModifierFlags::empty());
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    assert_ne!(picking(cx).as_ref(), Some(&first));
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "second undo restores the heading", |cx| {
+        (picking(cx).as_ref() == Some(&first)).then_some(())
+    })
+    .await;
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {

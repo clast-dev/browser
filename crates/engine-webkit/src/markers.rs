@@ -30,6 +30,8 @@ pub(super) struct Report {
     outline: Option<Outline>,
 }
 
+type OutlineObserver = std::rc::Weak<dyn Fn([f64; 4])>;
+
 #[derive(Default)]
 struct Drawing {
     badges: Vec<Badge>,
@@ -38,6 +40,7 @@ struct Drawing {
 
 #[derive(Default)]
 pub(super) struct Markers {
+    pub(super) observer: RefCell<Option<OutlineObserver>>,
     generation: Cell<Option<u64>>,
     /// Notes whose element was still in the document at the last report.
     anchored: Cell<usize>,
@@ -161,6 +164,15 @@ impl Markers {
             ));
         }
         self.anchored.set(report.badges.len() + report.hidden.len());
+        if let Some(rect) = report.outline
+            && let Some(observer) = self
+                .observer
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+        {
+            observer(rect);
+        }
         let drawn = report
             .badges
             .iter()

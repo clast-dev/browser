@@ -733,6 +733,13 @@ impl Session {
     /// history-changing events since those events do not carry the flags.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
         let cancel = self.frame.notes.apply_picker_event(event);
+        if let Event::Picked { tab, .. } = event
+            && let Some(annotation) = self.frame.notes.annotations.get_mut(tab)
+            && !annotation.armed
+        {
+            self.requests.pick_start(&Tab(tab.clone())).await?;
+            annotation.armed = true;
+        }
         self.frame.apply(event);
         match event {
             Event::Lagged { .. } => {

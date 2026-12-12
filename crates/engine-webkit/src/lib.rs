@@ -690,6 +690,16 @@ impl WebKitContext {
         }))
     }
 
+    /// Follow the visible outline in viewport points as the page scrolls.
+    pub fn observe_outline(
+        &self,
+        mtm: MainThreadMarker,
+        tab: &TabId,
+        observer: std::rc::Weak<dyn Fn([f64; 4])>,
+    ) -> Result<()> {
+        lifecycle::observe_outline(self.id, mtm, tab, observer)
+    }
+
     /// Gets an open tab's view on the AppKit thread so the host can size it,
     /// attach it to its own view hierarchy, or detach it again.
     ///

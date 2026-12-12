@@ -333,6 +333,20 @@ pub(super) fn on_view(id: u64, tab: &TabId, work: impl FnOnce(&WKWebView) + Send
     });
 }
 
+pub(super) fn observe_outline(
+    id: u64,
+    mtm: MainThreadMarker,
+    tab: &TabId,
+    observer: std::rc::Weak<dyn Fn([f64; 4])>,
+) -> Result<()> {
+    context(id, mtm)?
+        .tab(tab, false)?
+        .delegate
+        .picker()
+        .observe_outline(observer);
+    Ok(())
+}
+
 pub(super) fn tab_view(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Result<Retained<WKWebView>> {
     Ok(context(id, mtm)?.tab(tab, false)?.view.clone())
 }

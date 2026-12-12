@@ -22,7 +22,7 @@ pub(super) struct NotesUi {
     pub(super) visible: bool,
     /// The Other tabs group is expanded; it starts collapsed.
     others: bool,
-    editors: HashMap<String, Composer>,
+    pub(super) editors: HashMap<String, super::annotation::Composer>,
     // An answer may be replaced while its capture is open.
     capture_focus: HashMap<String, [FocusHandle; 2]>,
     edit: Option<NoteEdit>,
@@ -123,13 +123,7 @@ impl NotesUi {
         }
     }
 
-    pub(super) fn sync(
-        &mut self,
-        previous: &Frame,
-        next: &Frame,
-        window: &mut Window,
-        cx: &mut Context<Shell>,
-    ) -> Option<FocusHandle> {
+    pub(super) fn sync(&mut self, previous: &Frame, next: &Frame, cx: &mut Context<Shell>) {
         // A replaced browser context retires its notes. An invisible editor
         // must not prevent starting a new edit in the replacement context.
         if self.edit.as_ref().is_some_and(|edit| {
@@ -141,12 +135,13 @@ impl NotesUi {
         }) {
             self.edit = None;
         }
-        self.editors.retain(|id, _| {
-            matches!(
-                next.notes().picker(&Tab(id.clone())),
-                Some(PickerState::Picked { .. })
-            )
-        });
+        self.editors
+            .retain(|id, _| next.notes().annotations.contains_key(id));
+        if let Some(active) = next.active()
+            && next.notes().drafts_on(&active.tab) > previous.notes().drafts_on(&active.tab)
+        {
+            self.visible = true;
+        }
         self.images.retain(|id, image| {
             next.notes()
                 .capture(id)
@@ -188,33 +183,9 @@ impl NotesUi {
                 }
             }
         }
-        for entry in next.tabs() {
-            let tab = &entry.tab;
-            if matches!(next.notes().picker(tab), Some(PickerState::Picked { .. })) {
-                self.editors.entry(tab.0.clone()).or_insert_with(|| {
-                    let editor =
-                        cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a note…"));
-                    let tab = tab.clone();
-                    let events =
-                        cx.subscribe_in(&editor, window, move |shell, editor, event, _, cx| {
-                            if matches!(
-                                event,
-                                InputEvent::PressEnter {
-                                    secondary: true,
-                                    shift: false
-                                }
-                            ) {
-                                shell.queue_note(&tab, editor, cx);
-                            }
-                        });
-                    Composer {
-                        editor,
-                        _events: events,
-                    }
-                });
-            }
-        }
-        let active = &next.active()?.tab;
+        let Some(active) = next.active().map(|t| &t.tab) else {
+            return;
+        };
         if previous.active().is_none_or(|tab| &tab.tab != active)
             && self.edit.as_ref().is_some_and(|edit| {
                 next.notes()
@@ -225,17 +196,6 @@ impl NotesUi {
         {
             self.others = true;
         }
-        let editor = self.editors.get(&active.0)?;
-        if previous.active().is_some_and(|tab| &tab.tab == active)
-            && matches!(
-                previous.notes().picker(active),
-                Some(PickerState::Picked { .. })
-            )
-        {
-            return None;
-        }
-        self.visible = true;
-        Some(editor.editor.focus_handle(cx))
     }
 }
 
@@ -248,11 +208,11 @@ impl Shell {
         let picker = active
             .as_ref()
             .and_then(|tab| self.frame.notes().picker(tab));
-        let picking = matches!(picker, Some(PickerState::Picking | PickerState::Cancelling));
+        let picking = picker.is_some();
         let (picker_label, tooltip) = if picking {
             ("Cancel pick", "Cancel pick (Escape)")
         } else {
-            ("Pick element", "Pick element")
+            ("Annotate", "Annotate")
         };
         Button::new("pick-element")
             .ghost()
@@ -266,10 +226,7 @@ impl Shell {
             .disabled(
                 !self.can_act()
                     || active.is_none()
-                    || matches!(
-                        picker,
-                        Some(PickerState::Picked { .. } | PickerState::Cancelling)
-                    ),
+                    || matches!(picker, Some(PickerState::Cancelling)),
             )
             .on_click(cx.listener(|shell, _, window, cx| {
                 let Some(tab) = shell.frame.active().map(|tab| tab.tab.clone()) else {
@@ -277,9 +234,12 @@ impl Shell {
                 };
                 match shell.frame.notes().picker(&tab) {
                     None => {
-                        if shell.send(Action::Notes(NotesAction::StartPick(tab)), cx) {
+                        if shell.send(Action::Notes(NotesAction::Annotate(tab)), cx) {
                             shell.focus_page(window, cx);
                         }
+                    }
+                    Some(PickerState::Picked { .. }) => {
+                        shell.send(Action::Notes(NotesAction::Discard(tab)), cx);
                     }
                     Some(PickerState::Picking) => {
                         shell.send(Action::Notes(NotesAction::CancelPick(tab)), cx);
@@ -329,12 +289,6 @@ impl Shell {
         });
         let send_tab = active.as_ref().map(|(tab, _)| tab.clone());
         let theme = cx.theme().clone();
-        let composer = self.frame.active().and_then(|entry| {
-            self.notes
-                .editors
-                .get(&entry.tab.0)
-                .map(|composer| (entry.tab.clone(), composer.editor.clone()))
-        });
         div()
             .id("notes-panel")
             .w(px(320.))
@@ -369,9 +323,6 @@ impl Shell {
                             })),
                     ),
             )
-            .when_some(composer, |panel, (tab, editor)| {
-                panel.child(self.note_composer(tab, editor, cx))
-            })
             .when_some(notes.unavailable().map(str::to_owned), |panel, error| {
                 panel.child(
                     div()
@@ -407,7 +358,7 @@ impl Shell {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Use Pick element to leave a note."),
+                                .child("Use Annotate to leave a note."),
                         )
                     })
                     .children(on_tab.into_iter().map(|note| self.note_card(note, cx)))
@@ -449,75 +400,6 @@ impl Shell {
                 shell.notes.others = !shell.notes.others;
                 cx.notify();
             }))
-    }
-
-    fn note_composer(
-        &self,
-        tab: Tab,
-        editor: Entity<TextareaState>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let discard = tab.clone();
-        div()
-            .id("note-composer")
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child("Note on selected element"),
-            )
-            .child(self.record_button(tab.clone(), cx))
-            .child(
-                Textarea::new(&editor)
-                    .accessibility_id("note-text")
-                    .aria_label("Note text")
-                    .h(px(76.))
-                    .w_full(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("queue-note")
-                            .small()
-                            .primary()
-                            .label("Queue note")
-                            .disabled(!self.can_act())
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.queue_note(&tab, &editor, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cancel-note")
-                            .small()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell
-                                    .send(Action::Notes(NotesAction::Discard(discard.clone())), cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn queue_note(&mut self, tab: &Tab, editor: &Entity<TextareaState>, cx: &mut Context<Self>) {
-        let text = editor.read(cx).value().trim().to_owned();
-        if !text.is_empty() {
-            self.send(
-                Action::Notes(NotesAction::Queue {
-                    tab: tab.clone(),
-                    text,
-                }),
-                cx,
-            );
-        }
     }
 
     fn begin_note_edit(

@@ -4692,10 +4692,35 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert_eq!(revision, snap.revision);
     assert_ne!(r#ref, link);
     assert_ne!(r#ref, remove);
+    // Move to the destructive button. Undo must still be able to resolve
+    // the first pick and pin it without triggering the link or the button.
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &remove).await.unwrap();
+    assert!(matches!(pick_result(&mut events, &tab.0).await,
+        Event::Picked { r#ref: second, .. } if second == remove));
+    ws.pick_start(&tab).await.unwrap();
+    let restored = ws
+        .snapshot_scoped(
+            &tab,
+            clast_browser_sdk::SnapshotScope {
+                root: Some(clast_browser_sdk::Target::Ref(r#ref.clone())),
+                depth: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.revision, revision);
+    assert!(restored.content.text.contains("Count: 0"));
     let note = ws
         .create_note(&tab, &r#ref, revision, "Check the heading", true)
         .await
         .unwrap();
+    ws.pick_cancel(&tab).await.unwrap();
+    assert!(matches!(
+        pick_result(&mut events, &tab.0).await,
+        Event::PickCancelled { .. }
+    ));
     assert_eq!(note.r#ref, r#ref);
     assert!(note.screenshot);
 
