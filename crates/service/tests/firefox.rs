@@ -331,6 +331,34 @@ async fn concurrent_keyed_creates_share_one_started_firefox() {
 /// A Firefox the service started is no visible shell: a default MCP server
 /// must still fall back to its own workspace while one runs.
 #[tokio::test]
+async fn stats_measure_the_firefox_host_and_parent_without_guessing_renderer_costs() {
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    assert!(owner.stats().await.unwrap().firefox_processes.is_empty());
+    let _workspace = service.firefox_workspace().await;
+    let stats = owner.stats().await.unwrap();
+    let host = service.hosts()[0];
+    let parent = processes()
+        .into_iter()
+        .find(|p| p.ppid == host && p.comm.contains("firefox"))
+        .unwrap();
+    assert_eq!(stats.firefox_processes.len(), 2);
+    for pid in [host, parent.pid] {
+        let row = stats
+            .firefox_processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .unwrap();
+        assert!(
+            row.cpu_percent.is_some() && row.memory_bytes.is_some(),
+            "{row:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_firefox_workspace_is_not_a_connected_shell() {
     let service = Service::start().await;
     let _firefox = service.firefox_workspace().await;

@@ -1,4 +1,4 @@
-//! GPUI owns hover timing and vertical placement. Its texture sits behind the native
+//! GPUI owns hover timing. Its texture sits behind the native
 //! page, so paint the chosen hint in a mouse-transparent sibling of the page.
 use clast_browser_avatar::{GRID, Ink, Shape};
 use gpui::{AnyView, App, Context, Window, canvas, prelude::*, px};
@@ -25,7 +25,7 @@ define_class!(
 
 struct Hint {
     card: Retained<Card>,
-    edge: f32,
+    sidebar_edge: Option<f32>,
     _keys: gpui::Subscription,
     _bounds: gpui::Subscription,
 }
@@ -40,6 +40,20 @@ pub(super) fn build(
     text: &str,
     avatar: Option<(&[Shape], u32)>,
     edge: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    hint(text, avatar, Some(edge), window, cx)
+}
+
+pub(super) fn toolbar(text: &str, window: &mut Window, cx: &mut App) -> AnyView {
+    hint(text, None, None, window, cx)
+}
+
+fn hint(
+    text: &str,
+    avatar: Option<(&[Shape], u32)>,
+    sidebar_edge: Option<f32>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
@@ -60,7 +74,8 @@ pub(super) fn build(
     label.setMaximumNumberOfLines(0);
     let inset = if avatar.is_some() { 56. } else { 8. };
     let viewport = window.viewport_size();
-    let remaining = f64::from(f32::from(viewport.width) - edge) - inset - 26.;
+    let remaining =
+        f64::from(f32::from(viewport.width) - sidebar_edge.unwrap_or_default()) - inset - 26.;
     let max_width = remaining.clamp(100., 340.);
     label.setPreferredMaxLayoutWidth(max_width);
     let size = label.sizeThatFits(NSSize::new(max_width, f64::MAX));
@@ -117,7 +132,7 @@ pub(super) fn build(
             cx.observe_window_bounds(window, |hint: &mut Hint, _, _| hint.card.setHidden(true));
         Hint {
             card,
-            edge,
+            sidebar_edge,
             _keys: keys,
             _bounds: bounds,
         }
@@ -128,7 +143,7 @@ pub(super) fn build(
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let card = self.card.clone();
-        let edge = self.edge;
+        let sidebar_edge = self.sidebar_edge;
         let size = card.frame().size;
         canvas(
             |_, _, _| (),
@@ -137,7 +152,12 @@ impl Render for Hint {
                 window.on_mouse_event(move |_: &gpui::ScrollEvent, _, _, _| view.setHidden(true));
                 if let Some(chrome) = chrome_view(window) {
                     let last_x = window.viewport_size().width - bounds.size.width - px(4.);
-                    bounds.origin.x = px(edge + 8.).min(last_x).max(px(0.));
+                    if let Some(edge) = sidebar_edge {
+                        bounds.origin.x = px(edge + 8.).min(last_x).max(px(0.));
+                    } else {
+                        bounds.origin.x = (last_x - px(8.)).max(px(0.));
+                        bounds.origin.y = px(super::sidebar::TOOLBAR_HEIGHT + 4.);
+                    }
                     card.setFrame(slot_frame(bounds, chrome.bounds(), chrome.isFlipped()));
                     if chrome.subviews().lastObject().as_deref() != Some(&*card) {
                         chrome.addSubview_positioned_relativeTo(

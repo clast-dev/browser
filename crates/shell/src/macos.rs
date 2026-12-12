@@ -24,6 +24,7 @@ mod sidebar_hint;
 mod site_import;
 mod site_signin;
 mod theme;
+mod usage;
 mod watch;
 
 use std::path::PathBuf;
@@ -99,6 +100,7 @@ actions!(
         InspectPage,
         ToggleInspection,
         ToggleSidebar,
+        ToggleUsage,
         OpenSettings,
         ToggleHistory,
         Quit
@@ -203,6 +205,7 @@ enum Update {
     History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
     /// What the browser and each session cost; `None` when it did not answer.
     Stats(Option<clast_browser_sdk::Stats>),
+    Usage(usage::Reading),
     /// The service stopped for a restart; the window connects again.
     Restarting,
     /// The service refused to restart, with its reason (other sessions).
@@ -393,6 +396,10 @@ async fn drive(
         // A stats read samples CPU for a second, so it runs beside the
         // loop, one at a time, and ends with this connection.
         let mut stats: Option<StatsRead> = None;
+        let service = session
+            .requests
+            .peer_pid()
+            .and_then(usage::Process::identify);
         loop {
             let frame = session.frame();
             let active = frame.active().map(|tab| tab.tab.clone());
@@ -471,6 +478,11 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Sessions(command)) => {
+                            if matches!(command, SessionCommand::Refresh)
+                                && updates.send(Update::Usage(usage::sample(service))).await.is_err()
+                            {
+                                return Ok(None);
+                            }
                             if !command.run(&endpoint, updates).await {
                                 return Ok(None);
                             }
@@ -731,6 +743,7 @@ pub struct Shell {
     page: PageSlot,
     notes: NotesUi,
     activity: ActivityUi,
+    usage: usage::UsageUi,
     pairing: PairingUi,
     agent_tabs: AgentTabs,
     wake_on_selection: bool,
@@ -830,14 +843,21 @@ impl Shell {
         });
         let address_keys = AddressSuggestions::intercept_keys(window, cx);
         let entity = cx.entity().downgrade();
-        let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx| {
-            let _ = entity.update(cx, |shell, cx| {
-                if shell.page.has_focus(window) {
-                    shell.dismiss_address_suggestions(cx);
-                    shell.page_should_have_focus = true;
-                    shell.focus.focus(window, cx);
-                }
-            });
+        let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx, escape| {
+            entity
+                .update(cx, |shell, cx| {
+                    if escape && shell.usage.open {
+                        shell.toggle_usage(cx);
+                        return true;
+                    }
+                    if shell.page.has_focus(window) {
+                        shell.dismiss_address_suggestions(cx);
+                        shell.page_should_have_focus = true;
+                        shell.focus.focus(window, cx);
+                    }
+                    false
+                })
+                .unwrap_or(false)
         });
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
@@ -879,7 +899,13 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             loop {
                 if shell
-                    .update(cx, |shell, _| shell.refresh_sessions())
+                    .update(cx, |shell, cx| {
+                        shell.refresh_sessions();
+                        // Age out the gauge even if the connection stops answering.
+                        if shell.usage.reading.is_some() {
+                            cx.notify();
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -915,6 +941,7 @@ impl Shell {
             page,
             notes: NotesUi::default(),
             activity: ActivityUi::default(),
+            usage: usage::UsageUi::default(),
             pairing: PairingUi::default(),
             agent_tabs: AgentTabs::default(),
             wake_on_selection: false,
@@ -1223,6 +1250,7 @@ impl Shell {
         self.workspace = None;
         self.sessions.list = None;
         self.sessions.stats = None;
+        self.usage = usage::UsageUi::default();
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         self.watching = None;
@@ -1567,6 +1595,13 @@ impl Shell {
                 self.undo_failed(&id, &error, cx);
                 return;
             }
+            Update::Usage(reading) => {
+                if self.connected {
+                    self.usage.reading = Some(reading);
+                    cx.notify();
+                }
+                return;
+            }
             Update::Stats(stats) => {
                 // A read that finished as its connection ended belongs to
                 // no connection now.
@@ -1574,6 +1609,7 @@ impl Shell {
                     return;
                 }
                 self.sessions.stats = stats;
+                self.usage.engine_at = Some(Instant::now());
                 cx.notify();
                 return;
             }
@@ -2200,6 +2236,13 @@ impl Render for Shell {
                     )
             })
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)))
+            .on_action(cx.listener(|shell, _: &ToggleUsage, _, cx| shell.toggle_usage(cx)))
+            .capture_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                if shell.usage.open && event.keystroke.key == "escape" {
+                    shell.toggle_usage(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
                 shell.show_settings(window, cx);
             }))
@@ -2280,12 +2323,14 @@ impl Render for Shell {
                                         }),
                                 )
                                 // Left of the others, which stay at their place from the right.
+                                .child(self.usage_button(cx))
                                 .child(self.activity_button(cx))
                                 .child(self.control_button(cx))
                                 .child(self.picker_button(cx))
                                 .child(self.notes_button(cx)),
                         )
                     })
+                    .when(self.usage.open, |column| column.child(self.usage_details()))
                     .when_some(self.request_banners(cx), |frame, banners| {
                         frame.child(banners)
                     })
@@ -2638,6 +2683,12 @@ impl gpui::Global for Installed {}
 fn install(cx: &mut gpui::App) {
     gpui_component::init(cx);
     theme::install(cx);
+    bind_keys(cx);
+    install_menus(cx, false);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
         KeyBinding::new("cmd-l", FocusAddress, Some("BrowserShell")),
         KeyBinding::new("cmd-shift-l", FocusPage, Some("BrowserShell")),
@@ -2647,13 +2698,12 @@ fn install(cx: &mut gpui::App) {
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
         // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
         KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
+        KeyBinding::new("cmd-alt-u", ToggleUsage, Some("BrowserShell")),
         // gpui-component binds ⌥⌘I to its own element inspector.
         KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
         KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
-    install_menus(cx, false);
-    cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
 #[cfg(test)]
@@ -3925,6 +3975,45 @@ mod tests {
             });
         });
         assert!(commands.try_recv().is_err(), "no selection was queued");
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn usage_gauge_opens_from_keyboard_and_stops_detail_reads_on_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(bind_keys);
+        let (actions, mut commands) = mpsc::channel(16);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.focus.focus(window, cx);
+            })
+        });
+        assert!(cx.debug_bounds("usage-gauge").is_some());
+        assert!(cx.debug_bounds("usage-details").is_none());
+        cx.simulate_keystrokes("cmd-alt-u");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-details").is_some());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Sessions(SessionCommand::Stats))
+        ));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-details").is_none());
+        cx.read(|cx| shell.read(cx).refresh_sessions());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Sessions(SessionCommand::Refresh))
+        ));
+        assert!(commands.try_recv().is_err());
     }
 
     #[gpui::test]

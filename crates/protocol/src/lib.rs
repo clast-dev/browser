@@ -4222,6 +4222,10 @@ pub struct Stats {
     /// sleeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserStats>,
+    /// Linux Firefox workspace hosts and browser parents only. Renderer
+    /// costs are unavailable. Kept separate from the service engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub firefox_processes: Vec<ProcessStats>,
     pub sessions: Vec<SessionStats>,
 }
 

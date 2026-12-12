@@ -944,7 +944,8 @@ fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
     let percent = |p: Option<f64>| or_dash(p.map(|p| format!("{p:.1}")));
     let mut out = String::new();
     match &stats.browser {
-        None => out.push_str("browser\tasleep\n"),
+        None if stats.firefox_processes.is_empty() => out.push_str("browser\tasleep\n"),
+        None => {}
         Some(b) => {
             let processes = b.processes.as_deref();
             for p in processes.unwrap_or_default() {
@@ -957,6 +958,17 @@ fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
             let (cpu, memory) = (percent(cpu), bytes(memory));
             let _ = writeln!(out, "browser\t{}\t{cpu}\t{memory}", b.engine);
         }
+    }
+    for p in &stats.firefox_processes {
+        let (cpu, memory) = (percent(p.cpu_percent), bytes(p.memory_bytes));
+        let _ = writeln!(
+            out,
+            "process\t{}\tfirefox-{}\t{cpu}\t{memory}",
+            p.pid, p.kind
+        );
+    }
+    if !stats.firefox_processes.is_empty() {
+        out.push_str("firefox\tpartial\trenderer unavailable\n");
     }
     for s in &stats.sessions {
         let Some(tabs) = &s.tabs else {

@@ -59,6 +59,7 @@ pub mod daemon;
 mod decoded;
 mod dev_servers;
 mod firefox_host;
+mod firefox_stats;
 mod history;
 mod holds;
 mod hosted;
@@ -5352,7 +5353,13 @@ impl<E: Engine> Service<E> {
             }
             *slot = Some(process);
         }
-        firefox_host::wait_for_start(output, &hosted, &exited, firefox_host::ATTACH_WITHIN).await
+        let pid =
+            firefox_host::wait_for_start(output, &hosted, &exited, firefox_host::ATTACH_WITHIN)
+                .await?;
+        if let Some(host) = lock(&ws.host_process).as_mut() {
+            host.browser = pid;
+        }
+        Ok(())
     }
 
     /// Hands WebKit workspace `ws` to the Mac app and waits for the app to
@@ -5607,6 +5614,14 @@ impl<E: Engine> Service<E> {
         };
         let mut all = workspaces(&*self.grants.read().await);
         all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let hosts = all
+            .iter()
+            .filter_map(|w| {
+                let slot = lock(&w.host_process);
+                let host = slot.as_ref()?;
+                Some((host.pid, host.browser))
+            })
+            .collect::<Vec<_>>();
         let sessions = async {
             let mut sessions = Vec::with_capacity(all.len());
             for w in &all {
@@ -5615,8 +5630,13 @@ impl<E: Engine> Service<E> {
             sessions
         };
         // The CPU sample's second runs while the sessions are read.
-        let (browser, sessions) = tokio::join!(browser, sessions);
-        Reply::Stats(Stats { browser, sessions })
+        let (browser, sessions, firefox_processes) =
+            tokio::join!(browser, sessions, firefox_stats::sample(&hosts));
+        Reply::Stats(Stats {
+            browser,
+            sessions,
+            firefox_processes,
+        })
     }
 
     /// Stores what an agent says of itself, checked against its

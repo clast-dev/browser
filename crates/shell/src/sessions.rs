@@ -209,7 +209,7 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
 
 /// "chromium" as "Chromium"; a browser the service does not name, as
 /// "Browser".
-fn engine_name(engine: Option<&str>) -> String {
+pub(crate) fn engine_name(engine: Option<&str>) -> String {
     if engine == Some("webkit") {
         return "WebKit".to_owned();
     }
@@ -324,20 +324,42 @@ fn tab_state(tab: &TabStats) -> String {
     }
 }
 
+/// Only sum a metric when all reported processes supply it. An empty
+/// process list is missing information, even for an idle browser.
+pub fn process_totals(stats: &Stats) -> (Option<f64>, Option<u64>) {
+    let Some(rows) = stats
+        .browser
+        .as_ref()
+        .and_then(|b| b.processes.as_deref())
+        .filter(|p| !p.is_empty())
+    else {
+        return (None, None);
+    };
+    (
+        rows.iter().map(|p| p.cpu_percent).sum(),
+        rows.iter().map(|p| p.memory_bytes).sum(),
+    )
+}
+
 /// The footer's line, CPU and memory summed over the browser's processes
 /// (each only when every process reports it), and its tooltip, which names
 /// the engine and says the values are estimates.
 pub fn totals(stats: &Stats) -> (String, String) {
     let Some(browser) = &stats.browser else {
+        if !stats.firefox_processes.is_empty() {
+            return (
+                "Firefox · partial".to_owned(),
+                "Open CPU details for measured Firefox processes. Renderer costs are unavailable."
+                    .to_owned(),
+            );
+        }
         return (
             "No agent browser running".to_owned(),
             "It starts with the next agent session".to_owned(),
         );
     };
     let engine = engine_name(Some(&browser.engine));
-    let processes = browser.processes.as_deref().unwrap_or_default();
-    let cpu: Option<f64> = processes.iter().map(|p| p.cpu_percent).sum();
-    let memory: Option<u64> = processes.iter().map(|p| p.memory_bytes).sum();
+    let (cpu, memory) = process_totals(stats);
     let parts: Vec<String> = [
         cpu.map(|cpu| format!("CPU ≈{cpu:.0}%")),
         memory.map(|bytes| format!("Memory ≈{}", size(bytes))),
@@ -345,7 +367,7 @@ pub fn totals(stats: &Stats) -> (String, String) {
     .into_iter()
     .flatten()
     .collect();
-    let line = if processes.is_empty() || parts.is_empty() {
+    let line = if parts.is_empty() {
         format!("{engine} running")
     } else {
         parts.join(" · ")
@@ -766,6 +788,24 @@ mod tests {
             "a hosted tab has no heap, so no estimate note"
         );
         assert_eq!(all.settled[0].card, ["Tabs: 2", "Age: 1h"], "not listed");
+    }
+
+    #[test]
+    fn usage_process_totals_keep_known_costs_and_distinguish_absent_metrics() {
+        let hosted = stats(serde_json::json!({
+            "sessions": [], "firefox_processes":[{"pid":3,"kind":"host","cpu_percent":1.0}]
+        }));
+        assert_eq!(totals(&hosted).0, "Firefox · partial");
+        let read = |rows: serde_json::Value| {
+            process_totals(&stats(serde_json::json!({
+                "sessions": [], "browser": {"engine":"firefox", "processes":rows}
+            })))
+        };
+        assert_eq!(read(serde_json::json!([])), (None, None));
+        assert_eq!(
+            read(serde_json::json!([{"pid":1,"kind":"browser","cpu_percent":128.0}])),
+            (Some(128.), None)
+        );
     }
 
     #[test]
