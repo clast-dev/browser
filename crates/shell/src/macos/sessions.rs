@@ -24,7 +24,6 @@ const LIST_HEIGHT: f32 = 220.;
 
 /// Avatar sizes; smaller places keep the color and glyph chip (#20).
 const ROW_AVATAR: f32 = 24.;
-const CARD_AVATAR: f32 = 40.;
 
 pub(super) enum SessionCommand {
     /// Read the list again.
@@ -674,6 +673,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let card = row.card.clone();
+        let edge = self.sidebar_width();
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
         let (end_tooltip, end_label) = if row.space {
@@ -696,23 +696,13 @@ impl Shell {
             .hover(|row| row.bg(theme::SURFACE))
             .when(settled, |row| row.opacity(0.7))
             .tooltip(move |window, cx| {
-                let (card, avatar) = (card.clone(), avatar.clone());
-                Tooltip::element(move |_, _| {
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .when_some(avatar.as_deref(), |line, shapes| {
-                            line.child(avatar_view(shapes, CARD_AVATAR, color))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .children(card.iter().map(|line| div().child(line.clone()))),
-                        )
-                })
-                .build(window, cx)
+                super::sidebar_hint::build(
+                    &card.join("\n"),
+                    avatar.as_deref().map(|shapes| (shapes, color)),
+                    edge,
+                    window,
+                    cx,
+                )
             })
             .child(match &row.avatar {
                 Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
