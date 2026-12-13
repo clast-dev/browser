@@ -1554,6 +1554,51 @@ async fn note_captures_open_in_the_viewer(
     })
     .await;
     capture_note_state(cx, native, "note-viewer-after").await;
+    key(native, "s", 1, plain);
+    wait_for(cx, "both captures appear side by side", |cx| {
+        (label(cx) == Some("Side by side") && zoom(cx).is_some()).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-side").await;
+    let split = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_split());
+    key(native, "d", 2, plain);
+    wait_for(cx, "aligned captures open at the midpoint", |cx| {
+        (split(cx) == Some(0.5)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    let y = chrome.bounds().size.height / 2.;
+    drag(chrome, (width / 2., y), (width * 0.35, y));
+    wait_for(cx, "drag moves the divider", |cx| {
+        ((split(cx)? - 0.35).abs() < 0.01).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-divider").await;
+    key(native, "\u{f729}", 115, arrow);
+    wait_for(cx, "Home shows all of After", |cx| {
+        (split(cx) == Some(0.)).then_some(())
+    })
+    .await;
+    key(native, "\u{f703}", 124, arrow);
+    wait_for(cx, "Right Arrow reveals Before", |cx| {
+        (split(cx) == Some(0.05)).then_some(())
+    })
+    .await;
+    key(native, "\u{f72b}", 119, arrow);
+    wait_for(cx, "End shows all of Before", |cx| {
+        (split(cx) == Some(1.)).then_some(())
+    })
+    .await;
+    key(native, "\u{f702}", 123, arrow);
+    wait_for(cx, "Left Arrow reveals After", |cx| {
+        (split(cx) == Some(0.95)).then_some(())
+    })
+    .await;
+    key(native, "a", 0, plain);
+    wait_for(cx, "return to After", |cx| {
+        (label(cx) == Some("After")).then_some(())
+    })
+    .await;
     key(native, "\u{f702}", 123, arrow);
     wait_for(cx, "Left Arrow to switch back to Before", |cx| {
         (label(cx) == Some("Before")).then_some(())

@@ -1249,6 +1249,7 @@ impl Context for FakeContext {
             png: FAKE_PNG.to_vec(),
             revision: self.with_page(tab, |page| page.revision)?,
             element: None,
+            geometry: None,
         })
     }
 

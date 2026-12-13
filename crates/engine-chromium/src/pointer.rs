@@ -87,6 +87,7 @@ const OBSERVE: &str = "function () {
     const c = boxOf(this, false);
     return JSON.stringify({ frame: frameOf(this),
         content: [c.left, c.top, c.width, c.height], dpr: devicePixelRatio,
+        viewport: [innerWidth, innerHeight], zoom: visualViewport?.scale ?? 1,
         transformed: !!transformedBy(this) || this.ownerDocument !== document });
 }";
 
@@ -96,6 +97,8 @@ pub(crate) struct Observed {
     frame: Frame,
     pub(crate) content: [f64; 4],
     pub(crate) dpr: f64,
+    pub(crate) viewport: [f64; 2],
+    pub(crate) zoom: f64,
     /// A rotation, skew, scale or frame: the image does not show the
     /// element's frame, so the screenshot carries no mapping.
     pub(crate) transformed: bool,

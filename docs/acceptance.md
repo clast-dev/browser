@@ -1,0 +1,17 @@
+# Note capture acceptance
+
+Run `cargo run -q --manifest-path scripts/check/Cargo.toml -- window page_view`
+on a Mac. Set `CLAST_SHELL_CAPTURE_DIR` to an empty directory for window
+captures. The native test picks a counter heading, sends a note, removes the
+heading, then restores it in a different color. The service tests also run on
+Linux with Chromium.
+
+| Journey | Start | Success signal | Test | Browser check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Pin a note | Pick the counter heading and send the draft | The original survives a reload and the answer carries its framing | `a_picked_plain_div_survives_a_reload_and_a_round_trip` | Check the original and returned thumbnails in the same card | `crates/engine/`, `crates/engine-chromium/`, `crates/engine-webkit/`, `crates/engine-hosted/`, `crates/view/`, `crates/service/`, `crates/protocol/`, `crates/sdk/` |
+| Compare matched images | Open either thumbnail and select Divider | Drag, arrows, Home and End reveal the same region of both images | `viewer_divider_reuses_textures_at_both_extremes` | Resize the window, zoom and pan. The split stays proportional and the heading stays aligned. Escape returns focus to the thumbnail. | `crates/shell/src/macos/`, `crates/shell/tests/native/page_view.rs` |
+| Inspect unmatched images | Open an answer that fell back to the viewport, or a pair without geometry | Side by side preserves proportions and the viewer explains why Divider is unavailable | `comparison_requires_matching_capture_metadata`, `legacy_pair_stays_side_by_side_even_with_identical_pixels` | Check Before and After at Fit and Actual size. A missing image leaves the other available. | `crates/shell/src/notes.rs`, `crates/shell/src/macos/viewer.rs`, `crates/engine-firefox/` |
+
+Use the native window size and a resized window. Check a long title, slow
+image loading and missing captures. Review visible changes on a Mac before
+merging, including changes from dependency updates.

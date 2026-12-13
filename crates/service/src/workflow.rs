@@ -1077,6 +1077,7 @@ mod tests {
             png_base64: "a".repeat(bytes),
             revision: 1,
             element: None,
+            note_capture: None,
         }
     }
 

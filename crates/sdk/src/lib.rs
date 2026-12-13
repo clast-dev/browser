@@ -37,13 +37,14 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{
-    Area, Bounds, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog, DialogKind,
-    ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
-    JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES,
-    MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage,
-    NoteMarkers, NoteRound, NoteStatus, Notice, Provenance, Recording, ResponseBody, Role,
-    SessionInfo, SessionState, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted,
-    Usage, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
+    Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
+    DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
+    GrantEntry, JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
+    MAX_EXTRACT_BYTES, MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer,
+    NoteCapture, NoteCaptureTarget, NoteImage, NoteMarkers, NoteRound, NoteStatus, Notice,
+    Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState, Snapshot, SnapshotScope,
+    Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS, WorkflowReport,
+    WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
@@ -354,10 +355,17 @@ pub struct Screenshot {
     /// For an element screenshot: how the image maps onto the element's
     /// frame, and the observation to pass to [`Client::pointer_observed`].
     pub element: Option<ElementShot>,
+    /// What a note image captured, when recorded by the service.
+    pub note_capture: Option<NoteCapture>,
 }
 
 impl Screenshot {
-    fn decode(png_base64: String, revision: u64, element: Option<ElementShot>) -> Result<Self> {
+    fn decode(
+        png_base64: String,
+        revision: u64,
+        element: Option<ElementShot>,
+        note_capture: Option<NoteCapture>,
+    ) -> Result<Self> {
         let png = base64::engine::general_purpose::STANDARD
             .decode(png_base64)
             .map_err(|e| Error::Protocol(format!("screenshot: {e}")))?;
@@ -365,6 +373,7 @@ impl Screenshot {
             png,
             revision,
             element,
+            note_capture,
         })
     }
 }
@@ -1757,7 +1766,8 @@ impl Client {
                 png_base64,
                 revision,
                 element,
-            } => Screenshot::decode(png_base64, revision, element),
+                note_capture,
+            } => Screenshot::decode(png_base64, revision, element, note_capture),
             other => Err(unexpected(other)),
         }
     }
@@ -2011,7 +2021,9 @@ impl Client {
                 png_base64,
                 revision,
                 element,
-            } => Screenshot::decode(png_base64, revision, element).map(Evidence::Screenshot),
+                note_capture,
+            } => Screenshot::decode(png_base64, revision, element, note_capture)
+                .map(Evidence::Screenshot),
             other => Err(unexpected(other)),
         }
     }
@@ -2273,7 +2285,8 @@ impl Client {
                 png_base64,
                 revision,
                 element,
-            } => Screenshot::decode(png_base64, revision, element),
+                note_capture,
+            } => Screenshot::decode(png_base64, revision, element, note_capture),
             other => Err(unexpected(other)),
         }
     }

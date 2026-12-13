@@ -67,7 +67,7 @@ fn fitting(view: &WKWebView, document: Document, finish: impl FnOnce(Result<Imag
     let weak_view = Weak::new(view);
     capture(view, None, false, move |result| {
         let png = match result {
-            Ok(png) => png,
+            Ok(png) => png.png,
             Err(error) => return finish(Err(error)),
         };
         let Some(view) = weak_view.load() else {

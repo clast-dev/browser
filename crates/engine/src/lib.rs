@@ -834,6 +834,15 @@ pub struct Screenshot {
     /// For an element capture by an engine that measures it: how the
     /// image maps onto the element's frame.
     pub element: Option<ElementShot>,
+    /// Renderer measurements of the viewport and captured rectangle.
+    pub geometry: Option<CaptureGeometry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureGeometry {
+    pub viewport: [f64; 2],
+    pub crop: [f64; 4],
+    pub scale: f64,
 }
 
 /// How an element screenshot maps onto the element's frame. The image

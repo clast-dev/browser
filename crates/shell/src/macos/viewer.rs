@@ -1,5 +1,5 @@
-//! Note captures live above the native page. Only the displayed PNG is
-//! decoded by the viewer, independently of GPUI's thumbnail asset cache.
+//! Note captures live above the native page. Decode each requested PNG
+//! once per viewer, independently of GPUI's thumbnail asset cache.
 use std::sync::Arc;
 
 use gpui::{
@@ -7,13 +7,21 @@ use gpui::{
     point, prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, FocusTrapElement as _, Sizable as _, StyledExt as _,
+    Disableable as _, FocusTrapElement as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
 };
 
 use super::{Shell, focus_chrome, theme};
 
 const BAR: f32 = 52.;
+const OPTIONS: f32 = 44.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Single,
+    SideBySide,
+    Divider,
+}
 
 /// GPUI uploads the entire decoded BGRA frame even at Fit. Check the
 /// PNG header before either the thumbnail or the viewer requests it.
@@ -80,6 +88,30 @@ impl Transform {
     }
 }
 
+pub(super) struct Captures {
+    images: [Option<Arc<Image>>; 2],
+    alignment: Result<(), &'static str>,
+}
+
+impl Captures {
+    pub(super) fn new(
+        images: [Option<Arc<Image>>; 2],
+        alignment: Result<(), &'static str>,
+    ) -> Self {
+        let size = |i: usize| dimensions(&images[i].as_ref().ok_or("Missing capture")?.bytes);
+        let alignment = (|| {
+            let before = size(0)?;
+            let after = size(1)?;
+            alignment?;
+            if before != after {
+                return Err("Different image dimensions");
+            }
+            Ok(())
+        })();
+        Self { images, alignment }
+    }
+}
+
 pub(super) struct Viewer {
     title: String,
     images: [Option<Arc<Image>>; 2],
@@ -88,53 +120,83 @@ pub(super) struct Viewer {
     origin: FocusHandle,
     transform: Transform,
     stage: Option<Stage>,
-    texture: Option<Arc<RenderImage>>,
-    loading: Option<Task<()>>,
+    textures: [Option<Arc<RenderImage>>; 2],
+    loading: [Option<Task<()>>; 2],
+    mode: Mode,
+    alignment: Result<(), &'static str>,
+    split: f32,
+    dividing: bool,
 }
 
 impl Viewer {
     fn release(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
-        self.loading = None;
-        if let Some(texture) = self.texture.take() {
+        self.loading = [None, None];
+        for texture in self.textures.iter_mut().filter_map(Option::take) {
             cx.drop_image(texture, Some(window));
         }
     }
 
-    fn display(&mut self, index: usize, window: &mut Window, cx: &mut Context<Shell>) {
+    fn display(&mut self, mode: Mode, index: usize, cx: &mut Context<Shell>) {
+        if self.images[index].is_none() {
+            return;
+        }
+        self.mode = mode;
+        self.current = index;
+        self.dividing = false;
+        self.stage = None;
+        self.transform = Transform::default();
+        self.load(index, cx);
+        if mode != Mode::Single {
+            self.load(1 - index, cx);
+        }
+        cx.notify();
+    }
+
+    fn load(&mut self, index: usize, cx: &mut Context<Shell>) {
         let Some(image) = self.images[index].clone() else {
             return;
         };
-        self.release(window, cx);
-        self.current = index;
-        self.stage = None;
-        self.transform = Transform::default();
-        if dimensions(&image.bytes).is_err() {
-            cx.notify();
+        if self.textures[index].is_some()
+            || self.loading[index].is_some()
+            || dimensions(&image.bytes).is_err()
+        {
             return;
         }
         let renderer = cx.svg_renderer();
-        self.loading = Some(cx.spawn(async move |shell, cx| {
+        self.loading[index] = Some(cx.spawn(async move |shell, cx| {
             let decoded = cx
                 .background_executor()
                 .spawn(async move { image.to_image_data(renderer).ok() })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 if let Some(viewer) = &mut shell.viewer {
-                    viewer.texture = decoded;
-                    viewer.loading = None;
+                    viewer.textures[index] = decoded;
+                    viewer.loading[index] = None;
+                    if viewer.textures[index].is_none() {
+                        viewer.alignment = Err("Capture unavailable");
+                        if viewer.mode == Mode::Divider {
+                            viewer.mode = Mode::SideBySide;
+                        }
+                    }
                     cx.notify();
                 }
             });
         }));
-        cx.notify();
     }
 }
 
 impl Shell {
     pub fn note_viewer_label(&self) -> Option<&'static str> {
-        self.viewer
-            .as_ref()
-            .map(|viewer| ["Before", "After"][viewer.current])
+        self.viewer.as_ref().map(|viewer| match viewer.mode {
+            Mode::Single => ["Before", "After"][viewer.current],
+            Mode::SideBySide => "Side by side",
+            Mode::Divider => "Divider",
+        })
+    }
+
+    pub fn note_viewer_split(&self) -> Option<f32> {
+        let viewer = self.viewer.as_ref()?;
+        (viewer.mode == Mode::Divider).then_some(viewer.split)
     }
 
     pub fn note_viewer_zoom(&self) -> Option<f32> {
@@ -145,13 +207,14 @@ impl Shell {
     pub(super) fn open_viewer(
         &mut self,
         title: String,
-        images: [Option<Arc<Image>>; 2],
+        captures: Captures,
         after: bool,
         origin: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let current = usize::from(after);
+        let Captures { images, alignment } = captures;
         if images[current].is_none() || self.viewer.is_some() {
             return;
         }
@@ -169,10 +232,14 @@ impl Shell {
             origin,
             transform: Transform::default(),
             stage: None,
-            texture: None,
-            loading: None,
+            textures: [None, None],
+            loading: [None, None],
+            mode: Mode::Single,
+            alignment,
+            split: 0.5,
+            dividing: false,
         };
-        viewer.display(current, window, cx);
+        viewer.display(Mode::Single, current, cx);
         self.viewer = Some(viewer);
     }
 
@@ -190,10 +257,21 @@ impl Shell {
         };
         match key {
             "escape" => self.close_viewer(window, cx),
+            "s" => viewer.display(Mode::SideBySide, viewer.current, cx),
+            "d" if viewer.alignment.is_ok() => viewer.display(Mode::Divider, viewer.current, cx),
+            "b" | "a" => viewer.display(Mode::Single, usize::from(key == "a"), cx),
+            "home" | "end" | "left" | "right" if viewer.mode == Mode::Divider => {
+                viewer.split = match key {
+                    "home" => 0.,
+                    "end" => 1.,
+                    "left" => (viewer.split - 0.05).max(0.),
+                    _ => (viewer.split + 0.05).min(1.),
+                };
+            }
             "left" | "right" => {
                 let index = usize::from(key == "right");
-                if index != viewer.current {
-                    viewer.display(index, window, cx);
+                if index != viewer.current || viewer.mode != Mode::Single {
+                    viewer.display(Mode::Single, index, cx);
                 }
             }
             "0" | "1" => {
@@ -224,7 +302,12 @@ impl Shell {
         let label = self.note_viewer_label()?;
         let viewer = self.viewer.as_mut()?;
         let viewport = window.viewport_size();
-        let half = point(viewport.width / 2., (viewport.height - px(BAR)) / 2.);
+        let side = viewer.mode == Mode::SideBySide;
+        let divider = viewer.mode == Mode::Divider;
+        let half = point(
+            viewport.width / 2.,
+            (viewport.height - px(BAR + OPTIONS)).max(px(2.)) / 2.,
+        );
         let center = half + point(px(0.), px(BAR));
         let mut stage = div()
             .id("capture-stage")
@@ -236,36 +319,46 @@ impl Shell {
             .items_center()
             .justify_center();
         let mut percent = String::new();
-        if let Some(texture) = &viewer.texture {
-            let size = texture.size(0);
-            let geometry = Stage {
-                half,
-                image: point(px(size.width.0 as f32 / 2.), px(size.height.0 as f32 / 2.)),
-                scale: window.scale_factor(),
-            };
+        let pane = point(if side { half.x / 2. } else { half.x }, half.y);
+        let visible = |i: usize| viewer.mode != Mode::Single || i == viewer.current;
+        let mut extent = Point::<Pixels>::default();
+        for (i, texture) in viewer.textures.iter().enumerate() {
+            if visible(i)
+                && let Some(texture) = texture
+            {
+                let size = texture.size(0);
+                extent.x = extent.x.max(px(size.width.0 as f32 / 2.));
+                extent.y = extent.y.max(px(size.height.0 as f32 / 2.));
+            }
+        }
+        let geometry = Stage {
+            half: pane,
+            image: extent,
+            scale: window.scale_factor(),
+        };
+        let split = (viewport.width * viewer.split).round();
+        let handle = (split - px(16.)).clamp(px(0.), (viewport.width - px(32.)).max(px(0.)));
+        let anchor = move |position: Point<Pixels>| {
+            let mut relative = position - center;
+            if side {
+                relative.x += if relative.x < px(0.) { pane.x } else { -pane.x };
+            }
+            relative
+        };
+        if extent.x > px(0.) {
             viewer.stage = Some(geometry);
             let transform = &mut viewer.transform;
             let zoom = transform.zoom.unwrap_or_else(|| geometry.fit());
             transform.pan = geometry.clamp(transform.pan, zoom);
-            let radius = geometry.image * (zoom / geometry.scale);
-            let pos = half + transform.pan - radius;
             percent = format!("{:.0}%", zoom * 100.);
             stage = stage
-                .child(
-                    img(texture.clone())
-                        .absolute()
-                        .left(pos.x)
-                        .top(pos.y)
-                        .w(radius.x * 2.)
-                        .h(radius.y * 2.),
-                )
                 .on_scroll(cx.listener(move |shell, event: &gpui::ScrollEvent, _, cx| {
                     let delta = f32::from(event.delta.pixel_delta(px(32.)).y);
                     if let Some(viewer) = &mut shell.viewer {
                         viewer.transform.zoom_at(
                             geometry,
                             (delta * 0.007).exp(),
-                            event.position - center,
+                            anchor(event.position),
                         );
                         cx.stop_propagation();
                         cx.notify();
@@ -276,7 +369,7 @@ impl Shell {
                         viewer.transform.zoom_at(
                             geometry,
                             1. + event.delta,
-                            event.position - center,
+                            anchor(event.position),
                         );
                         cx.stop_propagation();
                         cx.notify();
@@ -289,14 +382,17 @@ impl Shell {
                             return;
                         };
                         let t = &mut viewer.transform;
-                        if event.click_count == 2 {
+                        if divider && (handle..=handle + px(32.)).contains(&event.position.x) {
+                            viewer.dividing = true;
+                            t.drag = None;
+                        } else if event.click_count == 2 {
                             if t.zoom.is_some() {
                                 *t = Transform::default();
                             } else {
                                 t.zoom_at(
                                     geometry,
                                     (1. / geometry.fit()).max(2.),
-                                    event.position - center,
+                                    anchor(event.position),
                                 );
                             }
                         } else {
@@ -312,12 +408,16 @@ impl Shell {
                         };
                         let t = &mut viewer.transform;
                         if event.pressed_button == Some(MouseButton::Left) {
-                            if let Some(start) = t.drag {
+                            if viewer.dividing {
+                                viewer.split = (event.position.x / viewport.width).clamp(0., 1.);
+                                cx.notify();
+                            } else if let Some(start) = t.drag {
                                 t.pan = geometry.clamp(event.position - start, zoom);
                                 cx.notify();
                             }
                         } else {
                             t.drag = None;
+                            viewer.dividing = false;
                         }
                     }),
                 )
@@ -326,6 +426,7 @@ impl Shell {
                     cx.listener(|shell, _, _, _| {
                         if let Some(viewer) = &mut shell.viewer {
                             viewer.transform.drag = None;
+                            viewer.dividing = false;
                         }
                     }),
                 )
@@ -334,15 +435,119 @@ impl Shell {
                     cx.listener(|shell, _, _, _| {
                         if let Some(viewer) = &mut shell.viewer {
                             viewer.transform.drag = None;
+                            viewer.dividing = false;
                         }
                     }),
                 );
-        } else {
-            stage = stage.child(if viewer.loading.is_some() {
-                "Loading…"
+        }
+        // Clip each image in its own pane. The divider changes neither
+        // the size nor the origin of the images underneath it.
+        for i in 0..2 {
+            if !visible(i) {
+                continue;
+            }
+            let boundary = if side { half.x } else { split };
+            let (left, width) = match (viewer.mode, i) {
+                (Mode::Single, _) => (px(0.), viewport.width),
+                (_, 0) => (px(0.), boundary),
+                _ => (boundary, viewport.width - boundary),
+            };
+            let mut layer = div()
+                .absolute()
+                .left(left)
+                .top_0()
+                .w(width)
+                .h_full()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center();
+            if let Some(texture) = &viewer.textures[i] {
+                let size = texture.size(0);
+                let scale =
+                    viewer.transform.zoom.unwrap_or_else(|| geometry.fit()) / geometry.scale;
+                let radius =
+                    point(px(size.width.0 as f32), px(size.height.0 as f32)) * (scale / 2.);
+                let mut pos = pane + viewer.transform.pan - radius;
+                if divider {
+                    pos.x -= left;
+                }
+                layer = layer.child(
+                    img(texture.clone())
+                        .absolute()
+                        .left(pos.x)
+                        .top(pos.y)
+                        .w(radius.x * 2.)
+                        .h(radius.y * 2.),
+                );
             } else {
-                "Capture unavailable"
-            });
+                layer = layer.child(if viewer.loading[i].is_some() {
+                    "Loading…"
+                } else {
+                    "Capture unavailable"
+                });
+            }
+            stage = stage.child(layer);
+        }
+        if side || divider {
+            for (i, text) in ["Before", "After"].into_iter().enumerate() {
+                if divider
+                    && (if i == 0 {
+                        split
+                    } else {
+                        viewport.width - split
+                    }) < px(84.)
+                {
+                    continue;
+                }
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .when(i == 0, |d| d.left_3())
+                        .when(i == 1, |d| d.right_3())
+                        .rounded_md()
+                        .bg(theme::SURFACE)
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .child(text),
+                );
+            }
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(px(if divider { 2. } else { 1. }))
+                    .when(divider, |line| line.border_r_1().border_color(theme::BG))
+                    .left(if side { half.x } else { split })
+                    .bg(if side { theme::LINE_STRONG } else { theme::FG }),
+            );
+        }
+        if divider {
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .left(handle)
+                    .top_0()
+                    .h_full()
+                    .w(px(32.))
+                    .flex()
+                    .items_center()
+                    .cursor_col_resize()
+                    .child(
+                        div()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme::LINE_STRONG)
+                            .w_full()
+                            .text_center()
+                            .bg(theme::FG)
+                            .text_color(theme::BG)
+                            .child("‹ ›"),
+                    ),
+            );
         }
         let button = |id: &'static str, text: &'static str, key: &'static str| {
             Button::new(id).small().ghost().label(text).on_click(
@@ -350,6 +555,52 @@ impl Shell {
             )
         };
         let paired = viewer.images.iter().all(Option::is_some);
+        let options = div()
+            .h(px(OPTIONS))
+            .flex_shrink_0()
+            .flex()
+            .gap_2()
+            .items_center()
+            .justify_center()
+            .bg(theme::SURFACE)
+            .border_t_1()
+            .border_color(theme::LINE)
+            .when(viewer.images[0].is_some(), |row| {
+                row.child(
+                    button("capture-before", "Before", "b")
+                        .selected(viewer.mode == Mode::Single && viewer.current == 0),
+                )
+            })
+            .when(viewer.images[1].is_some(), |row| {
+                row.child(
+                    button("capture-after", "After", "a")
+                        .selected(viewer.mode == Mode::Single && viewer.current == 1),
+                )
+            })
+            .child(button("compare-side", "Side by side", "s").selected(side))
+            .child(
+                button("compare-divider", "Divider", "d")
+                    .selected(divider)
+                    .disabled(viewer.alignment.is_err()),
+            )
+            .when_some(viewer.alignment.err(), |row, reason| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme::FG_2)
+                        .child(format!("Divider unavailable · {reason}")),
+                )
+            })
+            .when(divider, |row| {
+                row.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::FG_2)
+                        .child("Drag or use ← → · Home / End"),
+                )
+            });
         Some(
             div()
                 .id("note-viewer")
@@ -377,7 +628,7 @@ impl Shell {
                         .border_b_1()
                         .border_color(theme::LINE)
                         .bg(theme::SURFACE)
-                        .when(paired, |bar| {
+                        .when(paired && viewer.mode == Mode::Single, |bar| {
                             bar.child(
                                 button("previous", "‹", "left")
                                     .accessibility_label("Previous capture")
@@ -385,7 +636,7 @@ impl Shell {
                             )
                         })
                         .child(div().font_semibold().child(label))
-                        .when(paired, |bar| {
+                        .when(paired && viewer.mode == Mode::Single, |bar| {
                             bar.child(
                                 button("next", "›", "right")
                                     .accessibility_label("Next capture")
@@ -408,6 +659,7 @@ impl Shell {
                         .child(button("close-capture", "Close", "escape").outline()),
                 )
                 .child(stage)
+                .child(options)
                 .focus_trap("capture-viewer-focus", &viewer.focus),
         )
     }
@@ -416,6 +668,125 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn legacy_pair_stays_side_by_side_even_with_identical_pixels(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = tokio::sync::mpsc::channel(1);
+            let (_, updates) = tokio::sync::mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let mut png = Vec::new();
+        png::Encoder::new(&mut png, 2, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0, 255])
+            .unwrap();
+        let image = Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_viewer(
+                    "Pair".into(),
+                    Captures::new([Some(image.clone()), Some(image)], Err("Missing geometry")),
+                    false,
+                    shell.focus.clone(),
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("s d");
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_label(), Some("Side by side")));
+    }
+
+    #[gpui::test]
+    fn viewer_divider_reuses_textures_at_both_extremes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = tokio::sync::mpsc::channel(1);
+            let (_, updates) = tokio::sync::mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let images = [0, 255].map(|pixel| {
+            let mut png = Vec::new();
+            png::Encoder::new(&mut png, 2, 1)
+                .write_header()
+                .unwrap()
+                .write_image_data(&[pixel, pixel])
+                .unwrap();
+            Some(Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png)))
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_viewer(
+                    "Pair".into(),
+                    Captures::new(images, Ok(())),
+                    false,
+                    shell.focus.clone(),
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("d");
+        cx.run_until_parked();
+        let (textures, center) = cx.read(|cx| {
+            let viewer = shell.read(cx).viewer.as_ref().unwrap();
+            let textures = viewer
+                .textures
+                .each_ref()
+                .map(|t| Arc::downgrade(t.as_ref().unwrap()));
+            (
+                textures,
+                viewer.stage.unwrap().half + point(px(0.), px(BAR)),
+            )
+        });
+        cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+        let end = point(center.x / 2., center.y);
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_split(), Some(0.25)));
+        cx.simulate_resize(gpui::size(px(740.), px(520.)));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(shell.read(cx).note_viewer_split(), Some(0.25));
+            assert_eq!(
+                shell
+                    .read(cx)
+                    .viewer
+                    .as_ref()
+                    .unwrap()
+                    .stage
+                    .unwrap()
+                    .half
+                    .x,
+                px(370.)
+            );
+        });
+        for (key, split) in [("home", 0.), ("right", 0.05), ("end", 1.), ("left", 0.95)] {
+            cx.simulate_keystrokes(key);
+            cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_split(), Some(split)));
+        }
+        cx.simulate_keystrokes("s d");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let viewer = shell.read(cx).viewer.as_ref().unwrap();
+            assert_eq!(viewer.transform.pan, Point::default());
+            for (original, current) in textures.iter().zip(&viewer.textures) {
+                assert!(Arc::ptr_eq(
+                    &original.upgrade().unwrap(),
+                    current.as_ref().unwrap()
+                ));
+            }
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(textures.iter().all(|t| t.upgrade().is_none()));
+    }
 
     #[gpui::test]
     fn viewer_opens_single_engine_png_and_releases_the_texture(cx: &mut gpui::TestAppContext) {
@@ -444,7 +815,7 @@ mod tests {
                     let image = Arc::new(Image::from_bytes(gpui::ImageFormat::Png, bytes));
                     shell.open_viewer(
                         "Long note ".repeat(100),
-                        [Some(image), None],
+                        Captures::new([Some(image), None], Err("Missing geometry")),
                         false,
                         shell.focus.clone(),
                         window,
@@ -459,7 +830,7 @@ mod tests {
                 let shell = shell.read(cx);
                 assert_eq!(shell.note_viewer_label(), Some("Before"));
                 assert_eq!(shell.note_viewer_zoom(), Some(1.));
-                Arc::downgrade(shell.viewer.as_ref().unwrap().texture.as_ref().unwrap())
+                Arc::downgrade(shell.viewer.as_ref().unwrap().textures[0].as_ref().unwrap())
             });
             cx.simulate_keystrokes("0");
             let (position, fit) = cx.read(|cx| {
@@ -499,7 +870,7 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 shell.open_viewer(
                     String::new(),
-                    [None, None],
+                    Captures::new([None, None], Err("Missing geometry")),
                     false,
                     shell.focus.clone(),
                     window,

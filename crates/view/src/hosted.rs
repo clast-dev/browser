@@ -1268,6 +1268,13 @@ impl HostedViews {
                         style: element.frame.style,
                         content: element.content,
                     }),
+                    geometry: screenshot.geometry.map(|geometry| {
+                        clast_browser_sdk::CaptureGeometry {
+                            viewport: geometry.viewport,
+                            crop: geometry.crop,
+                            scale: geometry.scale,
+                        }
+                    }),
                 }
             }
             HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,

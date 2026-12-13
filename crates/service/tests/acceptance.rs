@@ -4719,7 +4719,7 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
 /// DOM anchor the pick recorded, and is labelled from that DOM.
 #[tokio::test]
 async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
-    use clast_browser_sdk::NoteImage;
+    use clast_browser_sdk::{NoteCaptureTarget, NoteImage};
     let (service, base) = (Service::start().await, fixtures().await);
     let (mut ws, mut events) = service.subscribed().await;
     let page = format!("{base}/picked-div.html");
@@ -4744,6 +4744,17 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         note.element.text,
         r#"div "Project settings" under heading "Projects""#
     );
+    let before = ws
+        .note_image(&note.note, NoteImage::Pinned)
+        .await
+        .unwrap()
+        .note_capture
+        .expect("a pinned capture identifies its target");
+    assert!(matches!(before.target, NoteCaptureTarget::Element(_)));
+    let geometry = before.geometry.expect("Chromium measures the crop");
+    assert_eq!(&geometry.crop[2..], &[200., 50.]);
+    assert!(geometry.viewport[0] > 200. && geometry.viewport[1] > 50.);
+    assert_eq!(geometry.scale, 1.);
     let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
     ws.acknowledge_note_at(&note.note, request).await.unwrap();
 
@@ -4758,6 +4769,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         assert!(answer.revision > revision, "{answer:?}");
         assert!(!answer.element_missing, "{text}: {answer:?}");
         let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+        assert_eq!(shot.note_capture.as_ref(), Some(&before), "{text}");
         let (w, h, _) = decode(&shot.png);
         assert_eq!((w, h), (200, 50), "{text}");
     };
@@ -4781,6 +4793,15 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         .answer
         .unwrap();
     assert!(answer.element_missing, "{answer:?}");
+    let fallback = ws
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap()
+        .note_capture
+        .expect("the viewport fallback records its kind");
+    assert_eq!(fallback.target, NoteCaptureTarget::Viewport);
+    let viewport = fallback.geometry.expect("Chromium measures the viewport");
+    assert_eq!(&viewport.crop[2..], &viewport.viewport);
 }
 
 /// #821: of two identical `div`s under one heading, the picked one is

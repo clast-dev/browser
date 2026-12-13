@@ -10,9 +10,9 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    ALT, Area, CONTROL, Described, EngineError, InspectOptions, InspectTarget, Inspected, Located,
-    LoginField, META, PageSnapshot, Result, SHIFT, SelectedOption, describe_expression,
-    inspect_expression, parse_inspected,
+    ALT, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions, InspectTarget,
+    Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SelectedOption,
+    describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -156,6 +156,7 @@ pub struct CapturedShot {
     pub png: Vec<u8>,
     pub revision: u64,
     pub element: Option<CapturedElement>,
+    pub geometry: Option<CaptureGeometry>,
 }
 
 /// A capture as it leaves the AppKit thread.
@@ -169,6 +170,12 @@ pub(crate) struct Shot {
     pub image: Image,
     pub revision: u64,
     pub element: Option<CapturedElement>,
+    pub geometry: Option<CaptureGeometry>,
+}
+
+pub(crate) struct CapturedPng {
+    pub(crate) png: Vec<u8>,
+    geometry: Option<CaptureGeometry>,
 }
 
 pub struct CapturedElement {
@@ -186,30 +193,32 @@ pub(crate) fn screenshot(
     reply: Sender<Result<Shot>>,
 ) {
     let revision = delegate.revision();
-    let finish = move |result: Result<(Image, Option<CapturedElement>)>| {
-        let result = result.and_then(|(image, element)| {
-            if delegate.revision() == revision {
-                Ok(Shot {
-                    image,
-                    revision,
-                    element,
-                })
-            } else {
-                Err(engine("page changed during screenshot; retry"))
-            }
-        });
-        let _ = reply.send(result);
-    };
+    let finish =
+        move |result: Result<(Image, Option<CapturedElement>, Option<CaptureGeometry>)>| {
+            let result = result.and_then(|(image, element, geometry)| {
+                if delegate.revision() == revision {
+                    Ok(Shot {
+                        image,
+                        revision,
+                        element,
+                        geometry,
+                    })
+                } else {
+                    Err(engine("page changed during screenshot; retry"))
+                }
+            });
+            let _ = reply.send(result);
+        };
     match area {
         Area::Viewport => capture(view, None, false, move |result| {
-            finish(result.map(|png| (Image::Png(png), None)))
+            finish(result.map(|png| (Image::Png(png.png), None, png.geometry)))
         }),
         Area::FullPage => full_page::screenshot(view, move |result| {
-            finish(result.map(|image| (image, None)))
+            finish(result.map(|image| (image, None, None)))
         }),
         Area::Element(reference) => {
             element_screenshot(view, reference, css_element, move |result| {
-                finish(result.map(|(png, element)| (Image::Png(png), element)))
+                finish(result.map(|(png, element)| (Image::Png(png.png), element, png.geometry)))
             })
         }
     }
@@ -248,7 +257,7 @@ fn element_screenshot(
     view: &WKWebView,
     reference: String,
     css: bool,
-    finish: impl FnOnce(Result<(Vec<u8>, Option<CapturedElement>)>) + 'static,
+    finish: impl FnOnce(Result<(CapturedPng, Option<CapturedElement>)>) + 'static,
 ) {
     let Some(number) = ref_number(&reference) else {
         finish(Err(EngineError::UnknownRef(reference)));
@@ -287,13 +296,14 @@ fn element_screenshot(
         let [x, y, width, height] = frame.rect;
         let crop = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         capture(&view, Some(crop), css, move |result| {
-            let png = match result {
+            let mut png = match result {
                 Ok(png) => png,
                 Err(error) => return finish(Err(error)),
             };
             let Some(view) = weak_view.load() else {
                 return finish(Err(engine("web view closed")));
             };
+            let bounds = view.bounds();
             // The DOM lookup and native capture are separate async operations.
             // Check that neither navigation nor layout changed the target.
             evaluate_script(&view, &after, move |result| {
@@ -307,6 +317,15 @@ fn element_screenshot(
                         let element = content
                             .filter(|_| css)
                             .map(|content| CapturedElement { frame, content });
+                        // A transformed element's bounding box has no known
+                        // mapping onto the original element's frame.
+                        if content.is_none()
+                            || png.geometry.is_some_and(|geometry| {
+                                geometry.viewport != [bounds.size.width, bounds.size.height]
+                            })
+                        {
+                            png.geometry = None;
+                        }
                         Ok((png, element))
                     }
                     ElementBox::Stale => Err(EngineError::StaleRef(reference)),
@@ -643,7 +662,7 @@ pub(crate) fn capture(
     view: &WKWebView,
     crop: Option<NSRect>,
     css: bool,
-    finish: impl FnOnce(Result<Vec<u8>>) + 'static,
+    finish: impl FnOnce(Result<CapturedPng>) + 'static,
 ) {
     let bounds = view.bounds();
     let rect = crop.map_or(bounds, |crop| {
@@ -673,13 +692,36 @@ pub(crate) fn capture(
         ))));
     }
 
+    let css_crop = crop.filter(|_| css);
+    // SAFETY: This view is owned by the AppKit main thread.
+    let unit_zoom = unsafe { view.pageZoom() } == 1.0;
     let finish = Cell::new(Some(finish));
     let callback = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
         let Some(finish) = finish.take() else { return };
         // SAFETY: WebKit supplies live objects for the duration of this block.
         let result = match unsafe { (image.as_ref(), error.as_ref()) } {
             (_, Some(error)) => Err(engine(error.localizedDescription().to_string())),
-            (Some(image), None) => encode_png(image, crop.filter(|_| css).map(|crop| (crop, rect))),
+            (Some(image), None) => snapshot_bitmap(image, css_crop.map(|crop| (crop, rect)))
+                .and_then(|bitmap| {
+                    let captured = css_crop.unwrap_or(rect);
+                    let [x, y] = [captured.origin.x, captured.origin.y];
+                    let [width, height] = [captured.size.width, captured.size.height];
+                    let scale = if css_crop.is_some() {
+                        Some(1.0)
+                    } else {
+                        let sx = bitmap.pixelsWide() as f64 / width;
+                        let sy = bitmap.pixelsHigh() as f64 / height;
+                        (sx == sy).then_some(sx)
+                    };
+                    Ok(CapturedPng {
+                        png: encode(&bitmap)?,
+                        geometry: scale.filter(|_| unit_zoom).map(|scale| CaptureGeometry {
+                            viewport: [bounds.size.width, bounds.size.height],
+                            crop: [x, y, width, height],
+                            scale,
+                        }),
+                    })
+                }),
             (None, None) => Err(engine("WebKit returned no screenshot image")),
         };
         finish(result);
@@ -693,18 +735,19 @@ pub(crate) fn capture(
     }
 }
 
-fn encode_png(image: &NSImage, css: Option<(NSRect, NSRect)>) -> Result<Vec<u8>> {
-    let bitmap = match css {
-        Some((crop, captured)) => css_bitmap(image, crop, captured)?,
+fn snapshot_bitmap(
+    image: &NSImage,
+    css: Option<(NSRect, NSRect)>,
+) -> Result<Retained<NSBitmapImageRep>> {
+    match css {
+        Some((crop, captured)) => css_bitmap(image, crop, captured),
         None => {
             let tiff = image
                 .TIFFRepresentation()
                 .ok_or_else(|| engine("WebKit image has no bitmap data"))?;
-            NSBitmapImageRep::imageRepWithData(&tiff)
-                .ok_or_else(|| engine("invalid WebKit bitmap"))?
+            NSBitmapImageRep::imageRepWithData(&tiff).ok_or_else(|| engine("invalid WebKit bitmap"))
         }
-    };
-    encode(&bitmap)
+    }
 }
 
 pub(crate) fn encode(bitmap: &NSBitmapImageRep) -> Result<Vec<u8>> {

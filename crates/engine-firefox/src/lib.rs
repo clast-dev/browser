@@ -1004,6 +1004,7 @@ impl Context for FirefoxContext {
             png,
             revision,
             element: None,
+            geometry: None,
         })
     }
 

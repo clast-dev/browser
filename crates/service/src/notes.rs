@@ -15,7 +15,8 @@
 //! elements match.
 
 use clast_browser_protocol::{
-    ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteRound, NoteStatus,
+    CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
+    NoteImage, NoteRound, NoteStatus,
 };
 use sha2::{Digest, Sha256};
 
@@ -88,10 +89,40 @@ impl Anchor {
             None => self.pinned_at(snapshot.revision),
         }
     }
+
+    pub(crate) fn capture_target(&self, tab: &str) -> NoteCaptureTarget {
+        capture_target(tab, self.pinned_revision, &self.pinned_ref)
+    }
 }
 
-/// A PNG and the revision it shows.
-pub(crate) type Png = (Vec<u8>, u64);
+pub(crate) fn capture_target(tab: &str, revision: u64, reference: &str) -> NoteCaptureTarget {
+    NoteCaptureTarget::Element(format!("{tab}:{revision}:{reference}"))
+}
+
+/// A PNG and the capture that produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Png {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) revision: u64,
+    pub(crate) capture: NoteCapture,
+}
+
+impl Png {
+    pub(crate) fn new(shot: clast_browser_engine::Screenshot, target: NoteCaptureTarget) -> Self {
+        Self {
+            bytes: shot.png,
+            revision: shot.revision,
+            capture: NoteCapture {
+                target,
+                geometry: shot.geometry.map(|geometry| CaptureGeometry {
+                    viewport: geometry.viewport,
+                    crop: geometry.crop,
+                    scale: geometry.scale,
+                }),
+            },
+        }
+    }
+}
 
 struct Entry {
     note: Note,
@@ -199,7 +230,7 @@ impl Entry {
             .filter(|_| self.note.linked_to.is_none())
             .map(|pin| pin.as_ref())
             .chain(self.captures.iter().flatten())
-            .map(|(png, _)| png.len())
+            .map(|png| png.bytes.len())
             .sum()
     }
 }
@@ -248,7 +279,7 @@ impl Notes {
         let png = pinned
             .as_deref()
             .filter(|_| note.linked_to.is_none())
-            .map_or(0, |(p, _)| p.len());
+            .map_or(0, |p| p.bytes.len());
         if self.items.len() >= MAX_NOTES || self.bytes() + png > MAX_IMAGE_BYTES {
             return Err(limit());
         }
@@ -484,7 +515,7 @@ impl Notes {
         id: &str,
         target: &Target,
         mut answer: NoteAnswer,
-        png: Vec<u8>,
+        png: Png,
     ) -> Result<Note, ErrorBody> {
         let total = self.bytes();
         let e = self.entry(epoch, id)?;
@@ -497,10 +528,10 @@ impl Notes {
             });
         }
         let slot = e.captures.last_mut().expect("current round");
-        let old = slot.as_ref().map_or(0, |(p, _)| p.len());
+        let old = slot.as_ref().map_or(0, |p| p.bytes.len());
         answer.round = e.note.round;
-        answer.screenshot = total - old + png.len() <= MAX_IMAGE_BYTES;
-        *slot = answer.screenshot.then_some((png, answer.revision));
+        answer.screenshot = total - old + png.bytes.len() <= MAX_IMAGE_BYTES;
+        *slot = answer.screenshot.then_some(png);
         e.note.answer = Some(answer);
         e.note.status = NoteStatus::Answered;
         e.version += 1;
@@ -938,6 +969,17 @@ mod tests {
         }
     }
 
+    fn png(bytes: impl Into<Vec<u8>>, revision: u64) -> Png {
+        Png {
+            bytes: bytes.into(),
+            revision,
+            capture: NoteCapture {
+                target: capture_target("t1", 1, "e1"),
+                geometry: None,
+            },
+        }
+    }
+
     #[test]
     fn a_note_moves_through_its_loop_and_refuses_skipped_steps() {
         let mut notes = Notes::default();
@@ -967,10 +1009,13 @@ mod tests {
         assert!(!changed, "acknowledging twice is harmless");
         let target = notes.target(0, &n.note, Some(2)).unwrap();
         let answered = notes
-            .answer(0, &n.note, &target, answer(2), vec![1, 2])
+            .answer(0, &n.note, &target, answer(2), png([1, 2], 2))
             .unwrap();
         assert_eq!(answered.status, NoteStatus::Answered);
-        assert_eq!(notes.image(0, &n.note, NoteImage::Answer).unwrap().1, 2);
+        assert_eq!(
+            notes.image(0, &n.note, NoteImage::Answer).unwrap().revision,
+            2
+        );
         let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
     }
@@ -979,7 +1024,7 @@ mod tests {
     fn a_linked_draft_shares_the_pin_even_at_the_image_limit() {
         let mut notes = Notes::default();
         let id = draft(&mut notes, 0).note;
-        notes.items[0].pinned = Some((vec![7; MAX_IMAGE_BYTES], 1).into());
+        notes.items[0].pinned = Some(png(vec![7; MAX_IMAGE_BYTES], 1).into());
         notes.items[0].note.screenshot = true;
         let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
         assert!(separate.screenshot);
@@ -988,7 +1033,7 @@ mod tests {
             notes
                 .image(0, &separate.note, NoteImage::Pinned)
                 .unwrap()
-                .0
+                .bytes
                 .len(),
             MAX_IMAGE_BYTES
         );
@@ -1002,12 +1047,14 @@ mod tests {
         notes.acknowledge(0, &id, Some(2)).unwrap();
         let target = notes.target(0, &id, Some(2)).unwrap();
         notes
-            .answer(0, &id, &target, answer(1), vec![0; MAX_IMAGE_BYTES])
+            .answer(0, &id, &target, answer(1), png(vec![0; MAX_IMAGE_BYTES], 1))
             .unwrap();
         notes.reply(0, &id, 2, "second".into()).unwrap();
         notes.acknowledge(0, &id, Some(3)).unwrap();
         let target = notes.target(0, &id, Some(3)).unwrap();
-        let saved = notes.answer(0, &id, &target, answer(2), vec![1]).unwrap();
+        let saved = notes
+            .answer(0, &id, &target, answer(2), png([1], 2))
+            .unwrap();
         let saved = saved.answer.unwrap();
         assert_eq!(saved.text, "bigger now");
         assert!(!saved.screenshot);
@@ -1015,7 +1062,10 @@ mod tests {
         assert!(notes.image(0, &id, NoteImage::Answer).is_err());
         let next = notes.reply(0, &id, 3, "more".into()).unwrap();
         assert!(next.history[0].screenshot);
-        assert_eq!(notes.items[0].capture(1).unwrap().0.len(), MAX_IMAGE_BYTES);
+        assert_eq!(
+            notes.items[0].capture(1).unwrap().bytes.len(),
+            MAX_IMAGE_BYTES
+        );
         assert!(!next.history[1].screenshot);
         assert_eq!(next.history[1].answer.as_ref(), Some(&saved));
         assert!(notes.round_image(0, &id, 2).is_err());
@@ -1029,7 +1079,9 @@ mod tests {
         notes.send(0, None, true);
         notes.acknowledge(0, &id, Some(2)).unwrap();
         let first = notes.target(0, &id, Some(2)).unwrap();
-        notes.answer(0, &id, &first, answer(7), vec![7]).unwrap();
+        notes
+            .answer(0, &id, &first, answer(7), png([7], 7))
+            .unwrap();
         let late = notes.target(0, &id, Some(2)).unwrap();
         let reply = notes.reply(0, &id, 2, "next".into()).unwrap();
         assert!(reply.answer.is_none());
@@ -1039,8 +1091,8 @@ mod tests {
         let second = notes.target(0, &id, Some(3)).unwrap();
         let mut newer = answer(8);
         newer.text = "updated".into();
-        notes.answer(0, &id, &second, newer, vec![8]).unwrap();
-        assert!(notes.answer(0, &id, &late, answer(9), vec![9]).is_err());
+        notes.answer(0, &id, &second, newer, png([8], 8)).unwrap();
+        assert!(notes.answer(0, &id, &late, answer(9), png([9], 9)).is_err());
         assert!(notes.reply(0, &id, 2, "stale".into()).is_err());
         let (opened, _) = notes
             .step(0, &id, &[NoteStatus::Answered], NoteStatus::Open)
@@ -1049,12 +1101,12 @@ mod tests {
         assert_eq!(opened.answer.as_ref().unwrap().round, Some(2));
         assert_eq!(opened.history[1].text, "next");
         assert_eq!(notes.bytes(), 2);
-        assert_eq!(notes.image(0, &id, NoteImage::Answer).unwrap().0, [8]);
+        assert_eq!(notes.image(0, &id, NoteImage::Answer).unwrap().bytes, [8]);
         for round in [0, 3, u64::MAX] {
             assert!(notes.round_image(0, &id, round).is_err());
         }
-        assert_eq!(notes.round_image(0, &id, 1).unwrap(), (vec![7], 7));
-        assert_eq!(notes.round_image(0, &id, 2).unwrap(), (vec![8], 8));
+        assert_eq!(notes.round_image(0, &id, 1).unwrap(), png([7], 7));
+        assert_eq!(notes.round_image(0, &id, 2).unwrap(), png([8], 8));
         let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
         assert_eq!(separate.linked_to.as_ref(), Some(&id));
         assert!(separate.history.is_empty());
@@ -1114,13 +1166,13 @@ mod tests {
         let first = notes.target(0, &n.note, Some(2)).unwrap();
         let second = notes.target(0, &n.note, Some(2)).unwrap();
         notes
-            .answer(0, &n.note, &second, answer(2), vec![1])
+            .answer(0, &n.note, &second, answer(2), png([1], 2))
             .unwrap();
         notes
             .step(0, &n.note, &[NoteStatus::Answered], NoteStatus::Open)
             .unwrap();
         let err = notes
-            .answer(0, &n.note, &first, answer(2), vec![1])
+            .answer(0, &n.note, &first, answer(2), png([1], 2))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
         assert_eq!(notes.list(0, false, true)[0].status, NoteStatus::Open);

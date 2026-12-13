@@ -4463,20 +4463,12 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Note(Box::new(note)))
             }
             Op::NoteRoundImage { note, round } => {
-                let (png, revision) = lock(&entry.notes).round_image(epoch, &note, round)?;
-                Ok(screenshot_reply(clast_browser_engine::Screenshot {
-                    png,
-                    revision,
-                    element: None,
-                }))
+                let png = lock(&entry.notes).round_image(epoch, &note, round)?;
+                Ok(note_image_reply(png))
             }
             Op::NoteImage { note, image } => {
-                let (png, revision) = lock(&entry.notes).image(epoch, &note, image)?;
-                Ok(screenshot_reply(clast_browser_engine::Screenshot {
-                    png,
-                    revision,
-                    element: None,
-                }))
+                let png = lock(&entry.notes).image(epoch, &note, image)?;
+                Ok(note_image_reply(png))
             }
             // The connection serves it before it gets here, when the engine
             // has events at all.
@@ -4836,7 +4828,10 @@ impl<E: Engine> Service<E> {
             if shot.revision != revision {
                 return Err(stale_note_ref(&r, revision, shot.revision));
             }
-            Some((shot.png, shot.revision))
+            Some(notes::Png::new(
+                shot,
+                notes::capture_target(&tab, revision, &r),
+            ))
         } else {
             None
         };
@@ -7686,7 +7681,7 @@ async fn note_capture<C: Context>(
     ws: &C,
     target: &notes::Target,
     text: String,
-) -> Result<(NoteAnswer, Vec<u8>), ErrorBody> {
+) -> Result<(NoteAnswer, notes::Png), ErrorBody> {
     let tab = TabId(target.tab.clone());
     let snap = ws.snapshot(&tab).await.map_err(error)?;
     if !target.anchor.on_page(&snap) {
@@ -7716,10 +7711,12 @@ async fn note_capture<C: Context>(
         },
         None => None,
     };
-    let element_missing = shot.is_none();
-    let shot = match shot {
-        Some(shot) => shot,
-        None => ws.screenshot(&tab, &Area::Viewport).await.map_err(error)?,
+    let (shot, capture_target) = match shot {
+        Some(shot) => (shot, target.anchor.capture_target(&tab.0)),
+        None => (
+            ws.screenshot(&tab, &Area::Viewport).await.map_err(error)?,
+            clast_browser_protocol::NoteCaptureTarget::Viewport,
+        ),
     };
     if shot.revision != snap.revision {
         return Err(ErrorBody {
@@ -7733,9 +7730,9 @@ async fn note_capture<C: Context>(
         text,
         url: snap.url,
         revision: snap.revision,
-        element_missing,
+        element_missing: capture_target == clast_browser_protocol::NoteCaptureTarget::Viewport,
     };
-    Ok((answer, shot.png))
+    Ok((answer, notes::Png::new(shot, capture_target)))
 }
 
 fn crashed_error() -> ErrorBody {
@@ -7949,10 +7946,20 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
     }
 }
 
+fn note_image_reply(png: notes::Png) -> Reply {
+    Reply::Screenshot {
+        png_base64: base64::engine::general_purpose::STANDARD.encode(png.bytes),
+        revision: png.revision,
+        element: None,
+        note_capture: Some(png.capture),
+    }
+}
+
 fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
     Reply::Screenshot {
         png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
         revision: shot.revision,
+        note_capture: None,
         element: shot.element.map(|e| {
             let [x, y, width, height] = e.content;
             ElementShot {

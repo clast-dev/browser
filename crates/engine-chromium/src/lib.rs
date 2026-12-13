@@ -2942,6 +2942,28 @@ impl Shared {
         refs.resolve(r)
     }
 
+    async fn viewport_sample(&self, tab: &Tab) -> Result<[f64; 6]> {
+        // innerWidth counts the scrollbar shown in the PNG. The isolated
+        // world's reads are the page's, out of its scripts' reach.
+        let context = self.isolated_world(tab).await?;
+        let reply = self
+            .call(
+                tab,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "[innerWidth, innerHeight, scrollX, scrollY, devicePixelRatio, visualViewport?.scale ?? 1]",
+                    "contextId": context,
+                    "returnByValue": true,
+                }),
+            )
+            .await;
+        if reply.is_err() {
+            self.forget_world(tab).await;
+        }
+        serde_json::from_value(reply?["result"]["value"].take())
+            .map_err(|_| EngineError::Engine("the viewport size could not be read".into()))
+    }
+
     /// Border box of the element behind `r` in document CSS pixels:
     /// (x, y, width, height). Scrolls it into view first, as for a click.
     /// Main-frame elements only: a ref inside an out-of-process iframe would
@@ -4304,6 +4326,8 @@ impl Context for ChromiumContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
+        use clast_browser_engine::CaptureGeometry;
+
         let tab = self.tab(tab).await?;
         let mut params = json!({ "format": "png" });
         // Measuring and capturing as one step: another client's navigation
@@ -4335,6 +4359,18 @@ impl Context for ChromiumContext {
         // the points `pointer` takes; the page and viewport at device scale.
         let observed = match area {
             Area::Element(r) => Some(self.observe(&tab, r).await?),
+            _ => None,
+        };
+        let mut geometry = match area {
+            Area::Viewport => self.viewport_sample(&tab).await.ok().and_then(
+                |[width, height, x, y, scale, zoom]| {
+                    (zoom == 1.0).then_some(CaptureGeometry {
+                        viewport: [width, height],
+                        crop: [x, y, width, height],
+                        scale,
+                    })
+                },
+            ),
             _ => None,
         };
         let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
@@ -4394,6 +4430,17 @@ impl Context for ChromiumContext {
                 // MAX_CAPTURE keeps its content box inside the image.
                 let [x, y, width, height] = before.content;
                 let [cut_w, cut_h] = cut;
+                if before.viewport == after.viewport
+                    && before.dpr == after.dpr
+                    && before.zoom == 1.0
+                    && after.zoom == 1.0
+                {
+                    geometry = Some(CaptureGeometry {
+                        viewport: before.viewport,
+                        crop: [x0, y0, cut_w, cut_h],
+                        scale: before.dpr / before.dpr.max(0.1),
+                    });
+                }
                 Some(ElementShot {
                     scale: 1.0,
                     content: [
@@ -4411,6 +4458,7 @@ impl Context for ChromiumContext {
             png,
             revision,
             element,
+            geometry,
         })
     }
 
@@ -4744,31 +4792,8 @@ impl Context for ChromiumContext {
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
         let tab = self.tab(tab).await?;
-        // `innerWidth` counts a scrollbar, as the screenshot shows it; an
-        // isolated world's reads are the page's, out of its scripts' reach.
-        let context = self.isolated_world(&tab).await?;
-        let reply = self
-            .call(
-                &tab,
-                "Runtime.evaluate",
-                json!({
-                    "expression": "[innerWidth, innerHeight]",
-                    "contextId": context,
-                    "returnByValue": true,
-                }),
-            )
-            .await;
-        if reply.is_err() {
-            self.forget_world(&tab).await;
-        }
-        let reply = reply?;
-        let size = |i: usize| reply.pointer(&format!("/result/value/{i}"))?.as_f64();
-        match (size(0), size(1)) {
-            (Some(width), Some(height)) => Ok([width, height]),
-            _ => Err(EngineError::Engine(
-                "the viewport size could not be read".into(),
-            )),
-        }
+        let [width, height, ..] = self.viewport_sample(&tab).await?;
+        Ok([width, height])
     }
 
     async fn record_stop(&self, tab: &TabId) -> Result<Recording> {

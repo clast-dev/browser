@@ -505,6 +505,11 @@ mod tests {
                     style: style.clone(),
                     content,
                 }),
+                geometry: Some(wire::CaptureGeometry {
+                    viewport: [800.0, 600.0],
+                    crop: rect,
+                    scale: 1.0,
+                }),
             }),
         )
         .await;
@@ -517,6 +522,14 @@ mod tests {
         let shot = screenshot.await.unwrap().unwrap();
         let observation = Frame { rect, style }.observation(&tab.0, &r, shot.revision);
         assert_eq!(shot.png, b"ABC");
+        assert_eq!(
+            shot.geometry,
+            Some(clast_browser_engine::CaptureGeometry {
+                viewport: [800.0, 600.0],
+                crop: rect,
+                scale: 1.0,
+            }),
+        );
         assert_eq!(
             shot.element,
             Some(clast_browser_engine::ElementShot {

@@ -510,6 +510,7 @@ async fn run(
         HostOp::Screenshot { .. } => Ok(HostResult::Screenshot {
             png_base64: "QUJD".repeat(1 << 20),
             element: None,
+            geometry: None,
         }),
         HostOp::Type { .. } => Ok(HostResult::Done),
         HostOp::PickStart => done(ctx.pick_start(&tab).await),
