@@ -1880,6 +1880,38 @@ async fn note_round_history(
         .await;
         capture_note_state(cx, &native, &format!("note-history-round-{round}-loaded")).await;
         click_toolbar(cx, window, &chrome, (right - 116., thumbnail_y)).await;
+        // The first answer predates the resize. The second keeps the same
+        // heading but has a different viewport, even when its PNG fits.
+        let initial = if round == 1 { "After" } else { "Side by side" };
+        wait_for(cx, "the archived pair uses its own framing", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some(initial) && shell.note_viewer_zoom().is_some())
+                    .then_some(())
+            })
+        })
+        .await;
+        key(&native, "d", 2, NSEventModifierFlags::empty());
+        wait_for_next_frame(cx, window).await;
+        let comparison = if round == 1 {
+            "Divider"
+        } else {
+            "Side by side"
+        };
+        wait_for(cx, "only the aligned archive enables Divider", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some(comparison)
+                    && shell.note_viewer_zoom().is_some())
+                .then_some(())
+            })
+        })
+        .await;
+        capture_note_state(
+            cx,
+            &native,
+            &format!("note-history-round-{round}-comparison"),
+        )
+        .await;
+        key(&native, "a", 0, NSEventModifierFlags::empty());
         wait_for(cx, "the archived image opens in the viewer", |cx| {
             cx.read_entity(shell, |shell, _| {
                 (shell.note_viewer_label() == Some("After") && shell.note_viewer_zoom().is_some())
