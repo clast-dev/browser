@@ -4311,15 +4311,36 @@ pub struct Usage {
 /// settled, in creation order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Stats {
+    /// The service itself. A separate shell measures itself locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ProcessStats>,
+    /// Sampling limits and reasons for missing values, from the measuring host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_notes: Vec<String>,
     /// Absent while no browser runs: before the first page and while it
     /// sleeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserStats>,
-    /// Linux Firefox workspace hosts and browser parents only. Renderer
-    /// costs are unavailable. Kept separate from the service engine.
+    /// Linux Firefox hosts and verified browser processes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub firefox_processes: Vec<ProcessStats>,
     pub sessions: Vec<SessionStats>,
+}
+
+impl Stats {
+    /// Unique process rows from this sample. Never add renderer heaps to them.
+    pub fn measured_processes(&self) -> impl Iterator<Item = &ProcessStats> {
+        let mut seen = std::collections::HashSet::new();
+        self.service
+            .iter()
+            .chain(
+                self.browser
+                    .iter()
+                    .flat_map(|b| b.processes.iter().flatten()),
+            )
+            .chain(&self.firefox_processes)
+            .filter(move |p| seen.insert(p.pid))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4352,8 +4373,34 @@ pub struct ProcessStats {
     pub memory_bytes: Option<u64>,
 }
 
+impl ProcessStats {
+    /// Sum unique rows from one sample. A missing counter leaves just that
+    /// metric unknown. An empty list does not prove a zero cost.
+    pub fn totals<'a>(rows: impl IntoIterator<Item = &'a Self>) -> (Option<f64>, Option<u64>) {
+        let mut seen = std::collections::HashSet::new();
+        let mut cpu = Some(0.);
+        let mut memory = Some(0_u64);
+        for row in rows {
+            if seen.insert(row.pid) {
+                cpu = cpu.zip(row.cpu_percent).map(|(sum, value)| sum + value);
+                memory = memory
+                    .zip(row.memory_bytes)
+                    .and_then(|(sum, value)| sum.checked_add(value));
+            }
+        }
+        if seen.is_empty() {
+            (None, None)
+        } else {
+            (cpu, memory)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionStats {
+    /// References into the process rows, only for exclusive ownership.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_ids: Vec<u32>,
     pub id: String,
     /// Absent when the session's engine cannot report its tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4367,6 +4414,9 @@ pub struct SessionStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabStats {
+    /// Why CPU and process memory cannot be assigned to this tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cost_unavailable: Option<String>,
     /// The tab's id as the session's clients know it.
     pub tab: String,
     /// An unloaded tab holds no page and reports no heap.

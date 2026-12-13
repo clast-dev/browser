@@ -70,6 +70,7 @@ mod install;
 mod journal;
 mod lease;
 mod saved;
+mod usage;
 
 pub use install::{Installer, Progress};
 mod marks;
@@ -5834,25 +5835,44 @@ impl<E: Engine> Service<E> {
     /// without starting a browser or touching a tab.
     async fn stats(&self) -> Reply {
         let mut running = Vec::new();
-        for slot in self.slots() {
-            running.extend(slot.lock().await.running.clone());
+        let slots: Vec<_> = lock(&self.browsers)
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.clone()))
+            .collect();
+        for (key, slot) in slots {
+            if let Some(r) = slot.lock().await.running.clone()
+                && !r.engine.exited()
+            {
+                running.push((key, r));
+            }
         }
-        running.retain(|r| !r.engine.exited());
-        running.sort_by_key(|r| r.generation);
+        running.sort_by_key(|(_, r)| r.generation);
+        let mut owners = HashMap::new();
+        let mut incomplete = false;
         let browser = async {
             if running.is_empty() {
                 return None;
             }
             // Each browser's processes, sampled over the same second.
             let sampling: Vec<_> = (running.into_iter())
-                .map(|r| tokio::spawn(async move { r.engine.process_stats().await }))
+                .map(|(key, r)| {
+                    (
+                        key,
+                        tokio::spawn(async move { r.engine.process_stats().await }),
+                    )
+                })
                 .collect();
             // A browser that ended meanwhile has no rows; the others keep
             // theirs.
             let mut processes: Option<Vec<_>> = None;
-            for sample in sampling {
+            for (key, sample) in sampling {
                 if let Ok(Ok(sampled)) = sample.await {
+                    for p in &sampled {
+                        usage::record_owner(&mut owners, p.pid, &key);
+                    }
                     processes.get_or_insert_default().extend(sampled);
+                } else {
+                    incomplete = true;
                 }
             }
             Some(BrowserStats {
@@ -5871,11 +5891,13 @@ impl<E: Engine> Service<E> {
         };
         let mut all = workspaces(&*self.grants.read().await);
         all.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        let mut host_owners = HashMap::new();
         let hosts = all
             .iter()
             .filter_map(|w| {
                 let slot = lock(&w.host_process);
                 let host = slot.as_ref()?;
+                usage::record_owner(&mut host_owners, host.pid, &w.id);
                 Some((host.pid, host.browser))
             })
             .collect::<Vec<_>>();
@@ -5887,13 +5909,34 @@ impl<E: Engine> Service<E> {
             sessions
         };
         // The CPU sample's second runs while the sessions are read.
-        let (browser, sessions, firefox_processes) =
-            tokio::join!(browser, sessions, firefox_stats::sample(&hosts));
-        Reply::Stats(Stats {
+        let (browser, sessions, firefox_processes, service) = tokio::join!(
+            browser,
+            sessions,
+            firefox_stats::sample(&hosts),
+            usage::service()
+        );
+        let firefox_processes = firefox_processes
+            .into_iter()
+            .map(|(host, row)| {
+                usage::record_owner(&mut owners, row.pid, &host_owners[&host]);
+                row
+            })
+            .collect();
+        let mut stats = Stats {
+            service: Some(service),
+            coverage_notes: Vec::new(),
             browser,
             sessions,
             firefox_processes,
-        })
+        };
+        usage::finish(
+            &mut stats,
+            owners,
+            incomplete,
+            all.iter().any(|w| w.webkit_store.is_some()),
+            !hosts.is_empty(),
+        );
+        Reply::Stats(stats)
     }
 
     /// Stores what an agent says of itself, checked against its
@@ -6917,6 +6960,14 @@ async fn session_stats<C: Context>(w: &WorkspaceEntry<Ctx<C>>) -> SessionStats {
     let tabs: Option<Vec<_>> = tabs.map(|tabs| {
         tabs.into_iter()
             .map(|(tab, s)| TabStats {
+                process_cost_unavailable: Some(
+                    if s.loaded {
+                        "No exclusive renderer mapping. Tabs can share a process."
+                    } else {
+                        "Unloaded tab has no live page."
+                    }
+                    .into(),
+                ),
                 tab: client_tab(tab.0, epoch),
                 loaded: s.loaded,
                 js_heap_used_bytes: s.js_heap_used_bytes,
@@ -6925,6 +6976,7 @@ async fn session_stats<C: Context>(w: &WorkspaceEntry<Ctx<C>>) -> SessionStats {
             .collect()
     });
     SessionStats {
+        process_ids: Vec::new(),
         id: w.id.clone(),
         // Unknown when a loaded tab's heap could not be read.
         js_heap_used_bytes: tabs.as_ref().and_then(|t| {

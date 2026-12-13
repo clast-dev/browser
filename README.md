@@ -337,7 +337,15 @@ several), memory is proportional on Linux (`Pss` + `SwapPss`) and the physical
 footprint on macOS (Activity Monitor's "Memory"), and a tab's heap is its renderer's,
 which other tabs can share. A hosted WebKit session lists its tabs with their
 loaded state and no heap. It never starts the browser
-or loads, wakes or uses a tab; `usage` is unchanged.
+or loads, wakes or uses a tab. `usage` is unchanged.
+
+On standard error, `stats` lists the service cost, the measured total and
+any processes exclusive to a workspace. The total counts each PID once
+across the service, Chromium process lists and verified Linux Firefox
+processes. The Mac app includes its own cost in its gauge. WebKit runs in
+the app, but its system processes lack a verified link to the app. Neither
+total includes unrelated processes or divides shared work among tabs.
+Missing counters and unreported helpers limit these estimates.
 
 Times are Unix milliseconds, `-` for no agent call yet. `end_session` puts
 the session in `ending` for 10 s; calls keep working and `cancel_end`

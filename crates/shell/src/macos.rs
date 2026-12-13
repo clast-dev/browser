@@ -213,7 +213,7 @@ enum Update {
     /// read failed.
     History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
     /// What the browser and each session cost; `None` when it did not answer.
-    Stats(Option<clast_browser_sdk::Stats>),
+    Stats(Option<(clast_browser_sdk::Stats, usage::Reading)>),
     Usage(usage::Reading),
     /// The service stopped for a restart; the window connects again.
     Restarting,
@@ -496,7 +496,7 @@ async fn drive(
                             if stats.as_ref().is_none_or(|read| read.0.is_finished()) {
                                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
                                 stats = Some(StatsRead(tokio::spawn(async move {
-                                    let read = endpoint.stats().await.ok();
+                                    let read = usage::sample_stats(&endpoint).await;
                                     let _ = updates.send(Update::Stats(read)).await;
                                 })));
                             }
@@ -945,7 +945,7 @@ impl Shell {
                     .update(cx, |shell, cx| {
                         shell.refresh_sessions();
                         // Age out the gauge even if the connection stops answering.
-                        if shell.usage.reading.is_some() {
+                        if shell.usage.reading.is_some() || shell.usage.detail.is_some() {
                             cx.notify();
                         }
                     })
@@ -1702,8 +1702,7 @@ impl Shell {
                 if !self.connected {
                     return;
                 }
-                self.sessions.stats = stats;
-                self.usage.engine_at = Some(Instant::now());
+                (self.sessions.stats, self.usage.detail) = stats.unzip();
                 cx.notify();
                 return;
             }
@@ -3028,7 +3027,10 @@ mod tests {
         });
         let stats = || {
             let stats = serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}});
-            Update::Stats(Some(serde_json::from_value(stats).unwrap()))
+            Update::Stats(Some((
+                serde_json::from_value(stats).unwrap(),
+                usage::sample(None),
+            )))
         };
         window
             .update(cx, |shell, window, cx| {
@@ -3068,7 +3070,11 @@ mod tests {
                     {"id": "w1", "tabs": [{"tab": "t1", "loaded": false}]},
                 ]}))
                 .unwrap();
-                shell.update(Update::Stats(Some(stats)), window, cx);
+                shell.update(
+                    Update::Stats(Some((stats, usage::sample(None)))),
+                    window,
+                    cx,
+                );
                 let card = shell.session_groups().active[0].card.clone();
                 assert_eq!(card[..2], ["Tabs: 1", "t1: unloaded"], "{card:?}");
 
@@ -3145,7 +3151,11 @@ mod tests {
                     {"pid": 1, "kind": "browser", "cpu_percent": 2.4, "memory_bytes": 104_857_600}
                 ]},
             })).unwrap();
-                shell.update(Update::Stats(Some(stats)), window, cx);
+                shell.update(
+                    Update::Stats(Some((stats, usage::sample(None)))),
+                    window,
+                    cx,
+                );
                 assert_eq!(
                     shell.stats_totals().as_deref(),
                     Some("CPU ≈2% · Memory ≈100 MB")

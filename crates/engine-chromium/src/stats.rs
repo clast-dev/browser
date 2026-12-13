@@ -46,6 +46,7 @@ async fn cpu_times(cdp: &Cdp) -> Result<Vec<(u32, String, f64)>> {
 }
 
 fn parse_process_info(reply: &Value) -> Vec<(u32, String, f64)> {
+    let mut seen = std::collections::HashSet::new();
     reply
         .get("processInfo")
         .and_then(Value::as_array)
@@ -54,7 +55,8 @@ fn parse_process_info(reply: &Value) -> Vec<(u32, String, f64)> {
         .filter_map(|p| {
             let pid = u32::try_from(p.get("id")?.as_u64()?).ok()?;
             let kind = p.get("type")?.as_str()?.to_owned();
-            Some((pid, kind, p.get("cpuTime")?.as_f64()?))
+            let time = p.get("cpuTime")?.as_f64()?;
+            seen.insert(pid).then_some((pid, kind, time))
         })
         .collect()
 }
@@ -62,14 +64,14 @@ fn parse_process_info(reply: &Value) -> Vec<(u32, String, f64)> {
 /// Linux: `Pss` plus `SwapPss`, so shared pages count in part and the
 /// processes' figures add up. `None` for a process this user cannot read.
 #[cfg(not(target_os = "macos"))]
-fn memory(pid: u32) -> Option<u64> {
+pub fn memory(pid: u32) -> Option<u64> {
     parse_smaps_rollup(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
 }
 
 /// macOS: the physical footprint, Activity Monitor's "Memory". `None` for
 /// a process this user cannot read.
 #[cfg(target_os = "macos")]
-fn memory(pid: u32) -> Option<u64> {
+pub fn memory(pid: u32) -> Option<u64> {
     let pid = libc::c_int::try_from(pid).ok()?;
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: `info` is a `rusage_info_v2`, the struct the V2 flavor fills.
@@ -125,6 +127,7 @@ mod tests {
     fn reads_each_process() {
         let reply = json!({"processInfo": [
             {"type": "browser", "id": 7, "cpuTime": 0.5},
+            {"type": "renderer", "id": 9, "cpuTime": 1.25},
             {"type": "renderer", "id": 9, "cpuTime": 1.25},
             {"type": "broken"},
         ]});

@@ -383,7 +383,7 @@ impl Shell {
             unix_ms(),
             &hidden,
         );
-        if let Some(stats) = &self.sessions.stats {
+        if let Some(stats) = self.fresh_stats() {
             sessions::add_stats(&mut groups, stats);
         }
         groups
@@ -403,7 +403,14 @@ impl Shell {
 
     /// The footer's line, once a stats read arrived.
     pub fn stats_totals(&self) -> Option<String> {
-        self.sessions.stats.as_ref().map(|s| sessions::totals(s).0)
+        self.fresh_stats().map(|s| sessions::totals(s).0)
+    }
+
+    pub(super) fn fresh_stats(&self) -> Option<&Stats> {
+        self.sessions
+            .stats
+            .as_ref()
+            .filter(|_| self.usage.stats_at().is_some_and(super::usage::fresh))
     }
 
     /// The hover card of the session `id`, while the section lists it.
@@ -415,7 +422,7 @@ impl Shell {
 
     /// The browser's totals under the list, labelled as estimates.
     fn stats_footer(&self) -> Option<impl IntoElement + use<>> {
-        let (line, note) = sessions::totals(self.sessions.stats.as_ref()?);
+        let (line, note) = sessions::totals(self.fresh_stats()?);
         let note = SharedString::from(note);
         Some(
             div()
@@ -653,11 +660,7 @@ impl Shell {
                     .xsmall()
                     .label(format!("Tab {}", i + 1))
                     .selected(selected)
-                    .tooltip(sessions::watch_tooltip(
-                        self.sessions.stats.as_ref(),
-                        &row.id,
-                        &tab.0,
-                    ))
+                    .tooltip(sessions::watch_tooltip(self.fresh_stats(), &row.id, &tab.0))
                     .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
