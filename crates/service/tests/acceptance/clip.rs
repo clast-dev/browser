@@ -280,6 +280,36 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         Some([43., 25.])
     );
 
+    agent
+        .pointer(
+            &tab,
+            &fresh,
+            Gesture::Down { x: 43., y: 25. },
+            Origin::Border,
+            Unit::Px,
+        )
+        .await
+        .unwrap();
+    let held = sampler.clip_frame(&session, &tab, &reference).await;
+    agent
+        .pointer(
+            &tab,
+            &fresh,
+            Gesture::Up { x: 43., y: 25. },
+            Origin::Border,
+            Unit::Px,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        held.err().and_then(|e| e.code()),
+        Some(ErrorCode::NotInteractable)
+    );
+    sampler
+        .clip_frame(&session, &tab, &reference)
+        .await
+        .unwrap();
+
     agent.navigate(&tab, "about:blank").await.unwrap();
     let stale = sampler
         .clip_frame(&session, &tab, &reference)

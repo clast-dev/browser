@@ -86,6 +86,7 @@
 	function containsFixed(style) {
 		return (
 			style.transform !== 'none' ||
+			/\b(transform|perspective|filter|scale|translate|rotate)\b/.test(style.willChange) ||
 			style.perspective !== 'none' ||
 			style.filter !== 'none' ||
 			/paint|layout|strict|content/.test(style.contain)

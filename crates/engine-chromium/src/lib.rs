@@ -3736,6 +3736,9 @@ impl Context for ChromiumContext {
     ) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        // A watch can read the viewport without taking the busy lock. Do
+        // not let that read interleave with an agent's pointer gesture.
+        let _capture = tab.capture.lock().await;
         tab.mark_input();
         let pointed = self.point(&tab, r, pointer, frame).await;
         // A dialog opened before the release went out, if it is still down.
@@ -4331,7 +4334,7 @@ impl Context for ChromiumContext {
         // Never sample the viewport during that override or a live drag.
         let _viewport = if matches!(area, Area::Viewport) {
             let guard = tab.capture.lock().await;
-            if tab.pressed.load(Ordering::Relaxed) {
+            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                 return Err(EngineError::CannotCapture("pointer button held".into()));
             }
             Some(guard)
@@ -5453,6 +5456,20 @@ mod tests {
         eval("document.querySelector('button').style.transform='scale(1.5)'").await;
         assert_red_crop(&take().await.unwrap(), (120, 90));
         eval("document.querySelector('button').style.transform='none'").await;
+        eval(concat!(
+            "const clipper=document.body.appendChild(document.createElement('div'));",
+            "clipper.style='position:fixed;left:0;top:0;width:130px;height:200px;overflow:hidden';",
+            "const fixed=clipper.appendChild(document.querySelector('button'));",
+            "fixed.style.position='fixed'; fixed.style.top='100px'"
+        ))
+        .await;
+        assert_red_crop(&take().await.unwrap(), (80, 60));
+        eval("clipper.style.willChange='transform'").await;
+        assert!(matches!(
+            take().await,
+            Err(EngineError::NotInteractable(_, _))
+        ));
+        eval("document.body.appendChild(fixed); fixed.style.position='absolute'; fixed.style.top='200px'; clipper.remove()").await;
 
         // Handing back clears interaction refs. The recorder still has the
         // same DOM node and observes its current position and size.

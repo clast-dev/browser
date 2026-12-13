@@ -83,11 +83,13 @@ const MEASURE: &str = r#"function () {
     if (left < x || top < y || left + width > x + vw || top + height > y + vh) return '"offscreen"';
 
     let position = getComputedStyle(this).position;
-    for (let n = up(this); n && n !== document.documentElement && n !== document.body; n = up(n)) {
+    for (let n = up(this); n && n !== document.documentElement; n = up(n)) {
+        if (n === document.body && getComputedStyle(document.documentElement).overflow === "visible") break;
         const s = getComputedStyle(n);
         if (s.display === "contents") continue;
         const contains = s.transform !== "none" || s.scale !== "none" || s.translate !== "none" ||
-            s.filter !== "none" || /paint|layout|strict|content/.test(s.contain);
+            s.filter !== "none" || /paint|layout|strict|content/.test(s.contain) ||
+            /\b(transform|perspective|filter|scale|translate|rotate)\b/.test(s.willChange);
         if (!contains && (position === "fixed" || (position === "absolute" && s.position === "static"))) continue;
         position = s.position;
         if (s.display === "inline" || (s.overflowX === "visible" && s.overflowY === "visible")) continue;
@@ -159,7 +161,7 @@ impl Shared {
             refs.recording_node(r)?
         };
         let _capture = tab.capture.lock().await;
-        if tab.pressed.load(std::sync::atomic::Ordering::Relaxed) {
+        if tab.pressed.load(std::sync::atomic::Ordering::Relaxed) || crate::lock_button(tab).down {
             return Err(EngineError::NotInteractable(
                 r.to_owned(),
                 "dragging".into(),

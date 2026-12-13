@@ -2533,9 +2533,17 @@ impl<E: Engine> Service<E> {
                             });
                         }
                         let capture = self.watch_clip(&entry, conn, tab, reference.as_deref());
-                        let answer = tokio::select! {
-                            result = capture => Some(result),
-                            _ = reader.read_buf(&mut ahead) => None,
+                        // Closing the socket cancels an outstanding pick. A
+                        // screenshot already sent to Chromium must finish:
+                        // dropping its future would release the tab lock
+                        // while the compositor still has the crop applied.
+                        let answer = if reference.is_some() {
+                            Some(capture.await)
+                        } else {
+                            tokio::select! {
+                                result = capture => Some(result),
+                                _ = reader.read_buf(&mut ahead) => None,
+                            }
                         };
                         if reference.is_none() {
                             self.release_pickers(&entry, conn).await;
