@@ -917,7 +917,7 @@ impl Shared {
                 root: Some(r#ref), ..
             }
             | wire::HostOp::Screenshot {
-                area: wire::Area::Element(r#ref),
+                area: wire::Area::Element(r#ref) | wire::Area::Recording(r#ref),
             } => {
                 let own = resolve_ref(r#ref, &suffix).map_err(|e| unrun(e, capability))?;
                 Some(std::mem::replace(r#ref, own))
@@ -2234,6 +2234,7 @@ impl Context for HostedContext {
             Area::Viewport => wire::Area::Viewport,
             Area::FullPage => wire::Area::FullPage,
             Area::Element(r) => wire::Area::Element(r.clone()),
+            Area::Recording(r) => wire::Area::Recording(r.clone()),
         };
         let answer = self
             .page_call(tab, wire::HostOp::Screenshot { area: host_area })
@@ -2247,7 +2248,8 @@ impl Context for HostedContext {
                     .decode(png_base64)
                     .map_err(|e| EngineError::Engine(format!("host screenshot: {e}")))?;
                 let element = match (area, element) {
-                    (Area::Element(r), Some(shot)) => Some(ElementShot {
+                    (Area::Element(r) | Area::Recording(r), Some(shot)) => Some(ElementShot {
+                        pointer: shot.pointer,
                         scale: 1.0,
                         content: shot.content,
                         observation: Frame {

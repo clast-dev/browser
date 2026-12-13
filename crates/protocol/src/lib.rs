@@ -880,6 +880,8 @@ pub enum HostResult {
 /// binds it to the public tab, ref and revision to make the observation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostElementShot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<[f64; 3]>,
     /// The CSS border box in the viewport, and the frame's opaque style
     /// signature, as in `HostResult::Placed`.
     pub rect: [f64; 4],
@@ -1935,6 +1937,13 @@ pub enum Op {
     Watch {
         session: String,
         tab: String,
+    },
+    /// Owner only. Without a reference, pick a target in a watched tab.
+    /// With one, read a single visible crop without moving the page.
+    WatchClip {
+        session: String,
+        tab: String,
+        reference: Option<String>,
     },
     /// Gives this connection control of the tab, for a person to drive it
     /// (the shell sends it). Until the hand-back, other connections'
@@ -3819,6 +3828,8 @@ pub enum Area {
     /// The border box of the element behind a snapshot ref, cut like
     /// [`Area::FullPage`].
     Element(String),
+    /// Sample a visible element without scrolling. Restricted to the local UI.
+    Recording(String),
 }
 
 impl Area {
@@ -3836,6 +3847,9 @@ impl Area {
 /// scaled or in a frame (its image is then not its frame).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ElementShot {
+    /// Pointer x and y in image pixels and button feedback, only for recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<[f64; 3]>,
     /// Pass it as [`Op::Pointer`]'s `observation` with points read from
     /// this image, so a changed frame is refused instead of missed.
     pub observation: String,
@@ -3865,6 +3879,10 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    ClipTarget {
+        reference: String,
+        revision: u64,
+    },
     /// Answers [`Op::AttachProfile`]: the persistent WebKit data store the
     /// service names for the profile, 32 hex digits. Stable across service
     /// restarts. Never a workspace's own store.

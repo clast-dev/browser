@@ -241,6 +241,9 @@ impl NotesUi {
 
 impl Shell {
     pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Button {
+        if let Some(watch) = &self.watching {
+            return self.clip_picker(watch, cx);
+        }
         let active = self.frame.active().map(|tab| tab.tab.clone());
         let picker = active
             .as_ref()
@@ -469,6 +472,7 @@ impl Shell {
                     .font_semibold()
                     .child("Note on selected element"),
             )
+            .child(self.record_button(tab.clone(), cx))
             .child(
                 Textarea::new(&editor)
                     .accessibility_id("note-text")

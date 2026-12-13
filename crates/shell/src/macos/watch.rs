@@ -1058,6 +1058,7 @@ impl Shell {
         if self.watched() == Some((&session, &tab)) {
             return;
         }
+        self.recording.stop();
         self.dismiss_address_suggestions(cx);
         self.stop_showing();
         self.sessions.waking = None;
@@ -1104,6 +1105,9 @@ impl Shell {
 
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
+        if self.watching.is_some() {
+            self.recording.stop();
+        }
         let waking = self.sessions.waking.take().is_some();
         if waking | self.watching.take().is_some() | self.stop_showing() {
             cx.notify();
@@ -1229,6 +1233,7 @@ impl Shell {
                 self.error = Some(message);
             }
             WatchUpdate::Ended(message) => {
+                self.recording.stop();
                 self.watching = None;
                 popup::dismiss();
                 self.error = Some(message);

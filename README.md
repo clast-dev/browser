@@ -49,6 +49,7 @@ root.
 | `crates/engine-hosted`   | Backend that forwards a workspace's calls to the app hosting its page views (host role, below).            |
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](docs/agent-cursor.md)). |
 | `crates/avatar`          | A session's avatar from its seed, silhouette and recipe: rounded rectangles on a 32-unit grid.             |
+| `crates/movie`           | Writes QuickTime movies from JPEG or PNG frames for Chromium and the Mac shell.                           |
 | `crates/import`          | Reads cookies and saved logins from a Chrome, Arc, Brave or Edge profile, never writing it.                |
 | `crates/service`         | `clast-browser serve`: the socket, token grants, one workspace (engine context) per token.                 |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |
@@ -391,7 +392,9 @@ pixels and the tab's `url`), at most `view.watch_fps` (5) a second and only
 when the page or its address changed since the last frame, so a still page
 sends nothing. While the
 person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
-stream instead: JPEGs, at most `view.drive_fps` (60) a second. A frame the client has not read yet is replaced by the
+stream instead: JPEGs, at most `view.drive_fps` (60) a second. During element
+recording, the watch stays at `view.watch_fps` with full viewport PNGs so
+a crop cannot replace the page you control. A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
 closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
 session does not settle. A hosted session's tabs are already visible in its
@@ -1782,6 +1785,32 @@ handler in the isolated client world. Only the engine can access these
 bindings. WebKit sees the host of a closed shadow root when a click comes
 from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
+
+## Record an element on Mac
+
+In WebKit, pick an element and choose **Record element**. When watching
+Chromium, hand back control first, then choose **Pick element to record**.
+Click the highlighted region to start. You can take control again during
+recording. The bar shows the elapsed time and a **Stop** button.
+
+The clip follows the element as it moves or changes size. Keep it fully
+visible. When it leaves the page view, recording pauses and the last picture
+holds until the element returns. The rectangle includes anything drawn over
+the element. Check for private content before sharing. A single marker shows
+page input from either the person or the agent, with a ring for clicks.
+The recorder does not read the desktop pointer or record audio.
+
+Choose **Stop**, then **Play**, **Save…** or **Discard**. Until you save, the
+clip lives in memory and closes with the window. Save to a new file. Use
+`.mov` for a QuickTime movie with lossless PNG frames (play it with VLC or
+ffplay), or `.png` for an animated PNG you can open in a browser. The new
+file is readable and writable only by your account.
+
+The recorder samples up to six times a second for one minute or 32 MiB of
+compressed frames. Each crop can span up to 2,048 pixels per side and
+2,073,600 pixels in total. Navigation, closing the tab, losing the element
+or a capture timeout ends the clip. You can save the frames already captured.
+If there are none, the bar reports the failure. See the [engine limits](docs/recording.md#engine-limits).
 
 ## Takeover
 

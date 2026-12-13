@@ -15,6 +15,7 @@ mod pairing;
 mod passwords;
 mod popup;
 mod profile;
+mod recording;
 mod save_offer;
 mod sessions;
 mod settings;
@@ -227,6 +228,7 @@ impl Drop for StatsRead {
 }
 
 enum Command {
+    Record(recording::Request),
     Browser(Action),
     Pairing(PairingCommand),
     SelectOpenedTab {
@@ -488,6 +490,10 @@ async fn drive(
                             if !command.run(&endpoint, updates).await {
                                 return Ok(None);
                             }
+                            continue;
+                        }
+                        Some(Command::Record(request)) => {
+                            request.start(&endpoint, &session.token);
                             continue;
                         }
                         Some(Command::Watch(start)) => {
@@ -755,6 +761,7 @@ pub struct Shell {
     page: PageSlot,
     notes: NotesUi,
     viewer: Option<viewer::Viewer>,
+    recording: recording::Ui,
     activity: ActivityUi,
     usage: usage::UsageUi,
     pairing: PairingUi,
@@ -960,6 +967,7 @@ impl Shell {
             page,
             notes: NotesUi::default(),
             viewer: None,
+            recording: recording::Ui::default(),
             activity: ActivityUi::default(),
             usage: usage::UsageUi::default(),
             pairing: PairingUi::default(),
@@ -1245,6 +1253,7 @@ impl Shell {
     /// again after a restart, which keeps the restart in progress until the
     /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>) {
+        self.recording.stop();
         if error.is_some() {
             self.restarting = false;
             if let Some(ui) = &mut self.settings {
@@ -1711,6 +1720,7 @@ impl Shell {
             self.tab_scroll.scroll_to_item(index);
         }
         if selected {
+            self.recording.stop_local();
             self.close_viewer(window, cx);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
@@ -2373,6 +2383,7 @@ impl Render for Shell {
                                 .child(self.notes_button(cx)),
                         )
                     })
+                    .when_some(self.clip_bar(cx), |column, bar| column.child(bar))
                     .when(self.usage.open, |column| column.child(self.usage_details()))
                     .when_some(self.request_banners(cx), |frame, banners| {
                         frame.child(banners)

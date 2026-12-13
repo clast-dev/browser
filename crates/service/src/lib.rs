@@ -1601,6 +1601,56 @@ impl<E: Engine> Service<E> {
         Ok(watching)
     }
 
+    async fn watch_clip(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        conn: u64,
+        tab: &str,
+        reference: Option<&str>,
+    ) -> Result<Reply, ErrorBody> {
+        let grant = Grant::Workspace(entry.clone(), Access::Owner);
+        let dispatch = Dispatch::default();
+        let tab = canonical_tab(tab);
+        if let Some(reference) = reference {
+            let op = Op::Screenshot {
+                tab,
+                area: Area::Recording(reference.to_owned()),
+            };
+            return self.run_op(&grant, conn, op, &dispatch).await.0;
+        }
+        let mut events = entry.events.sender.subscribe();
+        let start = Op::PickStart { tab: tab.clone() };
+        self.run_op(&grant, conn, start, &dispatch).await.0?;
+        let wait = async {
+            while let Ok(record) = events.recv().await {
+                match record.event {
+                    Event::Picked {
+                        tab: picked,
+                        r#ref,
+                        revision,
+                        ..
+                    } if picked == tab => {
+                        return Ok(Reply::ClipTarget {
+                            reference: r#ref,
+                            revision,
+                        });
+                    }
+                    Event::PickCancelled { tab: ended } | Event::TabClosed { tab: ended }
+                        if ended == tab =>
+                    {
+                        break;
+                    }
+                    Event::BrowserExited { .. } => break,
+                    _ => {}
+                }
+            }
+            Err(err(ErrorCode::BadRequest, "element pick ended"))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .map_err(|_| err(ErrorCode::Timeout, "element pick timed out"))?
+    }
+
     /// The watched tab's viewport now, as an owner's screenshot in its
     /// session: a read, so it works while a person or an agent drives the
     /// tab, and it counts as use of the tab.
@@ -1717,6 +1767,11 @@ impl<E: Engine> Service<E> {
         let (frames, mut latest) = tokio::sync::watch::channel(Ok(first));
         latest.mark_changed();
         let mut drive = self.drive.subscribe();
+        // Chromium can echo a cropped screenshot into the screencast with
+        // the crop's dimensions. A watch must keep mapping input against
+        // the viewport. Use ordinary watch frames until the clip ends.
+        let watched_id = canonical_tab(&watching.tab);
+        let clipping = || watching.entry.events.tab_secrets.clipping(&watched_id);
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1724,7 +1779,7 @@ impl<E: Engine> Service<E> {
                 drive.mark_unchanged();
                 // An engine that cannot stream the tab (a recording holds
                 // its screencast) keeps the watch rate.
-                let stream = match self.driven(&watching) {
+                let stream = match self.driven(&watching) && !clipping() {
                     true => match watched_tab(&watching).await {
                         Some((ws, tab)) => ws.frames(&tab).await.ok(),
                         None => None,
@@ -1738,7 +1793,7 @@ impl<E: Engine> Service<E> {
                     loop {
                         tokio::select! {
                             changed = stream.changed() => {
-                                if changed.is_err() {
+                                if changed.is_err() || clipping() {
                                     break;
                                 }
                                 let frame = stream.borrow_and_update().clone();
@@ -1752,6 +1807,7 @@ impl<E: Engine> Service<E> {
                             // The stream goes quiet when its tab closes, and
                             // its frames do not name the page.
                             _ = tick.tick() => match self.watch_url(&watching, conn).await {
+                                _ if clipping() => break,
                                 Err(e) if ends_watch(e.code) => {
                                     frames.send_modify(|next| *next = Err(e));
                                     return std::future::pending().await;
@@ -2165,6 +2221,7 @@ impl<E: Engine> Service<E> {
             self.release_drive(conn).await;
         }
         if let Grant::Workspace(w, _) = &grant {
+            w.events.tab_secrets.end_clip(conn);
             w.events.claims.release_all(conn, |e| w.events.send(e));
             lock(&w.notes).disconnected(conn);
             w.pairing.closed(conn, &|e| w.events.send(e));
@@ -2339,6 +2396,7 @@ impl<E: Engine> Service<E> {
         mut ahead: Vec<u8>,
         mut write: tokio::net::unix::OwnedWriteHalf,
     ) -> std::io::Result<()> {
+        let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
             let (id, mut op, action) = match msg {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
@@ -2452,6 +2510,57 @@ impl<E: Engine> Service<E> {
                 return self
                     .profile_stream(events, &mut reader, &mut ahead, &mut write)
                     .await;
+            }
+            if let (
+                Op::WatchClip {
+                    session,
+                    tab,
+                    reference,
+                },
+                Grant::Owner,
+            ) = (&op, grant)
+                && action.is_none()
+            {
+                let result = match self.find_session(session).await {
+                    Ok(entry) if entry.hosted.is_none() => {
+                        if clip_session
+                            .as_ref()
+                            .is_none_or(|clip| !Arc::ptr_eq(&clip.events, &entry.events))
+                        {
+                            clip_session = Some(ClipSession {
+                                events: entry.events.clone(),
+                                conn,
+                            });
+                        }
+                        let capture = self.watch_clip(&entry, conn, tab, reference.as_deref());
+                        let answer = tokio::select! {
+                            result = capture => Some(result),
+                            _ = reader.read_buf(&mut ahead) => None,
+                        };
+                        if reference.is_none() {
+                            self.release_pickers(&entry, conn).await;
+                        }
+                        let Some(answer) = answer else { return Ok(()) };
+                        answer
+                    }
+                    Ok(_) => Err(forbidden("use the local picker for hosted tabs")),
+                    Err(error) => Err(error),
+                };
+                send(
+                    &mut write,
+                    &ServerMessage::Response {
+                        id,
+                        result: match result {
+                            Ok(reply) => Outcome::Ok(reply),
+                            Err(e) => Outcome::Err(e),
+                        },
+                        notice: None,
+                        identity: None,
+                        close_reason: None,
+                    },
+                )
+                .await?;
+                continue;
             }
             if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
                 && action.is_none()
@@ -2913,7 +3022,7 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(..), Op::Watch { .. }) => {
+            (Grant::Workspace(..), Op::Watch { .. } | Op::WatchClip { .. }) => {
                 let denied = forbidden("only the owner token watches a tab");
                 return (Err(denied), None);
             }
@@ -3017,6 +3126,19 @@ impl<E: Engine> Service<E> {
                 | Op::ListGrants
                 | Op::RevokeGrant { .. }
         );
+        if matches!(
+            &op,
+            Op::Screenshot {
+                area: Area::Recording(_),
+                ..
+            }
+        ) && !matches!(access, Access::Host | Access::Owner)
+        {
+            return (
+                Err(forbidden("only the local browser can record a clip")),
+                None,
+            );
+        }
         if host_only && *access != Access::Host {
             let denied = forbidden("only the workspace's host token may do this");
             return (Err(denied), None);
@@ -3603,6 +3725,7 @@ impl<E: Engine> Service<E> {
             | Op::Stats
             | Op::ListSessions
             | Op::Watch { .. }
+            | Op::WatchClip { .. }
             | Op::AttachProfile
             | Op::JournalList
             | Op::JournalShow { .. }
@@ -3993,7 +4116,15 @@ impl<E: Engine> Service<E> {
                     Area::Viewport => clast_browser_engine::Area::Viewport,
                     Area::FullPage => clast_browser_engine::Area::FullPage,
                     Area::Element(r) => clast_browser_engine::Area::Element(r),
+                    Area::Recording(r) => clast_browser_engine::Area::Recording(r),
                 };
+                if matches!(area, clast_browser_engine::Area::Recording(_)) {
+                    let _ordered = entry.events.tab_secrets.recording.lock().await;
+                    entry
+                        .events
+                        .tab_secrets
+                        .clip(conn, &client_tab(tab.clone(), epoch))?;
+                }
                 let shot = ws.screenshot(&TabId(tab), &area).await.map_err(fail)?;
                 Ok(screenshot_reply(shot))
             }
@@ -6865,6 +6996,17 @@ const WATCH_FPS: usize = 5;
 /// read.
 const DRIVE_FPS: usize = 60;
 
+struct ClipSession {
+    events: Arc<Stream>,
+    conn: u64,
+}
+
+impl Drop for ClipSession {
+    fn drop(&mut self) {
+        self.events.tab_secrets.end_clip(self.conn);
+    }
+}
+
 /// An owner's watch of one tab ([`Op::Watch`]): its session counts as held
 /// while this lives.
 struct Watching<C> {
@@ -7957,6 +8099,7 @@ fn screenshot_reply(shot: clast_browser_engine::Screenshot) -> Reply {
             let [x, y, width, height] = e.content;
             ElementShot {
                 observation: observation_id(e.observation),
+                pointer: e.pointer,
                 scale: e.scale,
                 content: Bounds {
                     x,
@@ -8051,6 +8194,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
+        | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -8155,7 +8299,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
-        | Op::Watch { .. }
+        | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -8238,6 +8382,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Stats
         | Op::ListSessions
         | Op::Watch { .. }
+        | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
         | Op::JournalShow { .. }

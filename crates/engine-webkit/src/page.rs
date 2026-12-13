@@ -174,6 +174,7 @@ pub(crate) struct Shot {
 pub struct CapturedElement {
     pub frame: Frame,
     pub content: [f64; 4],
+    pub pointer: Option<[f64; 3]>,
 }
 
 /// Fails with a retryable error when a new document commits during the
@@ -186,18 +187,24 @@ pub(crate) fn screenshot(
     reply: Sender<Result<Shot>>,
 ) {
     let revision = delegate.revision();
+    let recording = match &area {
+        Area::Recording(reference) => Some(reference.clone()),
+        _ => None,
+    };
+    let recording_area = recording.is_some();
     let finish = move |result: Result<(Image, Option<CapturedElement>)>| {
-        let result = result.and_then(|(image, element)| {
-            if delegate.revision() == revision {
-                Ok(Shot {
-                    image,
-                    revision,
-                    element,
-                })
-            } else {
-                Err(engine("page changed during screenshot; retry"))
+        let result = if delegate.revision() != revision {
+            match recording {
+                Some(reference) => Err(EngineError::StaleRef(reference)),
+                None => result.and(Err(engine("page changed during screenshot; retry"))),
             }
-        });
+        } else {
+            result.map(|(image, element)| Shot {
+                image,
+                revision,
+                element,
+            })
+        };
         let _ = reply.send(result);
     };
     match area {
@@ -207,11 +214,13 @@ pub(crate) fn screenshot(
         Area::FullPage => full_page::screenshot(view, move |result| {
             finish(result.map(|image| (image, None)))
         }),
-        Area::Element(reference) => {
-            element_screenshot(view, reference, css_element, move |result| {
-                finish(result.map(|(png, element)| (Image::Png(png), element)))
-            })
-        }
+        Area::Element(reference) | Area::Recording(reference) => element_screenshot(
+            view,
+            reference,
+            css_element,
+            recording_area,
+            move |result| finish(result.map(|(png, element)| (Image::Png(png), element))),
+        ),
     }
 }
 
@@ -221,35 +230,40 @@ enum ElementBox {
     Ok {
         frame: Frame,
         content: Option<[f64; 4]>,
+        pointer: Option<[f64; 3]>,
     },
     Stale,
     Hidden,
-    Unsupported,
+    Unsupported {
+        reason: Option<String>,
+    },
+    Offscreen,
 }
 
 // Use the same frame and content box as pointer placement.
-const ELEMENT_BOX: &str = "(number, scroll) => {
+const ELEMENT_BOX: &str = "(node, scroll) => {
     HELPERS;
-    const node = globalThis.__clastPage?.nodes.get(number);
-    if (!node?.isConnected) return JSON.stringify({ status: 'stale' });
-    if (visualViewport?.scale !== 1) return JSON.stringify({ status: 'unsupported' });
+    if (!node?.isConnected) return { status: 'stale' };
+    if (visualViewport?.scale !== 1) return { status: 'unsupported' };
     if (scroll) node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     const frame = frameOf(node);
     if (!frame.rect[2] || !frame.rect[3] || getComputedStyle(node).visibility !== 'visible') {
-        return JSON.stringify({ status: 'hidden' });
+        return { status: 'hidden' };
     }
     const c = boxOf(node, false);
     const content = transformedBy(node) || node.ownerDocument !== document
         ? null : [c.left, c.top, c.width, c.height];
-    return JSON.stringify({ status: 'ok', frame, content });
+    return { status: 'ok', frame, content };
 }";
 
 fn element_screenshot(
     view: &WKWebView,
     reference: String,
     css: bool,
+    recording: bool,
     finish: impl FnOnce(Result<(Vec<u8>, Option<CapturedElement>)>) + 'static,
 ) {
+    let css = css || recording;
     let Some(number) = ref_number(&reference) else {
         finish(Err(EngineError::UnknownRef(reference)));
         return;
@@ -257,23 +271,44 @@ fn element_screenshot(
     let previously_issued = was_issued(view, number);
     let weak_view = Weak::new(view);
     let measure = script(ELEMENT_BOX);
-    let before = format!("({measure})({number}, true)");
-    let after = format!("({measure})({number}, false)");
+    let measurement = |first: bool| {
+        if recording {
+            dom_call("recording_box", &format!("[{number}, {measure}, {first}]"))
+        } else {
+            format!(
+                "JSON.stringify(({measure})(globalThis.__clastPage?.nodes.get({number}), {first}))"
+            )
+        }
+    };
+    let before = measurement(true);
+    let after = measurement(false);
     evaluate_script(view, &before, move |result| {
         let document_box = result.and_then(|json| parse(&json));
-        let (frame, content) = match document_box {
-            Ok(ElementBox::Ok { frame, content }) => (frame, content),
+        let (frame, content, pointer) = match document_box {
+            Ok(ElementBox::Ok {
+                frame,
+                content,
+                pointer,
+            }) => (frame, content, pointer),
             Ok(ElementBox::Stale) if previously_issued => {
                 return finish(Err(EngineError::StaleRef(reference)));
             }
             Ok(ElementBox::Stale) => return finish(Err(EngineError::UnknownRef(reference))),
-            Ok(ElementBox::Hidden) => {
+            Ok(ElementBox::Hidden) if !recording => {
                 return finish(Err(EngineError::NotInteractable(
                     reference,
                     "element has no visible box".into(),
                 )));
             }
-            Ok(ElementBox::Unsupported) => return finish(Err(zoomed())),
+            Ok(ElementBox::Offscreen | ElementBox::Hidden) => {
+                return finish(Err(EngineError::NotInteractable(
+                    reference,
+                    "offscreen".into(),
+                )));
+            }
+            Ok(ElementBox::Unsupported { reason }) => {
+                return finish(Err(reason.map_or_else(zoomed, EngineError::CannotCapture)));
+            }
             Err(error) => return finish(Err(error)),
         };
         let Some(view) = weak_view.load() else {
@@ -285,7 +320,19 @@ fn element_screenshot(
             return finish(Err(zoomed()));
         }
         let [x, y, width, height] = frame.rect;
-        let crop = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+        let crop = if recording {
+            match recording_crop(frame.rect) {
+                Ok(crop) => crop,
+                Err(error) => return finish(Err(error)),
+            }
+        } else {
+            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+        };
+        let pointer = pointer.and_then(|[px, py, feedback]| {
+            let (x, y) = (px - crop.origin.x, py - crop.origin.y);
+            (x >= 0.0 && y >= 0.0 && x < crop.size.width && y < crop.size.height)
+                .then_some([x, y, feedback])
+        });
         capture(&view, Some(crop), css, move |result| {
             let png = match result {
                 Ok(png) => png,
@@ -301,20 +348,61 @@ fn element_screenshot(
                     ElementBox::Ok {
                         frame: after,
                         content: after_content,
+                        ..
                     } if after.rect == frame.rect
                         && (!css || (after.style == frame.style && after_content == content)) =>
                     {
-                        let element = content
-                            .filter(|_| css)
-                            .map(|content| CapturedElement { frame, content });
+                        let content = if recording {
+                            Some([0.0, 0.0, crop.size.width, crop.size.height])
+                        } else {
+                            content.filter(|_| css)
+                        };
+                        let element = content.map(|content| CapturedElement {
+                            frame,
+                            content,
+                            pointer,
+                        });
                         Ok((png, element))
                     }
                     ElementBox::Stale => Err(EngineError::StaleRef(reference)),
+                    ElementBox::Offscreen | ElementBox::Hidden if recording => {
+                        Err(EngineError::NotInteractable(reference, "offscreen".into()))
+                    }
+                    ElementBox::Ok { .. } if recording => {
+                        Err(EngineError::NotInteractable(reference, "moving".into()))
+                    }
+                    ElementBox::Unsupported { reason } if recording => {
+                        Err(reason.map_or_else(zoomed, EngineError::CannotCapture))
+                    }
                     _ => Err(engine("element moved during screenshot; retry")),
                 }));
             });
         });
     });
+}
+
+const RECORDING_MAX_SIDE: f64 = 2048.0;
+const RECORDING_MAX_AREA: f64 = 2_073_600.0;
+
+fn recording_crop([x, y, width, height]: [f64; 4]) -> Result<NSRect> {
+    if width.max(height) > RECORDING_MAX_SIDE || width * height > RECORDING_MAX_AREA {
+        return Err(EngineError::CannotCapture(format!(
+            "the recording area exceeds {RECORDING_MAX_SIDE} px per side or {RECORDING_MAX_AREA} px total"
+        )));
+    }
+    // Keep only whole cells inside the CSS border box. Rounding out would
+    // put neighboring pixels in the recording at fractional edges.
+    let origin = NSPoint::new(x.ceil(), y.ceil());
+    let size = NSSize::new(
+        (x + width).floor() - origin.x,
+        (y + height).floor() - origin.y,
+    );
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return Err(EngineError::CannotCapture(
+            "the recording area is smaller than one pixel".into(),
+        ));
+    }
+    Ok(NSRect::new(origin, size))
 }
 
 pub(crate) fn ref_number(reference: &str) -> Option<u64> {

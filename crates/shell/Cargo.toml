@@ -12,6 +12,8 @@ clast-browser-avatar.workspace = true
 clast-browser-cursor.workspace = true
 clast-browser-import.workspace = true
 clast-browser-sdk.workspace = true
+clast-browser-movie.workspace = true
+png.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -46,7 +48,6 @@ gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] 
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSGraphicsContext", "NSRunningApplication", "NSScreen", "NSWorkspace", "libc"] }
 objc2-foundation = { workspace = true, features = ["block2", "NSDictionary", "NSNotification", "NSOperation", "NSUUID"] }
 objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKWebsiteDataStore", "WKWebView"] }
-png.workspace = true
 rusqlite.workspace = true
 
 # Needs no window: WebKit only needs the main thread.

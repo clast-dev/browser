@@ -429,6 +429,7 @@ impl Session {
                     Area::Viewport => EngineArea::Viewport,
                     Area::FullPage => EngineArea::FullPage,
                     Area::Element(r) => EngineArea::Element(r.clone()),
+                    Area::Recording(r) => EngineArea::Recording(r.clone()),
                 };
                 let shot = ctx.screenshot(&page, &area).await?;
                 captured = Some(shot.revision);

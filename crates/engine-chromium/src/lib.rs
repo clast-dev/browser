@@ -6,11 +6,12 @@ mod download;
 mod events;
 mod evidence;
 mod keys;
-mod movie;
+use clast_browser_movie as movie;
 mod navigation;
 mod pick;
 mod pointer;
 mod popup;
+mod recording;
 mod release;
 mod scripts;
 mod site_data;
@@ -1134,6 +1135,8 @@ struct Refs {
     by_ref: HashMap<u64, i64>,
     by_node: HashMap<i64, u64>,
     picked: PickedRefs,
+    /// A recording survives a hand back but pins only its original node.
+    recording: Option<(String, i64)>,
 }
 
 impl Refs {
@@ -1141,6 +1144,7 @@ impl Refs {
         if self.revision != revision {
             self.revision = revision;
             self.forget();
+            self.recording = None;
         }
     }
 
@@ -1175,6 +1179,17 @@ impl Refs {
             None if n >= 1 && n <= self.next => Err(EngineError::StaleRef(r.to_owned())),
             None => Err(EngineError::UnknownRef(r.to_owned())),
         }
+    }
+
+    fn recording_node(&mut self, r: &str) -> Result<i64> {
+        if let Some((reference, node)) = &self.recording
+            && reference == r
+        {
+            return Ok(*node);
+        }
+        let node = self.resolve(r)?;
+        self.recording = Some((r.to_owned(), node));
+        Ok(node)
     }
 }
 
@@ -4330,6 +4345,7 @@ impl Context for ChromiumContext {
                 Some((0.0, 0.0, size("width")?, size("height")?))
             }
             Area::Element(r) => Some(self.element_box(&tab, r).await?),
+            Area::Recording(r) => return self.recording_frame(&tab, r, revision).await,
         };
         // An element is captured at CSS scale, so its pixels line up with
         // the points `pointer` takes; the page and viewport at device scale.
@@ -4395,6 +4411,7 @@ impl Context for ChromiumContext {
                 let [x, y, width, height] = before.content;
                 let [cut_w, cut_h] = cut;
                 Some(ElementShot {
+                    pointer: None,
                     scale: 1.0,
                     content: [
                         x.min(cut_w),
@@ -5338,6 +5355,143 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    #[tokio::test]
+    async fn a_recording_follows_only_its_visible_element_and_trusted_pointer() {
+        const PAGE: &str = "data:text/html,<body style='background:blue;min-height:1800px'>\
+            <button style='position:absolute;top:200px;left:100px;width:80px;height:60px;\
+            background:red;border:none;border-radius:0;padding:0;appearance:none'></button></body>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let target = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        let area = Area::Recording(target.clone());
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let take = async || context.screenshot(&tab, &area).await;
+        let assert_red_crop = |shot: &Screenshot, size| {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(&shot.png))
+                .read_info()
+                .unwrap();
+            let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut bytes).unwrap();
+            assert_eq!((info.width, info.height), size);
+            assert!(
+                bytes[..info.buffer_size()]
+                    .chunks_exact(info.color_type.samples())
+                    .all(|p| p.starts_with(&[255, 0, 0])),
+                "the crop contains pixels from the surrounding blue page"
+            );
+        };
+
+        assert_eq!(eval("scrollTo(0, 100); scrollY").await, json!(100));
+        let first = take().await.unwrap();
+        assert_red_crop(&first, (80, 60));
+        assert_eq!(first.element.unwrap().pointer, None);
+
+        let moved = DriveInput::Move {
+            at: [140.0, 145.0],
+            pressed: false,
+        };
+        context.drive(&tab, &moved).await.unwrap();
+        eval("dispatchEvent(new PointerEvent('pointerdown', {clientX:120,clientY:120,buttons:1,isPrimary:true}))")
+            .await;
+        let hover = take().await.unwrap().element.unwrap();
+        assert_eq!(hover.pointer, Some([40.0, 45.0, 0.0]));
+        context
+            .pointer(
+                &tab,
+                &target,
+                &Pointer::Click([40.0, 45.0]),
+                PointFrame::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            take().await.unwrap().element.unwrap().pointer,
+            Some([40.0, 45.0, 1.0])
+        );
+        assert_eq!(
+            context
+                .screenshot(&tab, &Area::Element(target.clone()))
+                .await
+                .unwrap()
+                .element
+                .unwrap()
+                .pointer,
+            None
+        );
+        eval("scrollTo(0, 110)").await;
+        let scrolled = take().await.unwrap();
+        assert_red_crop(&scrolled, (80, 60));
+        let [x, y, _pressed] = scrolled.element.unwrap().pointer.unwrap();
+        assert_eq!([x, y], [40.0, 55.0]);
+        eval("scrollTo(0, 100)").await;
+
+        // Handing back clears interaction refs. The recorder still has the
+        // same DOM node and observes its current position and size.
+        context.forget_refs(&tab).await.unwrap();
+        context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+        eval(concat!(
+            "Object.assign(document.querySelector('button').style, ",
+            "{left:'124.5px',top:'216.5px',width:'90px'})"
+        ))
+        .await;
+        let crop = take().await.unwrap();
+        assert_red_crop(&crop, (89, 59));
+        let [x, y, _pressed] = crop.element.unwrap().pointer.unwrap();
+        assert_eq!([x, y], [15.0, 28.0]);
+        context
+            .drive(
+                &tab,
+                &DriveInput::Move {
+                    at: [250.0, 250.0],
+                    pressed: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(take().await.unwrap().element.unwrap().pointer, None);
+        context.drive(&tab, &moved).await.unwrap();
+        assert!(take().await.unwrap().element.unwrap().pointer.is_some());
+
+        assert_eq!(
+            eval("typeof globalThis.__clastRecordingPointer").await,
+            "undefined"
+        );
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(take().await.unwrap().element.unwrap().pointer, None);
+
+        eval("document.querySelector('button').style.top = '50px'").await;
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::NotInteractable(r, reason) if r == target && reason == "offscreen"
+        ));
+        assert_eq!(eval("scrollY").await, json!(100));
+        eval("document.querySelector('button').style.top = '200px'").await;
+        assert_red_crop(&take().await.unwrap(), (89, 60));
+        eval("document.querySelector('button').replaceWith(document.querySelector('button').cloneNode())")
+            .await;
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::StaleRef(r) if r == target
+        ));
+        context.navigate(&tab, PAGE).await.unwrap();
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::StaleRef(r) if r == target
+        ));
     }
 
     /// V8 frees a script that ran once. It stays listed with its id and

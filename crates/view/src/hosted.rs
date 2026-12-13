@@ -1255,6 +1255,7 @@ impl HostedViews {
                 let area = match area {
                     Area::Viewport => clast_browser_engine::Area::Viewport,
                     Area::FullPage => clast_browser_engine::Area::FullPage,
+                    Area::Recording(r) => clast_browser_engine::Area::Recording(r.clone()),
                     Area::Element(reference) => {
                         clast_browser_engine::Area::Element(reference.clone())
                     }
@@ -1264,6 +1265,7 @@ impl HostedViews {
                 HostResult::Screenshot {
                     png_base64: STANDARD.encode(screenshot.png),
                     element: screenshot.element.map(|element| HostElementShot {
+                        pointer: element.pointer,
                         rect: element.frame.rect,
                         style: element.frame.style,
                         content: element.content,

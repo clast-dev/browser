@@ -609,6 +609,8 @@ pub enum Area {
     FullPage,
     /// The border box of the element behind this ref.
     Element(String),
+    /// A visible element, without scrolling, for a private clip.
+    Recording(String),
 }
 
 /// Mouse input at points in an element's frame ([`Context::pointer`]).
@@ -841,6 +843,8 @@ pub struct Screenshot {
 /// the border-box point `(x / scale, y / scale)` in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementShot {
+    /// Image-local x, y and button feedback (1 for pressed or recently clicked).
+    pub pointer: Option<[f64; 3]>,
     /// Image pixels per CSS pixel.
     pub scale: f64,
     /// The content box inside the image, in image pixels: `[x, y, width,
