@@ -603,15 +603,24 @@ impl Shell {
             }))
     }
 
-    /// The gear at the sidebar's foot, with the update button beside it, or
-    /// above it in the rail. The gear opens the view and, while open,
-    /// returns to the tabs.
+    fn footer_button(&self, id: &'static str, label: &'static str) -> Button {
+        Button::new(id)
+            .ghost()
+            .w_full()
+            .h(px(32.))
+            .rounded(theme::RADIUS_SM)
+            .tooltip_placement(Placement::Right)
+            .accessibility_label(label)
+            .when(!self.sidebar_collapsed, |button| {
+                button.justify_start().label(label)
+            })
+    }
+
     pub(super) fn settings_entry(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.settings_open();
         let label = if open { "Back to tabs" } else { "Settings" };
-        let button = Button::new("settings")
-            .ghost()
-            .small()
+        let button = self
+            .footer_button("settings", label)
             .icon(if open {
                 IconName::ArrowLeft
             } else {
@@ -622,37 +631,19 @@ impl Shell {
             } else {
                 "Settings (⌘,)"
             })
-            .tooltip_placement(Placement::Right)
-            .accessibility_label(label)
             .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
-        let update = self.update_button(cx);
-        let row = || {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .h(px(36.))
-                .px(px(6.))
-        };
-        if self.sidebar_collapsed {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_color(theme::LINE)
-                .children(update.map(|update| row().justify_center().child(update)))
-                .child(row().justify_center().child(button))
-                .into_any_element()
-        } else {
-            row()
-                .gap_1()
-                .border_t_1()
-                .border_color(theme::LINE)
-                .child(button.flex_1().min_w_0().justify_start().label(label))
-                .children(update)
-                .into_any_element()
-        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(2.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .children(self.update_button(cx))
+            .child(button)
+            .into_any_element()
     }
 
     /// The header strip in place of the address bar.

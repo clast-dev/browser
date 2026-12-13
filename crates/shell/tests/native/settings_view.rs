@@ -1,7 +1,7 @@
 //! #27: the settings gear stays at the sidebar's foot however many tabs it
 //! lists and however narrow it is, and an agent-cursor value changed in the
 //! view reaches the next cursor without a restart. #184: the update button
-//! beside the gear follows the update check.
+//! above the gear follows the update check.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -454,7 +454,7 @@ async fn check_as(
     .await
 }
 
-/// With a newer build on the channel, the button beside the gear turns into
+/// With a newer build on the channel, the button above the gear turns into
 /// Update; on the rail it opens the release page in a new tab, and in the
 /// sidebar of an installed app it downloads the release. The check's states
 /// and the staged download are `macos::settings::updates`' tests.
@@ -524,10 +524,11 @@ async fn update_button_follows_the_check(
     cx.update_entity(shell, |shell, cx| {
         shell.install_updates_into(bundle.clone(), cache.clone(), cx);
     });
+    // The full update row above Settings works away from the icon.
     let x = NARROWEST - 18.;
-    mouse(chrome, NSEventType::MouseMoved, x, foot);
+    mouse(chrome, NSEventType::MouseMoved, x, foot - 36.);
     delay(cx, Duration::from_millis(300)).await;
-    click(chrome, x, foot);
+    click(chrome, x, foot - 36.);
     // Waits for Restart: the download writes into `installed` until then.
     wait_for(cx, "Update to download the release", |cx| {
         cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
