@@ -194,6 +194,10 @@ async fn fixtures() -> String {
                     .then(|| std::fs::read_to_string(fixture_dir().join(name)).ok())
                     .flatten();
                 let (status, body) = match page {
+                    _ if name == "note-rounds.html" => (
+                        "200 OK",
+                        r#"<button style="background:teal" onclick="this.style.background='purple'">Add one</button>"#.to_owned(),
+                    ),
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", String::new()),
                 };
@@ -264,7 +268,7 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;
     let tab = ws
-        .open_tab(Some(&format!("{base}/counter.html")))
+        .open_tab(Some(&format!("{base}/note-rounds.html")))
         .await
         .unwrap();
     let page = ws.snapshot(&tab).await.unwrap();
@@ -314,10 +318,15 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     );
     let revision = next.request_revision.unwrap();
     ws.acknowledge_note_at(&note.note, revision).await.unwrap();
+    let page = ws.snapshot(&tab).await.unwrap();
+    ws.click(&tab, &ref_of(&page.content.text, "Add one"))
+        .await
+        .unwrap();
     ws.answer_note_at(&note.note, revision, "Checked again")
         .await
         .unwrap();
     let second = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    assert_ne!(returned.png, second.png);
     let reopened = ws.reopen_note(&note.note).await.unwrap();
     assert_eq!(reopened.round, Some(3));
     assert_eq!(

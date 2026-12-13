@@ -99,7 +99,8 @@ struct Entry {
     tab: String,
     element: Option<Element>,
     dom: Option<String>,
-    pinned: Option<Png>,
+    pinned: Option<std::sync::Arc<Png>>,
+    host_draft: bool,
     /// One slot per round, including the current one. Reopening never
     /// duplicates the previous PNG, even when its answer stays visible.
     captures: Vec<Option<Png>>,
@@ -111,6 +112,16 @@ struct Entry {
 }
 
 impl Entry {
+    fn check_draft_access(&self, host: bool) -> Result<(), ErrorBody> {
+        if self.host_draft && !host {
+            return Err(ErrorBody {
+                code: ErrorCode::UnknownNote,
+                message: format!("no note {} in this workspace", self.note.note),
+            });
+        }
+        Ok(())
+    }
+
     fn next_round(&mut self, text: Option<String>) -> Result<(), ErrorBody> {
         if self.captures.len() >= MAX_ROUNDS {
             return Err(ErrorBody {
@@ -182,8 +193,11 @@ impl Entry {
     }
 
     fn image_bytes(&self) -> usize {
+        // Linked drafts share their source pin for the entire workspace epoch.
         self.pinned
             .iter()
+            .filter(|_| self.note.linked_to.is_none())
+            .map(|pin| pin.as_ref())
             .chain(self.captures.iter().flatten())
             .map(|(png, _)| png.len())
             .sum()
@@ -227,10 +241,14 @@ impl Notes {
         mut note: Note,
         tab: String,
         (element, dom): (Option<Element>, Option<String>),
-        pinned: Option<Png>,
+        pinned: Option<std::sync::Arc<Png>>,
+        host_draft: bool,
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
-        let png = pinned.as_ref().map_or(0, |(p, _)| p.len());
+        let png = pinned
+            .as_deref()
+            .filter(|_| note.linked_to.is_none())
+            .map_or(0, |(p, _)| p.len());
         if self.items.len() >= MAX_NOTES || self.bytes() + png > MAX_IMAGE_BYTES {
             return Err(limit());
         }
@@ -249,6 +267,7 @@ impl Notes {
             element,
             dom,
             pinned,
+            host_draft,
             captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
@@ -258,25 +277,28 @@ impl Notes {
 
     /// Opens every draft, or only those on the client tab `tab`; returns
     /// them.
-    pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>) -> Vec<Note> {
+    pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
         self.items
             .iter_mut()
             .filter(|e| e.note.status == NoteStatus::Draft)
+            .filter(|e| host || !e.host_draft)
             .filter(|e| tab.is_none_or(|tab| e.note.tab == tab))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
+                e.host_draft = false;
                 e.advance_request();
                 e.note.clone()
             })
             .collect()
     }
 
-    pub(crate) fn list(&mut self, epoch: u32, drafts: bool) -> Vec<Note> {
+    pub(crate) fn list(&mut self, epoch: u32, drafts: bool, host: bool) -> Vec<Note> {
         self.at(epoch);
         self.items
             .iter()
             .filter(|e| drafts || e.note.status != NoteStatus::Draft)
+            .filter(|e| host || !e.host_draft)
             .map(|e| e.note.clone())
             .collect()
     }
@@ -315,8 +337,10 @@ impl Notes {
         id: &str,
         revision: u64,
         text: String,
+        host: bool,
     ) -> Result<(Note, bool), ErrorBody> {
         let e = self.entry(epoch, id)?;
+        e.check_draft_access(host)?;
         e.require_revision(Some(revision))?;
         if e.note.legacy_locked || !matches!(e.note.status, NoteStatus::Draft | NoteStatus::Open) {
             return Err(ErrorBody {
@@ -339,15 +363,17 @@ impl Notes {
         epoch: u32,
         id: &str,
         text: String,
+        host: bool,
     ) -> Result<Note, ErrorBody> {
         let e = self.entry(epoch, id)?;
+        e.check_draft_access(host)?;
         let mut note = e.note.clone();
         note.text = text;
         note.linked_to = Some(id.to_owned());
         let tab = e.tab.clone();
         let place = (e.element.clone(), e.dom.clone());
         let pinned = e.pinned.clone();
-        self.create(epoch, note, tab, place, pinned)
+        self.create(epoch, note, tab, place, pinned, host)
     }
 
     pub(crate) fn reply(
@@ -505,7 +531,7 @@ impl Notes {
     ) -> Result<Png, ErrorBody> {
         let e = self.entry(epoch, id)?;
         let image = match which {
-            NoteImage::Pinned => e.pinned.as_ref(),
+            NoteImage::Pinned => e.pinned.as_deref(),
             NoteImage::Answer => e.note.answer.as_ref().and_then(|a| e.capture(a.round?)),
         };
         image.cloned().ok_or_else(|| ErrorBody {
@@ -897,7 +923,7 @@ mod tests {
         };
         let element = locate(PAGE, "e2").unwrap();
         notes
-            .create(epoch, note, "t1".into(), (Some(element), None), None)
+            .create(epoch, note, "t1".into(), (Some(element), None), None, true)
             .unwrap()
     }
 
@@ -918,7 +944,7 @@ mod tests {
         let n = draft(&mut notes, 0);
         assert_eq!(n.status, NoteStatus::Draft);
         assert!(
-            notes.list(0, false).is_empty(),
+            notes.list(0, false, true).is_empty(),
             "drafts stay with the person"
         );
         let ack = &[NoteStatus::Open];
@@ -929,8 +955,8 @@ mod tests {
             "a draft has no answer"
         );
 
-        assert_eq!(notes.send(0, None).len(), 1);
-        assert!(notes.send(0, None).is_empty(), "sent once");
+        assert_eq!(notes.send(0, None, true).len(), 1);
+        assert!(notes.send(0, None, true).is_empty(), "sent once");
         let (_, changed) = notes
             .step(0, &n.note, ack, NoteStatus::Acknowledged)
             .unwrap();
@@ -950,10 +976,29 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_draft_shares_the_pin_even_at_the_image_limit() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        notes.items[0].pinned = Some((vec![7; MAX_IMAGE_BYTES], 1).into());
+        notes.items[0].note.screenshot = true;
+        let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
+        assert!(separate.screenshot);
+        assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
+        assert_eq!(
+            notes
+                .image(0, &separate.note, NoteImage::Pinned)
+                .unwrap()
+                .0
+                .len(),
+            MAX_IMAGE_BYTES
+        );
+    }
+
+    #[test]
     fn image_limit_keeps_the_answer_text() {
         let mut notes = Notes::default();
         let id = draft(&mut notes, 0).note;
-        notes.send(0, None);
+        notes.send(0, None, true);
         notes.acknowledge(0, &id, Some(2)).unwrap();
         let target = notes.target(0, &id, Some(2)).unwrap();
         notes
@@ -981,7 +1026,7 @@ mod tests {
     fn archived_answers_keep_their_own_png_and_reject_late_writes() {
         let mut notes = Notes::default();
         let id = draft(&mut notes, 0).note;
-        notes.send(0, None);
+        notes.send(0, None, true);
         notes.acknowledge(0, &id, Some(2)).unwrap();
         let first = notes.target(0, &id, Some(2)).unwrap();
         notes.answer(0, &id, &first, answer(7), vec![7]).unwrap();
@@ -1010,18 +1055,18 @@ mod tests {
         }
         assert_eq!(notes.round_image(0, &id, 1).unwrap(), (vec![7], 7));
         assert_eq!(notes.round_image(0, &id, 2).unwrap(), (vec![8], 8));
-        let separate = notes.follow_up(0, &id, "different".into()).unwrap();
+        let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
         assert_eq!(separate.linked_to.as_ref(), Some(&id));
         assert!(separate.history.is_empty());
         assert_eq!(separate.round, Some(1));
-        assert_eq!(notes.list(0, false), [opened]);
+        assert_eq!(notes.list(0, false, true), [opened]);
     }
 
     #[test]
     fn full_thread_rejects_a_reply_without_changing_the_last_round() {
         let mut notes = Notes::default();
         let id = draft(&mut notes, 0).note;
-        notes.send(0, None);
+        notes.send(0, None, true);
         for i in 1..=MAX_ROUNDS {
             let (resolved, _) = notes
                 .step(0, &id, &[NoteStatus::Open], NoteStatus::Resolved)
@@ -1034,7 +1079,7 @@ mod tests {
             );
             if i == MAX_ROUNDS {
                 assert_eq!(result.unwrap_err().code, ErrorCode::NoteState);
-                assert_eq!(notes.list(0, false), [resolved]);
+                assert_eq!(notes.list(0, false, true), [resolved]);
             } else {
                 assert_eq!(result.unwrap().history.len(), i);
             }
@@ -1048,15 +1093,15 @@ mod tests {
         let on_t1 = draft(&mut notes, 0);
         let on_t2 = draft(&mut notes, 0);
         notes.items[1].note.tab = "t2".into();
-        let sent = notes.send(0, Some("t2"));
+        let sent = notes.send(0, Some("t2"), true);
         assert_eq!(
             sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
             [&on_t2.note]
         );
-        let listed = notes.list(0, true);
+        let listed = notes.list(0, true, true);
         assert_eq!(listed[0].note, on_t1.note);
         assert_eq!(listed[0].status, NoteStatus::Draft, "t1's draft stays");
-        assert_eq!(notes.send(0, None).len(), 1, "no tab sends the rest");
+        assert_eq!(notes.send(0, None, true).len(), 1, "no tab sends the rest");
     }
 
     /// Review R5 on #664: a capture that outlived a reopen does not undo it.
@@ -1064,7 +1109,7 @@ mod tests {
     fn an_answer_whose_note_changed_meanwhile_is_refused() {
         let mut notes = Notes::default();
         let n = draft(&mut notes, 0);
-        notes.send(0, None);
+        notes.send(0, None, true);
         notes.acknowledge(0, &n.note, Some(2)).unwrap();
         let first = notes.target(0, &n.note, Some(2)).unwrap();
         let second = notes.target(0, &n.note, Some(2)).unwrap();
@@ -1078,7 +1123,7 @@ mod tests {
             .answer(0, &n.note, &first, answer(2), vec![1])
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
-        assert_eq!(notes.list(0, false)[0].status, NoteStatus::Open);
+        assert_eq!(notes.list(0, false, true)[0].status, NoteStatus::Open);
     }
 
     /// Review R4 on #664: an expired id never names a newer note.
@@ -1086,7 +1131,7 @@ mod tests {
     fn notes_expire_with_their_context_and_their_ids_stay_retired() {
         let mut notes = Notes::default();
         let old = draft(&mut notes, 0);
-        assert_eq!(notes.list(1, true), []);
+        assert_eq!(notes.list(1, true, true), []);
         let err = notes.step(1, &old.note, &[NoteStatus::Draft], NoteStatus::Open);
         assert_eq!(err.unwrap_err().code, ErrorCode::UnknownNote);
         let new = draft(&mut notes, 1);

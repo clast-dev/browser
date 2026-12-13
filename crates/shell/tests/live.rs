@@ -562,12 +562,24 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     assert_eq!(follow.status, NoteStatus::Draft);
     assert_eq!(follow.linked_to.as_deref(), Some(id.as_str()));
     assert!(follow.answer.is_none());
-    assert_eq!(agent.list_notes(false).await.unwrap(), [continued]);
+    assert_eq!(
+        agent.list_notes(false).await.unwrap(),
+        std::slice::from_ref(&continued)
+    );
+    assert_eq!(agent.list_notes(true).await.unwrap(), [continued]);
+    assert!(agent.send_notes().await.unwrap().is_empty());
+    assert!(agent.edit_note(&follow.note, 1, "overwrite").await.is_err());
+    assert!(agent.follow_up_note(&follow.note, "copy").await.is_err());
+    assert_eq!(person.list_notes(true).await.unwrap().last(), Some(&follow));
     let image = person
         .note_image(&follow.note, NoteImage::Pinned)
         .await
         .unwrap();
     assert_eq!(image.png, pinned.png);
+    let sent = person.send_notes().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].note, follow.note);
+    assert_eq!(agent.list_notes(false).await.unwrap().last(), sent.first());
 }
 
 #[tokio::test]

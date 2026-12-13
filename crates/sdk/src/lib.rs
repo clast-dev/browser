@@ -2106,7 +2106,8 @@ impl Client {
         .await
     }
 
-    /// The workspace's notes, oldest first; drafts only with `drafts`.
+    /// The workspace's notes, oldest first. Only the host can include
+    /// drafts created by the host, even when `drafts` is true.
     pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
         self.notes(Op::NoteList {
             drafts,

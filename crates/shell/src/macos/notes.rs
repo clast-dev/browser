@@ -1122,8 +1122,12 @@ impl Shell {
                         cx,
                     ))
                     .when_some(
-                        note.answer.as_ref().filter(|_| {
-                            carried_round.is_none() || self.notes.images.contains_key(&id)
+                        note.answer.as_ref().filter(|answer| {
+                            show_returned_slot(
+                                carried_round,
+                                answer.screenshot,
+                                self.notes.images.contains_key(&id),
+                            )
                         }),
                         |row, answer| {
                             let label = if answer.element_missing {
@@ -1185,6 +1189,10 @@ impl Shell {
                 |card, edit| card.child(self.reply_editor(note, edit, cx)),
             )
     }
+}
+
+fn show_returned_slot(carried_round: Option<u64>, available: bool, cached: bool) -> bool {
+    carried_round.is_none() || !available || cached
 }
 
 fn note_status(status: NoteStatus) -> &'static str {
@@ -1349,6 +1357,13 @@ mod tests {
     use clast_browser_sdk::{Client, Event};
     use gpui::TestAppContext;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn reopened_answers_label_missing_captures_but_defer_available_ones() {
+        assert!(super::show_returned_slot(Some(2), false, false));
+        assert!(!super::show_returned_slot(Some(2), true, false));
+        assert!(super::show_returned_slot(Some(2), true, true));
+    }
 
     #[gpui::test]
     fn a_claim_updates_only_its_tabs_holder_in_the_sidebar(cx: &mut TestAppContext) {

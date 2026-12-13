@@ -4347,13 +4347,24 @@ impl<E: Engine> Service<E> {
                 let (note, place, pinned) = self
                     .note_create(ws.as_ref(), epoch, pin, revision, text, screenshot)
                     .await?;
-                let note = lock(&entry.notes).create(epoch, note, tab, place, pinned)?;
+                let note = lock(&entry.notes).create(
+                    epoch,
+                    note,
+                    tab,
+                    place,
+                    pinned.map(Arc::new),
+                    *access == Access::Host,
+                )?;
                 Ok(Reply::Note(Box::new(note)))
             }
             Op::NoteSend { tab } => {
                 // Announced under the lock, so events keep the store's order.
                 let mut store = lock(&entry.notes);
-                let notes = store.send(epoch, tab.map(|t| canonical_tab(&t)).as_deref());
+                let notes = store.send(
+                    epoch,
+                    tab.map(|t| canonical_tab(&t)).as_deref(),
+                    *access == Access::Host,
+                );
                 for n in &notes {
                     entry.events.send(note_changed(n));
                 }
@@ -4367,7 +4378,7 @@ impl<E: Engine> Service<E> {
                     }
                 }
                 Ok(Reply::Notes {
-                    notes: store.list(epoch, drafts),
+                    notes: store.list(epoch, drafts, *access == Access::Host),
                 })
             }
             Op::NoteEdit {
@@ -4377,7 +4388,13 @@ impl<E: Engine> Service<E> {
             } => {
                 check_text(&text)?;
                 let mut store = lock(&entry.notes);
-                let (saved, publish) = store.edit(epoch, &note, request_revision, text)?;
+                let (saved, publish) = store.edit(
+                    epoch,
+                    &note,
+                    request_revision,
+                    text,
+                    *access == Access::Host,
+                )?;
                 if publish {
                     entry.events.send(note_changed(&saved));
                 }
@@ -4396,7 +4413,8 @@ impl<E: Engine> Service<E> {
             }
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
-                let draft = lock(&entry.notes).follow_up(epoch, &note, text)?;
+                let draft =
+                    lock(&entry.notes).follow_up(epoch, &note, text, *access == Access::Host)?;
                 Ok(Reply::Note(Box::new(draft)))
             }
             Op::SetNoteMarkers {
