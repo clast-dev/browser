@@ -85,6 +85,7 @@ impl<C: Context> Context for Ctx<C> {
         release_keys(tab: &TabId) -> ();
         select_tab(tab: &TabId) -> ();
         screenshot(tab: &TabId, area: &Area) -> Screenshot;
+        note_viewport(tab: &TabId) -> Screenshot;
         console(tab: &TabId) -> Recorded<ConsoleMessage>;
         network(tab: &TabId) -> Recorded<NetworkRequest>;
         unload_idle(idle: Duration) -> Vec<TabId>;

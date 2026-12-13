@@ -1347,6 +1347,34 @@ async fn notes_follow_the_active_tab(
     )
     .await;
     capture_note_state(cx, &native, "note-answered").await;
+    wait_for_next_frame(cx, window).await;
+    click(&chrome, chrome.bounds().size.width - 130., 220.);
+    wait_for(
+        cx,
+        "viewport fallback opens both captures without a divider",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some("Side by side")
+                    && shell.note_viewer_zoom().is_some())
+                .then_some(())
+            })
+        },
+    )
+    .await;
+    key(&native, "d", 2, NSEventModifierFlags::empty());
+    wait_for_next_frame(cx, window).await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.note_viewer_label()),
+        Some("Side by side")
+    );
+    capture_note_state(cx, &native, "note-viewer-fallback").await;
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "close the viewport comparison", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell.note_viewer_label().is_none().then_some(())
+        })
+    })
+    .await;
 
     // Reload restores the picked heading. A new answer should pair the
     // current element with the original, even after the viewport fallback.
@@ -1574,6 +1602,17 @@ async fn note_captures_open_in_the_viewer(
     })
     .await;
     capture_note_state(cx, native, "note-viewer-divider").await;
+    let fitted = zoom(cx).unwrap();
+    key(native, "+", 69, NSEventModifierFlags::NumericPad);
+    wait_for(cx, "both captures zoom around their common center", |cx| {
+        (zoom(cx)? > fitted).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    drag(chrome, (width / 2., y), (width / 2. + 38., y));
+    wait_for_next_frame(cx, window).await;
+    assert!((split(cx).unwrap() - 0.35).abs() < 0.01);
+    capture_note_state(cx, native, "note-viewer-pan").await;
     key(native, "\u{f729}", 115, arrow);
     wait_for(cx, "Home shows all of After", |cx| {
         (split(cx) == Some(0.)).then_some(())

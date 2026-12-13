@@ -125,7 +125,7 @@ pub(super) struct Viewer {
     mode: Mode,
     alignment: Result<(), &'static str>,
     split: f32,
-    dividing: bool,
+    divider_offset: Option<Pixels>,
 }
 
 impl Viewer {
@@ -142,7 +142,7 @@ impl Viewer {
         }
         self.mode = mode;
         self.current = index;
-        self.dividing = false;
+        self.divider_offset = None;
         self.stage = None;
         self.transform = Transform::default();
         self.load(index, cx);
@@ -201,6 +201,9 @@ impl Shell {
 
     pub fn note_viewer_zoom(&self) -> Option<f32> {
         let viewer = self.viewer.as_ref()?;
+        if viewer.mode != Mode::Single && viewer.textures.iter().any(Option::is_none) {
+            return None;
+        }
         Some(viewer.transform.zoom.unwrap_or(viewer.stage?.fit()))
     }
 
@@ -224,6 +227,11 @@ impl Shell {
         focus_chrome(window);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let mode = if alignment.is_err() && images.iter().all(Option::is_some) {
+            Mode::SideBySide
+        } else {
+            Mode::Single
+        };
         let mut viewer = Viewer {
             title,
             images,
@@ -234,12 +242,12 @@ impl Shell {
             stage: None,
             textures: [None, None],
             loading: [None, None],
-            mode: Mode::Single,
+            mode,
             alignment,
             split: 0.5,
-            dividing: false,
+            divider_offset: None,
         };
-        viewer.display(Mode::Single, current, cx);
+        viewer.display(mode, current, cx);
         self.viewer = Some(viewer);
     }
 
@@ -383,7 +391,8 @@ impl Shell {
                         };
                         let t = &mut viewer.transform;
                         if divider && (handle..=handle + px(32.)).contains(&event.position.x) {
-                            viewer.dividing = true;
+                            viewer.divider_offset =
+                                Some(event.position.x - viewport.width * viewer.split);
                             t.drag = None;
                         } else if event.click_count == 2 {
                             if t.zoom.is_some() {
@@ -408,8 +417,9 @@ impl Shell {
                         };
                         let t = &mut viewer.transform;
                         if event.pressed_button == Some(MouseButton::Left) {
-                            if viewer.dividing {
-                                viewer.split = (event.position.x / viewport.width).clamp(0., 1.);
+                            if let Some(offset) = viewer.divider_offset {
+                                viewer.split =
+                                    ((event.position.x - offset) / viewport.width).clamp(0., 1.);
                                 cx.notify();
                             } else if let Some(start) = t.drag {
                                 t.pan = geometry.clamp(event.position - start, zoom);
@@ -417,7 +427,7 @@ impl Shell {
                             }
                         } else {
                             t.drag = None;
-                            viewer.dividing = false;
+                            viewer.divider_offset = None;
                         }
                     }),
                 )
@@ -426,7 +436,7 @@ impl Shell {
                     cx.listener(|shell, _, _, _| {
                         if let Some(viewer) = &mut shell.viewer {
                             viewer.transform.drag = None;
-                            viewer.dividing = false;
+                            viewer.divider_offset = None;
                         }
                     }),
                 )
@@ -435,7 +445,7 @@ impl Shell {
                     cx.listener(|shell, _, _, _| {
                         if let Some(viewer) = &mut shell.viewer {
                             viewer.transform.drag = None;
-                            viewer.dividing = false;
+                            viewer.divider_offset = None;
                         }
                     }),
                 );
@@ -697,7 +707,8 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("s d");
+        cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_label(), Some("Side by side")));
+        cx.simulate_keystrokes("d");
         cx.run_until_parked();
         cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_label(), Some("Side by side")));
     }
@@ -750,10 +761,17 @@ mod tests {
         cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
         cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
         cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_split(), Some(0.25)));
+        let grab = end - point(px(12.), px(0.));
+        let moved = grab + point(px(1.), px(0.));
+        cx.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(moved, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        let expected = (end.x + px(1.)) / (center.x * 2.);
+        cx.read(|cx| assert_eq!(shell.read(cx).note_viewer_split(), Some(expected)));
         cx.simulate_resize(gpui::size(px(740.), px(520.)));
         cx.run_until_parked();
         cx.read(|cx| {
-            assert_eq!(shell.read(cx).note_viewer_split(), Some(0.25));
+            assert_eq!(shell.read(cx).note_viewer_split(), Some(expected));
             assert_eq!(
                 shell
                     .read(cx)

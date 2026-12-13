@@ -1810,6 +1810,12 @@ pub trait Context: Send + Sync + 'static {
         area: &Area,
     ) -> impl Future<Output = Result<Screenshot>> + Send;
 
+    /// Capture the viewport when the note's element is gone. Engines can
+    /// measure framing here without slowing down ordinary screenshots.
+    fn note_viewport(&self, tab: &TabId) -> impl Future<Output = Result<Screenshot>> + Send {
+        self.screenshot(tab, &Area::Viewport)
+    }
+
     /// Console messages and uncaught exceptions the tab recorded since it
     /// opened; the engine keeps only the most recent ones.
     fn console(

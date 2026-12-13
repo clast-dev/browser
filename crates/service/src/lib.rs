@@ -7700,8 +7700,8 @@ async fn note_capture<C: Context>(
         None => target.anchor.answer_ref(&snap),
     };
     let shot = match found {
-        Some(r) => match ws.screenshot(&tab, &Area::Element(r)).await {
-            Ok(shot) => Some(shot),
+        Some(r) => match ws.screenshot(&tab, &Area::Element(r.clone())).await {
+            Ok(shot) => Some((shot, r)),
             Err(
                 EngineError::UnknownRef(_)
                 | EngineError::StaleRef(_)
@@ -7712,9 +7712,14 @@ async fn note_capture<C: Context>(
         None => None,
     };
     let (shot, capture_target) = match shot {
-        Some(shot) => (shot, target.anchor.capture_target(&tab.0)),
+        Some((shot, resolved)) => (
+            shot,
+            target
+                .anchor
+                .capture_target(&tab.0, snap.revision, &resolved),
+        ),
         None => (
-            ws.screenshot(&tab, &Area::Viewport).await.map_err(error)?,
+            ws.note_viewport(&tab).await.map_err(error)?,
             clast_browser_protocol::NoteCaptureTarget::Viewport,
         ),
     };

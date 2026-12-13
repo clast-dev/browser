@@ -90,7 +90,21 @@ impl Anchor {
         }
     }
 
-    pub(crate) fn capture_target(&self, tab: &str) -> NoteCaptureTarget {
+    pub(crate) fn capture_target(
+        &self,
+        tab: &str,
+        revision: u64,
+        resolved: &str,
+    ) -> NoteCaptureTarget {
+        // Ordinal lookup can find a different sibling after a reorder.
+        // Only the same live ref can confirm identity in a repeated group.
+        if self
+            .element
+            .as_ref()
+            .is_some_and(|element| element.count > 1)
+        {
+            return capture_target(tab, revision, resolved);
+        }
         capture_target(tab, self.pinned_revision, &self.pinned_ref)
     }
 }
@@ -807,6 +821,34 @@ mod tests {
         );
         assert_eq!(locate(PAGE, "e5").unwrap().line, "- textbox \"Name\"");
         assert_eq!(locate(PAGE, "e1"), None);
+    }
+
+    #[test]
+    fn ordinal_matches_do_not_prove_capture_identity() {
+        let anchor = Anchor {
+            element: locate(PAGE, "e2"),
+            dom: None,
+            url: "http://a/".into(),
+            pinned_revision: 2,
+            pinned_ref: "e2".into(),
+        };
+        let swapped = clast_browser_engine::PageSnapshot {
+            text: PAGE
+                .replace("e2", "temp")
+                .replace("e4", "e2")
+                .replace("temp", "e4"),
+            url: anchor.url.clone(),
+            revision: 2,
+        };
+        let resolved = anchor.answer_ref(&swapped).unwrap();
+        assert_eq!(resolved, "e4");
+        let pinned = capture_target("t1", 2, "e2");
+        assert_ne!(
+            anchor.capture_target("t1", swapped.revision, &resolved),
+            pinned
+        );
+        assert_ne!(anchor.capture_target("t1", 3, "e2"), pinned);
+        assert_eq!(anchor.capture_target("t1", 2, "e2"), pinned);
     }
 
     #[test]

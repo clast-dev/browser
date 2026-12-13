@@ -4325,6 +4325,24 @@ impl Context for ChromiumContext {
         Ok(())
     }
 
+    async fn note_viewport(&self, tab: &TabId) -> Result<Screenshot> {
+        let page = self.tab(tab).await?;
+        let revision = page.revision.get();
+        let sample = self.viewport_sample(&page).await.ok();
+        let mut shot = self.screenshot(tab, &Area::Viewport).await?;
+        if let Some([width, height, x, y, scale, zoom]) = sample
+            && zoom == 1.0
+            && shot.revision == revision
+        {
+            shot.geometry = Some(clast_browser_engine::CaptureGeometry {
+                viewport: [width, height],
+                crop: [x, y, width, height],
+                scale,
+            });
+        }
+        Ok(shot)
+    }
+
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
         use clast_browser_engine::CaptureGeometry;
 
@@ -4361,18 +4379,7 @@ impl Context for ChromiumContext {
             Area::Element(r) => Some(self.observe(&tab, r).await?),
             _ => None,
         };
-        let mut geometry = match area {
-            Area::Viewport => self.viewport_sample(&tab).await.ok().and_then(
-                |[width, height, x, y, scale, zoom]| {
-                    (zoom == 1.0).then_some(CaptureGeometry {
-                        viewport: [width, height],
-                        crop: [x, y, width, height],
-                        scale,
-                    })
-                },
-            ),
-            _ => None,
-        };
+        let mut geometry = None;
         let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
         let mut cut = [0.0, 0.0];
         if let Some((x, y, width, height)) = clip {
@@ -5443,6 +5450,14 @@ mod tests {
         })
         .await;
         n
+    }
+
+    #[tokio::test]
+    async fn ordinary_viewport_screenshots_skip_note_measurements() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some("about:blank")).await.unwrap();
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap();
+        assert!(shot.geometry.is_none());
     }
 
     /// #817: at a device pixel ratio of 2, an element screenshot is still
