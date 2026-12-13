@@ -25,6 +25,7 @@ url = "=2.5.9"
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+image = { version = "=0.25.10", default-features = false }
 libc.workspace = true
 clast-browser-view.workspace = true
 psl = "=2.1.267"

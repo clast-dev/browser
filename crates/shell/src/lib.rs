@@ -39,6 +39,8 @@ use clast_browser_sdk::{
     Role, Subscription, Tab, TabAgent, TabSummary, Usage,
 };
 
+#[cfg(any(test, target_os = "macos"))]
+mod cursor_preview;
 mod notes;
 pub use notes::{NotesAction, NotesFrame, PickerState};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};

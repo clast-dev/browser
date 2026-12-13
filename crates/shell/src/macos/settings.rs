@@ -28,6 +28,7 @@ use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
 mod import;
 mod passwords;
+mod preview;
 mod updates;
 pub(super) use import::ImportProgress;
 pub(super) use updates::app_updates;
@@ -44,6 +45,8 @@ pub(super) struct SettingsUi {
     running: Option<Vec<Setting>>,
     rows: Result<Vec<ServiceRow>, String>,
     cursor: Result<CursorSettings, String>,
+    preview: Entity<preview::Preview>,
+    advanced: bool,
     inputs: HashMap<&'static str, Entity<InputState>>,
     sliders: Vec<(&'static Knob, Entity<SliderState>)>,
     tint: Entity<InputState>,
@@ -345,6 +348,8 @@ impl Shell {
                 if saves(ui, TINT, event) {
                     let text = input.read(cx).value();
                     shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, &text));
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             }),
         );
@@ -403,7 +408,11 @@ impl Shell {
                 }
             }
         });
+        let preview = cx.new(|cx| preview::Preview::new(window, cx));
+        subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
         let mut ui = SettingsUi {
+            preview,
+            advanced: false,
             state_dir,
             section: Section::default(),
             running: None,
@@ -499,6 +508,15 @@ impl Shell {
         true
     }
 
+    /// Settings, target and playback time of the last rendered preview frame.
+    #[doc(hidden)]
+    pub fn cursor_preview_frame(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(CursorSettings, [f32; 2], Option<f64>)> {
+        self.settings.as_ref()?.preview.read(cx).drawn()
+    }
+
     fn set_login(&mut self, on: bool, cx: &mut Context<Self>) {
         let Some(ui) = &mut self.settings else {
             return;
@@ -537,6 +555,9 @@ impl Shell {
     pub fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
+            if section != Section::AgentCursor {
+                ui.preview.update(cx, |preview, _| preview.stop());
+            }
             if section != Section::Passwords {
                 // Shown passwords stay only while their section is open.
                 ui.passwords = None;
@@ -983,48 +1004,95 @@ impl Shell {
             Ok(cursor) => cursor,
             Err(error) => return problem(error.clone()),
         };
+        let mut primary = |name| {
+            let (knob, slider) = ui.sliders.iter().find(|(k, _)| k.name == name).unwrap();
+            self.knob_row(ui, cursor, knob, slider, cx)
+        };
+        let size = primary("size_px");
+        let motion = primary("glide_speed");
+        let tint = setting_row(
+            "Tint",
+            Some("Hex colour, for example #8ccaff".into()),
+            None,
+            ui.errors.get("colour.tint").cloned(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w(px(CONTROL_WIDTH))
+                .child(
+                    Input::new(&ui.tint)
+                        .small()
+                        .bg(theme::BG)
+                        .border_color(theme::LINE)
+                        .rounded(theme::RADIUS_SM),
+                )
+                .child(
+                    Button::new("reset-tint")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RotateCcw)
+                        .tooltip("Reset tint")
+                        .accessibility_label("Reset tint")
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, ""));
+                        })),
+                )
+                .into_any_element(),
+        );
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .children(CURSOR_GROUPS.into_iter().map(|(group, heading)| {
-                let tint = (group == "colour").then(|| {
-                    setting_row(
-                        "Tint",
-                        Some("#rrggbb; empty for the default".into()),
-                        None,
-                        ui.errors.get("colour.tint").cloned(),
+            .child(preview::panel(ui, *cursor, cx))
+            .child(card().child(size).child(tint).child(motion))
+            .child(
+                Button::new("advanced-cursor")
+                    .ghost()
+                    .small()
+                    .icon(if ui.advanced {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label("Advanced")
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        if let Some(ui) = &mut shell.settings {
+                            ui.advanced = !ui.advanced;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .children(
+                CURSOR_GROUPS
+                    .into_iter()
+                    .filter(|_| ui.advanced)
+                    .map(|(group, heading)| {
                         div()
-                            .w(px(CONTROL_WIDTH))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                             .child(
-                                Input::new(&ui.tint)
-                                    .small()
-                                    .bg(theme::BG)
-                                    .border_color(theme::LINE)
-                                    .rounded(theme::RADIUS_SM),
+                                div()
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(theme::FG_3)
+                                    .child(heading.to_uppercase()),
                             )
-                            .into_any_element(),
-                    )
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_XS)
-                            .text_color(theme::FG_3)
-                            .child(heading.to_uppercase()),
-                    )
-                    .child(
-                        card().children(tint).children(
-                            ui.sliders
-                                .iter()
-                                .filter(|(knob, _)| knob.group == group)
-                                .map(|(knob, slider)| self.knob_row(ui, cursor, knob, slider, cx)),
-                        ),
-                    )
-            }))
+                            .child(
+                                card().children(
+                                    ui.sliders
+                                        .iter()
+                                        .filter(|(knob, _)| {
+                                            knob.group == group
+                                                && !matches!(knob.name, "size_px" | "glide_speed")
+                                        })
+                                        .map(|(knob, slider)| {
+                                            self.knob_row(ui, cursor, knob, slider, cx)
+                                        }),
+                                ),
+                            )
+                    }),
+            )
             .child(
                 div()
                     .text_size(theme::TEXT_XS)
@@ -1048,6 +1116,17 @@ impl Shell {
         let shown = slider.read(cx).value().start();
         let changed = cursor.get(knob) != knob.default;
         let doc = knob.doc.trim();
+        let unit = match knob.name {
+            "size_px" => " pt",
+            "glide_speed" => " pt/s",
+            "light_angle" => "°",
+            "refraction" | "bevel" | "frost" | "spec_width" | "shadow_blur" | "shadow_offset"
+            | "drift" | "ripple_size" | "ripple_width" => " u",
+            "ripple_time" | "glide_min" | "glide_max" | "drag_step" | "dip_in" | "dip_out"
+            | "fade_in" | "fade_out" | "outline_hold" | "outline_fade" | "idle_rest"
+            | "idle_ease" => " s",
+            _ => "",
+        };
         let control = div()
             .flex()
             .items_center()
@@ -1059,10 +1138,10 @@ impl Shell {
             )
             .child(
                 div()
-                    .w(px(44.))
+                    .w(px(80.))
                     .text_right()
                     .text_color(theme::FG_2)
-                    .child(format!("{shown:.2}")),
+                    .child(format!("{shown:.2}{unit}")),
             )
             .child(div().w(px(22.)).when(changed, |slot| {
                 slot.child(

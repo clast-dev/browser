@@ -759,7 +759,54 @@ async fn agent_cursor_follows_the_view(
         (settings.visibility.size_px > 40.).then_some(settings.visibility.size_px)
     })
     .await;
+    let preview =
+        |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.cursor_preview_frame(cx));
+    wait_for(cx, "the preview to render the saved size", |cx| {
+        let (settings, _, elapsed) = preview(cx)?;
+        (settings.visibility.size_px == written && elapsed.is_none()).then_some(())
+    })
+    .await;
     capture(cx, &native, "settings-agent-cursor").await;
+    let before_target = preview(cx).unwrap().1;
+    click(chrome, 240., 158.);
+    wait_for(cx, "a still placed on the light surface", |cx| {
+        let (_, target, elapsed) = preview(cx)?;
+        (target != before_target && target[0] < 60. && elapsed.is_none()).then_some(())
+    })
+    .await;
+    assert!(overlay.isHidden());
+    capture(cx, &native, "cursor-preview-light").await;
+    let left = chrome.bounds().size.width - 544.;
+    click(chrome, left + 460., 212.);
+    wait_for(cx, "a still on the busy surface", |cx| {
+        (preview(cx)?.1[0] > 400.).then_some(())
+    })
+    .await;
+    // SAFETY: the same main-thread accessibility preference as the overlay.
+    let reduced: bool = unsafe {
+        let workspace: Retained<objc2::runtime::AnyObject> =
+            objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+    };
+    click(chrome, left + 22., 278.);
+    if reduced {
+        delay(cx, Duration::from_millis(100)).await;
+        assert!(preview(cx).unwrap().2.is_none());
+    } else {
+        wait_for(cx, "a moving preview", |cx| preview(cx)?.2).await;
+        click(chrome, left + 78., 278.);
+        delay(cx, Duration::from_millis(250)).await;
+        let paused = preview(cx).unwrap().2.unwrap();
+        delay(cx, Duration::from_millis(150)).await;
+        assert_eq!(preview(cx).unwrap().2, Some(paused));
+        capture(cx, &native, "cursor-preview-paused").await;
+        click(chrome, left + 78., 278.);
+        wait_for(cx, "playback to resume", |cx| {
+            (preview(cx)?.2? > paused).then_some(())
+        })
+        .await;
+    }
+    assert!(overlay.isHidden());
 
     // Back to the tabs: the next cursor draws with the new size, from the
     // same service and window.
