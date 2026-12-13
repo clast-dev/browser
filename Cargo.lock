@@ -1085,6 +1085,7 @@ dependencies = [
  "clast-browser-avatar",
  "clast-browser-cursor",
  "clast-browser-engine",
+ "clast-browser-engine-chromium",
  "clast-browser-import",
  "clast-browser-movie",
  "clast-browser-sdk",
