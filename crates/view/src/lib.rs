@@ -10,6 +10,8 @@ mod appkit;
 mod cursor;
 #[cfg(target_os = "macos")]
 mod hosted;
+#[cfg(unix)]
+pub mod personal;
 
 #[cfg(target_os = "macos")]
 pub use actions::AgentAction;

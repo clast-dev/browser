@@ -26,6 +26,25 @@ The download lands in `$XDG_CACHE_HOME/clast-browser` (else `~/.cache/clast-brow
 `CLAST_BROWSER_CACHE` overrides the location. `clast-browser serve --install`
 downloads the build and prints the executable's path.
 
+## Personal tabs on Mac
+
+Choose **File → New Chromium Tab** or **+ Chromium** in the sidebar.
+⌘T still opens WebKit. Each Chromium tab uses the same personal Chromium
+profile in the window. It starts on demand and closes after the last tab.
+Reopening Chromium restores persistent cookies and site storage from
+`personal-chromium` in the app state directory. Open tabs, unsaved forms
+and session cookies can be lost when the process exits.
+
+The app renders Chromium frames and sends input directly to the engine.
+The agent service has no token for these tabs. WebKit sign-ins, saved
+login tools, notes and the Web Inspector stay with WebKit. Use **Back to
+WebKit** to leave a Chromium tab running. Close it with ⌘W.
+
+The Chromium runtime can also run on Unix without the Mac window.
+Linux Firefox workspaces remain headless. A personal Firefox tab would
+need a desktop host, a separate persistent profile and interactive frame,
+clipboard and input-method support.
+
 ## Bumping
 
 1. Pick a Stable version from the index and download the four zips.

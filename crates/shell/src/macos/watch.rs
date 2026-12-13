@@ -13,6 +13,8 @@
 //! shortcuts reach the page, and copy and paste use the Mac clipboard,
 //! only while the person drives.
 
+mod personal;
+
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -504,19 +506,47 @@ pub(super) fn drive_failed(error: &clast_browser_sdk::Error) -> String {
 
 /// What the person is watching.
 pub(super) struct Watching {
+    pub(super) personal: bool,
     pub(super) session: String,
     pub(super) tab: Tab,
     pub(super) banner: String,
     pub(super) slot: Arc<FrameSlot>,
     frame: Option<Frame>,
     /// To the stream, for the person's input ([`WatchStart::drive`]).
-    drive: mpsc::UnboundedSender<DriveCommand>,
+    pub(super) drive: mpsc::UnboundedSender<DriveCommand>,
     /// The person's input took the tab, and it is not handed back.
     pub(super) driving: bool,
     /// The cursor the page shows under the pointer while driven.
     cursor: PageCursor,
     /// Dropping it stops the stream ([`WatchStart::stop`]).
     _stop: oneshot::Sender<()>,
+}
+
+impl Watching {
+    pub(super) fn personal(tab: Tab) -> (Self, WatchStart) {
+        let slot = Arc::new(FrameSlot::default());
+        let (stop, stopped) = oneshot::channel();
+        let (drive, inputs) = mpsc::unbounded_channel();
+        let start = WatchStart {
+            session: String::new(),
+            tab: tab.clone(),
+            slot: slot.clone(),
+            stop: stopped,
+            drive: inputs,
+        };
+        (Self {
+            personal: true,
+            session: String::new(),
+            tab,
+            banner: "Chromium · Personal · Separate sign-ins. Agent access, notes and WebKit tools unavailable.".into(),
+            slot,
+            frame: None,
+            drive,
+            driving: true,
+            cursor: PageCursor::Arrow,
+            _stop: stop,
+        }, start)
+    }
 }
 
 /// The frame, drawn by AppKit over the page area: a GPUI image would keep
@@ -1090,6 +1120,7 @@ impl Shell {
         };
         if self.send(start, cx) {
             self.watching = Some(Watching {
+                personal: false,
                 session,
                 tab,
                 banner,
@@ -1139,7 +1170,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(watching) = self.watching.as_mut().filter(|w| w.driving) else {
+        let Some(watching) = self.watching.as_mut().filter(|w| w.driving && !w.personal) else {
             return;
         };
         watching.driving = false;
@@ -1226,7 +1257,7 @@ impl Shell {
                 self.error = Some(message);
             }
             WatchUpdate::DriveFailed(message) => {
-                watching.driving = false;
+                watching.driving = watching.personal;
                 watching.cursor = PageCursor::Arrow;
                 self.watch_view.blur();
                 popup::dismiss();

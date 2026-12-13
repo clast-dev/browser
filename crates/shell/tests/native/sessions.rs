@@ -733,6 +733,119 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
     capture(native, &format!("usage-{engine}-closed"));
 }
 
+fn file_action(cx: &mut AsyncApp, env: &Env<'_>, title: &str) {
+    env.window
+        .update(cx, |_, window, cx| {
+            let file = cx
+                .get_menus()
+                .unwrap()
+                .into_iter()
+                .find(|menu| menu.name == "File")
+                .unwrap();
+            let action = file
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    gpui::OwnedMenuItem::Action { name, action, .. } if name == title => {
+                        Some(action)
+                    }
+                    _ => None,
+                })
+                .expect("File menu action");
+            assert!(window.is_action_available(action.as_ref(), cx), "{title}");
+            window.dispatch_action(action, cx);
+        })
+        .unwrap();
+}
+
+async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    use objc2_foundation::{NSNotFound, NSRange};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (url, server) = env.runtime.spawn(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    if client.read(&mut request).await.is_ok() {
+                        let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Personal form</title><input style='position:fixed;inset:0;width:100%;height:100%;font-size:48px' oninput='location.hash=this.value'><script>location.hash='ready'</script>").await;
+                    }
+                });
+            }
+        });
+        (url, server)
+    }).await.unwrap();
+    let before = env.sessions().await;
+    file_action(cx, env, "New Chromium Tab");
+    let frame =
+        |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
+    let blank = wait_for(cx, "personal Chromium frame", frame).await;
+    assert_eq!(before.len(), env.sessions().await.len(), "no agent session");
+    let responder = native.firstResponder().unwrap();
+    assert!(responder.respondsToSelector(objc2::sel!(insertText:replacementRange:)));
+    let text = NSString::from_str(&url);
+    // SAFETY: NSTextInputClient inserts at the selection for NSNotFound.
+    let _: () = unsafe {
+        objc2::msg_send![&responder, insertText: &*text, replacementRange: NSRange::new(NSNotFound as usize, 0)]
+    };
+    wait_for(cx, "typed Chromium address", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).as_ref() == url).then_some(())
+        })
+    })
+    .await;
+    send_key(native, "\r", 36);
+    wait_for(cx, "personal form", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).ends_with("#ready").then_some(())
+        })
+    })
+    .await;
+    wait_for(cx, "personal page rendered", |cx| {
+        frame(cx).filter(|image| !std::sync::Arc::ptr_eq(image, &blank))
+    })
+    .await;
+    let view = wait_for(cx, "personal input view", |_| watch_view(native)).await;
+    send_mouse_down(&view);
+    send_mouse(&view, NSEventType::LeftMouseUp, 0.);
+    send_key(native, "h", 4);
+    send_key(native, "i", 34);
+    wait_for(cx, "personal form input", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).ends_with("#hi").then_some(())
+        })
+    })
+    .await;
+    // Address events can arrive before AppKit draws the updated page.
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, "personal-chromium");
+    file_action(cx, env, "New Chromium Tab");
+    wait_for(cx, "second Chromium tab", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).is_empty() && shell.watched_frame().is_some()).then_some(())
+        })
+    })
+    .await;
+    file_action(cx, env, "Close Tab");
+    wait_for(cx, "original Chromium form", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).ends_with("#hi") && shell.watched_frame().is_some())
+                .then_some(())
+        })
+    })
+    .await;
+    file_action(cx, env, "Close Tab");
+    wait_for(cx, "original WebKit tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.own_page().map(|_| ()))
+    })
+    .await;
+    server.abort();
+    println!("ok personal_chromium_without_an_agent");
+}
+
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
     // An occluded GPUI window does not draw its frames.
@@ -743,6 +856,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         })
     })
     .await;
+    personal_chromium(cx, &env, &native).await;
     let socket = env.endpoint.socket.clone();
     // An agent connection keeps the shell's own workspace from settling.
     let _own = env

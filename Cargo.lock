@@ -1085,7 +1085,6 @@ dependencies = [
  "clast-browser-avatar",
  "clast-browser-cursor",
  "clast-browser-engine",
- "clast-browser-engine-chromium",
  "clast-browser-import",
  "clast-browser-movie",
  "clast-browser-sdk",
@@ -1124,6 +1123,7 @@ dependencies = [
  "block2 0.6.2",
  "clast-browser-cursor",
  "clast-browser-engine",
+ "clast-browser-engine-chromium",
  "clast-browser-engine-hosted",
  "clast-browser-engine-webkit",
  "clast-browser-sdk",
@@ -1132,6 +1132,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

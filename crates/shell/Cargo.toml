@@ -10,8 +10,6 @@ publish.workspace = true
 [target.'cfg(unix)'.dependencies]
 clast-browser-avatar.workspace = true
 clast-browser-cursor.workspace = true
-clast-browser-engine.workspace = true
-clast-browser-engine-chromium.workspace = true
 clast-browser-import.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-movie.workspace = true

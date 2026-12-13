@@ -5,12 +5,58 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clast_browser_engine::{Context, Engine, TabId};
+pub use clast_browser_engine::{
+    Bounds, DriveInput, Driven, EngineError, FrameStream, Popup, TabEvent, TabEventKind, TabId,
+    TabInfo,
+};
+use clast_browser_engine::{Context, Engine, Result as EngineResult};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, HeldChrome, LaunchOptions, default_cache_dir, hold_chrome,
 };
 
-/// Owns the shell's only personal browser. Its context never enters the
+/// Only presentation and navigation reach the window. Opening, closing
+/// and the lifetime of the profile stay with the view host.
+pub struct PersonalContext(ChromiumContext);
+
+impl PersonalContext {
+    pub fn events(&self) -> EngineResult<tokio::sync::broadcast::Receiver<TabEvent>> {
+        self.0.events()
+    }
+
+    pub async fn frames(&self, tab: &TabId) -> EngineResult<FrameStream> {
+        self.0.frames(tab).await
+    }
+
+    pub async fn tab_info(&self, tab: &TabId) -> EngineResult<TabInfo> {
+        self.0.tab_info(tab).await
+    }
+
+    pub async fn navigate(&self, tab: &TabId, url: &str) -> EngineResult<()> {
+        self.0.navigate(tab, url).await
+    }
+
+    pub async fn back(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.back(tab).await
+    }
+
+    pub async fn forward(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.forward(tab).await
+    }
+
+    pub async fn reload(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.reload(tab).await
+    }
+
+    pub async fn drive(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.0.drive(tab, input).await
+    }
+
+    pub async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.0.drive_popups(tab, input).await
+    }
+}
+
+/// Owns the window's personal browser. Its context never enters the
 /// workspace service, so there is no session, token, or agent endpoint.
 pub struct Personal {
     profile: PathBuf,
@@ -19,7 +65,7 @@ pub struct Personal {
 
 struct Running {
     engine: Chromium,
-    context: Arc<ChromiumContext>,
+    context: Arc<PersonalContext>,
     tabs: HashSet<TabId>,
     _held: HeldChrome,
 }
@@ -32,7 +78,7 @@ impl Personal {
         }
     }
 
-    pub fn context(&self) -> Option<&Arc<ChromiumContext>> {
+    pub fn context(&self) -> Option<&Arc<PersonalContext>> {
         let running = self.running.as_ref()?;
         (!running.engine.exited() && !running.tabs.is_empty()).then_some(&running.context)
     }
@@ -73,7 +119,7 @@ impl Personal {
             return Ok(());
         };
         if !running.engine.exited() && running.tabs.contains(tab) {
-            let closed = running.context.close_tab(tab).await;
+            let closed = running.context.0.close_tab(tab).await;
             if !running.engine.exited() {
                 closed.map_err(|error| error.to_string())?;
             }
@@ -117,7 +163,7 @@ impl Running {
         .await
         .map_err(|error| error.to_string())?;
         let context = match engine.create_context().await {
-            Ok(context) => Arc::new(context),
+            Ok(context) => Arc::new(PersonalContext(context)),
             Err(error) => {
                 engine.close().await;
                 return Err(error.to_string());
@@ -134,6 +180,7 @@ impl Running {
     async fn open(&mut self) -> Result<TabId, String> {
         let tab = self
             .context
+            .0
             .open_tab(None)
             .await
             .map_err(|error| error.to_string())?;
@@ -163,16 +210,16 @@ mod tests {
         let second = personal.open().await.unwrap();
         assert_ne!(first, second);
         assert!(Arc::ptr_eq(&context, personal.context().unwrap()));
-        assert_eq!(context.list_tabs().await.unwrap().len(), 2);
+        assert_eq!(context.0.list_tabs().await.unwrap().len(), 2);
 
         personal.close(&first).await.unwrap();
         assert!(Arc::ptr_eq(&context, personal.context().unwrap()));
-        let remaining = context.list_tabs().await.unwrap();
+        let remaining = context.0.list_tabs().await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].0, second);
         personal.close(&second).await.unwrap();
         assert!(personal.context().is_none());
-        assert!(context.list_tabs().await.is_err());
+        assert!(context.0.list_tabs().await.is_err());
     }
 
     #[tokio::test]

@@ -1,12 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::{
-    Context, DriveInput as EngineInput, Driven, EngineError, FrameStream, TabEvent, TabEventKind,
-    TabId,
-};
-use clast_browser_engine_chromium::ChromiumContext;
 use clast_browser_sdk::{Bounds, DriveInput, MAX_DRIVE_SCALE, Popup, PopupOption};
+use clast_browser_view::personal::{
+    DriveInput as EngineInput, Driven, EngineError, FrameStream,
+    PersonalContext as ChromiumContext, TabEvent, TabEventKind, TabId,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::{
@@ -300,9 +299,8 @@ impl PersonalDrive {
             };
             return Ok(Some(WatchUpdate::Cursor(cursor)));
         }
-        match &engine {
-            EngineInput::Up { .. } | EngineInput::Click { .. } => self.pressed = false,
-            _ => {}
+        if matches!(engine, EngineInput::Up { .. } | EngineInput::Click { .. }) {
+            self.pressed = false;
         }
         match &engine {
             EngineInput::Down { .. } | EngineInput::Click { .. } | EngineInput::Text(_) => {
@@ -416,9 +414,9 @@ fn engine_input(input: &DriveInput) -> Result<EngineInput, String> {
     })
 }
 
-fn shell_popup(popup: clast_browser_engine::Popup) -> Popup {
-    use clast_browser_engine::Popup as EnginePopup;
-    let bounds = |b: clast_browser_engine::Bounds| Bounds {
+fn shell_popup(popup: clast_browser_view::personal::Popup) -> Popup {
+    use clast_browser_view::personal::Popup as EnginePopup;
+    let bounds = |b: clast_browser_view::personal::Bounds| Bounds {
         x: b.x,
         y: b.y,
         width: b.width,
@@ -460,21 +458,14 @@ fn shell_popup(popup: clast_browser_engine::Popup) -> Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clast_browser_engine::Engine;
-    use clast_browser_engine_chromium::{
-        Chromium, LaunchOptions, default_cache_dir, ensure_chrome,
-    };
+    use clast_browser_view::personal::Personal;
 
     #[tokio::test]
     async fn a_personal_page_streams_frames_and_reports_a_link_click() {
-        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
-            .await
-            .unwrap()
-            .unwrap();
-        let chromium = Chromium::launch(&exe, &LaunchOptions::default())
-            .await
-            .unwrap();
-        let context = Arc::new(chromium.create_context().await.unwrap());
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().to_owned());
+        let tab = browser.open().await.unwrap();
+        let context = browser.context().unwrap().clone();
         let fixture = tempfile::Builder::new().suffix(".html").tempfile().unwrap();
         std::fs::write(
             fixture.path(),
@@ -482,7 +473,7 @@ mod tests {
         )
         .unwrap();
         let page = url::Url::from_file_path(fixture.path()).unwrap();
-        let tab = context.open_tab(Some(page.as_str())).await.unwrap();
+        context.navigate(&tab, page.as_str()).await.unwrap();
         let slot = Arc::new(FrameSlot::default());
         let (_stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
@@ -546,5 +537,6 @@ mod tests {
                 context.tab_info(&tab).await
             );
         }
+        browser.shutdown().await;
     }
 }
