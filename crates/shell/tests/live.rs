@@ -5,7 +5,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, ErrorCode, Event, NoteStatus, Tab, WorkspaceEngine};
+use clast_browser_sdk::{
+    Client, Endpoint, ErrorCode, Event, NoteImage, NoteStatus, Tab, WorkspaceEngine,
+};
 use clast_browser_shell::{
     Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
 };
@@ -55,8 +57,9 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                     return;
                 }
                 let button = if request.starts_with("GET /notes ") {
-                    "<button style='background:#d99a41'>Confirm purchase</button>
-                     <button onclick='this.previousElementSibling.remove()'>Remove target</button>"
+                    "<button id='confirm' style='background:#d99a41'>Confirm purchase</button>
+                     <button onclick='this.previousElementSibling.remove()'>Remove target</button>
+                     <button onclick=\"document.querySelector('#confirm').style.background = '#207b7b'\">Change color</button>"
                 } else {
                     ""
                 };
@@ -275,10 +278,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
     assert!(agent.list_notes(false).await.unwrap().is_empty());
     // #822: the shell pins every note with the element's screenshot.
-    let pinned = agent
-        .note_image(&id, clast_browser_sdk::NoteImage::Pinned)
-        .await
-        .unwrap();
+    let pinned = agent.note_image(&id, NoteImage::Pinned).await.unwrap();
     assert!(pinned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(*original, pinned.png);
     session
@@ -342,6 +342,8 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             .starts_with(b"\x89PNG\r\n\x1a\n")
     );
     assert!(!notes.missing(&notes.items()[0]));
+    let first_capture = notes.capture(&id).unwrap().clone();
+    assert_eq!(notes.items()[0].round, Some(1));
 
     session
         .act(Action::Notes(NotesAction::Resolve(id.clone())))
@@ -420,15 +422,149 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             .missing(&session.frame().notes().items()[0])
     );
     assert!(session.frame().notes().unavailable().is_none());
+
+    let answered = agent.list_notes(false).await.unwrap().remove(0);
+    assert_eq!(answered.round, Some(2));
+    assert_eq!(answered.history.len(), 1);
+    assert_eq!(answered.history[0].round, 1);
+    assert_eq!(answered.history[0].text, "Check the revised confirmation");
+    assert_eq!(
+        answered.history[0].answer.as_ref().unwrap().text,
+        "Confirmed"
+    );
+    assert_eq!(
+        agent.note_round_image(&id, 1).await.unwrap().png,
+        *first_capture
+    );
+    let second_capture = agent.note_image(&id, NoteImage::Answer).await.unwrap().png;
+
+    let text = String::from("Check the updated confirmation color");
+    session
+        .act(Action::Notes(NotesAction::Reply {
+            note: id.clone(),
+            request_revision: reopened,
+            text: text.clone(),
+        }))
+        .await
+        .unwrap();
+
+    let pending = agent.list_notes(false).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let pending = &pending[0];
+    assert_eq!(pending.note, id);
+    assert_eq!(pending.round, Some(3));
+    assert_eq!(pending.status, NoteStatus::Open);
+    assert_eq!(pending.text, text);
+    assert!(pending.answer.is_none());
+    assert_eq!(pending.history.len(), 2);
+    assert_eq!(pending.history[0], answered.history[0]);
+    assert_eq!(pending.history[1].round, 2);
+    assert_eq!(pending.history[1].request_revision, reopened);
+    assert_eq!(pending.history[1].text, answered.text);
+    assert_eq!(pending.history[1].answer, answered.answer);
+    assert!(pending.history[1].screenshot);
+    assert_eq!(
+        agent.note_round_image(&id, 2).await.unwrap().png,
+        second_capture
+    );
+
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let change_color = snapshot
+        .content
+        .text
+        .lines()
+        .find(|line| line.contains("Change color"))
+        .unwrap()
+        .split_once("[ref=")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    agent.click(&tab, change_color).await.unwrap();
+    let reply_revision = pending.request_revision.unwrap();
+    assert!(reply_revision > reopened);
+    agent
+        .acknowledge_note_at(&id, reply_revision)
+        .await
+        .unwrap();
+    agent
+        .answer_note_at(&id, reply_revision, "Confirmed the new color")
+        .await
+        .unwrap();
+    until(&mut session, |frame, _| {
+        frame.notes().items()[0].status == NoteStatus::Answered
+            && frame.notes().capture(&id).is_some()
+    })
+    .await;
+    let third_capture = session.frame().notes().capture(&id).unwrap();
+    assert_ne!(third_capture.as_ref(), &second_capture);
+    let third_capture = third_capture.clone();
+    session
+        .act(Action::Notes(NotesAction::Resolve(id.clone())))
+        .await
+        .unwrap();
+    session
+        .act(Action::Notes(NotesAction::Reopen(id.clone())))
+        .await
+        .unwrap();
+    let continued = agent.list_notes(false).await.unwrap().remove(0);
+    assert_eq!(continued.note, id);
+    assert_eq!(continued.status, NoteStatus::Open);
+    assert_eq!(continued.round, Some(4));
+    assert_eq!(continued.text, text);
+    assert_eq!(continued.history.len(), 3);
+    assert_eq!(continued.history[..2], pending.history[..]);
+    assert_eq!(continued.history[2].round, 3);
+    assert_eq!(continued.history[2].text, text);
+    assert_eq!(
+        continued.history[2].answer.as_ref().unwrap().text,
+        "Confirmed the new color"
+    );
+    for (round, expected) in [(2, &second_capture), (3, third_capture.as_ref())] {
+        assert_eq!(
+            &agent.note_round_image(&id, round).await.unwrap().png,
+            expected
+        );
+        assert!(
+            session
+                .frame()
+                .notes()
+                .archived_capture(&id, round)
+                .is_none()
+        );
+        session
+            .act(Action::Notes(NotesAction::LoadRoundCapture {
+                note: id.clone(),
+                round,
+            }))
+            .await
+            .unwrap();
+        until(&mut session, |frame, _| {
+            frame.notes().archived_capture(&id, round).is_some()
+        })
+        .await;
+        assert_eq!(
+            session
+                .frame()
+                .notes()
+                .archived_capture(&id, round)
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+    }
+
     let follow = person
         .follow_up_note(&id, "Keep this private")
         .await
         .unwrap();
     assert_eq!(follow.status, NoteStatus::Draft);
+    assert_eq!(follow.linked_to.as_deref(), Some(id.as_str()));
     assert!(follow.answer.is_none());
-    assert_eq!(agent.list_notes(false).await.unwrap().len(), 1);
+    assert_eq!(agent.list_notes(false).await.unwrap(), [continued]);
     let image = person
-        .note_image(&follow.note, clast_browser_sdk::NoteImage::Pinned)
+        .note_image(&follow.note, NoteImage::Pinned)
         .await
         .unwrap();
     assert_eq!(image.png, pinned.png);

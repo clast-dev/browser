@@ -1408,6 +1408,7 @@ async fn notes_follow_the_active_tab(
         opened(cx).is_none(),
         "thumbnail clicks leave the card collapsed"
     );
+    let mut agent = note_round_history(cx, window, shell, &note, agent, runtime).await;
     // Pick a plain heading, then remove it while the composer is open.
     let page = mounted(cx, window).unwrap();
     click(
@@ -1609,6 +1610,233 @@ async fn note_captures_open_in_the_viewer(
     wait_for_next_frame(cx, window).await;
     assert!(!page.isHiddenOrHasHiddenAncestor());
     println!("ok note_captures_open_in_the_viewer");
+}
+
+async fn note_round_history(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    id: &str,
+    mut agent: Client,
+    runtime: &tokio::runtime::Runtime,
+) -> Client {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let right = chrome.bounds().size.width;
+    // Keep the composer in view without scrolling when its input takes focus.
+    let size = chrome.bounds().size;
+    native.setContentSize(NSSize::new(right, 700.));
+    wait_for_next_frame(cx, window).await;
+    let reply_x = right - 70.;
+    let resolve_x = right - 162.;
+    let editor_left = right - 185.;
+    let history = (right - 116., 188.);
+    let select_note = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            notes
+                .items()
+                .iter()
+                .find(|note| note.note == id)
+                .unwrap()
+                .clone()
+        })
+    };
+    let first = select_note(cx);
+    let (pin, first_png) = cx.read_entity(shell, |shell, _| {
+        let notes = shell.frame().notes();
+        (
+            notes.pinned_capture(id).unwrap().clone(),
+            notes.capture(id).unwrap().clone(),
+        )
+    });
+    assert_eq!(first.round, Some(1));
+    assert_eq!(first.text, "Inspect the heading after reload");
+    assert_eq!(
+        first.answer.as_ref().unwrap().text,
+        "Restored the counter heading"
+    );
+    assert!(first.history.is_empty());
+
+    let reply = "Check the heading color";
+    type_note_reply(cx, window, &chrome, (reply_x, 310.), reply).await;
+    capture_note_state(cx, &native, "note-history-private-reply").await;
+    assert_eq!(select_note(cx), first);
+    let observed = first.clone();
+    agent = runtime
+        .spawn(async move {
+            assert_eq!(agent.list_notes(false).await.unwrap(), [observed]);
+            agent
+        })
+        .await
+        .unwrap();
+
+    click_toolbar(cx, window, &chrome, (editor_left, 418.)).await;
+    let pending = wait_for(cx, "sending the reply opens round two", |cx| {
+        let note = select_note(cx);
+        (note.round == Some(2) && note.status == NoteStatus::Open && note.text == reply)
+            .then_some(note)
+    })
+    .await;
+    assert!(pending.answer.is_none());
+    assert_eq!(pending.history.len(), 1);
+    assert_eq!(pending.history[0].round, 1);
+    assert_eq!(pending.history[0].text, first.text);
+    assert_eq!(pending.history[0].answer, first.answer);
+    assert!(pending.history[0].screenshot);
+    assert!(pending.request_revision > first.request_revision);
+    capture_note_state(cx, &native, "note-history-waiting").await;
+
+    let page = mounted(cx, window).unwrap();
+    javascript(
+        &page,
+        "document.querySelector('h1').style.color = 'purple'; 'ok'",
+    )
+    .await;
+    let request = pending.clone();
+    agent = runtime
+        .spawn(async move {
+            let current = agent.list_notes(false).await.unwrap();
+            assert_eq!(current, std::slice::from_ref(&request));
+            let revision = request.request_revision.unwrap();
+            agent
+                .acknowledge_note_at(&request.note, revision)
+                .await
+                .unwrap();
+            agent
+                .answer_note_at(&request.note, revision, "Confirmed the purple heading")
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    let (answered, second_png) = wait_for(cx, "the second round answer and its capture", |cx| {
+        let note = select_note(cx);
+        let answer = note.answer.as_ref()?;
+        let png = cx.read_entity(shell, |shell, _| shell.frame().notes().capture(id).cloned())?;
+        (note.status == NoteStatus::Answered && answer.text == "Confirmed the purple heading")
+            .then_some((note, png))
+    })
+    .await;
+    assert_ne!(second_png, first_png);
+    capture_note_state(cx, &native, "note-history-answered").await;
+
+    let new_text = "Check the counter button separately";
+    type_note_reply(cx, window, &chrome, (reply_x, 336.), new_text).await;
+    capture_note_state(cx, &native, "note-history-new-note-option").await;
+    click_toolbar(cx, window, &chrome, (right - 132., 444.)).await;
+    wait_for(
+        cx,
+        "New note saves the reply as a linked private note",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                let draft = notes.items().iter().find(|note| note.text == new_text)?;
+                (draft.status == NoteStatus::Draft
+                    && draft.linked_to.as_deref() == Some(id)
+                    && notes.pinned_capture(&draft.note) == Some(&pin))
+                .then_some(())
+            })
+        },
+    )
+    .await;
+    assert_eq!(select_note(cx), answered);
+    capture_note_state(cx, &native, "note-history-linked-draft").await;
+    agent = runtime
+        .spawn(async move {
+            assert_eq!(agent.list_notes(false).await.unwrap(), [answered]);
+            agent
+        })
+        .await
+        .unwrap();
+
+    click_toolbar(cx, window, &chrome, (resolve_x, 319.)).await;
+    wait_for(cx, "the second round resolves", |cx| {
+        (select_note(cx).status == NoteStatus::Resolved).then_some(())
+    })
+    .await;
+    click_toolbar(cx, window, &chrome, (resolve_x, 319.)).await;
+    let reopened = wait_for(
+        cx,
+        "reopening starts round three with the current request",
+        |cx| {
+            let note = select_note(cx);
+            (note.round == Some(3) && note.status == NoteStatus::Open).then_some(note)
+        },
+    )
+    .await;
+    assert_eq!(reopened.text, reply);
+    assert_eq!(reopened.history.len(), 2);
+    assert_eq!(reopened.history[0], pending.history[0]);
+    assert_eq!(reopened.history[1].round, 2);
+    assert_eq!(reopened.history[1].text, reply);
+    assert_eq!(
+        reopened.history[1].answer.as_ref().unwrap().text,
+        "Confirmed the purple heading"
+    );
+    assert_eq!(reopened.answer, reopened.history[1].answer);
+
+    capture_note_state(cx, &native, "note-history-reopened").await;
+    click_toolbar(cx, window, &chrome, history).await;
+    capture_note_state(cx, &native, "note-history-before-load").await;
+    // Loading the first archive replaces its button with a taller thumbnail,
+    // shifting the second round's load button down.
+    for (round, png, load_y, thumbnail_y) in
+        [(1, first_png, 304., 323.), (2, second_png, 429., 448.)]
+    {
+        click_toolbar(cx, window, &chrome, (right - 116., load_y)).await;
+        wait_for(cx, "the archive loaded with its original bytes", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.frame().notes().archived_capture(id, round) == Some(&png)).then_some(())
+            })
+        })
+        .await;
+        capture_note_state(cx, &native, &format!("note-history-round-{round}-loaded")).await;
+        click_toolbar(cx, window, &chrome, (right - 116., thumbnail_y)).await;
+        wait_for(cx, "the archived image opens in the viewer", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some("After") && shell.note_viewer_zoom().is_some())
+                    .then_some(())
+            })
+        })
+        .await;
+        capture_note_state(cx, &native, &format!("note-history-round-{round}-image")).await;
+        key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+        wait_for(cx, "Escape closes the archived image", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                shell.note_viewer_label().is_none().then_some(())
+            })
+        })
+        .await;
+    }
+    capture_note_state(cx, &native, "note-history-expanded").await;
+    click_toolbar(cx, window, &chrome, history).await;
+    native.setContentSize(size);
+    wait_for_next_frame(cx, window).await;
+    println!("ok note_round_history");
+    agent
+}
+
+async fn type_note_reply(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    chrome: &NSView,
+    control: (f64, f64),
+    text: &str,
+) {
+    click_toolbar(cx, window, chrome, control).await;
+    wait_for_next_frame(cx, window).await;
+    let mut clipboard = Clipboard::save();
+    clipboard.write(text);
+    key(
+        &chrome.window().unwrap(),
+        "v",
+        9,
+        NSEventModifierFlags::Command,
+    );
 }
 
 async fn edit_note_text(cx: &mut AsyncApp, window: ShellWindow, chrome: &NSView, text: &str) {

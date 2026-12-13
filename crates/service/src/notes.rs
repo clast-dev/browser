@@ -14,12 +14,15 @@
 //! it, and the answer is flagged `element_missing` when nothing or several
 //! elements match.
 
-use clast_browser_protocol::{ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteStatus};
+use clast_browser_protocol::{
+    ErrorBody, ErrorCode, Note, NoteAnswer, NoteImage, NoteRound, NoteStatus,
+};
 use sha2::{Digest, Sha256};
 
 /// Most notes a workspace keeps, and most bytes of PNG between them.
 pub(crate) const MAX_NOTES: usize = 256;
 const MAX_IMAGE_BYTES: usize = 64 << 20;
+const MAX_ROUNDS: usize = 64;
 /// Longest note or answer text, in bytes.
 pub(crate) const MAX_TEXT: usize = 4 << 10;
 /// Longest element line a note shows; the path itself is kept as a hash.
@@ -97,7 +100,9 @@ struct Entry {
     element: Option<Element>,
     dom: Option<String>,
     pinned: Option<Png>,
-    answer: Option<Png>,
+    /// One slot per round, including the current one. Reopening never
+    /// duplicates the previous PNG, even when its answer stays visible.
+    captures: Vec<Option<Png>>,
     /// Bumped by every change, so an answer whose capture outlived one
     /// does not overwrite it.
     version: u64,
@@ -106,6 +111,46 @@ struct Entry {
 }
 
 impl Entry {
+    fn next_round(&mut self, text: Option<String>) -> Result<(), ErrorBody> {
+        if self.captures.len() >= MAX_ROUNDS {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!(
+                    "This note has reached {MAX_ROUNDS} rounds. Start a new note instead."
+                ),
+            });
+        }
+        let round = self.captures.len() as u64;
+        let answer = self
+            .note
+            .answer
+            .as_ref()
+            .filter(|a| a.round == Some(round))
+            .cloned();
+        self.note.history.push(NoteRound {
+            round,
+            request_revision: self.note.request_revision.expect("stored request"),
+            text: self.note.text.clone(),
+            status: self.note.status,
+            screenshot: answer.as_ref().is_some_and(|a| a.screenshot),
+            answer,
+        });
+        self.captures.push(None);
+        self.note.round = Some(round + 1);
+        if let Some(text) = text {
+            self.note.text = text;
+            self.note.answer = None;
+        }
+        self.note.status = NoteStatus::Open;
+        self.advance_request();
+        Ok(())
+    }
+
+    fn capture(&self, round: u64) -> Option<&Png> {
+        let index = usize::try_from(round.checked_sub(1)?).ok()?;
+        self.captures.get(index)?.as_ref()
+    }
+
     fn advance_request(&mut self) {
         self.legacy_readers.clear();
         self.note.legacy_locked = false;
@@ -137,9 +182,9 @@ impl Entry {
     }
 
     fn image_bytes(&self) -> usize {
-        [&self.pinned, &self.answer]
-            .into_iter()
-            .flatten()
+        self.pinned
+            .iter()
+            .chain(self.captures.iter().flatten())
             .map(|(png, _)| png.len())
             .sum()
     }
@@ -192,6 +237,8 @@ impl Notes {
         self.next += 1;
         note.note = format!("n{}", self.next);
         note.status = NoteStatus::Draft;
+        note.round = Some(1);
+        note.history.clear();
         note.request_revision = Some(1);
         note.legacy_locked = false;
         note.screenshot = pinned.is_some();
@@ -202,7 +249,7 @@ impl Notes {
             element,
             dom,
             pinned,
-            answer: None,
+            captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
         });
@@ -296,10 +343,29 @@ impl Notes {
         let e = self.entry(epoch, id)?;
         let mut note = e.note.clone();
         note.text = text;
+        note.linked_to = Some(id.to_owned());
         let tab = e.tab.clone();
         let place = (e.element.clone(), e.dom.clone());
         let pinned = e.pinned.clone();
         self.create(epoch, note, tab, place, pinned)
+    }
+
+    pub(crate) fn reply(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: u64,
+        text: String,
+    ) -> Result<Note, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        e.require_revision(Some(revision))?;
+        check(
+            &e.note,
+            &[NoteStatus::Answered, NoteStatus::Resolved],
+            NoteStatus::Open,
+        )?;
+        e.next_round(Some(text))?;
+        Ok(e.note.clone())
     }
 
     pub(crate) fn acknowledge(
@@ -344,10 +410,10 @@ impl Notes {
             return Ok((e.note.clone(), false));
         }
         check(&e.note, from, to)?;
-        e.note.status = to;
         if to == NoteStatus::Open {
-            e.advance_request();
+            e.next_round(None)?;
         } else {
+            e.note.status = to;
             e.version += 1;
         }
         Ok((e.note.clone(), true))
@@ -391,7 +457,7 @@ impl Notes {
         epoch: u32,
         id: &str,
         target: &Target,
-        answer: NoteAnswer,
+        mut answer: NoteAnswer,
         png: Vec<u8>,
     ) -> Result<Note, ErrorBody> {
         let total = self.bytes();
@@ -404,15 +470,31 @@ impl Notes {
                 ),
             });
         }
-        let old = e.answer.as_ref().map_or(0, |(p, _)| p.len());
-        if total - old + png.len() > MAX_IMAGE_BYTES {
-            return Err(limit());
-        }
-        e.answer = Some((png, answer.revision));
+        let slot = e.captures.last_mut().expect("current round");
+        let old = slot.as_ref().map_or(0, |(p, _)| p.len());
+        answer.round = e.note.round;
+        answer.screenshot = total - old + png.len() <= MAX_IMAGE_BYTES;
+        *slot = answer.screenshot.then_some((png, answer.revision));
         e.note.answer = Some(answer);
         e.note.status = NoteStatus::Answered;
         e.version += 1;
         Ok(e.note.clone())
+    }
+
+    pub(crate) fn round_image(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        round: u64,
+    ) -> Result<Png, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        e.capture(round)
+            .filter(|_| round < e.captures.len() as u64)
+            .cloned()
+            .ok_or_else(|| ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!("note {id} has no archived capture for round {round}"),
+            })
     }
 
     pub(crate) fn image(
@@ -423,14 +505,14 @@ impl Notes {
     ) -> Result<Png, ErrorBody> {
         let e = self.entry(epoch, id)?;
         let image = match which {
-            NoteImage::Pinned => &e.pinned,
-            NoteImage::Answer => &e.answer,
+            NoteImage::Pinned => e.pinned.as_ref(),
+            NoteImage::Answer => e.note.answer.as_ref().and_then(|a| e.capture(a.round?)),
         };
-        image.clone().ok_or_else(|| ErrorBody {
+        image.cloned().ok_or_else(|| ErrorBody {
             code: ErrorCode::NoteState,
             message: match which {
                 NoteImage::Pinned => format!("note {id} was pinned without a screenshot"),
-                NoteImage::Answer => format!("note {id} has no answer yet"),
+                NoteImage::Answer => format!("note {id} has no answer capture"),
             },
         })
     }
@@ -794,6 +876,9 @@ mod tests {
     fn draft(notes: &mut Notes, epoch: u32) -> Note {
         let note = Note {
             note: String::new(),
+            round: None,
+            history: vec![],
+            linked_to: None,
             request_revision: None,
             legacy_locked: false,
             tab: "t1".into(),
@@ -818,6 +903,8 @@ mod tests {
 
     fn answer(revision: u64) -> NoteAnswer {
         NoteAnswer {
+            round: None,
+            screenshot: true,
             text: "bigger now".into(),
             url: "http://a/".into(),
             revision,
@@ -860,6 +947,98 @@ mod tests {
         assert_eq!(notes.image(0, &n.note, NoteImage::Answer).unwrap().1, 2);
         let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
+    }
+
+    #[test]
+    fn image_limit_keeps_the_answer_text() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        notes.send(0, None);
+        notes.acknowledge(0, &id, Some(2)).unwrap();
+        let target = notes.target(0, &id, Some(2)).unwrap();
+        notes
+            .answer(0, &id, &target, answer(1), vec![0; MAX_IMAGE_BYTES])
+            .unwrap();
+        notes.reply(0, &id, 2, "second".into()).unwrap();
+        notes.acknowledge(0, &id, Some(3)).unwrap();
+        let target = notes.target(0, &id, Some(3)).unwrap();
+        let saved = notes.answer(0, &id, &target, answer(2), vec![1]).unwrap();
+        let saved = saved.answer.unwrap();
+        assert_eq!(saved.text, "bigger now");
+        assert!(!saved.screenshot);
+        assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
+        assert!(notes.image(0, &id, NoteImage::Answer).is_err());
+        let next = notes.reply(0, &id, 3, "more".into()).unwrap();
+        assert!(next.history[0].screenshot);
+        assert_eq!(notes.items[0].capture(1).unwrap().0.len(), MAX_IMAGE_BYTES);
+        assert!(!next.history[1].screenshot);
+        assert_eq!(next.history[1].answer.as_ref(), Some(&saved));
+        assert!(notes.round_image(0, &id, 2).is_err());
+        assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn archived_answers_keep_their_own_png_and_reject_late_writes() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        notes.send(0, None);
+        notes.acknowledge(0, &id, Some(2)).unwrap();
+        let first = notes.target(0, &id, Some(2)).unwrap();
+        notes.answer(0, &id, &first, answer(7), vec![7]).unwrap();
+        let late = notes.target(0, &id, Some(2)).unwrap();
+        let reply = notes.reply(0, &id, 2, "next".into()).unwrap();
+        assert!(reply.answer.is_none());
+        assert_eq!(reply.history[0].status, NoteStatus::Answered);
+        assert!(notes.reply(0, &id, 2, "duplicate".into()).is_err());
+        notes.acknowledge(0, &id, Some(3)).unwrap();
+        let second = notes.target(0, &id, Some(3)).unwrap();
+        let mut newer = answer(8);
+        newer.text = "updated".into();
+        notes.answer(0, &id, &second, newer, vec![8]).unwrap();
+        assert!(notes.answer(0, &id, &late, answer(9), vec![9]).is_err());
+        assert!(notes.reply(0, &id, 2, "stale".into()).is_err());
+        let (opened, _) = notes
+            .step(0, &id, &[NoteStatus::Answered], NoteStatus::Open)
+            .unwrap();
+        assert_eq!(opened.round, Some(3));
+        assert_eq!(opened.answer.as_ref().unwrap().round, Some(2));
+        assert_eq!(opened.history[1].text, "next");
+        assert_eq!(notes.bytes(), 2);
+        assert_eq!(notes.image(0, &id, NoteImage::Answer).unwrap().0, [8]);
+        for round in [0, 3, u64::MAX] {
+            assert!(notes.round_image(0, &id, round).is_err());
+        }
+        assert_eq!(notes.round_image(0, &id, 1).unwrap(), (vec![7], 7));
+        assert_eq!(notes.round_image(0, &id, 2).unwrap(), (vec![8], 8));
+        let separate = notes.follow_up(0, &id, "different".into()).unwrap();
+        assert_eq!(separate.linked_to.as_ref(), Some(&id));
+        assert!(separate.history.is_empty());
+        assert_eq!(separate.round, Some(1));
+        assert_eq!(notes.list(0, false), [opened]);
+    }
+
+    #[test]
+    fn full_thread_rejects_a_reply_without_changing_the_last_round() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        notes.send(0, None);
+        for i in 1..=MAX_ROUNDS {
+            let (resolved, _) = notes
+                .step(0, &id, &[NoteStatus::Open], NoteStatus::Resolved)
+                .unwrap();
+            let result = notes.reply(
+                0,
+                &id,
+                resolved.request_revision.unwrap(),
+                format!("request {i}"),
+            );
+            if i == MAX_ROUNDS {
+                assert_eq!(result.unwrap_err().code, ErrorCode::NoteState);
+                assert_eq!(notes.list(0, false), [resolved]);
+            } else {
+                assert_eq!(result.unwrap().history.len(), i);
+            }
+        }
     }
 
     /// #955: Send on one tab leaves another tab's drafts with the person.

@@ -26,8 +26,8 @@ use clast_browser_sdk::describe_inspected;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
-    MISSED_EVENTS, NetworkFilter, Note, NoteClaims, NoteImage, NoteStatus, Notice, Origin,
-    ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit,
+    MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NoteStatus, Notice,
+    Origin, ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit,
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, parse_workspace_engine, session_key,
 };
@@ -448,6 +448,12 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
+        None if name == "note_image"
+            && rest.get("round").is_some()
+            && rest["image"] == "pinned" =>
+        {
+            Err("round applies only to answer images".to_owned())
+        }
         _ => check_args(&rest, spec),
     };
     if let Err(why) = checked {
@@ -471,6 +477,8 @@ enum Kind {
     Bool,
     /// A whole number from 0 up.
     Count,
+    /// A whole number from 1 up.
+    Positive,
     /// One of these strings.
     OneOf(&'static [&'static str]),
     /// A list of workflow steps.
@@ -615,7 +623,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "notes" => &[],
         "note_ack" => &[NOTE, REQUEST_REVISION],
         "note_answer" => &[NOTE, REQUEST_REVISION, ("text", Kind::Str, true)],
-        "note_image" => &[NOTE, ("image", Kind::OneOf(&["pinned", "answer"]), true)],
+        "note_image" => &[
+            NOTE,
+            ("image", Kind::OneOf(&["pinned", "answer"]), true),
+            ("round", Kind::Positive, false),
+        ],
         "claim" | "release" => &[TAB],
         "request_human" => &[
             TAB,
@@ -640,6 +652,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             Kind::Str => value.is_string(),
             Kind::Bool => value.is_boolean(),
             Kind::Count => value.is_u64(),
+            Kind::Positive => value.as_u64().is_some_and(|n| n > 0),
             Kind::OneOf(allowed) => value.as_str().is_some_and(|v| allowed.contains(&v)),
             Kind::Strs => value
                 .as_array()
@@ -665,6 +678,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::Str => "a string".to_owned(),
                 Kind::Bool => "true or false".to_owned(),
                 Kind::Count => "a whole number from 0".to_owned(),
+                Kind::Positive => "a whole number from 1".to_owned(),
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
                 Kind::Strs => "a non-empty list of strings".to_owned(),
                 Kind::Secrets => "an object of strings".to_owned(),
@@ -1743,7 +1757,11 @@ impl Session {
                 let text = if notes.is_empty() {
                     "no notes".to_owned()
                 } else {
-                    notes.iter().map(note_text).collect::<Vec<_>>().join("\n\n")
+                    notes
+                        .iter()
+                        .map(note_with_history)
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
                 };
                 vec![text_item(text)]
             }
@@ -1760,11 +1778,13 @@ impl Session {
                 vec![text_item(note_text(&note?))]
             }
             "note_image" => {
-                let image = match arg("image") {
-                    "pinned" => NoteImage::Pinned,
-                    _ => NoteImage::Answer,
+                let id = arg("note");
+                let round = args.get("round").and_then(Value::as_u64);
+                let shot = match (arg("image"), round) {
+                    ("pinned", _) => c.note_image(id, NoteImage::Pinned).await,
+                    (_, Some(round)) => c.note_round_image(id, round).await,
+                    (_, None) => c.note_image(id, NoteImage::Answer).await,
                 };
-                let shot = c.note_image(arg("note"), image).await;
                 main.capture(c);
                 vec![json!({
                     "type": "image",
@@ -2083,9 +2103,8 @@ fn workflow_text(tab: &Tab, total: usize, r: &WorkflowReport) -> String {
     out.join("\n")
 }
 
-/// A note for an agent: what the person asked, on which element, and the
-/// last answer. The element's line is page text; the note's text is the
-/// person's.
+/// A note's current request and latest answer. The element's line is page
+/// text; the request is the person's.
 fn note_text(n: &Note) -> String {
     let status = serde_json::to_value(n.status).unwrap_or_default();
     let status = status.as_str().unwrap_or("unknown");
@@ -2097,13 +2116,20 @@ fn note_text(n: &Note) -> String {
     let request = n.request_revision.map_or_else(String::new, |revision| {
         format!("\nrequest_revision: {revision}")
     });
+    let round = n
+        .round
+        .map_or_else(String::new, |round| format!("\nround: {round}"));
+    let linked = n
+        .linked_to
+        .as_ref()
+        .map_or_else(String::new, |linked_to| format!("\nlinked_to: {linked_to}"));
     let lock = if n.legacy_locked {
         "\nThis request became read-only when an older agent received it."
     } else {
         ""
     };
     let mut text = format!(
-        "note {} ({status}) on tab {} at revision {} of {}{shot}{request}{lock}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
+        "note {} ({status}) on tab {} at revision {} of {}{shot}{request}{round}{linked}{lock}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
         n.note,
         n.tab,
         n.revision,
@@ -2112,18 +2138,49 @@ fn note_text(n: &Note) -> String {
         n.element.marked(),
         n.text
     );
-    if let Some(a) = &n.answer {
-        let missing = if a.element_missing {
-            "; ELEMENT MISSING: no element like it in that revision, the capture is the viewport"
-        } else {
-            ""
-        };
-        text.push_str(&format!(
-            "\nanswer at revision {} of {}{missing}: {}",
-            a.revision, a.url, a.text
-        ));
+    if let Some(answer) = &n.answer {
+        let earlier_round = answer.round.filter(|round| Some(*round) != n.round);
+        text.push_str(&note_answer_text(answer, earlier_round));
     }
     text
+}
+
+fn note_with_history(n: &Note) -> String {
+    let mut text = note_text(n);
+    if n.history.is_empty() {
+        return text;
+    }
+    text.push_str("\nearlier rounds (oldest first):");
+    for round in &n.history {
+        let status = serde_json::to_value(round.status).unwrap_or_default();
+        let status = status.as_str().unwrap_or("unknown");
+        text.push_str(&format!(
+            "\nround {} ({status}), request_revision: {}\nthe person wrote: {}",
+            round.round, round.request_revision, round.text
+        ));
+        if let Some(answer) = &round.answer {
+            text.push_str(&note_answer_text(answer, None));
+        }
+    }
+    text
+}
+
+fn note_answer_text(answer: &NoteAnswer, earlier_round: Option<u64>) -> String {
+    let round = earlier_round.map_or_else(String::new, |round| format!(" from round {round}"));
+    let element = if answer.element_missing {
+        "; ELEMENT MISSING in that revision"
+    } else {
+        ""
+    };
+    let screenshot = match (answer.screenshot, answer.element_missing) {
+        (false, _) => "; screenshot unavailable, answer text saved",
+        (true, true) => "; screenshot: viewport",
+        (true, false) => "; screenshot: available",
+    };
+    format!(
+        "\nanswer{round} at revision {} of {}{element}{screenshot}: {}",
+        answer.revision, answer.url, answer.text
+    )
 }
 
 fn text_item(text: String) -> Value {
@@ -2248,7 +2305,7 @@ fn help(topic: &str) -> Option<String> {
             "{KEY_NOTE}\n\nkey_down takes one key: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it."
         ),
         "notes" => format!(
-            "notes lists the requests the person sent, oldest first, with their text, pinned element, status and last answer. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the request_revision from notes before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, the answer says so and captures the viewport. On another page, note_answer fails with wrong_page and the note's URL. note_image returns the pinned or answer capture.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
+            "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),
         _ => return None,
@@ -2340,12 +2397,12 @@ fn tools() -> Value {
         },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
-        { "name": "notes", "description": "Notes the person pinned on page elements for you. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
         { "name": "claim", "description": "Hold a tab's notes; their changes then arrive as notifications.", "inputSchema": on_tab.clone() },
         { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
         { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting.", "inputSchema": schema(json!({ "note": string, "request_revision": count }), &["note"]) },
         { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "text": string }), &["note", "text"]) },
-        { "name": "note_image", "description": "PNG of a note's element as pinned, or your answer's capture.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "answer"] } }), &["note", "image"]) },
+        { "name": "note_image", "description": "Pin or answer PNG. Pass round for an earlier answer.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "answer"] }, "round": { "type": "integer", "minimum": 1 } }), &["note", "image"]) },
         {
             "name": "request_human",
             "description": "Ask the person to come to a tab for a login, CAPTCHA or confirmation; don't guess. Call again with resolved: true once they are done.",

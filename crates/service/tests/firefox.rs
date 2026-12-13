@@ -300,6 +300,38 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     assert!(!answered.answer.unwrap().element_missing);
     let returned = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
     assert!(returned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let reply = ws
+        .reply_note(&note.note, current, "Check once more")
+        .await
+        .unwrap();
+    assert_eq!(reply.status, NoteStatus::Open);
+    let next = ws.list_notes(false).await.unwrap().remove(0);
+    assert_eq!(next, reply);
+    assert_eq!(next.history[0].text, "Check the revised button");
+    assert_eq!(
+        ws.note_round_image(&note.note, 1).await.unwrap().png,
+        returned.png
+    );
+    let revision = next.request_revision.unwrap();
+    ws.acknowledge_note_at(&note.note, revision).await.unwrap();
+    ws.answer_note_at(&note.note, revision, "Checked again")
+        .await
+        .unwrap();
+    let second = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    assert_eq!(reopened.round, Some(3));
+    assert_eq!(
+        reopened.history[1].answer.as_ref().unwrap().text,
+        "Checked again"
+    );
+    assert_eq!(
+        ws.note_round_image(&note.note, 2).await.unwrap().png,
+        second.png
+    );
+    assert_eq!(
+        ws.note_round_image(&note.note, 1).await.unwrap().png,
+        returned.png
+    );
     assert_eq!(
         ws.note_image(&note.note, NoteImage::Pinned)
             .await

@@ -4383,6 +4383,17 @@ impl<E: Engine> Service<E> {
                 }
                 Ok(Reply::Note(Box::new(saved)))
             }
+            Op::NoteReply {
+                note,
+                request_revision,
+                text,
+            } => {
+                check_text(&text)?;
+                let mut store = lock(&entry.notes);
+                let saved = store.reply(epoch, &note, request_revision, text)?;
+                entry.events.send(note_changed(&saved));
+                Ok(Reply::Note(Box::new(saved)))
+            }
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
                 let draft = lock(&entry.notes).follow_up(epoch, &note, text)?;
@@ -4432,6 +4443,14 @@ impl<E: Engine> Service<E> {
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 entry.events.send(note_changed(&note));
                 Ok(Reply::Note(Box::new(note)))
+            }
+            Op::NoteRoundImage { note, round } => {
+                let (png, revision) = lock(&entry.notes).round_image(epoch, &note, round)?;
+                Ok(screenshot_reply(clast_browser_engine::Screenshot {
+                    png,
+                    revision,
+                    element: None,
+                }))
             }
             Op::NoteImage { note, image } => {
                 let (png, revision) = lock(&entry.notes).image(epoch, &note, image)?;
@@ -4805,6 +4824,9 @@ impl<E: Engine> Service<E> {
         };
         let note = Note {
             note: String::new(),
+            history: vec![],
+            round: None,
+            linked_to: None,
             request_revision: None,
             legacy_locked: false,
             tab: client_tab(tab, epoch),
@@ -7688,6 +7710,8 @@ async fn note_capture<C: Context>(
         });
     }
     let answer = NoteAnswer {
+        round: None,
+        screenshot: true,
         text,
         url: snap.url,
         revision: snap.revision,
@@ -8030,6 +8054,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteClaims { .. }
         | Op::NoteEdit { .. }
         | Op::NoteFollowUp { .. }
+        | Op::NoteReply { .. }
+        | Op::NoteRoundImage { .. }
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
@@ -8096,6 +8122,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::NoteAnswer { .. }
         | Op::NoteEdit { .. }
         | Op::NoteFollowUp { .. }
+        | Op::NoteReply { .. }
+        | Op::NoteRoundImage { .. }
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
@@ -8210,6 +8238,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Evidence { .. }
         | Op::NoteEdit { .. }
         | Op::NoteFollowUp { .. }
+        | Op::NoteReply { .. }
+        | Op::NoteRoundImage { .. }
         | Op::NoteAckAt { .. }
         | Op::NoteSend { .. }
         | Op::NoteList { .. }

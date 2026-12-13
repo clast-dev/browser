@@ -512,7 +512,11 @@ async fn drive(
                     let selected_from_chrome = matches!(action, Action::Select(_));
                     let editing_note = matches!(
                         action,
-                        Action::Notes(NotesAction::Edit { .. } | NotesAction::FollowUp { .. })
+                        Action::Notes(
+                            NotesAction::Edit { .. }
+                                | NotesAction::Reply { .. }
+                                | NotesAction::FollowUp { .. }
+                        )
                     );
                     if matches!(
                         action,

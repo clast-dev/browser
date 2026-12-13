@@ -2038,6 +2038,17 @@ pub enum Op {
         note: String,
         text: String,
     },
+    /// Send a new request in an answered or resolved thread.
+    NoteReply {
+        note: String,
+        request_revision: u64,
+        text: String,
+    },
+    /// Fetch an earlier answer's PNG without including it in note lists.
+    NoteRoundImage {
+        note: String,
+        round: u64,
+    },
     /// Distinct operations prevent older daemons from ignoring a precondition.
     NoteAckAt {
         note: String,
@@ -2819,6 +2830,14 @@ pub enum NoteStatus {
 pub struct Note {
     pub note: String,
     pub tab: String,
+    /// One-based conversation round. Absent on services without history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<NoteRound>,
+    /// A separate draft or request created from this other note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_to: Option<String>,
     /// Version of the person's request, independent of the page revision.
     /// Absent on daemons that cannot enforce conditional edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2846,7 +2865,26 @@ pub struct Note {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoteRound {
+    pub round: u64,
+    pub request_revision: u64,
+    pub text: String,
+    pub status: NoteStatus,
+    pub answer: Option<NoteAnswer>,
+    pub screenshot: bool,
+}
+
+fn captured_by_default() -> bool {
+    // Older services only published answers with a PNG.
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NoteAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
+    #[serde(default = "captured_by_default")]
+    pub screenshot: bool,
     pub text: String,
     /// The document and revision the capture ([`NoteImage::Answer`]) shows.
     pub url: String,
