@@ -5464,7 +5464,9 @@ mod tests {
         ))
         .await;
         assert_red_crop(&take().await.unwrap(), (80, 60));
-        eval("clipper.style.willChange='transform'").await;
+        eval("clipper.style.willChange='opacity, transform-origin'").await;
+        assert_red_crop(&take().await.unwrap(), (80, 60));
+        eval("clipper.style.willChange='opacity, transform'").await;
         assert!(matches!(
             take().await,
             Err(EngineError::NotInteractable(_, _))

@@ -89,7 +89,8 @@ const MEASURE: &str = r#"function () {
         if (s.display === "contents") continue;
         const contains = s.transform !== "none" || s.scale !== "none" || s.translate !== "none" ||
             s.filter !== "none" || /paint|layout|strict|content/.test(s.contain) ||
-            /\b(transform|perspective|filter|scale|translate|rotate)\b/.test(s.willChange);
+            s.willChange.split(",").some(key =>
+                /^(transform|perspective|filter|backdrop-filter|scale|translate|rotate)$/.test(key.trim()));
         if (!contains && (position === "fixed" || (position === "absolute" && s.position === "static"))) continue;
         position = s.position;
         if (s.display === "inline" || (s.overflowX === "visible" && s.overflowY === "visible")) continue;

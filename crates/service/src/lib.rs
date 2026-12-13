@@ -2532,19 +2532,13 @@ impl<E: Engine> Service<E> {
                                 conn,
                             });
                         }
-                        let capture = self.watch_clip(&entry, conn, tab, reference.as_deref());
-                        // Closing the socket cancels an outstanding pick. A
-                        // screenshot already sent to Chromium must finish:
-                        // dropping its future would release the tab lock
-                        // while the compositor still has the crop applied.
-                        let answer = if reference.is_some() {
-                            Some(capture.await)
-                        } else {
-                            tokio::select! {
-                                result = capture => Some(result),
-                                _ = reader.read_buf(&mut ahead) => None,
-                            }
-                        };
+                        // Keep the nested dispatch future off the connection
+                        // stack, as for the other watch operations.
+                        let capture =
+                            Box::pin(self.watch_clip(&entry, conn, tab, reference.as_deref()));
+                        let answer =
+                            await_clip(reference.is_none(), capture, reader.read_buf(&mut ahead))
+                                .await;
                         if reference.is_none() {
                             self.release_pickers(&entry, conn).await;
                         }
@@ -7004,6 +6998,23 @@ const WATCH_FPS: usize = 5;
 /// read.
 const DRIVE_FPS: usize = 60;
 
+async fn await_clip<T>(
+    picking: bool,
+    capture: impl Future<Output = T>,
+    disconnected: impl Future,
+) -> Option<T> {
+    // A disconnected picker can stop immediately. A screenshot already
+    // sent to Chromium must keep the capture lock until the compositor
+    // has restored the viewport.
+    if !picking {
+        return Some(capture.await);
+    }
+    tokio::select! {
+        result = capture => Some(result),
+        _ = disconnected => None,
+    }
+}
+
 struct ClipSession {
     events: Arc<Stream>,
     conn: u64,
@@ -8622,6 +8633,21 @@ fn resume<W>(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn disconnect_cancels_the_picker_but_drains_an_in_flight_crop() {
+        let closed = std::future::ready;
+        let picking = std::future::pending::<()>();
+        assert_eq!(super::await_clip(true, picking, closed(())).await, None);
+        let delayed = async {
+            tokio::task::yield_now().await;
+            "compositor restored"
+        };
+        assert_eq!(
+            super::await_clip(false, delayed, closed(())).await,
+            Some("compositor restored")
+        );
+    }
+
     use super::{
         Activity, Arc, Duration, ErrorBody, Event, Instant, Kind, MAX_EVENT_URL, Notice, Pipe,
         Stream, client_tab, engine_tab, finish, lock, origin, prune, streamed_notice, take_line,
