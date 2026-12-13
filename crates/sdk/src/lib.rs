@@ -41,9 +41,9 @@ pub use clast_browser_protocol::{
     ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, GrantEntry,
     JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask, MAX_EXTRACT_BYTES,
     MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer, NoteImage,
-    NoteMarkers, NoteStatus, Notice, Provenance, Recording, ResponseBody, Role, SessionInfo,
-    SessionState, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage,
-    WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
+    NoteMarkers, NoteRound, NoteStatus, Notice, Provenance, Recording, ResponseBody, Role,
+    SessionInfo, SessionState, Snapshot, SnapshotScope, Step, Target, TraceSummary, Untrusted,
+    Usage, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
@@ -2106,7 +2106,8 @@ impl Client {
         .await
     }
 
-    /// The workspace's notes, oldest first; drafts only with `drafts`.
+    /// The workspace's notes, oldest first. Only the host can include
+    /// drafts created by the host, even when `drafts` is true.
     pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
         self.notes(Op::NoteList {
             drafts,
@@ -2234,9 +2235,40 @@ impl Client {
         self.note(Op::NoteReopen { note }).await
     }
 
+    /// Publish a reply only if the answered request is still current.
+    pub async fn reply_note(
+        &mut self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+    ) -> Result<Note> {
+        self.note(Op::NoteReply {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Fetch an archived answer by its one-based round number.
+    pub async fn note_round_image(&mut self, note: &str, round: u64) -> Result<Screenshot> {
+        self.note_capture(Op::NoteRoundImage {
+            note: note.into(),
+            round,
+        })
+        .await
+    }
+
     pub async fn note_image(&mut self, note: &str, image: NoteImage) -> Result<Screenshot> {
-        let note = note.to_owned();
-        match self.request(Op::NoteImage { note, image }).await? {
+        self.note_capture(Op::NoteImage {
+            note: note.into(),
+            image,
+        })
+        .await
+    }
+
+    async fn note_capture(&mut self, op: Op) -> Result<Screenshot> {
+        match self.request(op).await? {
             Reply::Screenshot {
                 png_base64,
                 revision,

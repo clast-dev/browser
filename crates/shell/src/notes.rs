@@ -27,9 +27,18 @@ pub enum NotesAction {
         request_revision: u64,
         text: String,
     },
+    Reply {
+        note: String,
+        request_revision: u64,
+        text: String,
+    },
     FollowUp {
         note: String,
         text: String,
+    },
+    LoadRoundCapture {
+        note: String,
+        round: u64,
     },
     Resolve(String),
     Reopen(String),
@@ -161,6 +170,7 @@ pub(super) struct MarkerUpdate {
 pub(super) struct CaptureUpdate {
     pinned: Vec<(String, Arc<Vec<u8>>)>,
     captures: Vec<(String, u64, Capture)>,
+    rounds: Vec<(String, u64, Arc<Vec<u8>>)>,
     error: Option<clast_browser_sdk::Error>,
 }
 
@@ -168,6 +178,8 @@ pub(super) struct CaptureFetch {
     pub(super) jobs: JoinSet<CaptureUpdate>,
     /// Notes listed again while a batch ran; fetch once it finishes.
     stale: bool,
+    requested_rounds: Vec<(String, u64)>,
+    fetching_rounds: Vec<(String, u64)>,
 }
 
 impl CaptureFetch {
@@ -175,6 +187,8 @@ impl CaptureFetch {
         Self {
             jobs: JoinSet::new(),
             stale: false,
+            requested_rounds: Vec::new(),
+            fetching_rounds: Vec::new(),
         }
     }
 }
@@ -219,6 +233,13 @@ struct Capture {
     png: Arc<Vec<u8>>,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) enum RoundCapture {
+    Loading,
+    Unavailable,
+    Ready(Arc<Vec<u8>>),
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct NotesFrame {
     notes: Vec<Note>,
@@ -235,6 +256,7 @@ pub struct NotesFrame {
     opened: Option<String>,
     /// The immutable original, independent of later answers.
     pinned: HashMap<String, Arc<Vec<u8>>>,
+    round_captures: HashMap<String, HashMap<u64, RoundCapture>>,
 }
 
 impl std::fmt::Debug for NotesFrame {
@@ -285,6 +307,17 @@ impl NotesFrame {
 
     pub fn capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
         self.captures.get(id).map(|capture| &capture.png)
+    }
+
+    pub(crate) fn round_capture(&self, id: &str, round: u64) -> Option<&RoundCapture> {
+        self.round_captures.get(id)?.get(&round)
+    }
+
+    pub fn archived_capture(&self, id: &str, round: u64) -> Option<&Arc<Vec<u8>>> {
+        match self.round_capture(id, round)? {
+            RoundCapture::Ready(png) => Some(png),
+            _ => None,
+        }
     }
 
     /// The note whose element the tab shows outlined.
@@ -349,7 +382,15 @@ impl NotesFrame {
             .iter()
             .filter(|note| !self.captures.contains_key(&note.note))
             .filter_map(|note| {
-                let answer = note.answer.clone()?;
+                let answer = note.answer.as_ref()?.clone();
+                if !answer.screenshot
+                    || answer
+                        .round
+                        .zip(note.round)
+                        .is_some_and(|(answer, current)| answer != current)
+                {
+                    return None;
+                }
                 Some((note.note.clone(), answer, self.capture_epoch(&note.note)))
             })
             .collect()
@@ -544,9 +585,24 @@ impl Session {
                     .await;
                 return self.finish_note_edit(result).await;
             }
+            NotesAction::Reply {
+                note,
+                request_revision,
+                text,
+            } => {
+                let result = self
+                    .requests
+                    .reply_note(&note, request_revision, &text)
+                    .await;
+                return self.finish_note_edit(result).await;
+            }
             NotesAction::FollowUp { note, text } => {
                 let result = self.requests.follow_up_note(&note, &text).await;
                 return self.finish_note_edit(result).await;
+            }
+            NotesAction::LoadRoundCapture { note, round } => {
+                self.load_round_capture(note, round);
+                return Ok(());
             }
             NotesAction::Resolve(id) => {
                 self.requests.resolve_note(&id).await?;
@@ -609,10 +665,34 @@ impl Session {
         });
         let listed = |id: &String| notes.notes.iter().any(|note| &note.note == id);
         notes.pinned.retain(|id, _| listed(id));
+        notes.round_captures.retain(|id, _| listed(id));
         if !notes.opened.as_ref().is_some_and(listed) {
             notes.opened = None;
         }
         Ok(())
+    }
+
+    fn load_round_capture(&mut self, note: String, round: u64) {
+        let notes = &mut self.frame.notes;
+        if matches!(
+            notes.round_capture(&note, round),
+            Some(RoundCapture::Loading | RoundCapture::Ready(_))
+        ) || !notes.notes.iter().any(|item| {
+            item.note == note
+                && item
+                    .history
+                    .iter()
+                    .any(|item| item.round == round && item.screenshot)
+        }) {
+            return;
+        }
+        notes
+            .round_captures
+            .entry(note.clone())
+            .or_default()
+            .insert(round, RoundCapture::Loading);
+        self.captures.requested_rounds.push((note, round));
+        self.fetch_captures();
     }
 
     fn fetch_captures(&mut self) {
@@ -629,16 +709,20 @@ impl Session {
             .map(|note| note.note.clone())
             .collect();
         let wanted = notes.uncaptured();
-        if originals.is_empty() && wanted.is_empty() {
+        let rounds = std::mem::take(&mut self.captures.requested_rounds);
+        let current = !originals.is_empty() || !wanted.is_empty();
+        if !current && rounds.is_empty() {
             return;
         }
-        self.frame.notes.loading_images = true;
+        self.captures.fetching_rounds.clone_from(&rounds);
+        self.frame.notes.loading_images = current;
         let socket = self.endpoint.socket.clone();
         let token = self.token.clone();
         self.captures.jobs.spawn(async move {
             let mut update = CaptureUpdate {
                 pinned: Vec::new(),
                 captures: Vec::new(),
+                rounds: Vec::new(),
                 error: None,
             };
             let mut client = match Client::connect(socket, &token).await {
@@ -673,8 +757,15 @@ impl Session {
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
                         update.error = Some(error);
-                        break;
+                        return update;
                     }
+                }
+            }
+            for (note, round) in rounds {
+                match client.note_round_image(&note, round).await {
+                    Ok(Screenshot { png, .. }) => update.rounds.push((note, round, Arc::new(png))),
+                    Err(clast_browser_sdk::Error::Service(_)) => {}
+                    Err(_) => break,
                 }
             }
             update
@@ -684,11 +775,12 @@ impl Session {
     /// Only keep images for current notes and answers.
     pub(super) fn finish_captures(&mut self, update: Option<CaptureUpdate>) {
         let notes = &mut self.frame.notes;
-        notes.loading_images = false;
+        let current = std::mem::take(&mut notes.loading_images);
         match update {
             Some(CaptureUpdate {
                 pinned,
                 captures,
+                rounds,
                 error,
             }) => {
                 for (id, png) in pinned {
@@ -703,11 +795,29 @@ impl Session {
                 for (id, epoch, capture) in captures {
                     notes.accept_capture(id, epoch, capture);
                 }
-                notes.images_unavailable =
-                    error.map(|error| format!("Note images are unavailable: {error}"));
+                for (id, round, png) in rounds {
+                    if let Some(captures) = notes.round_captures.get_mut(&id) {
+                        captures.insert(round, RoundCapture::Ready(png));
+                    }
+                }
+                if current {
+                    notes.images_unavailable =
+                        error.map(|error| format!("Note images are unavailable: {error}"));
+                }
             }
-            None => {
+            None if current => {
                 notes.images_unavailable = Some("Note images are unavailable.".into());
+            }
+            None => {}
+        }
+        for (id, round) in self.captures.fetching_rounds.drain(..) {
+            if let Some(capture) = notes
+                .round_captures
+                .get_mut(&id)
+                .and_then(|r| r.get_mut(&round))
+                && matches!(capture, RoundCapture::Loading)
+            {
+                *capture = RoundCapture::Unavailable;
             }
         }
         if self.captures.stale {
@@ -932,6 +1042,9 @@ mod tests {
             },
             text: "Check it".into(),
             request_revision: Some(1),
+            round: Some(1),
+            history: Vec::new(),
+            linked_to: None,
             legacy_locked: false,
             status: NoteStatus::Resolved,
             screenshot: true,
@@ -1002,6 +1115,8 @@ mod tests {
             url: "https://example.com/".into(),
             revision: 3,
             element_missing: false,
+            screenshot: true,
+            round: Some(1),
         };
         let note = Note {
             note: "n1".into(),
@@ -1016,6 +1131,9 @@ mod tests {
             },
             text: "Check it".into(),
             request_revision: Some(1),
+            round: Some(1),
+            history: Vec::new(),
+            linked_to: None,
             legacy_locked: false,
             status: NoteStatus::Answered,
             screenshot: false,
@@ -1051,6 +1169,19 @@ mod tests {
 
         frame.accept_capture("n1".into(), new_epoch, capture(2));
         assert_eq!(frame.capture("n1").map(|png| png[0]), Some(2));
+
+        frame.invalidate_capture("n1");
+        frame.notes[0].round = Some(2);
+        assert!(
+            frame.uncaptured().is_empty(),
+            "a carried answer loads only on demand"
+        );
+        frame.notes[0].round = Some(1);
+        frame.notes[0].answer.as_mut().unwrap().screenshot = false;
+        assert!(
+            frame.uncaptured().is_empty(),
+            "a missing PNG is never requested"
+        );
     }
 
     /// #955: the panel lists the active tab's notes apart from the others'.
@@ -1069,6 +1200,9 @@ mod tests {
             },
             text: "Check it".into(),
             request_revision: Some(1),
+            round: Some(1),
+            history: Vec::new(),
+            linked_to: None,
             legacy_locked: false,
             status,
             screenshot: false,

@@ -1932,7 +1932,8 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    agent picks it up. Save checks the `request_revision` from `list_notes`,
    independent of the page revision. A changed open note wakes the agent
    once. If pickup wins the race, the person can keep the unsent text as
-   a separate private draft with `follow_up_note`.
+   a separate private draft with `follow_up_note`. After the person sends
+   it, agents see the source note as `linked_to`.
 4. The agent reads the note and calls `acknowledge_note_at` with that
    request revision before acting. Listing or claiming a tab leaves the
    note open. If the revision changed, read it again before pickup.
@@ -1955,9 +1956,22 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    The element is looked for only on the note's page: its URL without the
    fragment or tracking parameters (`utm_*`, `gclid`, ...). On another page
    the answer fails with `wrong_page`, naming the note's URL, and captures
-   nothing; navigate back, then answer.
-6. The person resolves the note, or reopens it (`open` again, keeping the
-   last answer).
+   nothing; navigate back, then answer. If the PNG would exceed the
+   workspace's image budget, the answer text is saved with the screenshot
+   marked unavailable.
+6. On an answered or resolved note, the person can use
+   `reply_note(note, request_revision, text)` to open a new round on the same
+   note and move the previous request and answer into its history.
+   `reopen_note` starts a new round with the same request text and keeps the
+   last answer visible until the agent answers again. A note holds up to 64
+   rounds.
+
+MCP `notes` shows the current request and earlier rounds in chronological
+order. Use the current `request_revision` to acknowledge or answer. All
+rounds share the original pin capture (`note_image` with `image: "pinned"`).
+With `image: "answer"`, omit `round` for the latest answer or pass an earlier
+round number for its PNG. If a capture is unavailable, read the answer text
+in `notes`. SDK callers can read earlier captures with `note_round_image`.
 
 With the `markers` capability, `Client::set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists
@@ -1996,9 +2010,10 @@ tab or the connection ended its claims. The agent then reads `notes`, and
 claims again after a loss.
 
 The server also declares the Claude Code channel capability
-(`experimental["claude/channel"]`). A note the person sends, edits or reopens, and
-every `notes_missed`, is followed by a `notifications/claude/channel` event,
-so Claude Code starts a turn without chat input. The agent's own
+(`experimental["claude/channel"]`). When the person sends, edits, reopens or
+replies to a note, the server sends `notifications/claude/channel` so Claude
+Code starts a turn without chat input. It also sends that event after
+`notes_missed`. The agent's own
 acknowledgements and answers send none. The event includes ids, status and
 the request revision when available. Read the text with `notes`. Other clients ignore it.
 Custom channels are a development feature in Claude Code, enabled per
@@ -2022,7 +2037,8 @@ clast-browser notes watch [--tab TAB] [--once] [--json]
 ```
 
 It prints one line per open request revision, starting with the notes already
-open. Sending, editing or reopening a note gives it a new request revision.
+open. Sending, editing, reopening or replying gives the note a new request
+revision.
 The line is `note<TAB>ID<TAB>TAB<TAB>open<TAB>REVISION`. With `--json` it is
 `{"event":"note_changed","note":"n1","tab":"t1","status":"open","request_revision":2}`.
 Older services omit the revision in both formats. It

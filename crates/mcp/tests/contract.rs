@@ -3397,6 +3397,107 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     );
     let err = agent.err("note_ack", json!({ "note": "n99" })).await;
     assert!(err.starts_with("unknown_note: "), "{err}");
+
+    let reply = person
+        .reply_note(
+            &note.note,
+            resolved.request_revision.unwrap(),
+            "also give it more padding",
+        )
+        .await
+        .unwrap();
+    let listed = agent.ok("notes", json!({})).await;
+    let (current, history) = listed.split_once("earlier rounds (oldest first):").unwrap();
+    assert!(current.contains("round: 2"), "{listed}");
+    assert!(current.contains("request_revision: 3"), "{listed}");
+    assert!(
+        current.contains("the person wrote: also give it more padding"),
+        "{listed}"
+    );
+    assert!(
+        history.contains("round 1 (resolved), request_revision: 2"),
+        "{listed}"
+    );
+    assert!(
+        history.contains("the person wrote: make this button bigger"),
+        "{listed}"
+    );
+    assert!(history.contains("made it bigger"), "{listed}");
+
+    let (err, archived) = agent
+        .tool(
+            "note_image",
+            json!({ "note": note.note, "image": "answer", "round": 1 }),
+        )
+        .await;
+    assert!(!err, "{archived:?}");
+    assert_eq!(archived, capture);
+    let (err, same_pin) = agent
+        .tool(
+            "note_image",
+            json!({ "note": note.note, "image": "pinned" }),
+        )
+        .await;
+    assert!(!err, "{same_pin:?}");
+    assert_eq!(same_pin, pinned);
+    let err = agent
+        .err(
+            "note_image",
+            json!({ "note": note.note, "image": "answer" }),
+        )
+        .await;
+    assert!(err.starts_with("note_state: "), "{err}");
+    for (image, round) in [("pinned", 1), ("answer", 0)] {
+        let err = agent
+            .err(
+                "note_image",
+                json!({ "note": note.note, "image": image, "round": round }),
+            )
+            .await;
+        assert!(err.starts_with("bad_request: "), "{err}");
+    }
+
+    let revision = reply.request_revision.unwrap();
+    agent
+        .ok(
+            "note_ack",
+            json!({ "note": note.note, "request_revision": revision }),
+        )
+        .await;
+    agent
+        .ok(
+            "note_answer",
+            json!({ "note": note.note, "request_revision": revision, "text": "added padding" }),
+        )
+        .await;
+    person.reopen_note(&note.note).await.unwrap();
+    let listed = agent.ok("notes", json!({})).await;
+    let (current, history) = listed.split_once("earlier rounds (oldest first):").unwrap();
+    assert!(current.contains("round: 3"), "{listed}");
+    assert!(current.contains("answer from round 2"), "{listed}");
+    let (first, second) = history.split_once("round 2 (answered)").unwrap();
+    assert!(first.contains("made it bigger"), "{listed}");
+    assert!(second.contains("added padding"), "{listed}");
+
+    let draft = person
+        .follow_up_note(&note.note, "try this on narrow screens")
+        .await
+        .unwrap();
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(!listed.contains("try this on narrow screens"), "{listed}");
+    person.send_notes().await.unwrap();
+    let listed = agent.ok("notes", json!({})).await;
+    let (_, follow_up) = listed
+        .split_once(&format!("note {} (open)", draft.note))
+        .unwrap();
+    assert!(
+        follow_up.contains(&format!("linked_to: {}", note.note)),
+        "{listed}"
+    );
+    assert!(
+        follow_up.contains("the person wrote: try this on narrow screens"),
+        "{listed}"
+    );
 }
 
 #[tokio::test]
