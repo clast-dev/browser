@@ -16,7 +16,15 @@ const MAX_PIXELS: f64 = 1920.0 * 1080.0;
 const MEASURE: &str = r#"function () {
     HELPERS;
     if (!this.isConnected) return '"detached"';
-    if (this.ownerDocument !== document || transformedBy(this)) return '"unsupported"';
+    if (this.ownerDocument !== document) return '"unsupported"';
+    for (let n = this; n; n = up(n)) {
+        const s = getComputedStyle(n);
+        if (s.rotate !== "none" || s.perspective !== "none" || s.offsetPath !== "none") return '"unsupported"';
+        if (s.transform !== "none") {
+            const m = new DOMMatrixReadOnly(s.transform);
+            if (!m.is2D || m.b || m.c) return '"unsupported"';
+        }
+    }
 
     let pointer = globalThis.__clastRecordingPointer;
     const now = performance.now();
@@ -74,14 +82,22 @@ const MEASURE: &str = r#"function () {
     const {offsetLeft: x, offsetTop: y, width: vw, height: vh} = visualViewport;
     if (left < x || top < y || left + width > x + vw || top + height > y + vh) return '"offscreen"';
 
-    for (let n = up(this); n && n !== document.documentElement; n = up(n)) {
+    let position = getComputedStyle(this).position;
+    for (let n = up(this); n && n !== document.documentElement && n !== document.body; n = up(n)) {
         const s = getComputedStyle(n);
-        if (s.display === "contents" || (s.overflowX === "visible" && s.overflowY === "visible")) continue;
+        if (s.display === "contents") continue;
+        const contains = s.transform !== "none" || s.scale !== "none" || s.translate !== "none" ||
+            s.filter !== "none" || /paint|layout|strict|content/.test(s.contain);
+        if (!contains && (position === "fixed" || (position === "absolute" && s.position === "static"))) continue;
+        position = s.position;
+        if (s.display === "inline" || (s.overflowX === "visible" && s.overflowY === "visible")) continue;
         const box = n.getBoundingClientRect();
-        const clipX = box.left + n.clientLeft;
-        const clipY = box.top + n.clientTop;
-        if ((s.overflowX !== "visible" && (left < clipX || left + width > clipX + n.clientWidth)) ||
-            (s.overflowY !== "visible" && (top < clipY || top + height > clipY + n.clientHeight))) {
+        const scaleX = n.offsetWidth ? box.width / n.offsetWidth : 1;
+        const scaleY = n.offsetHeight ? box.height / n.offsetHeight : 1;
+        const clipX = box.left + n.clientLeft * scaleX;
+        const clipY = box.top + n.clientTop * scaleY;
+        if ((s.overflowX !== "visible" && (left < clipX || left + width > clipX + n.clientWidth * scaleX)) ||
+            (s.overflowY !== "visible" && (top < clipY || top + height > clipY + n.clientHeight * scaleY))) {
             return '"offscreen"';
         }
     }
@@ -143,6 +159,12 @@ impl Shared {
             refs.recording_node(r)?
         };
         let _capture = tab.capture.lock().await;
+        if tab.pressed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::NotInteractable(
+                r.to_owned(),
+                "dragging".into(),
+            ));
+        }
         let group = "clast-recording";
         let _release = Undo::new(
             &self.cdp,

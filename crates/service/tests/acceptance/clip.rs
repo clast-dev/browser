@@ -21,12 +21,21 @@ const PAGE: &str = r#"<!doctype html>
   #show { top: 50px; }
   #resize { top: 90px; }
 </style>
-<button id="target">Capture</button>
+<button id="target" draggable="true">Capture</button>
 <button class="control" id="hide">Hide</button>
 <button class="control" id="show">Show</button>
 <button class="control" id="resize">Resize and scroll</button>
 <script>
   const target = document.querySelector('#target');
+  target.addEventListener('dragstart', e => {
+    e.dataTransfer.setData('text/plain', 'clip');
+    document.title = 'dragging';
+  });
+  document.body.addEventListener('dragover', e => e.preventDefault());
+  document.body.addEventListener('drop', e => {
+    e.preventDefault();
+    document.title = e.dataTransfer.getData('text/plain');
+  });
   target.addEventListener('click', () => target.classList.add('clicked'));
   document.querySelector('#hide').addEventListener('click', () => target.classList.add('away'));
   document.querySelector('#show').addEventListener('click', () => target.classList.remove('away'));
@@ -146,6 +155,58 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     let live = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
     assert_eq!(live.css_size, Some(viewport));
     assert!(viewport[0] > 260. && viewport[1] > 120.);
+    let (width, _, pixels) = decode(&live.image);
+    assert_eq!(pixels[0], [222, 23, 73], "crop leaked into the viewport");
+    assert!(width > 260);
+    driver
+        .drive(
+            &session,
+            &tab,
+            DriveInput::Down {
+                x: 110.,
+                y: 108.,
+                count: 1,
+            },
+        )
+        .await
+        .unwrap();
+    for x in [130., 160., 190.] {
+        driver
+            .drive(
+                &session,
+                &tab,
+                DriveInput::Move {
+                    x,
+                    y: 108.,
+                    pressed: true,
+                },
+            )
+            .await
+            .unwrap();
+        let held = sampler.clip_frame(&session, &tab, &reference).await;
+        assert_eq!(
+            held.err().and_then(|e| e.code()),
+            Some(ErrorCode::NotInteractable)
+        );
+        tokio::time::sleep(Duration::from_millis(170)).await;
+    }
+    driver
+        .drive(
+            &session,
+            &tab,
+            DriveInput::Up {
+                x: 190.,
+                y: 108.,
+                count: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent.tab_info(&tab).await.unwrap().title.text, "clip");
+    sampler
+        .clip_frame(&session, &tab, &reference)
+        .await
+        .unwrap();
     drop(watch);
 
     driver

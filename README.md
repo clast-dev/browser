@@ -1795,7 +1795,8 @@ recording. The bar shows the elapsed time and a **Stop** button.
 
 The clip follows the element as it moves or changes size. Keep it fully
 visible. When it leaves the page view, recording pauses and the last picture
-holds until the element returns. The rectangle includes anything drawn over
+holds until the element returns. In watched Chromium, sampling also pauses
+while you drag, to keep the page's pointer events working. The rectangle includes anything drawn over
 the element. Check for private content before sharing. A single marker shows
 page input from either the person or the agent, with a ring for clicks.
 The recorder does not read the desktop pointer or record audio.

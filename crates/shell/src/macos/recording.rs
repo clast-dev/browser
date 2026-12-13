@@ -89,6 +89,14 @@ async fn record(
             Ok(Ok(shot)) if shot.revision == revision => shot,
             Ok(Ok(_)) => return "Page changed".into(),
             Ok(Err(Error::Service(e)))
+                if e.code == ErrorCode::NotInteractable && e.message.ends_with("dragging") =>
+            {
+                let _ = progress.try_send(Progress::Status(
+                    "Paused · release the pointer to resume".into(),
+                ));
+                continue;
+            }
+            Ok(Err(Error::Service(e)))
                 if e.code == ErrorCode::NotInteractable
                     && (e.message.ends_with("offscreen") || e.message.ends_with("moving")) =>
             {

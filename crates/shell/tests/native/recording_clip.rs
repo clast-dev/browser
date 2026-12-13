@@ -133,6 +133,23 @@ async fn finish_review(
     })
     .await;
     wait_for_next_frame(cx, window).await;
+    if engine == "chromium" {
+        // A cropped screenshot can temporarily shift the viewport origin
+        // without changing its dimensions. Check the actual clicked button.
+        let bytes = cx.read_entity(shell, |shell, _| shell.watched_frame().unwrap().clone());
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        let offset = (info.height as usize / 2 - 16) * info.line_size
+            + info.width as usize / 2 * info.color_type.samples();
+        assert_eq!(
+            &pixels[offset..offset + 3],
+            &[37, 73, 164],
+            "button moved out of the viewport center"
+        );
+    }
     capture(
         &view.window().unwrap(),
         &format!("recording-{engine}-active"),
@@ -220,7 +237,15 @@ pub(super) async fn check(
         })
     })
     .await;
+    let active = cx.read_entity(shell, |shell, _| {
+        shell.frame().active().unwrap().tab.clone()
+    });
     wait_for_next_frame(cx, window).await;
+    super::tab_control(&view);
+    super::wait_for_lease(cx, shell, &active, true).await;
+    wait_for_next_frame(cx, window).await;
+    super::tab_control(&view);
+    super::wait_for_lease(cx, shell, &active, false).await;
     click_center(&page);
     let mut title = String::new();
     for _ in 0..120 {

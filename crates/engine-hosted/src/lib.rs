@@ -346,6 +346,9 @@ struct Tab {
     base: u64,
     host_revision: u64,
     ref_epoch: u64,
+    /// Only a recording can reuse this node after control changes hands.
+    /// Ordinary interaction refs still expire on every hand back.
+    recording: Option<(String, u64, String)>,
     can_go_back: bool,
     can_go_forward: bool,
     /// The host tore the view down; the next call that needs the page
@@ -395,6 +398,7 @@ impl Tab {
             base: 0,
             host_revision: 0,
             ref_epoch,
+            recording: None,
             can_go_back: false,
             can_go_forward: false,
             asleep: false,
@@ -692,6 +696,7 @@ impl HostedContext {
             tab.base = tab.revision;
             tab.host_revision = 0;
             tab.ref_epoch = ref_epoch;
+            tab.recording = None;
             tab.asleep = false;
             tab.unopened = false;
             tab.can_go_back = false;
@@ -883,6 +888,22 @@ impl Shared {
         let calls = host.calls.clone();
         // A ref names an element of the host that issued it.
         let reference = match &mut op {
+            wire::HostOp::Screenshot {
+                area: wire::Area::Recording(r),
+            } => {
+                let state = st.tab(tab)?;
+                let own = match &state.recording {
+                    Some((pinned, rev, own)) if pinned == r && *rev == state.revision => {
+                        own.clone()
+                    }
+                    _ => {
+                        let own = resolve_ref(r, &suffix).map_err(|e| unrun(e, capability))?;
+                        state.recording = Some((r.clone(), state.revision, own.clone()));
+                        own
+                    }
+                };
+                Some(std::mem::replace(r, own))
+            }
             wire::HostOp::SetMarkers { markers } => {
                 markers.retain_mut(|marker| {
                     let Ok(r) = resolve_ref(&marker.r#ref, &suffix) else {
@@ -917,7 +938,7 @@ impl Shared {
                 root: Some(r#ref), ..
             }
             | wire::HostOp::Screenshot {
-                area: wire::Area::Element(r#ref) | wire::Area::Recording(r#ref),
+                area: wire::Area::Element(r#ref),
             } => {
                 let own = resolve_ref(r#ref, &suffix).map_err(|e| unrun(e, capability))?;
                 Some(std::mem::replace(r#ref, own))

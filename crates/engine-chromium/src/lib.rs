@@ -4327,6 +4327,17 @@ impl Context for ChromiumContext {
             Area::Viewport => None,
             _ => Some(tab.busy.lock().await),
         };
+        // A clipped screenshot temporarily changes the compositor's origin.
+        // Never sample the viewport during that override or a live drag.
+        let _viewport = if matches!(area, Area::Viewport) {
+            let guard = tab.capture.lock().await;
+            if tab.pressed.load(Ordering::Relaxed) {
+                return Err(EngineError::CannotCapture("pointer button held".into()));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
         // what lies outside the viewport instead of leaving it blank.
@@ -5438,6 +5449,10 @@ mod tests {
         let [x, y, _pressed] = scrolled.element.unwrap().pointer.unwrap();
         assert_eq!([x, y], [40.0, 55.0]);
         eval("scrollTo(0, 100)").await;
+
+        eval("document.querySelector('button').style.transform='scale(1.5)'").await;
+        assert_red_crop(&take().await.unwrap(), (120, 90));
+        eval("document.querySelector('button').style.transform='none'").await;
 
         // Handing back clears interaction refs. The recorder still has the
         // same DOM node and observes its current position and size.
