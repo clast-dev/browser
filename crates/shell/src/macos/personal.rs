@@ -1,7 +1,7 @@
 //! Personal tabs never receive a workspace token. Only this window has
 //! the sender for its Chromium process and the input channel for its view.
 use super::*;
-use clast_browser_view::personal::{Personal, TabId, TabInfo};
+use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
 
 pub(super) enum Request {
     Open,
@@ -11,17 +11,22 @@ pub(super) enum Request {
 }
 
 pub(super) enum Reply {
+    NavigationFailed(Tab, String),
     Opened(Tab),
     Closed(Tab),
     Failed(String),
     Exited,
 }
 
-pub(super) fn start(dir: Option<PathBuf>, updates: mpsc::Sender<Update>) -> mpsc::Sender<Request> {
+pub(super) fn start(
+    dir: Option<PathBuf>,
+    updates: mpsc::Sender<Update>,
+) -> (mpsc::Sender<Request>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel(32);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut runtime = dir.map(Personal::new);
         let mut stream: Option<(Tab, Stream)> = None;
+        let mut loads = std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
         while let Some(request) = rx.recv().await {
             let Some(browser) = runtime.as_mut() else {
                 let _ = updates
@@ -33,6 +38,9 @@ pub(super) fn start(dir: Option<PathBuf>, updates: mpsc::Sender<Update>) -> mpsc
             };
             if browser.exited() {
                 stream = None;
+                for (_, task) in loads.drain() {
+                    task.abort();
+                }
                 browser.shutdown().await;
                 let _ = updates.send(Update::Personal(Reply::Exited)).await;
                 if !matches!(request, Request::Open) {
@@ -45,6 +53,9 @@ pub(super) fn start(dir: Option<PathBuf>, updates: mpsc::Sender<Update>) -> mpsc
                     .await
                     .map(|id| Some(Reply::Opened(Tab(id.0)))),
                 Request::Close(tab) => {
+                    if let Some(task) = loads.remove(&tab.0) {
+                        task.abort();
+                    }
                     if stream.as_ref().is_some_and(|(active, _)| active == &tab) {
                         stream = None;
                     }
@@ -68,15 +79,19 @@ pub(super) fn start(dir: Option<PathBuf>, updates: mpsc::Sender<Update>) -> mpsc
                     let Some(context) = browser.context() else {
                         continue;
                     };
-                    match action {
-                        Action::Submit(tab, url) => context.navigate(&TabId(tab.0), &url).await,
-                        Action::Back(tab) => context.back(&TabId(tab.0)).await,
-                        Action::Forward(tab) => context.forward(&TabId(tab.0)).await,
-                        Action::Reload(tab) => context.reload(&TabId(tab.0)).await,
+                    let tab = match &action {
+                        Action::Submit(tab, _)
+                        | Action::Back(tab)
+                        | Action::Forward(tab)
+                        | Action::Reload(tab) => tab.clone(),
                         _ => unreachable!("only personal navigation reaches this channel"),
+                    };
+                    if let Some(previous) = loads.remove(&tab.0) {
+                        previous.abort();
                     }
-                    .map(|()| None)
-                    .map_err(|e| e.to_string())
+                    let load = navigate(context.clone(), tab.clone(), action, updates.clone());
+                    loads.insert(tab.0, tokio::spawn(load));
+                    continue;
                 }
             };
             if let Some(reply) = result.unwrap_or_else(|e| Some(Reply::Failed(e)))
@@ -86,11 +101,39 @@ pub(super) fn start(dir: Option<PathBuf>, updates: mpsc::Sender<Update>) -> mpsc
             }
         }
         drop(stream);
+        for task in loads.into_values() {
+            task.abort();
+        }
         if let Some(browser) = runtime.as_mut() {
             browser.shutdown().await;
         }
     });
-    tx
+    (tx, task)
+}
+
+// Loads may wait on the network. The window must still be able to switch
+// tabs, close this one, or replace its pending navigation.
+async fn navigate(
+    context: Arc<PersonalContext>,
+    tab: Tab,
+    action: Action,
+    updates: mpsc::Sender<Update>,
+) {
+    let id = TabId(tab.0.clone());
+    let result = match action {
+        Action::Submit(_, url) => context.navigate(&id, &url).await,
+        Action::Back(_) => context.back(&id).await,
+        Action::Forward(_) => context.forward(&id).await,
+        Action::Reload(_) => context.reload(&id).await,
+        _ => unreachable!("only personal navigation reaches this channel"),
+    };
+    match result {
+        Ok(()) | Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => {}
+        Err(error) => {
+            let reply = Reply::NavigationFailed(tab, error.to_string());
+            let _ = updates.send(Update::Personal(reply)).await;
+        }
+    }
 }
 
 pub(super) struct Page {
@@ -105,6 +148,9 @@ impl Page {
 }
 
 pub(super) struct Ui {
+    requests: Option<mpsc::Sender<Request>>,
+    _quit: Option<gpui::Subscription>,
+    _blur: gpui::Subscription,
     pub(super) tabs: Vec<Page>,
     pub(super) address: Entity<InputState>,
     pub(super) opening: bool,
@@ -112,6 +158,24 @@ pub(super) struct Ui {
 }
 
 impl Ui {
+    pub(super) fn connect(
+        &mut self,
+        (tx, task): (mpsc::Sender<Request>, tokio::task::JoinHandle<()>),
+        cx: &mut Context<Shell>,
+    ) {
+        self.requests = Some(tx);
+        let mut task = Some(task);
+        self._quit = Some(cx.on_app_quit(move |shell, _| {
+            shell.personal.requests.take();
+            let pending = task.take();
+            async move {
+                if let Some(pending) = pending {
+                    let _ = pending.await;
+                }
+            }
+        }));
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL"));
         let events = cx.subscribe_in(&address, window, |shell, _, event, window, cx| {
@@ -125,7 +189,15 @@ impl Ui {
                 shell.submit_personal(window, cx);
             }
         });
+        let blur = cx.on_focus_out(
+            &address.read(cx).focus_handle(cx),
+            window,
+            |shell, _, window, cx| shell.restore_personal_address(window, cx),
+        );
         Self {
+            requests: None,
+            _quit: None,
+            _blur: blur,
             tabs: vec![],
             address,
             opening: false,
@@ -135,6 +207,32 @@ impl Ui {
 }
 
 impl Shell {
+    pub(super) fn restore_personal_address(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.personal_tab() else {
+            return;
+        };
+        let Some(page) = self.personal.tabs.iter().find(|p| &p.tab == tab) else {
+            return;
+        };
+        let url = page.info.as_ref().map_or("", visible_url);
+        if self.personal.address.read(cx).value().as_ref() != url {
+            self.personal
+                .address
+                .update(cx, |field, cx| field.set_value(url.to_owned(), window, cx));
+        }
+    }
+
+    pub(super) fn send_personal(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
+        let sent = self
+            .personal
+            .requests
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(request).is_ok());
+        self.error = (!sent).then(|| "Chromium is busy. Try again.".to_owned());
+        cx.notify();
+        sent
+    }
+
     pub(super) fn personal_tab(&self) -> Option<&Tab> {
         self.watching
             .as_ref()
@@ -143,13 +241,13 @@ impl Shell {
     }
 
     pub(super) fn open_personal(&mut self, cx: &mut Context<Self>) {
-        if !self.personal.opening && self.send(Command::Personal(Request::Open), cx) {
+        if !self.personal.opening && self.send_personal(Request::Open, cx) {
             self.personal.opening = true;
         }
     }
 
     pub(super) fn close_personal(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.send(Command::Personal(Request::Close(tab)), cx);
+        self.send_personal(Request::Close(tab), cx);
     }
 
     pub(super) fn select_personal(
@@ -170,7 +268,7 @@ impl Shell {
             return;
         }
         let (watch, start) = Watching::personal(tab);
-        if !self.send(Command::Personal(Request::Show(start)), cx) {
+        if !self.send_personal(Request::Show(start), cx) {
             return;
         }
         self.stop_watching(cx);
@@ -206,10 +304,7 @@ impl Shell {
         };
         match submission_url(&text, &search_engine(self.preferences.as_deref())) {
             Ok(url) => {
-                if self.send(
-                    Command::Personal(Request::Navigate(Action::Submit(tab, url))),
-                    cx,
-                ) {
+                if self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx) {
                     self.focus.focus(window, cx);
                 }
             }
@@ -239,6 +334,11 @@ impl Shell {
                     if let Some(page) = self.personal.tabs.last() {
                         self.select_personal(page.tab.clone(), window, cx);
                     }
+                }
+            }
+            Reply::NavigationFailed(tab, error) => {
+                if self.personal_tab() == Some(&tab) {
+                    self.error = Some(format!("Chromium: {error}"));
                 }
             }
             Reply::Failed(error) => {
@@ -275,7 +375,10 @@ impl Shell {
         };
         if page.info.as_ref().is_none_or(|old| old.url != info.url) {
             self.personal.address.update(cx, |field, cx| {
-                if !field.focus_handle(cx).is_focused(window) {
+                let editing = field.focus_handle(cx).is_focused(window)
+                    && (field.value().as_ref() != page.info.as_ref().map_or("", visible_url)
+                        || field.marked_text_range(window, cx).is_some());
+                if !editing {
                     field.set_value(visible_url(&info).to_owned(), window, cx);
                 }
             });
@@ -303,7 +406,7 @@ mod tests {
         let profile = state.path().join("personal-chromium");
         std::fs::write(&profile, b"existing data").unwrap();
         let (updates, mut rx) = mpsc::channel(8);
-        let tx = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), updates);
         tx.send(Request::Open).await.unwrap();
         assert!(matches!(
             rx.recv().await,
@@ -323,12 +426,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_navigation_does_not_block_another_tab() {
+        let state = tempfile::tempdir().unwrap();
+        let (updates, mut rx) = mpsc::channel(32);
+        let (tx, task) = start(Some(state.path().to_owned()), updates);
+        tx.send(Request::Open).await.unwrap();
+        let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
+            panic!("open failed")
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tx.send(Request::Navigate(Action::Submit(tab.clone(), url)))
+            .await
+            .unwrap();
+        let (_held, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tx.send(Request::Open).await.unwrap();
+        let Some(Update::Personal(Reply::Opened(second))) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("second tab blocked by first")
+        else {
+            panic!("second open failed")
+        };
+        tx.send(Request::Close(tab.clone())).await.unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(Update::Personal(Reply::Closed(closed))) if closed == tab)
+        );
+        // Quitting with an open tab must stop the actor too.
+        assert_ne!(tab, second);
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(12), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn personal_page_accepts_composition_paste_scroll_and_history_navigation() {
         use super::super::watch::DriveCommand;
         use clast_browser_sdk::DriveInput;
         let state = tempfile::tempdir().unwrap();
         let (updates, mut rx) = mpsc::channel(32);
-        let tx = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
             panic!("open failed")
@@ -396,9 +538,72 @@ mod tests {
             tx.send(Request::Navigate(action)).await.unwrap();
             title(&mut rx, expected).await;
         }
+        let dialog = "data:text/html,<script>document.title=confirm('Continue?')?'accepted':'dismissed'</script>";
+        tx.send(Request::Navigate(Action::Submit(
+            tab.clone(),
+            dialog.into(),
+        )))
+        .await
+        .unwrap();
+        title(&mut rx, "dismissed").await;
         drop(watch);
         tx.send(Request::Close(tab)).await.unwrap();
         while !matches!(rx.recv().await.unwrap(), Update::Personal(Reply::Closed(_))) {}
+    }
+
+    #[gpui::test]
+    fn webkit_changes_do_not_replace_the_personal_page(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let (requests, _rx) = mpsc::channel(8);
+                shell.personal.requests = Some(requests);
+                let tab = Tab("personal".into());
+                shell.frame.opened(Tab("background".into()));
+                shell.personal_reply(Reply::Opened(tab.clone()), window, cx);
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                let info = |url: &str| TabInfo {
+                    url: url.into(),
+                    title: String::new(),
+                    revision: 1,
+                    can_go_back: false,
+                    can_go_forward: false,
+                };
+                shell.personal_page(&slot, info("https://old.test/"), window, cx);
+                shell.focus_address(window, cx);
+                shell.personal_page(&slot, info("https://redirect.test/"), window, cx);
+                assert_eq!(shell.address_text(cx).as_ref(), "https://redirect.test/");
+                shell.personal.address.update(cx, |field, cx| {
+                    field.set_value("unfinished", window, cx);
+                });
+                shell.personal_page(&slot, info("https://final.test/"), window, cx);
+                assert_eq!(shell.address_text(cx).as_ref(), "unfinished");
+                shell.update(Update::Changed(Frame::default()), window, cx);
+                assert_eq!(shell.personal_tab(), Some(&tab));
+                shell.update(Update::Restarting, window, cx);
+                assert_eq!(shell.personal.tabs[0].tab, tab);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.address_has_focus(window, cx));
+                shell.focus_page(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(!shell.address_has_focus(window, cx));
+                assert_eq!(shell.address_text(cx).as_ref(), "https://final.test/");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -411,23 +616,26 @@ mod tests {
         });
         window.update(cx, |shell, window, cx| {
             shell.connected = true;
+            let (requests, mut personal) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
             let tab = Tab("t1".into());
             shell.frame.opened(tab.clone());
             shell.personal.tabs.push(Page::new(tab.clone()));
             shell.select_personal(tab.clone(), window, cx);
             assert!(shell.driving());
             assert!(shell.own_page().is_none());
-            assert!(matches!(commands.try_recv(), Ok(Command::Personal(Request::Show(_)))));
+            assert!(matches!(personal.try_recv(), Ok(Request::Show(_))));
             shell.personal.address.update(cx, |field, cx| {
                 field.set_value("https://example.org/", window, cx);
             });
             shell.submit_personal(window, cx);
-            assert!(matches!(commands.try_recv(), Ok(Command::Personal(Request::Navigate(Action::Submit(id, url)))) if id == tab && url == "https://example.org/"));
+            assert!(matches!(personal.try_recv(), Ok(Request::Navigate(Action::Submit(id, url))) if id == tab && url == "https://example.org/"));
             shell.send(Action::Select(tab.clone()), cx);
             assert!(shell.personal_tab().is_none());
             assert!(matches!(commands.try_recv(), Ok(Command::Browser(Action::Select(id))) if id == tab));
             shell.submit_personal(window, cx);
             assert!(commands.try_recv().is_err());
+            assert!(personal.try_recv().is_err());
         }).unwrap();
     }
 }

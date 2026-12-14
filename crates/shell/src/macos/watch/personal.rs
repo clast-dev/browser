@@ -116,6 +116,14 @@ async fn stream_page(
     updates: &mpsc::Sender<Update>,
 ) -> Result<(), String> {
     loop {
+        if let Ok(Some(kind)) = context.dismiss_dialog(tab).await {
+            let message = format!(
+                "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
+            );
+            if !notify(updates, slot, WatchUpdate::Dialog(false, message)).await {
+                return Ok(());
+            }
+        }
         match context.tab_info(tab).await {
             Ok(info) => {
                 if updates
@@ -143,6 +151,7 @@ async fn stream_page(
                     | TabEventKind::TitleChanged { .. }
                     | TabEventKind::Load(_)
                     | TabEventKind::Missed
+                    | TabEventKind::DialogOpened(_)
                     | TabEventKind::DialogClosed => break,
                     _ => {}
                 },
@@ -205,15 +214,8 @@ impl PersonalDrive {
                 }
                 let update = match response {
                     Ok(update) => update,
-                    Err(EngineError::DialogOpened(dialog) | EngineError::DialogOpen(dialog)) => {
-                        Some(WatchUpdate::Dialog(
-                            false,
-                            format!(
-                                "The personal page opened a JavaScript dialog ({}).",
-                                dialog.kind.name()
-                            ),
-                        ))
-                    }
+                    // The page event handles dialogs, including those from timers.
+                    Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => None,
                     Err(error) => Some(WatchUpdate::DriveFailed(format!(
                         "Your input did not reach the tab: {error}"
                     ))),

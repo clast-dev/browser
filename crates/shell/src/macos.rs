@@ -233,7 +233,6 @@ impl Drop for StatsRead {
 
 enum Command {
     Record(recording::Request),
-    Personal(personal::Request),
     Browser(Action),
     Pairing(PairingCommand),
     SelectOpenedTab {
@@ -398,7 +397,6 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
-        let personal = personal::start(endpoint.state_dir.clone(), updates.clone());
         // The requests the profile host holds for the person, shown now and
         // again whenever they change.
         let mut signins = site_signin::requests();
@@ -424,12 +422,6 @@ async fn drive(
                     let action = match action {
                         None => return Ok(None),
                         Some(Command::Browser(action)) => action,
-                        Some(Command::Personal(request)) => {
-                            if personal.try_send(request).is_err() {
-                                let _ = updates.send(Update::Personal(personal::Reply::Failed("Busy. Try again.".into()))).await;
-                            }
-                            continue;
-                        }
                         Some(Command::SelectOpenedTab { tab, show }) => {
                             if !session.select_now(&tab) {
                                 // The operation's event can reach the host
@@ -1286,8 +1278,6 @@ impl Shell {
             }
         }
         self.connected = false;
-        self.personal.tabs.clear();
-        self.personal.opening = false;
         self.sessions.waking = None;
         self.sessions.reviving.clear();
         // The next workspace reuses tab ids; an offer must not follow one.
@@ -1309,9 +1299,11 @@ impl Shell {
         self.usage = usage::UsageUi::default();
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
-        self.watching = None;
+        if self.personal_tab().is_none() {
+            self.watching = None;
+            self.watch_view.clear();
+        }
         self.stop_showing();
-        self.watch_view.clear();
         for tab in &mut self.frame.tabs {
             tab.held_by_you = false;
         }
@@ -1411,6 +1403,7 @@ impl Shell {
 
     fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.personal_tab().is_some() {
+            self.watch_view.blur();
             focus_chrome(window);
             self.personal.address.update(cx, |state, cx| {
                 state.focus(window, cx);
@@ -1433,8 +1426,11 @@ impl Shell {
 
     fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.personal_tab().is_some() {
+            focus_chrome(window);
             let focus = self.page_keys.read(cx).focus.clone();
             focus.focus(window, cx);
+            self.watch_view.focus_page();
+            self.restore_personal_address(window, cx);
             return;
         }
         if self.connected && self.frame.active().is_some() {
@@ -1736,11 +1732,19 @@ impl Shell {
                     update,
                     WatchUpdate::Driving | WatchUpdate::Clicked | WatchUpdate::Dialog(..)
                 );
-                if landed && self.viewer.is_none() && self.watch_view.page_has_keys() {
+                if landed
+                    && self.viewer.is_none()
+                    && self.watch_view.page_has_keys()
+                    && self
+                        .watching
+                        .as_ref()
+                        .is_some_and(|watch| Arc::ptr_eq(&watch.slot, &slot))
+                {
                     focus_chrome(window);
                     let focus = self.page_keys.read(cx).focus.clone();
                     focus.focus(window, cx);
                     self.watch_view.keys_given();
+                    self.restore_personal_address(window, cx);
                 }
                 if self.watch_update(&slot, update) {
                     cx.notify();
@@ -1750,8 +1754,10 @@ impl Shell {
         };
         let selected =
             self.frame.active().map(|tab| &tab.tab) != frame.active().map(|tab| &tab.tab);
-        // Another tab shown in the window replaces the watched one.
-        if selected && !(selected_by_agent && self.personal_tab().is_some()) {
+        // Explicit WebKit actions already leave Chromium in send(). A
+        // background selection change must not take the person's keyboard.
+        let personal = self.personal_tab().is_some();
+        if selected && !personal {
             self.dismiss_address_suggestions(cx);
             self.stop_watching(cx);
         }
@@ -1761,6 +1767,7 @@ impl Shell {
             self.sync_address(frame.active(), selected, window, cx);
         }
         if selected
+            && !personal
             && let Some(active) = frame.active()
             && let Some(index) = frame.tabs().iter().position(|tab| tab.tab == active.tab)
         {
@@ -1768,6 +1775,8 @@ impl Shell {
         }
         if selected {
             self.recording.stop_local();
+        }
+        if selected && !personal {
             self.close_viewer(window, cx);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
@@ -1793,6 +1802,7 @@ impl Shell {
             self.page.unmount();
             match self.frame.active() {
                 // The person keeps the focus they had, in this window or not.
+                _ if personal => {}
                 Some(_) if selected_by_agent => {}
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
@@ -1935,8 +1945,8 @@ impl Shell {
                     shell.restore_page_after_click(click, window, cx);
                     if let Some(tab) = &personal {
                         if shell.personal_tab() == Some(tab) {
-                            shell.send(
-                                Command::Personal(personal::Request::Navigate(action(tab.clone()))),
+                            shell.send_personal(
+                                personal::Request::Navigate(action(tab.clone())),
                                 cx,
                             );
                         }
@@ -2767,6 +2777,11 @@ fn open_window(
         .as_ref()
         .ok()
         .and_then(|endpoint| endpoint.state_dir.clone());
+    // The personal profile belongs to the window, across service restarts.
+    let personal = {
+        let _entered = runtime.enter();
+        personal::start(preferences.clone(), updates.clone())
+    };
     cx.spawn(async move |_| {
         let (mut endpoint, mut commands, mut reopen) = (endpoint, commands, Reopen::default());
         loop {
@@ -2828,7 +2843,11 @@ fn open_window(
             ..Default::default()
         },
         |window, cx| {
-            let shell = cx.new(|cx| Shell::new(window, cx, actions, changes, preferences));
+            let shell = cx.new(|cx| {
+                let mut shell = Shell::new(window, cx, actions, changes, preferences);
+                shell.personal.connect(personal, cx);
+                shell
+            });
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )

@@ -38,7 +38,9 @@ and session cookies can be lost when the process exits.
 The app renders Chromium frames and sends input directly to the engine.
 The agent service has no token for these tabs. WebKit sign-ins, saved
 login tools, notes and the Web Inspector stay with WebKit. Use **Back to
-WebKit** to leave a Chromium tab running. Close it with ⌘W.
+WebKit** to leave a Chromium tab running. Close it with ⌘W. Personal
+Chromium tabs dismiss JavaScript dialogs automatically. A confirmation
+or prompt gets Cancel, so sites that require OK may need WebKit.
 
 The Chromium runtime can also run on Unix without the Mac window.
 Linux Firefox workspaces remain headless. A personal Firefox tab would

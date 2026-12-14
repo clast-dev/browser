@@ -31,6 +31,16 @@ impl PersonalContext {
         self.0.tab_info(tab).await
     }
 
+    /// The streamed view has no native dialog sheet. Never approve a prompt
+    /// on the person's behalf, or leave the renderer blocked on its answer.
+    pub async fn dismiss_dialog(&self, tab: &TabId) -> EngineResult<Option<&'static str>> {
+        let Some(dialog) = self.0.dialog(tab).await? else {
+            return Ok(None);
+        };
+        self.0.answer_dialog(tab, false, None).await?;
+        Ok(Some(dialog.kind.name()))
+    }
+
     pub async fn navigate(&self, tab: &TabId, url: &str) -> EngineResult<()> {
         self.0.navigate(tab, url).await
     }

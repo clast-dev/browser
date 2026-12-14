@@ -734,13 +734,17 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
 }
 
 fn file_action(cx: &mut AsyncApp, env: &Env<'_>, title: &str) {
+    menu_action(cx, env, "File", title);
+}
+
+fn menu_action(cx: &mut AsyncApp, env: &Env<'_>, menu_name: &str, title: &str) {
     env.window
         .update(cx, |_, window, cx| {
             let file = cx
                 .get_menus()
                 .unwrap()
                 .into_iter()
-                .find(|menu| menu.name == "File")
+                .find(|menu| menu.name == menu_name)
                 .unwrap();
             let action = file
                 .items
@@ -751,7 +755,7 @@ fn file_action(cx: &mut AsyncApp, env: &Env<'_>, title: &str) {
                     }
                     _ => None,
                 })
-                .expect("File menu action");
+                .expect("menu action");
             assert!(window.is_action_available(action.as_ref(), cx), "{title}");
             window.dispatch_action(action, cx);
         })
@@ -810,6 +814,33 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) 
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.);
     send_key(native, "h", 4);
+    wait_for(cx, "first personal key", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).ends_with("#h").then_some(())
+        })
+    })
+    .await;
+    menu_action(cx, env, "View", "Focus Address Bar");
+    wait_for(cx, "focus personal address", |cx| {
+        env.window
+            .update(cx, |_, window, cx| {
+                env.shell
+                    .read(cx)
+                    .address_has_focus(window, cx)
+                    .then_some(())
+            })
+            .unwrap()
+    })
+    .await;
+    menu_action(cx, env, "View", "Focus Page");
+    wait_for(cx, "return focus to personal page", |cx| {
+        env.window
+            .update(cx, |_, window, cx| {
+                (!env.shell.read(cx).address_has_focus(window, cx)).then_some(())
+            })
+            .unwrap()
+    })
+    .await;
     send_key(native, "i", 34);
     wait_for(cx, "personal form input", |cx| {
         cx.read_entity(&env.shell, |shell, cx| {

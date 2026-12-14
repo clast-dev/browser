@@ -1051,7 +1051,14 @@ impl WatchView {
         }
     }
 
-    /// Keys stay with the window until the person clicks the frame again.
+    pub(super) fn focus_page(&mut self) {
+        let Some(shown) = &self.shown else { return };
+        shown.target.borrow_mut().focus.keys = true;
+        self.keys.page.set(true);
+        self.keys_given();
+    }
+
+    /// Keys stay with the window until the person focuses the frame again.
     pub(super) fn blur(&mut self) {
         if let Some(shown) = &self.shown {
             let mut target = shown.target.borrow_mut();
