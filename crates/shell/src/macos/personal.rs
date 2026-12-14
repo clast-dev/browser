@@ -272,6 +272,14 @@ impl Shell {
             .map(|w| &w.tab)
     }
 
+    pub(super) fn leave_watch(&mut self, cx: &mut Context<Self>) {
+        if self.personal_tab().is_some() && self.frame.active().is_none() {
+            self.open_webkit_tab(cx);
+        } else {
+            self.stop_watching(cx);
+        }
+    }
+
     pub(super) fn open_default_tab(&mut self, cx: &mut Context<Self>) {
         if !self.can_act() {
             return;

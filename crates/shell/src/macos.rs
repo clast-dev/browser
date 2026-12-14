@@ -2599,13 +2599,19 @@ impl Render for Shell {
                                                 Button::new("stop-watching")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label(if chromium.is_some() {
-                                                        "Back to WebKit"
-                                                    } else {
-                                                        "Stop watching"
-                                                    })
+                                                    .label(
+                                                        if chromium.is_some()
+                                                            && self.frame.active().is_none()
+                                                        {
+                                                            "New WebKit tab"
+                                                        } else if chromium.is_some() {
+                                                            "Back to WebKit"
+                                                        } else {
+                                                            "Stop watching"
+                                                        },
+                                                    )
                                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                                        shell.stop_watching(cx);
+                                                        shell.leave_watch(cx);
                                                     })),
                                             ),
                                     ),
@@ -3336,6 +3342,32 @@ mod tests {
             start.drive.try_recv(),
             Ok(watch::DriveCommand::CancelComposition)
         );
+    }
+
+    #[gpui::test]
+    fn leaving_personal_chromium_opens_webkit_only_when_missing(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(2);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                shell.watching = Some(Watching::personal(Tab("chromium".into())).0);
+                shell.leave_watch(cx);
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Browser(Action::Open))
+                ));
+                shell.frame.opened(Tab("webkit".into()));
+                shell.watching = Some(Watching::personal(Tab("chromium".into())).0);
+                shell.leave_watch(cx);
+                assert!(shell.personal_tab().is_none());
+                assert!(commands.try_recv().is_err());
+            })
+            .unwrap();
     }
 
     /// #9: a watch shows only its own stream's newest frame, and ends when
