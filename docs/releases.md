@@ -12,6 +12,11 @@ maintainer runs **Actions → Release → Run workflow** on `main`
 | `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), `LICENSE`, `NOTICE`, third-party notices. |
 | `SHA256SUMS`                             | SHA-256 of both.                                                                               |
 
+New builds include `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md` in
+both archives. On macOS, look in `Clast Browser.app/Contents/Resources`.
+On Linux, look beside the executable. Older Mac bundles may contain only
+the third-party notices.
+
 Unpack the Mac zip with Finder or `ditto -x -k`. Plain `unzip` drops
 extended attributes, and with them the signature of the shell script
 `Contents/MacOS/login-clast-browser`, so the bundle then fails
@@ -152,9 +157,8 @@ has never been exercised here.
 
 ## Cost
 
-Every job runs on Blacksmith (the `blacksmith-sh` app is installed for all
-`clast-dev` repositories), so a run spends no GitHub Actions minutes. The macOS
-job uses `blacksmith-6vcpu-macos-15` (Apple M4); the Linux build uses
+Release jobs run on Blacksmith and use its minutes. The macOS job
+uses `blacksmith-6vcpu-macos-15` (Apple M4). The Linux build uses
 `blacksmith-4vcpu-ubuntu-2404`. Blacksmith bills per runner type beyond its
 monthly free minutes; a macOS build takes roughly 15–25 minutes. The nightly
 builds only on days when `main` has a new green commit.

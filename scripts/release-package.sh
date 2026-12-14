@@ -61,6 +61,12 @@ check_version() {
   }
 }
 
+check_notices() {
+  cmp LICENSE "$1/LICENSE"
+  cmp NOTICE "$1/NOTICE"
+  cmp target/THIRD-PARTY-NOTICES.md "$1/THIRD-PARTY-NOTICES.md"
+}
+
 case "$platform" in
   macos)
     [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || {
@@ -96,6 +102,7 @@ case "$platform" in
     ditto -x -k "$zip" "$scratch"
     unpacked="$scratch/Clast Browser.app"
     codesign --verify --strict --deep "$unpacked"
+    check_notices "$unpacked/Contents/Resources"
     check_version "$unpacked/Contents/MacOS/clast-browser"
     if [ "$identity" != - ]; then
       xcrun stapler validate "$unpacked"
@@ -118,6 +125,7 @@ case "$platform" in
     tar -C "$scratch" -czf "$tarball" "$name"
     mkdir "$scratch/check"
     tar -C "$scratch/check" -xzf "$tarball"
+    check_notices "$scratch/check/$name"
     check_version "$scratch/check/$name/clast-browser"
     echo "wrote $tarball"
     ;;
