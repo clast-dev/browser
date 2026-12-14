@@ -134,7 +134,8 @@ impl Mcp {
 
     async fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser-mcp"));
-        cmd.env_remove("CLAST_BROWSER_MODE");
+        cmd.env_remove("CLAST_BROWSER_MODE")
+            .env_remove("CLAST_BROWSER_ENGINE");
         configure(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -513,12 +514,47 @@ async fn mcp_default_mints_headless_quietly_and_visible_explains_unsupported() {
     let mut default = Mcp::start(fixture.state.path()).await;
     assert_eq!(default.ok("tabs", json!({})).await, "no open tabs");
 
+    std::fs::create_dir_all(fixture.state.path().join("files")).unwrap();
+    std::fs::write(
+        fixture.state.path().join("files/settings.toml"),
+        "[sessions]\nengine = 'firefox'\n",
+    )
+    .unwrap();
     let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
     assert_eq!(
         visible.ok("tabs", json!({})).await,
         "No Clast Browser window could open here; working in a headless workspace.\nno open tabs"
     );
     assert_eq!(visible.ok("tabs", json!({})).await, "no open tabs");
+}
+
+#[tokio::test]
+async fn mcp_saved_engine_applies_to_a_new_workspace_after_resume_and_join() {
+    let mut fixture = PairingFixture::start().await;
+    let state = fixture.state.path();
+    let mut first = Mcp::start_keyed(state, Some("existing")).await;
+    assert_eq!(first.ok("tabs", json!({})).await, "no open tabs");
+    drop(first);
+
+    let file = state.join("files/settings.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "[sessions]\nengine = 'firefox'\n").unwrap();
+
+    let mut resumed = Mcp::start_keyed(state, Some("existing")).await;
+    assert_eq!(resumed.ok("tabs", json!({})).await, "no open tabs");
+
+    let mut shown = fixture.hosted(Some("Shell")).await;
+    let mut new = Mcp::start(fixture.state.path()).await;
+    let call = start_tool(&mut new, "tabs").await;
+    let request = shown.request().await;
+    shown.requests.answer_join(request, false).await.unwrap();
+    let reply = new.recv("error for saved engine after join denial").await;
+    assert_eq!(reply["id"], call);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply.to_string().contains("unsupported: Firefox"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]

@@ -132,6 +132,7 @@ use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
     WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
+    workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
@@ -354,16 +355,14 @@ struct RunOptions {
 
 fn run_options(options: &[&str]) -> Option<RunOptions> {
     let mut out = RunOptions::default();
-    let mut engine_seen = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         match *option {
-            "--session" if out.session.is_none() && !engine_seen => {
+            "--session" if out.session.is_none() && out.engine.is_none() => {
                 out.session = Some((*rest.next()?).to_owned());
             }
-            "--engine" if !engine_seen && out.session.is_none() => {
+            "--engine" if out.engine.is_none() && out.session.is_none() => {
                 out.engine = parse_workspace_engine(Some(rest.next()?)).ok()?;
-                engine_seen = true;
             }
             "--tab" if out.tab.is_none() => out.tab = Some((*rest.next()?).to_owned()),
             "--var" => {
@@ -593,7 +592,6 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Ok(());
     }
     if args.first() == Some(&"run") {
-        endpoint.ensure_service().await?;
         return replay(&endpoint, args).await;
     }
     if args.first() == Some(&"journal") {
@@ -602,6 +600,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     if let ["workspace", options @ ..] = args {
         let (engine, show) = workspace_options(options).expect("checked by valid()");
+        let engine = workspace_engine_from_env(engine)?;
         endpoint.ensure_service().await?;
         let token = if show {
             endpoint.test_workspace_token(engine).await?
@@ -802,10 +801,16 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         unreachable!("checked by valid()")
     };
     let o = run_options(options).expect("checked by valid()");
+    let engine = if o.session.is_none() {
+        workspace_engine_from_env(o.engine)?
+    } else {
+        None
+    };
+    endpoint.ensure_service().await?;
     let mut owner = endpoint.journal().await?;
     // Without a session the replay gets a workspace of its own, ended once
     // its receipt is printed.
-    let (session, throwaway) = match (o.session, o.engine) {
+    let (session, throwaway) = match (o.session, engine) {
         (Some(session), _) => (session, false),
         (None, Some(engine)) => (owner.create_workspace_on(engine).await?.workspace, true),
         (None, None) => (owner.create_workspace().await?.workspace, true),
@@ -1130,6 +1135,8 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
             Some(settings::Key::CursorRefActions) => "the next hosted ref action",
             Some(settings::Key::WatchFps | settings::Key::DriveFps) => "the next watch",
             Some(settings::Key::AgentOpen) => "the next agent that joins",
+            Some(settings::Key::AgentEngine) => "the next agent workspace",
+            Some(settings::Key::PersonalEngine) => "the next personal tab",
             _ => "the next clast-browserd start",
         };
         println!("{key} = {value}; takes effect on {when}");

@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Placement, Sizable as _,
+    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
@@ -316,10 +316,10 @@ impl Shell {
     ) -> SettingsUi {
         let mut subscriptions = Vec::new();
         let mut inputs = HashMap::new();
-        for key in Key::ALL
-            .into_iter()
-            .filter(|&key| model::switch_values(key).is_none())
-        {
+        for key in Key::ALL.into_iter().filter(|&key| {
+            model::switch_values(key).is_none()
+                && !matches!(key, Key::PersonalEngine | Key::AgentEngine)
+        }) {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(key.default_text()));
             subscriptions.push(cx.subscribe_in(
                 &input,
@@ -735,6 +735,37 @@ impl Shell {
         page.into_any_element()
     }
 
+    fn engine_choices(row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
+        let key = row.key;
+        let mut choices = div().flex().gap_1();
+        for (value, label) in [
+            ("automatic", "Automatic"),
+            ("webkit", "WebKit"),
+            ("chromium", "Chromium"),
+        ] {
+            choices = choices.child(
+                Button::new(SharedString::from(format!("{}-{value}", key.name())))
+                    .small()
+                    .label(label)
+                    .selected(row.value == value)
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.set_service(key, value, window, cx);
+                    })),
+            );
+        }
+        // A file copied from Linux can still have Firefox selected.
+        if row.value == "firefox" {
+            choices = choices.child(
+                Button::new("linux-firefox")
+                    .small()
+                    .label("Firefox")
+                    .selected(true)
+                    .disabled(true),
+            );
+        }
+        choices.into_any_element()
+    }
+
     fn service_controls(
         &self,
         ui: &SettingsUi,
@@ -752,7 +783,9 @@ impl Shell {
                     .filter(|row| section.keys().contains(&row.key))
                     .map(|row| {
                         let key = row.key;
-                        let control = if let Some((on, off)) = model::switch_values(key) {
+                        let control = if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
+                            Self::engine_choices(row, cx)
+                        } else if let Some((on, off)) = model::switch_values(key) {
                             let shell = cx.entity().downgrade();
                             Switch::new(SharedString::from(key.name()))
                                 .checked(row.value == on)
@@ -779,7 +812,9 @@ impl Shell {
                         };
                         setting_row(
                             model::key_label(key),
-                            Some(if model::applies_live(key) {
+                            Some(if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
+                                model::key_hint(key).to_owned()
+                            } else if model::applies_live(key) {
                                 format!("{} · applies at once", model::key_hint(key))
                             } else {
                                 format!("{} · needs a restart", model::key_hint(key))

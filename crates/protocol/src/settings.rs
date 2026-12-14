@@ -13,6 +13,7 @@
 //! max_loaded = 4              # or "off": no cap
 //!
 //! [sessions]
+//! engine = "automatic"        # new workspaces only: chromium, webkit or firefox
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
 //!
@@ -23,6 +24,7 @@
 //! full_urls = "off"          # or "on"
 //!
 //! [newtab]
+//! engine = "automatic"        # personal Mac tabs: webkit or chromium
 //! scan_ports = "on"           # or "off"
 //! port_range = "3000-9999"    # inclusive
 //!
@@ -80,6 +82,8 @@ pub enum Key {
     WatchFps,
     DriveFps,
     AgentOpen,
+    PersonalEngine,
+    AgentEngine,
     JournalRecord,
     JournalRetention,
     JournalMaxSize,
@@ -92,7 +96,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 22] = [
+    pub const ALL: [Key; 24] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -103,6 +107,8 @@ impl Key {
         Key::PortRange,
         Key::ServiceExitIdleAfter,
         Key::AgentOpen,
+        Key::PersonalEngine,
+        Key::AgentEngine,
         Key::CursorRefActions,
         Key::WatchFps,
         Key::DriveFps,
@@ -133,6 +139,8 @@ impl Key {
             Key::WatchFps => "view.watch_fps",
             Key::DriveFps => "view.drive_fps",
             Key::AgentOpen => "view.agent_open",
+            Key::PersonalEngine => "newtab.engine",
+            Key::AgentEngine => "sessions.engine",
             Key::JournalRecord => "journal.record",
             Key::JournalRetention => "journal.retention",
             Key::JournalMaxSize => "journal.max_size",
@@ -161,6 +169,8 @@ impl Key {
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
+            | Key::PersonalEngine
+            | Key::AgentEngine
             | Key::SearchEngine
             | Key::SearchSuggest
             | Key::HistoryRecordAgents
@@ -189,6 +199,8 @@ impl Key {
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
+            | Key::PersonalEngine
+            | Key::AgentEngine
             | Key::SearchEngine
             | Key::SearchSuggest
             | Key::HistoryRecordAgents
@@ -217,6 +229,7 @@ impl Key {
             Key::WatchFps => "5",
             Key::DriveFps => "60",
             Key::AgentOpen => AGENT_OPEN[0],
+            Key::PersonalEngine | Key::AgentEngine => "automatic",
             Key::JournalRecord => "all",
             Key::JournalRetention => "7d",
             Key::JournalMaxSize => "512MiB",
@@ -272,6 +285,16 @@ impl Key {
             },
             Key::JournalMaxSize => parse_bytes(text).map(Parsed::Bytes),
             Key::SearchEngine => parse_search_engine(text).map(|()| Parsed::Text),
+            Key::PersonalEngine | Key::AgentEngine => match text {
+                "automatic" | "webkit" | "chromium" => Ok(Parsed::Text),
+                "firefox" if self == Key::AgentEngine => Ok(Parsed::Text),
+                _ if self == Key::PersonalEngine => {
+                    Err(format!("wants automatic, webkit or chromium; got {text:?}"))
+                }
+                _ => Err(format!(
+                    "wants automatic, webkit, chromium or firefox; got {text:?}"
+                )),
+            },
             Key::AgentOpen if AGENT_OPEN.contains(&text) => Ok(Parsed::Text),
             Key::AgentOpen => Err(format!("wants {}; got {text:?}", AGENT_OPEN.join(", "))),
         }
@@ -673,6 +696,24 @@ fn write_atomically(state_dir: &Path, path: &Path, text: &str) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_defaults_are_independent_and_limited_to_supported_choices() {
+        let file =
+            File::parse("[newtab]\nengine = 'chromium'\n[sessions]\nengine = 'firefox'").unwrap();
+        let personal = Key::from_name("newtab.engine").unwrap();
+        let agent = Key::from_name("sessions.engine").unwrap();
+        assert_eq!(file.get(personal), Some("chromium"));
+        assert_eq!(file.get(agent), Some("firefox"));
+        assert!(personal.parse("firefox").is_err());
+        for key in [personal, agent] {
+            assert_eq!(key.default_text(), "automatic");
+            for value in ["automatic", "webkit", "chromium"] {
+                assert!(key.parse(value).is_ok());
+            }
+            assert!(key.parse("google").is_err());
+        }
+    }
 
     #[test]
     fn a_file_with_a_retired_key_still_loads() {

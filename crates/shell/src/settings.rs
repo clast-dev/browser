@@ -62,9 +62,7 @@ impl Section {
 
     pub fn description(self) -> &'static str {
         match self {
-            Section::Tabs => {
-                "When idle tabs freeze and sleep, when the browser sleeps, and how many tabs stay loaded."
-            }
+            Section::Tabs => "Choose engines for new tabs and workspaces, and manage idle tabs.",
             Section::Sessions => "How long an agent session lives once no agent is connected.",
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
@@ -89,6 +87,8 @@ impl Section {
     pub fn keys(self) -> &'static [Key] {
         match self {
             Section::Tabs => &[
+                Key::PersonalEngine,
+                Key::AgentEngine,
                 Key::FreezeAfter,
                 Key::UnloadIdleAfter,
                 Key::EngineSleepAfter,
@@ -222,6 +222,8 @@ pub fn key_label(key: Key) -> &'static str {
         Key::KeepSettled => "End settled sessions after",
         Key::AutoAllowJoin => "Let agents join without asking",
         Key::AgentOpen => "When an agent opens a visible tab",
+        Key::PersonalEngine => "Personal tab engine",
+        Key::AgentEngine => "New agent workspace engine",
         Key::CursorRefActions => "Show the cursor for clicks, typing and fills",
         Key::WatchFps => "Frames a second for a watched tab",
         Key::DriveFps => "Frames a second for a tab you drive",
@@ -254,6 +256,8 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::WatchFps => "From 1 to 30",
         Key::DriveFps => "From 1 to 60",
         Key::AgentOpen => "show_inactive, notify or none",
+        Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
+        Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
         Key::AutoAllowJoin
         | Key::CursorRefActions
         | Key::JournalFullUrls
@@ -288,7 +292,13 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 pub fn applies_live(key: Key) -> bool {
     matches!(
         key,
-        Key::CursorRefActions | Key::WatchFps | Key::DriveFps | Key::AgentOpen | Key::SearchEngine
+        Key::CursorRefActions
+            | Key::WatchFps
+            | Key::DriveFps
+            | Key::AgentOpen
+            | Key::SearchEngine
+            | Key::PersonalEngine
+            | Key::AgentEngine
     )
 }
 
@@ -330,7 +340,7 @@ pub fn service_rows(
                     key.env().unwrap_or(key.name()),
                     live.value
                 )),
-                _ if live.value != value => Some(format!(
+                _ if live.value != value && !applies_live(key) => Some(format!(
                     "Applies when the service restarts; it uses {} now",
                     live.value
                 )),
@@ -468,6 +478,8 @@ mod tests {
             live,
             [
                 Key::AgentOpen,
+                Key::PersonalEngine,
+                Key::AgentEngine,
                 Key::CursorRefActions,
                 Key::WatchFps,
                 Key::DriveFps,
@@ -504,7 +516,26 @@ mod tests {
             .iter()
             .filter(|r| Section::Tabs.keys().contains(&r.key));
         let values: Vec<_> = tabs.map(|r| r.value.as_str()).collect();
-        assert_eq!(values, ["60s", "5m", "2m", "6"]);
+        assert_eq!(values, ["60s", "5m", "2m", "6", "automatic", "automatic"]);
+    }
+
+    #[test]
+    fn new_engines_are_saved_separately_and_need_no_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let running = settings::from_file(&settings::File::read(state).unwrap());
+        set_service(state, Key::PersonalEngine, "chromium").unwrap();
+        set_service(state, Key::AgentEngine, "webkit").unwrap();
+        let rows = service_rows(state, Some(&running)).unwrap();
+        for (key, value) in [
+            (Key::PersonalEngine, "chromium"),
+            (Key::AgentEngine, "webkit"),
+        ] {
+            let row = rows.iter().find(|r| r.key == key).unwrap();
+            assert_eq!(row.value, value);
+            assert!(row.pending.is_none());
+            assert!(!Section::Search.keys().contains(&key));
+        }
     }
 
     #[test]
