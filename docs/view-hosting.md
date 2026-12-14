@@ -1,7 +1,7 @@
 # Watched page view: which process hosts it
 
-> Design record from before this repository was public. `#` numbers refer to
-> the earlier private tracker and do not link here.
+> This record predates the standalone Browser project. Its issue numbers
+> refer to the original design work and do not link to issues here.
 
 It closes the open item "Outside the shared service" in
 [embedded-view-prototype.md](embedded-view-prototype.md): how the service drives
