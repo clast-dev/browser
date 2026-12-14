@@ -6,6 +6,9 @@
 //! This suite keeps its own executable because its TCP listener probe
 //! checks the test process's file descriptors.
 
+#[path = "acceptance/clip.rs"]
+mod clip;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

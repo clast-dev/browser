@@ -4,6 +4,8 @@
 pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]
+mod clip;
+#[cfg(any(target_os = "macos", test))]
 mod drive;
 pub mod history;
 #[cfg(target_os = "macos")]

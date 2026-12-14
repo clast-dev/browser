@@ -501,6 +501,7 @@ mod tests {
             result(wire::HostResult::Screenshot {
                 png_base64: "QUJD".into(),
                 element: Some(wire::HostElementShot {
+                    pointer: None,
                     rect,
                     style: style.clone(),
                     content,
@@ -520,6 +521,7 @@ mod tests {
         assert_eq!(
             shot.element,
             Some(clast_browser_engine::ElementShot {
+                pointer: None,
                 scale: 1.0,
                 content,
                 observation

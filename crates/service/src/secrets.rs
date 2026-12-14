@@ -515,6 +515,8 @@ struct TabState {
     typed: HashMap<String, Arc<Redactor>>,
     /// Tabs being recorded, whose video would show what is typed.
     recording: HashSet<String>,
+    /// Dedicated clip connections, including the intervals between frames.
+    clips: HashMap<u64, String>,
     /// Secret workflows running on each tab.
     running: HashMap<String, usize>,
 }
@@ -528,6 +530,12 @@ impl Tabs {
         redactor: &Arc<Redactor>,
     ) -> Result<Running<'_>, ErrorBody> {
         let mut state = lock(&self.state);
+        if state.clips.values().any(|target| target == tab) {
+            return Err(ErrorBody {
+                code: ErrorCode::Busy,
+                message: "Stop recording the element before running a secret workflow.".into(),
+            });
+        }
         if state.recording.contains(tab) {
             return Err(ErrorBody {
                 code: ErrorCode::Busy,
@@ -560,6 +568,21 @@ impl Tabs {
         Ok(())
     }
 
+    /// Called under the same recording lock as the workflow check.
+    pub(crate) fn clip(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        self.may_record(tab)?;
+        lock(&self.state).clips.insert(conn, tab.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn end_clip(&self, conn: u64) {
+        lock(&self.state).clips.remove(&conn);
+    }
+
+    pub(crate) fn clipping(&self, tab: &str) -> bool {
+        lock(&self.state).clips.values().any(|target| target == tab)
+    }
+
     /// The engine started recording `tab`.
     pub(crate) fn started(&self, tab: &str) {
         lock(&self.state).recording.insert(tab.to_owned());
@@ -567,7 +590,8 @@ impl Tabs {
 
     /// Whether any tab is being recorded.
     pub(crate) fn any_recording(&self) -> bool {
-        !lock(&self.state).recording.is_empty()
+        let state = lock(&self.state);
+        !state.recording.is_empty() || !state.clips.is_empty()
     }
 
     /// The engine ended `tab`'s recording, saved or not.
@@ -578,6 +602,7 @@ impl Tabs {
     pub(crate) fn close(&self, tab: &str) {
         let mut state = lock(&self.state);
         state.typed.remove(tab);
+        state.clips.retain(|_, target| target != tab);
         state.recording.remove(tab);
     }
 
@@ -585,6 +610,7 @@ impl Tabs {
     pub(crate) fn clear(&self) {
         let mut state = lock(&self.state);
         state.typed.clear();
+        state.clips.clear();
         state.recording.clear();
     }
 
@@ -954,6 +980,21 @@ mod tests {
 
     /// A recorded tab refuses secret workflows, and a running one refuses
     /// recordings. The service orders the steps under `Tabs::recording`.
+    #[test]
+    fn a_private_clip_blocks_workflows_between_samples_until_its_connection_ends() {
+        let tabs = Tabs::default();
+        let secret = redactor(&["pw"]);
+        tabs.clip(7, "t1").unwrap();
+        tabs.clip(7, "t1").unwrap();
+        assert!(tabs.run("t1", &secret).is_err());
+        assert!(tabs.run("t2", &secret).is_ok());
+        tabs.end_clip(7);
+        assert!(tabs.run("t1", &secret).is_ok());
+        let running = tabs.run("t1", &secret).unwrap();
+        assert!(tabs.clip(7, "t1").is_err());
+        drop(running);
+    }
+
     #[test]
     fn recordings_and_secret_workflows_refuse_each_other() {
         let tabs = Tabs::default();

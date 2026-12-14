@@ -1737,6 +1737,49 @@ impl Client {
         .await
     }
 
+    /// Pick once on an owner's dedicated connection. Dropping the connection
+    /// cancels a pending pick. Input continues over the watch's driver.
+    pub async fn pick_clip(&mut self, session: &str, tab: &Tab) -> Result<(String, u64)> {
+        match self
+            .request(Op::WatchClip {
+                session: session.into(),
+                tab: tab.0.clone(),
+                reference: None,
+            })
+            .await?
+        {
+            Reply::ClipTarget {
+                reference,
+                revision,
+            } => Ok((reference, revision)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// One page-only frame in a watched session, on an owner connection.
+    pub async fn clip_frame(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        reference: &str,
+    ) -> Result<Screenshot> {
+        match self
+            .request(Op::WatchClip {
+                session: session.into(),
+                tab: tab.0.clone(),
+                reference: Some(reference.into()),
+            })
+            .await?
+        {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+                element,
+            } => Screenshot::decode(png_base64, revision, element),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await

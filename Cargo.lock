@@ -919,6 +919,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
+ "clast-browser-movie",
  "ed25519-dalek",
  "futures-util",
  "libc",
@@ -1013,6 +1014,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clast-browser-movie"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "clast-browser-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1078,6 +1086,7 @@ dependencies = [
  "clast-browser-cursor",
  "clast-browser-engine",
  "clast-browser-import",
+ "clast-browser-movie",
  "clast-browser-sdk",
  "clast-browser-service",
  "clast-browser-view",

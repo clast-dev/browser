@@ -17,7 +17,11 @@ use serde_json::Value;
 const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
     ("clast-browser-engine", &[]),
-    ("clast-browser-engine-chromium", &["clast-browser-engine"]),
+    ("clast-browser-movie", &[]),
+    (
+        "clast-browser-engine-chromium",
+        &["clast-browser-engine", "clast-browser-movie"],
+    ),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
     ("clast-browser-engine-firefox", &["clast-browser-engine"]),
     (
@@ -72,6 +76,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-view",
             "clast-browser-cursor",
             "clast-browser-avatar",
+            "clast-browser-movie",
             // The shell reads a Chrome profile when the person requests import.
             "clast-browser-import",
         ],

@@ -42,7 +42,7 @@ iterator stops when the original node is replaced, even if its replacement
 looks identical. A screenshot error fails the run. There is no viewport
 fallback or background frame queue.
 
-## What remains open
+## Engine limits
 
 The probe observes input in the test page. A bare Chromium screenshot missed
 the pointer in the first frame. Clast's Mac view already exposes the tab and
@@ -52,11 +52,20 @@ without relying on page cooperation. The probe steps the animation between
 reads. It cannot establish synchronization during
 continuous motion, sustained frame rate or native window occlusion behavior.
 
-Chromium's existing `Page.startScreencast` records the viewport. It still
-needs a moving crop and a way to emit pointer-only updates when the page
-doesn't repaint. WebKit needs a recording loop around page snapshots or an
-equivalent page-only stream. The Firefox backend uses BiDi
+The [Mac recorder](../README.md#record-an-element-on-mac) samples a page
+rectangle in WebKit and Chromium independently of viewport repaints. It
+checks the pinned element before and after each read. A frame can still
+include content that covers the element during capture. Use an unrotated
+main-frame element. In WebKit, reset page and pinch zoom first. The pointer
+observer keeps one page-local position and expires within two seconds of
+the last sample. No samples are requested after Stop.
+
+Linux Chromium supports cropped frames through the owner connection.
+Linux and Windows desktop controls remain unverified. Firefox on Linux
+has no recording loop or page pointer feed in Clast. Its backend uses BiDi
 `browsingContext.captureScreenshot` with an element clip and
 `input.performActions` in `crates/engine-firefox/src/lib.rs`. Those calls
-cannot establish streaming support. Run the same checks through each Clast
-backend before exposing a recording command.
+alone do not supply a synchronized pointer or track the picked node across
+frames. Firefox rejects recording requests. Before enabling them, exercise
+node replacement, moving crops and human and agent pointer input through
+the Linux service. The Playwright sample above tests a separate path.
