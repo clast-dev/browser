@@ -393,8 +393,10 @@ when the page or its address changed since the last frame, so a still page
 sends nothing. While the
 person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
 stream instead: JPEGs, at most `view.drive_fps` (60) a second. During element
-recording, the watch stays at `view.watch_fps` with full viewport PNGs so
-a crop cannot replace the page you control. A frame the client has not read yet is replaced by the
+recording, the watch uses full viewport PNGs at `view.watch_fps` so a crop
+cannot replace the page you control. While you drag, recording pauses and
+the live JPEG stream shows the page responding until you release the button.
+A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
 closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
 session does not settle. A hosted session's tabs are already visible in its

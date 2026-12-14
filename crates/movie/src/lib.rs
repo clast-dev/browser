@@ -161,7 +161,11 @@ pub fn png_movie<'a>(
     out.extend(atom(b"mdat", &[]));
     let mut samples = Vec::new();
     let mut size = None;
+    let mut first = None;
     for (png, at) in frames {
+        // The target may be offscreen at the start. Playback and APNG
+        // both begin at the first captured frame.
+        let at = at.saturating_sub(*first.get_or_insert(at));
         let invalid = || io::Error::other("expected equal-size PNG frames");
         if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
             return Err(invalid());
@@ -457,6 +461,21 @@ mod tests {
 
     fn be32(b: &[u8], i: usize) -> u32 {
         u32::from_be_bytes(b[i..i + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn png_movie_excludes_the_wait_for_the_first_visible_frame() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10";
+        let frames = [10_000, 10_167]
+            .into_iter()
+            .map(|ms| (png.as_slice(), Duration::from_millis(ms)));
+        let data = png_movie(frames, Duration::from_millis(167)).unwrap();
+        let stts = find(
+            &data,
+            &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"],
+        );
+        assert_eq!((be32(stts, 8), be32(stts, 12)), (2, 167));
+        assert_eq!(be32(find(&data, &[b"moov", b"mvhd"]), 16), 334);
     }
 
     #[test]

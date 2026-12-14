@@ -313,6 +313,14 @@ struct Open {
     scaled: bool,
 }
 
+impl Open {
+    fn needs_viewport_snapshot(&self, clipping: bool) -> bool {
+        // A held button pauses crop sampling. Chromium refuses screenshots
+        // during a drag, so only the live stream can show drop feedback.
+        clipping && self.pressed.is_none()
+    }
+}
+
 /// What one tab's recovery still owes, locked while it runs.
 type Stranded = Arc<tokio::sync::Mutex<Open>>;
 
@@ -1769,9 +1777,12 @@ impl<E: Engine> Service<E> {
         let mut drive = self.drive.subscribe();
         // Chromium can echo a cropped screenshot into the screencast with
         // the crop's dimensions. A watch must keep mapping input against
-        // the viewport. Use ordinary watch frames until the clip ends.
+        // the viewport. Use ordinary watch frames while sampling crops.
         let watched_id = canonical_tab(&watching.tab);
-        let clipping = || watching.entry.events.tab_secrets.clipping(&watched_id);
+        let needs_snapshot = || {
+            let clipping = watching.entry.events.tab_secrets.clipping(&watched_id);
+            lock(&self.open).needs_viewport_snapshot(clipping)
+        };
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1779,7 +1790,7 @@ impl<E: Engine> Service<E> {
                 drive.mark_unchanged();
                 // An engine that cannot stream the tab (a recording holds
                 // its screencast) keeps the watch rate.
-                let stream = match self.driven(&watching) && !clipping() {
+                let stream = match self.driven(&watching) && !needs_snapshot() {
                     true => match watched_tab(&watching).await {
                         Some((ws, tab)) => ws.frames(&tab).await.ok(),
                         None => None,
@@ -1793,7 +1804,7 @@ impl<E: Engine> Service<E> {
                     loop {
                         tokio::select! {
                             changed = stream.changed() => {
-                                if changed.is_err() || clipping() {
+                                if changed.is_err() || needs_snapshot() {
                                     break;
                                 }
                                 let frame = stream.borrow_and_update().clone();
@@ -1807,7 +1818,7 @@ impl<E: Engine> Service<E> {
                             // The stream goes quiet when its tab closes, and
                             // its frames do not name the page.
                             _ = tick.tick() => match self.watch_url(&watching, conn).await {
-                                _ if clipping() => break,
+                                _ if needs_snapshot() => break,
                                 Err(e) if ends_watch(e.code) => {
                                     frames.send_modify(|next| *next = Err(e));
                                     return std::future::pending().await;
@@ -4794,6 +4805,13 @@ impl<E: Engine> Service<E> {
         // Only a release that landed leaves nothing to release.
         if matches!(input, D::Up { .. }) && reply.is_ok() {
             lock(&self.open).pressed = None;
+        }
+        // Wake a watch waiting on the snapshot timer or a quiet stream.
+        // The driver stays the same, only its source of frames changes.
+        if matches!(input, D::Down { .. } | D::Up { .. })
+            && entry.events.tab_secrets.clipping(&client)
+        {
+            self.drive.send_modify(|_| {});
         }
         // An input whose page opened a dialog was still applied: the
         // composition it showed is the person's to cancel at Hand back.
@@ -8633,6 +8651,17 @@ fn resume<W>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn driven_watch_uses_the_stream_during_a_clip_drag() {
+        let mut open = super::Open::default();
+        assert!(!open.needs_viewport_snapshot(false));
+        assert!(open.needs_viewport_snapshot(true));
+        open.pressed = Some([110., 108.]);
+        assert!(!open.needs_viewport_snapshot(true));
+        open.pressed = None;
+        assert!(open.needs_viewport_snapshot(true));
+    }
+
     #[tokio::test]
     async fn disconnect_cancels_the_picker_but_drains_an_in_flight_crop() {
         let closed = std::future::ready;

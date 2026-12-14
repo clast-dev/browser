@@ -31,7 +31,10 @@ const PAGE: &str = r#"<!doctype html>
     e.dataTransfer.setData('text/plain', 'clip');
     document.title = 'dragging';
   });
-  document.body.addEventListener('dragover', e => e.preventDefault());
+  document.body.addEventListener('dragover', e => {
+    e.preventDefault();
+    document.body.style.background = e.clientX > 170 ? 'green' : 'blue';
+  });
   document.body.addEventListener('drop', e => {
     e.preventDefault();
     document.title = e.dataTransfer.getData('text/plain');
@@ -170,6 +173,8 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         )
         .await
         .unwrap();
+    let before_drag = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Jpeg).await;
+    assert_eq!(super::jpeg_size(&before_drag.image), viewport);
     for x in [130., 160., 190.] {
         driver
             .drive(
@@ -190,6 +195,9 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         );
         tokio::time::sleep(Duration::from_millis(170)).await;
     }
+    let feedback = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Jpeg).await;
+    assert_eq!(super::jpeg_size(&feedback.image), viewport);
+    assert_ne!(feedback.image, before_drag.image, "drag feedback froze");
     driver
         .drive(
             &session,
@@ -203,6 +211,8 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         .await
         .unwrap();
     assert_eq!(agent.tab_info(&tab).await.unwrap().title.text, "clip");
+    let resumed = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
+    assert_eq!(resumed.css_size, Some(viewport));
     sampler
         .clip_frame(&session, &tab, &reference)
         .await
