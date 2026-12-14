@@ -11,7 +11,8 @@ pub use clast_browser_engine::{
 };
 use clast_browser_engine::{Context, Engine, Result as EngineResult};
 use clast_browser_engine_chromium::{
-    Chromium, ChromiumContext, HeldChrome, LaunchOptions, default_cache_dir, hold_chrome,
+    Chromium, ChromiumContext, HeldChrome, LaunchOptions, PageDiscovery, default_cache_dir,
+    hold_chrome,
 };
 
 /// Only presentation and navigation reach the window. Opening, closing
@@ -74,6 +75,7 @@ pub struct Personal {
 }
 
 struct Running {
+    discovery: PageDiscovery,
     engine: Chromium,
     context: Arc<PersonalContext>,
     tabs: HashSet<TabId>,
@@ -81,6 +83,32 @@ struct Running {
 }
 
 impl Personal {
+    pub async fn pages_changed(&mut self) {
+        match &mut self.running {
+            Some(running) => running.discovery.changed().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub async fn sync_pages(&mut self) -> Result<(Vec<TabId>, Vec<TabId>), String> {
+        let Some(running) = &mut self.running else {
+            return Ok(Default::default());
+        };
+        let tabs = running
+            .context
+            .0
+            .sync_pages(&mut running.discovery)
+            .await
+            .map_err(|e| e.to_string())?;
+        let opened = tabs.difference(&running.tabs).cloned().collect();
+        let closed = running.tabs.difference(&tabs).cloned().collect();
+        running.tabs = tabs;
+        if running.tabs.is_empty() {
+            self.shutdown().await;
+        }
+        Ok((opened, closed))
+    }
+
     pub fn new(state_dir: PathBuf) -> Self {
         Self {
             profile: state_dir.join("personal-chromium"),
@@ -179,7 +207,15 @@ impl Running {
                 return Err(error.to_string());
             }
         };
+        let discovery = match context.0.discover_pages().await {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                engine.close().await;
+                return Err(error.to_string());
+            }
+        };
         Ok(Self {
+            discovery,
             engine,
             context,
             tabs: HashSet::new(),

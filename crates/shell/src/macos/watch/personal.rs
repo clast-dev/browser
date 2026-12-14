@@ -56,7 +56,7 @@ async fn run(
         let events = context.events().map_err(ended_message)?;
         let mut frames = tokio::select! {
             () = &mut stop => return Ok(()),
-            result = start_frames(&context, &tab) => result.map_err(ended_message)?,
+            result = start_frames(&context, &tab, &slot, &updates) => result.map_err(ended_message)?,
         };
         let ended = tokio::select! {
             () = &mut stop => Ok(()),
@@ -74,11 +74,42 @@ async fn run(
     }
 }
 
-async fn start_frames(context: &ChromiumContext, tab: &TabId) -> Result<FrameStream, EngineError> {
+async fn dismiss_dialog(
+    context: &ChromiumContext,
+    tab: &TabId,
+    slot: &Arc<FrameSlot>,
+    updates: &mpsc::Sender<Update>,
+) -> Result<(), EngineError> {
+    match context.dismiss_dialog(tab).await {
+        Ok(Some(kind)) => {
+            let message = format!(
+                "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
+            );
+            notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
+        }
+        Ok(None) | Err(EngineError::NoDialog(_)) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+async fn start_frames(
+    context: &ChromiumContext,
+    tab: &TabId,
+    slot: &Arc<FrameSlot>,
+    updates: &mpsc::Sender<Update>,
+) -> Result<FrameStream, EngineError> {
     // A rapid return to the tab can race Chromium stopping its old screencast.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
+        dismiss_dialog(context, tab, slot, updates).await?;
         match context.frames(tab).await {
+            // A timer can open a dialog between the check and Page.startScreencast.
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
             Err(EngineError::Busy(_)) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -116,14 +147,9 @@ async fn stream_page(
     updates: &mpsc::Sender<Update>,
 ) -> Result<(), String> {
     loop {
-        if let Ok(Some(kind)) = context.dismiss_dialog(tab).await {
-            let message = format!(
-                "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
-            );
-            if !notify(updates, slot, WatchUpdate::Dialog(false, message)).await {
-                return Ok(());
-            }
-        }
+        dismiss_dialog(context, tab, slot, updates)
+            .await
+            .map_err(ended_message)?;
         match context.tab_info(tab).await {
             Ok(info) => {
                 if updates
@@ -144,7 +170,7 @@ async fn stream_page(
         loop {
             match events.recv().await {
                 Ok(event) if event.tab == *tab => match event.kind {
-                    TabEventKind::Closed => return Err("The personal tab closed.".into()),
+                    TabEventKind::Closed => return Ok(()),
                     TabEventKind::NavigationCommitted { .. }
                     | TabEventKind::NavigationFailed { .. }
                     | TabEventKind::UrlChanged { .. }
@@ -461,6 +487,39 @@ fn shell_popup(popup: clast_browser_view::personal::Popup) -> Popup {
 mod tests {
     use super::*;
     use clast_browser_view::personal::Personal;
+
+    #[tokio::test]
+    async fn personal_page_with_a_pending_dialog_can_resume_streaming() {
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().to_owned());
+        let tab = browser.open().await.unwrap();
+        let context = browser.context().unwrap().clone();
+        let url =
+            "data:text/html,<script>document.title=confirm('Continue?')?'yes':'cancelled'</script>";
+        assert!(matches!(
+            context.navigate(&tab, url).await,
+            Err(EngineError::DialogOpened(_))
+        ));
+        let (watch, start) =
+            super::super::Watching::personal(clast_browser_sdk::Tab(tab.0.clone()));
+        let (updates, mut received) = mpsc::channel(16);
+        let _stream = Stream::personal(context.clone(), start, updates);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut notice, mut frame, mut cancelled) = (false, false, false);
+            while !(notice && frame && cancelled) {
+                match received.recv().await.unwrap() {
+                    Update::Watch(_, WatchUpdate::Dialog(_, _)) => notice = true,
+                    Update::Watch(_, WatchUpdate::Frame) => frame = watch.slot.take().is_some(),
+                    Update::PersonalPage(_, info) => cancelled |= info.title == "cancelled",
+                    Update::Watch(_, WatchUpdate::Ended(reason)) => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        browser.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_personal_page_streams_frames_and_reports_a_link_click() {

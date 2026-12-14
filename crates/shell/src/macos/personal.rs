@@ -13,6 +13,7 @@ pub(super) enum Request {
 pub(super) enum Reply {
     NavigationFailed(Tab, String),
     Opened(Tab),
+    Popup(Tab),
     Closed(Tab),
     Failed(String),
     Exited,
@@ -27,14 +28,39 @@ pub(super) fn start(
         let mut runtime = dir.map(Personal::new);
         let mut stream: Option<(Tab, Stream)> = None;
         let mut loads = std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
-        while let Some(request) = rx.recv().await {
+        loop {
             let Some(browser) = runtime.as_mut() else {
+                if rx.recv().await.is_none() {
+                    break;
+                }
                 let _ = updates
                     .send(Update::Personal(Reply::Failed(
                         "Chromium needs a local profile directory.".into(),
                     )))
                     .await;
                 continue;
+            };
+            let request = tokio::select! {
+                request = rx.recv() => {
+                    let Some(request) = request else { break };
+                    request
+                }
+                () = browser.pages_changed() => {
+                    match browser.sync_pages().await {
+                        Ok((opened,closed)) => {
+                            for id in opened {
+                                let _ = updates.send(Update::Personal(Reply::Popup(Tab(id.0)))).await;
+                            }
+                            for id in closed {
+                                if let Some(task) = loads.remove(&id.0) { task.abort(); }
+                                if stream.as_ref().is_some_and(|(active,_)| active.0 == id.0) { stream = None; }
+                                let _ = updates.send(Update::Personal(Reply::Closed(Tab(id.0)))).await;
+                            }
+                        }
+                        Err(error) => { let _ = updates.send(Update::Personal(Reply::Failed(error))).await; }
+                    }
+                    continue;
+                }
             };
             if browser.exited() {
                 stream = None;
@@ -322,6 +348,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match reply {
+            Reply::Popup(tab) => {
+                self.personal.tabs.push(Page::new(tab.clone()));
+                if self.personal_tab().is_some() {
+                    self.select_personal(tab, window, cx);
+                }
+            }
             Reply::Opened(tab) => {
                 self.personal.opening = false;
                 self.personal.tabs.push(Page::new(tab.clone()));
@@ -462,6 +494,88 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_page_created_tabs_are_visible_and_close_with_the_page() {
+        use super::super::watch::DriveCommand;
+        use clast_browser_sdk::DriveInput;
+        let state = tempfile::tempdir().unwrap();
+        let (updates, mut rx) = mpsc::channel(32);
+        let (tx, task) = start(Some(state.path().to_owned()), updates);
+        tx.send(Request::Open).await.unwrap();
+        let Some(Update::Personal(Reply::Opened(parent))) = rx.recv().await else {
+            panic!("open failed")
+        };
+        let dir = state.path();
+        std::fs::write(dir.join("popup.html"), "<title>popup</title><body onclick='window.close()' style='position:fixed;inset:0'><script>document.title=opener?'connected':'isolated'</script>").unwrap();
+        for (link, title) in [
+            ("<a href='popup.html' target='_blank'>open</a>", "isolated"),
+            (
+                "<button onclick=\"window.open('popup.html')\">open</button>",
+                "connected",
+            ),
+        ] {
+            let file = dir.join(format!("{title}.html"));
+            std::fs::write(&file, format!("<title>parent-{title}</title><style>a,button{{position:fixed;inset:0}}</style>{link}")).unwrap();
+            let url = url::Url::from_file_path(file).unwrap();
+            let (watch, show) = Watching::personal(parent.clone());
+            tx.send(Request::Show(show)).await.unwrap();
+            tx.send(Request::Navigate(Action::Submit(
+                parent.clone(),
+                url.to_string(),
+            )))
+            .await
+            .unwrap();
+            let click = |watch: &Watching| {
+                watch
+                    .drive
+                    .send(DriveCommand::Input(DriveInput::Click {
+                        x: 40.,
+                        y: 40.,
+                        count: 1,
+                    }))
+                    .unwrap()
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Update::PersonalPage(slot, info) = rx.recv().await.unwrap()
+                        && Arc::ptr_eq(&slot, &watch.slot)
+                        && info.title == format!("parent-{title}")
+                    {
+                        break;
+                    }
+                }
+                click(&watch);
+                let child = loop {
+                    if let Update::Personal(Reply::Popup(id)) = rx.recv().await.unwrap() {
+                        break id;
+                    }
+                };
+                assert_ne!(parent, child);
+                let (popup, show) = Watching::personal(child.clone());
+                tx.send(Request::Show(show)).await.unwrap();
+                loop {
+                    if let Update::PersonalPage(slot, info) = rx.recv().await.unwrap()
+                        && Arc::ptr_eq(&slot, &popup.slot)
+                        && info.title == title
+                    {
+                        break;
+                    }
+                }
+                click(&popup);
+                loop {
+                    if let Update::Personal(Reply::Closed(id)) = rx.recv().await.unwrap() {
+                        assert_eq!(id, child);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("popup must appear in the sidebar and close itself");
+        }
+        drop(tx);
+        task.await.unwrap();
     }
 
     #[tokio::test]

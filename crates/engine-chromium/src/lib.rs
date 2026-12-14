@@ -2993,7 +2993,157 @@ impl Shared {
     }
 }
 
+/// Opt-in discovery for the window's dedicated browser. Workspace contexts
+/// continue to expose only tabs opened through their API.
+pub struct PageDiscovery {
+    events: tokio::sync::broadcast::Receiver<cdp::Event>,
+    seen: HashSet<String>,
+}
+
+impl PageDiscovery {
+    pub async fn changed(&mut self) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match self.events.recv().await {
+                Ok(e)
+                    if e.session.is_none()
+                        && matches!(
+                            e.method.as_str(),
+                            "Target.targetCreated" | "Target.targetDestroyed"
+                        ) =>
+                {
+                    return;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => return,
+                Err(RecvError::Closed) => return std::future::pending().await,
+            }
+        }
+    }
+}
+
 impl ChromiumContext {
+    pub async fn discover_pages(&self) -> Result<PageDiscovery> {
+        let events = self.cdp.subscribe();
+        self.cdp
+            .call(
+                None,
+                "Target.setDiscoverTargets",
+                json!({"discover":true,"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        Ok(PageDiscovery {
+            events,
+            seen: HashSet::new(),
+        })
+    }
+
+    /// Run serially with open and close. A snapshot also recovers missed
+    /// events. Attach to the real popup so its opener and POST data survive.
+    pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
+        let reply = self
+            .cdp
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        let infos = reply["targetInfos"]
+            .as_array()
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut pages = HashSet::new();
+        let mut popups = Vec::new();
+        for info in infos {
+            if info["browserContextId"].as_str() != Some(&self.context)
+                || info["type"] != "page"
+                || info["subtype"].is_string()
+            {
+                continue;
+            }
+            let target = str_field(info, "targetId")?;
+            if info["openerId"].is_string() && !discovery.seen.contains(&target) {
+                popups.push(target.clone());
+            }
+            pages.insert(target);
+        }
+        // A successful explicit close may precede target destruction. Never
+        // adopt that same popup again while it is finishing its close.
+        discovery.seen.retain(|target| pages.contains(target));
+        let mut registry = self.tabs.lock().await;
+        let gone: Vec<_> = registry
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) if !pages.contains(&t.target) => Some((id.clone(), t.target.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, target) in gone {
+            self.forget_gone(&mut registry, &id, &target);
+        }
+        drop(registry);
+        for target in popups {
+            let admission = self.admit().await?;
+            if let Err(error) = self.register_target(target.clone(), admission).await {
+                // A short-lived popup can already be gone. Still register
+                // any other popups from the same snapshot.
+                if self.live_targets().await?.contains_key(&target) {
+                    return Err(error);
+                }
+                continue;
+            }
+            discovery.seen.insert(target);
+        }
+        Ok(self.tabs.lock().await.keys().cloned().map(TabId).collect())
+    }
+
+    async fn register_target(
+        &self,
+        target_id: String,
+        admission: Admission<'_>,
+    ) -> Result<(TabId, Arc<Tab>)> {
+        // A cancelled open must not leave a page behind either.
+        let mut guard = TargetGuard {
+            cdp: self.cdp.clone(),
+            target: Some(target_id.clone()),
+        };
+        let id = TabId(format!(
+            "t{}",
+            self.next_tab.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Its events wait until it is announced.
+        let (announced, gate) = tokio::sync::oneshot::channel();
+        let tab = match self
+            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
+            .await
+        {
+            Ok(tab) => Arc::new(tab),
+            Err(e) => {
+                // The client never gets an id for it, so nobody else could
+                // close it: a failed open must not leave a tab behind.
+                guard.target = None;
+                self.close_target(&target_id).await;
+                return Err(e);
+            }
+        };
+        tab.touch();
+        // Registered and announced before its first load, so a subscriber
+        // can list, use or close it while a slow page loads.
+        // Announced under the registry lock: no close can come first.
+        let mut registry = self.tabs.lock().await;
+        registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
+        self.emit(&id, TabEventKind::Opened);
+        // Inside the registry lock, so no admission counts the tab twice.
+        drop(admission);
+        drop(registry);
+        guard.target = None;
+        let _ = announced.send(());
+        Ok((id, tab))
+    }
+
     /// [`Context::drive`], or with `popups` [`Context::drive_popups`].
     async fn drive_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
@@ -3383,43 +3533,7 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        // A cancelled open must not leave a page behind either.
-        let mut guard = TargetGuard {
-            cdp: self.cdp.clone(),
-            target: Some(target_id.clone()),
-        };
-        let id = TabId(format!(
-            "t{}",
-            self.next_tab.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Its events wait until it is announced.
-        let (announced, gate) = tokio::sync::oneshot::channel();
-        let tab = match self
-            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
-            .await
-        {
-            Ok(tab) => Arc::new(tab),
-            Err(e) => {
-                // The client never gets an id for it, so nobody else could
-                // close it: a failed open must not leave a tab behind.
-                guard.target = None;
-                self.close_target(&target_id).await;
-                return Err(e);
-            }
-        };
-        tab.touch();
-        // Registered and announced before its first load, so a subscriber
-        // can list, use or close it while a slow page loads.
-        // Announced under the registry lock: no close can come first.
-        let mut registry = self.tabs.lock().await;
-        registry.insert(id.0.clone(), Slot::Live(tab.clone()));
-        self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
-        self.emit(&id, TabEventKind::Opened);
-        // Inside the registry lock, so no admission counts the tab twice.
-        drop(admission);
-        drop(registry);
-        guard.target = None;
-        let _ = announced.send(());
+        let (id, tab) = self.register_target(target_id, admission).await?;
         let Some(url) = url else {
             return Ok(id);
         };
