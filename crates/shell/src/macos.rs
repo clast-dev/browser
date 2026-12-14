@@ -13,6 +13,7 @@ mod notify;
 mod page_slot;
 mod pairing;
 mod passwords;
+mod personal;
 mod popup;
 mod profile;
 mod recording;
@@ -95,6 +96,7 @@ actions!(
         FocusAddress,
         FocusPage,
         NewTab,
+        NewChromiumTab,
         CloseTab,
         ImportSiteSignIn,
         CopyWorkspaceToken,
@@ -215,6 +217,8 @@ enum Update {
     RestartRefused(String),
     /// A watched tab's stream, for the watch that owns the slot.
     Watch(Arc<FrameSlot>, WatchUpdate),
+    Personal(personal::Reply),
+    PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -745,6 +749,7 @@ pub struct LoginFillPrompt {
 
 /// The native chrome inside the window's GPUI root.
 pub struct Shell {
+    personal: personal::Ui,
     frame: Frame,
     address: Entity<InputState>,
     synced_address: String,
@@ -952,6 +957,7 @@ impl Shell {
         let watch_view = WatchView::default();
         let page_keys = cx.new(|cx| PageKeys::new(watch_view.keys(), window, cx));
         Self {
+            personal: personal::Ui::new(window, cx),
             frame: Frame::default(),
             address,
             synced_address: String::new(),
@@ -1182,6 +1188,9 @@ impl Shell {
     /// The address the toolbar shows: the watched tab's, or the address
     /// field's current value, including unsubmitted edits.
     pub fn address_text(&self, cx: &App) -> SharedString {
+        if self.personal_tab().is_some() {
+            return self.personal.address.read(cx).value();
+        }
         match self.watched_url() {
             Some(url) => url.to_owned().into(),
             None => self.address.read(cx).value(),
@@ -1205,6 +1214,14 @@ impl Shell {
 
     /// Whether the address field currently has keyboard focus in the shell.
     pub fn address_has_focus(&self, window: &Window, cx: &App) -> bool {
+        if self.personal_tab().is_some() {
+            return self
+                .personal
+                .address
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+        }
         self.address.read(cx).focus_handle(cx).is_focused(window)
     }
 
@@ -1282,9 +1299,11 @@ impl Shell {
         self.usage = usage::UsageUi::default();
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
-        self.watching = None;
+        if self.personal_tab().is_none() {
+            self.watching = None;
+            self.watch_view.clear();
+        }
         self.stop_showing();
-        self.watch_view.clear();
         for tab in &mut self.frame.tabs {
             tab.held_by_you = false;
         }
@@ -1336,6 +1355,9 @@ impl Shell {
     }
 
     fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.personal_tab().is_some() {
+            return;
+        }
         let Some(tab) = self.frame.active().map(|tab| tab.tab.clone()) else {
             return;
         };
@@ -1380,6 +1402,15 @@ impl Shell {
     }
 
     fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.personal_tab().is_some() {
+            self.watch_view.blur();
+            focus_chrome(window);
+            self.personal.address.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+            return;
+        }
         if self.connected && self.frame.active().is_some() {
             // The field is the window's own page's: that page shows again.
             self.stop_watching(cx);
@@ -1394,6 +1425,14 @@ impl Shell {
     }
 
     fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.personal_tab().is_some() {
+            focus_chrome(window);
+            let focus = self.page_keys.read(cx).focus.clone();
+            focus.focus(window, cx);
+            self.watch_view.focus_page();
+            self.restore_personal_address(window, cx);
+            return;
+        }
         if self.connected && self.frame.active().is_some() {
             self.page_should_have_focus = true;
             self.focus.focus(window, cx);
@@ -1480,7 +1519,7 @@ impl Shell {
         }
 
         menu_bar::post_alert(cx, Alert::visible_tab(workspace, tab.0.clone(), name));
-        if first == FirstTab::Notify {
+        if first == FirstTab::Notify || self.personal_tab().is_some() {
             return;
         }
         let show = first == FirstTab::ShowAndSelect;
@@ -1507,6 +1546,8 @@ impl Shell {
             self.wake_on_selection = true;
         }
         let frame = match update {
+            Update::Personal(reply) => return self.personal_reply(reply, window, cx),
+            Update::PersonalPage(slot, info) => return self.personal_page(&slot, info, window, cx),
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
@@ -1533,7 +1574,9 @@ impl Shell {
                 let in_use = native.as_deref().is_none_or(|native| {
                     window_visibility(native) == WindowVisibility::Unavailable
                 });
-                if in_use && let Some(previous) = self.frame.active.clone() {
+                if (in_use || self.personal_tab().is_some())
+                    && let Some(previous) = self.frame.active.clone()
+                {
                     self.wake_on_selection = false;
                     self.send(Command::KeepSelection(previous), cx);
                     return;
@@ -1689,11 +1732,19 @@ impl Shell {
                     update,
                     WatchUpdate::Driving | WatchUpdate::Clicked | WatchUpdate::Dialog(..)
                 );
-                if landed && self.viewer.is_none() && self.watch_view.page_has_keys() {
+                if landed
+                    && self.viewer.is_none()
+                    && self.watch_view.page_has_keys()
+                    && self
+                        .watching
+                        .as_ref()
+                        .is_some_and(|watch| Arc::ptr_eq(&watch.slot, &slot))
+                {
                     focus_chrome(window);
                     let focus = self.page_keys.read(cx).focus.clone();
                     focus.focus(window, cx);
                     self.watch_view.keys_given();
+                    self.restore_personal_address(window, cx);
                 }
                 if self.watch_update(&slot, update) {
                     cx.notify();
@@ -1703,8 +1754,10 @@ impl Shell {
         };
         let selected =
             self.frame.active().map(|tab| &tab.tab) != frame.active().map(|tab| &tab.tab);
-        // Another tab shown in the window replaces the watched one.
-        if selected {
+        // Explicit WebKit actions already leave Chromium in send(). A
+        // background selection change must not take the person's keyboard.
+        let personal = self.personal_tab().is_some();
+        if selected && !personal {
             self.dismiss_address_suggestions(cx);
             self.stop_watching(cx);
         }
@@ -1714,6 +1767,7 @@ impl Shell {
             self.sync_address(frame.active(), selected, window, cx);
         }
         if selected
+            && !personal
             && let Some(active) = frame.active()
             && let Some(index) = frame.tabs().iter().position(|tab| tab.tab == active.tab)
         {
@@ -1721,6 +1775,8 @@ impl Shell {
         }
         if selected {
             self.recording.stop_local();
+        }
+        if selected && !personal {
             self.close_viewer(window, cx);
         }
         let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
@@ -1746,6 +1802,7 @@ impl Shell {
             self.page.unmount();
             match self.frame.active() {
                 // The person keeps the focus they had, in this window or not.
+                _ if personal => {}
                 Some(_) if selected_by_agent => {}
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
@@ -1873,6 +1930,7 @@ impl Shell {
         action: fn(Tab) -> Action,
         cx: &mut Context<Self>,
     ) -> Button {
+        let personal = self.personal_tab().cloned();
         let tab = self.frame.active().map(|tab| tab.tab.clone());
         Button::new(label)
             .ghost()
@@ -1885,7 +1943,14 @@ impl Shell {
             .on_click(
                 cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
                     shell.restore_page_after_click(click, window, cx);
-                    if let Some(tab) = &tab {
+                    if let Some(tab) = &personal {
+                        if shell.personal_tab() == Some(tab) {
+                            shell.send_personal(
+                                personal::Request::Navigate(action(tab.clone())),
+                                cx,
+                            );
+                        }
+                    } else if let Some(tab) = &tab {
                         shell.send(action(tab.clone()), cx);
                     }
                 }),
@@ -1898,7 +1963,10 @@ impl Shell {
     fn address_field(&self) -> AnyElement {
         let active = self.frame.active();
         let url = self
-            .watched_url()
+            .personal_tab()
+            .and_then(|tab| self.personal.tabs.iter().find(|p| &p.tab == tab))
+            .and_then(|p| p.info.as_ref().map(|info| info.url.as_str()))
+            .or_else(|| self.watched_url())
             .or_else(|| active.map(|tab| tab.url.as_str()))
             .unwrap_or_default();
         let icon = Icon::new(if url.starts_with("https://") {
@@ -1924,6 +1992,14 @@ impl Shell {
                 .child(div().size(px(6.)).rounded_full().bg(color))
                 .child(state)
         });
+        if self.personal_tab().is_some() {
+            return Input::new(&self.personal.address)
+                .bg(theme::SURFACE)
+                .border_color(theme::LINE)
+                .rounded(theme::RADIUS_SM)
+                .prefix(icon)
+                .into_any_element();
+        }
         if self.watched_url().is_some() {
             let address = SharedString::from(url.to_owned());
             // The size and padding of the field it stands in for.
@@ -1965,6 +2041,19 @@ impl Shell {
             .flex_col()
             .gap_4()
             .p_5()
+            .child(
+                div().flex().items_center().gap_2().child("WebKit").child(
+                    Button::new("new-tab-chromium")
+                        .small()
+                        .label(if self.personal.opening {
+                            "Starting Chromium…"
+                        } else {
+                            "New Chromium tab · Personal profile"
+                        })
+                        .disabled(!self.can_act() || self.personal.opening)
+                        .on_click(cx.listener(|shell, _, _, cx| shell.open_personal(cx))),
+                ),
+            )
             .child(div().text_lg().child("Local dev servers"));
         let projects = match self.frame.dev_servers() {
             DevServers::Loading => return panel.child("Looking for local dev servers…"),
@@ -2151,6 +2240,7 @@ fn install_menus(cx: &App, inspectable: bool) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
+            MenuItem::action("New Chromium Tab", NewChromiumTab),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Import This Site's Sign-in from Chrome", ImportSiteSignIn),
             MenuItem::separator(),
@@ -2202,8 +2292,16 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
-        let back = active.is_some_and(|tab| tab.can_go_back);
-        let forward = active.is_some_and(|tab| tab.can_go_forward);
+        let chromium = self.personal_tab();
+        let info = self
+            .personal
+            .tabs
+            .iter()
+            .find(|p| Some(&p.tab) == chromium)
+            .and_then(|p| p.info.as_ref());
+        let back = active.is_some_and(|tab| tab.can_go_back) || info.is_some_and(|i| i.can_go_back);
+        let forward =
+            active.is_some_and(|tab| tab.can_go_forward) || info.is_some_and(|i| i.can_go_forward);
         let (label, icon, action): (_, _, fn(Tab) -> Action) =
             if active.is_some_and(|tab| tab.loading) {
                 ("Stop", IconName::Square, Action::Stop)
@@ -2240,13 +2338,16 @@ impl Render for Shell {
                     )
                     // Without a known agents' token (only CLAST_BROWSER_HOST_TOKEN
                     // was set) the item has no handler, so the menu shows it disabled.
-                    .when(self.workspace_token.is_some(), |frame| {
-                        frame.on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
-                            if let Some(token) = &shell.workspace_token {
-                                copy_token(&NSPasteboard::generalPasteboard(), token);
-                            }
-                        }))
-                    })
+                    .when(
+                        chromium.is_none() && self.workspace_token.is_some(),
+                        |frame| {
+                            frame.on_action(cx.listener(|shell, _: &CopyWorkspaceToken, _, _| {
+                                if let Some(token) = &shell.workspace_token {
+                                    copy_token(&NSPasteboard::generalPasteboard(), token);
+                                }
+                            }))
+                        },
+                    )
                     .when(self.connected, |frame| {
                         frame.on_action(cx.listener(|shell, _: &ManageApprovedAgents, _, cx| {
                             shell.manage_approved_agents(cx);
@@ -2267,14 +2368,21 @@ impl Render for Shell {
                             shell.focus_page_on_mount = false;
                         }
                     }))
+                    .on_action(
+                        cx.listener(|shell, _: &NewChromiumTab, _, cx| shell.open_personal(cx)),
+                    )
                     .on_action(cx.listener(|shell, _: &CloseTab, _, cx| {
-                        if let Some(tab) = shell.frame.active() {
+                        if let Some(tab) = shell.personal_tab() {
+                            shell.close_personal(tab.clone(), cx);
+                        } else if let Some(tab) = shell.frame.active() {
                             shell.send(Action::Close(tab.tab.clone()), cx);
                         }
                     }))
-                    .on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
-                        shell.import_site_sign_in(cx);
-                    }))
+                    .when(chromium.is_none(), |frame| {
+                        frame.on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
+                            shell.import_site_sign_in(cx);
+                        }))
+                    })
                     // Without a handler, AppKit shows the inspection menu items disabled.
                     .when(self.connected && active.is_some(), |frame| {
                         frame
@@ -2355,7 +2463,7 @@ impl Render for Shell {
                                 .child(self.navigation_button(
                                     label,
                                     icon,
-                                    active.is_some(),
+                                    active.is_some() || chromium.is_some(),
                                     action,
                                     cx,
                                 ))
@@ -2377,10 +2485,12 @@ impl Render for Shell {
                                 )
                                 // Left of the others, which stay at their place from the right.
                                 .child(self.usage_button(cx))
-                                .child(self.activity_button(cx))
-                                .child(self.control_button(cx))
-                                .child(self.picker_button(cx))
-                                .child(self.notes_button(cx)),
+                                .when(chromium.is_none(), |bar| {
+                                    bar.child(self.activity_button(cx))
+                                        .child(self.control_button(cx))
+                                        .child(self.picker_button(cx))
+                                        .child(self.notes_button(cx))
+                                }),
                         )
                     })
                     .when_some(self.clip_bar(cx), |column, bar| column.child(bar))
@@ -2458,7 +2568,7 @@ impl Render for Shell {
                                         div()
                                             .flex()
                                             .gap_1()
-                                            .when(self.driving(), |buttons| {
+                                            .when(chromium.is_none() && self.driving(), |buttons| {
                                                 buttons.child(
                                                     Button::new("hand-back-watched")
                                                         .ghost()
@@ -2475,7 +2585,11 @@ impl Render for Shell {
                                                 Button::new("stop-watching")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("Stop watching")
+                                                    .label(if chromium.is_some() {
+                                                        "Back to WebKit"
+                                                    } else {
+                                                        "Stop watching"
+                                                    })
                                                     .on_click(cx.listener(|shell, _, _, cx| {
                                                         shell.stop_watching(cx);
                                                     })),
@@ -2552,6 +2666,7 @@ impl Render for Shell {
                                     )
                                     .when(
                                         self.frame.shows_new_tab()
+                                            && self.watched().is_none()
                                             && !self.settings_open()
                                             && !self.history_open(),
                                         |page| page.child(self.new_tab_page(cx)),
@@ -2662,6 +2777,11 @@ fn open_window(
         .as_ref()
         .ok()
         .and_then(|endpoint| endpoint.state_dir.clone());
+    // The personal profile belongs to the window, across service restarts.
+    let personal = {
+        let _entered = runtime.enter();
+        personal::start(preferences.clone(), updates.clone())
+    };
     cx.spawn(async move |_| {
         let (mut endpoint, mut commands, mut reopen) = (endpoint, commands, Reopen::default());
         loop {
@@ -2723,7 +2843,11 @@ fn open_window(
             ..Default::default()
         },
         |window, cx| {
-            let shell = cx.new(|cx| Shell::new(window, cx, actions, changes, preferences));
+            let shell = cx.new(|cx| {
+                let mut shell = Shell::new(window, cx, actions, changes, preferences);
+                shell.personal.connect(personal, cx);
+                shell
+            });
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )
