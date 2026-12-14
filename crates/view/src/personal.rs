@@ -5,6 +5,9 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+pub mod webkit;
+
 pub use clast_browser_engine::{
     Bounds, DriveInput, Driven, EngineError, FrameStream, Popup, TabEvent, TabEventKind, TabId,
     TabInfo,
@@ -75,11 +78,18 @@ pub struct Personal {
 }
 
 struct Running {
+    isolated: Vec<Session>,
     discovery: PageDiscovery,
     engine: Chromium,
     context: Arc<PersonalContext>,
     tabs: HashSet<TabId>,
     _held: HeldChrome,
+}
+
+struct Session {
+    context: Arc<PersonalContext>,
+    discovery: PageDiscovery,
+    tabs: HashSet<TabId>,
 }
 
 impl Personal {
@@ -94,12 +104,22 @@ impl Personal {
         let Some(running) = &mut self.running else {
             return Ok(Default::default());
         };
-        let tabs = running
+        let mut tabs = running
             .context
             .0
             .sync_pages(&mut running.discovery)
             .await
             .map_err(|e| e.to_string())?;
+        for session in &mut running.isolated {
+            session.tabs = session
+                .context
+                .0
+                .sync_pages(&mut session.discovery)
+                .await
+                .map_err(|e| e.to_string())?;
+            tabs.extend(session.tabs.iter().cloned());
+        }
+        running.isolated.retain(|s| !s.tabs.is_empty());
         let opened = tabs.difference(&running.tabs).cloned().collect();
         let closed = running.tabs.difference(&tabs).cloned().collect();
         running.tabs = tabs;
@@ -128,6 +148,28 @@ impl Personal {
     }
 
     pub async fn open(&mut self) -> Result<TabId, String> {
+        self.open_in(false).await
+    }
+
+    pub async fn open_isolated(&mut self) -> Result<TabId, String> {
+        self.open_in(true).await
+    }
+
+    pub fn context_for(&self, tab: &TabId) -> Option<&Arc<PersonalContext>> {
+        let running = self.running.as_ref()?;
+        if running.engine.exited() || !running.tabs.contains(tab) {
+            return None;
+        }
+        Some(running.context_for(tab))
+    }
+
+    pub fn is_isolated(&self, tab: &TabId) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.isolated.iter().any(|s| s.tabs.contains(tab)))
+    }
+
+    async fn open_in(&mut self, isolated: bool) -> Result<TabId, String> {
         if self
             .running
             .as_ref()
@@ -136,11 +178,11 @@ impl Personal {
             self.shutdown().await;
         }
         if let Some(running) = &mut self.running {
-            return running.open().await;
+            return running.open(isolated).await;
         }
 
         let mut running = Running::launch(&self.profile).await?;
-        match running.open().await {
+        match running.open(isolated).await {
             Ok(tab) => {
                 self.running = Some(running);
                 Ok(tab)
@@ -157,11 +199,15 @@ impl Personal {
             return Ok(());
         };
         if !running.engine.exited() && running.tabs.contains(tab) {
-            let closed = running.context.0.close_tab(tab).await;
+            let closed = running.context_for(tab).0.close_tab(tab).await;
             if !running.engine.exited() {
                 closed.map_err(|error| error.to_string())?;
             }
             running.tabs.remove(tab);
+            running.isolated.retain_mut(|s| {
+                s.tabs.remove(tab);
+                !s.tabs.is_empty()
+            });
         }
         if running.tabs.is_empty() || running.engine.exited() {
             self.shutdown().await;
@@ -215,6 +261,7 @@ impl Running {
             }
         };
         Ok(Self {
+            isolated: Vec::new(),
             discovery,
             engine,
             context,
@@ -223,7 +270,30 @@ impl Running {
         })
     }
 
-    async fn open(&mut self) -> Result<TabId, String> {
+    fn context_for(&self, tab: &TabId) -> &Arc<PersonalContext> {
+        self.isolated
+            .iter()
+            .find(|s| s.tabs.contains(tab))
+            .map_or(&self.context, |s| &s.context)
+    }
+
+    async fn open(&mut self, isolated: bool) -> Result<TabId, String> {
+        if isolated {
+            let context = self
+                .engine
+                .isolated_context()
+                .await
+                .map_err(|e| e.to_string())?;
+            let discovery = context.discover_pages().await.map_err(|e| e.to_string())?;
+            let tab = context.open_tab(None).await.map_err(|e| e.to_string())?;
+            self.isolated.push(Session {
+                context: Arc::new(PersonalContext(context)),
+                discovery,
+                tabs: HashSet::from([tab.clone()]),
+            });
+            self.tabs.insert(tab.clone());
+            return Ok(tab);
+        }
         let tab = self
             .context
             .0
@@ -244,6 +314,56 @@ mod tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn isolated_tabs_never_reuse_the_profile_or_each_other() {
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().into());
+        let normal = browser.open().await.unwrap();
+        let first = browser.open_isolated().await.unwrap();
+        let second = browser.open_isolated().await.unwrap();
+        assert_ne!(normal, first);
+        assert_ne!(first, second);
+        let profile = browser.context_for(&normal).unwrap().clone();
+        let isolated = browser.context_for(&first).unwrap().clone();
+        assert!(!Arc::ptr_eq(&profile, &isolated));
+        assert!(!Arc::ptr_eq(
+            &isolated,
+            browser.context_for(&second).unwrap()
+        ));
+        assert!(profile.tab_info(&first).await.is_err());
+        let origin = storage_fixture().await;
+        profile
+            .navigate(&normal, &format!("{origin}/write"))
+            .await
+            .unwrap();
+        isolated
+            .navigate(&first, &format!("{origin}/read"))
+            .await
+            .unwrap();
+        assert_eq!(isolated.tab_info(&first).await.unwrap().title, "empty");
+        isolated
+            .navigate(&first, &format!("{origin}/write"))
+            .await
+            .unwrap();
+        let other = browser.context_for(&second).unwrap();
+        other
+            .navigate(&second, &format!("{origin}/read"))
+            .await
+            .unwrap();
+        assert_eq!(other.tab_info(&second).await.unwrap().title, "empty");
+        browser.close(&first).await.unwrap();
+        assert!(browser.context_for(&first).is_none());
+        browser.close(&normal).await.unwrap();
+        browser
+            .context_for(&second)
+            .unwrap()
+            .tab_info(&second)
+            .await
+            .unwrap();
+        browser.close(&second).await.unwrap();
+        assert!(browser.context().is_none());
+    }
 
     #[tokio::test]
     async fn uses_one_browser_until_the_last_tab_closes() {

@@ -11,6 +11,7 @@ pub(super) fn prefers_chromium(dir: Option<&std::path::Path>) -> bool {
 
 pub(super) enum Request {
     Open,
+    Isolated(String),
     Show(WatchStart),
     Navigate(Action),
     Close(Tab),
@@ -19,7 +20,8 @@ pub(super) enum Request {
 pub(super) enum Reply {
     NavigationFailed(Tab, String),
     Opened(Tab),
-    Popup(Tab),
+    Isolated(Tab, String),
+    Popup(Tab, bool),
     Closed(Tab),
     Failed(String),
     Exited,
@@ -55,7 +57,8 @@ pub(super) fn start(
                     match browser.sync_pages().await {
                         Ok((opened,closed)) => {
                             for id in opened {
-                                let _ = updates.send(Update::Personal(Reply::Popup(Tab(id.0)))).await;
+                                let isolated = browser.is_isolated(&id);
+                                let _ = updates.send(Update::Personal(Reply::Popup(Tab(id.0), isolated))).await;
                             }
                             for id in closed {
                                 if let Some(task) = loads.remove(&id.0) { task.abort(); }
@@ -75,11 +78,15 @@ pub(super) fn start(
                 }
                 browser.shutdown().await;
                 let _ = updates.send(Update::Personal(Reply::Exited)).await;
-                if !matches!(request, Request::Open) {
+                if !matches!(request, Request::Open | Request::Isolated(_)) {
                     continue;
                 }
             }
             let result = match request {
+                Request::Isolated(url) => browser
+                    .open_isolated()
+                    .await
+                    .map(|id| Some(Reply::Isolated(Tab(id.0), url))),
                 Request::Open => browser
                     .open()
                     .await
@@ -97,26 +104,28 @@ pub(super) fn start(
                         .map(|()| Some(Reply::Closed(tab)))
                 }
                 Request::Show(start) => {
-                    if let Some(context) = browser.context() {
+                    if let Some(context) = browser.context_for(&TabId(start.tab.0.clone())) {
                         stream = Some((
                             start.tab.clone(),
                             Stream::personal(context.clone(), start, updates.clone()),
                         ));
                     } else {
-                        let _ = updates.send(Update::Personal(Reply::Exited)).await;
+                        let _ = updates
+                            .send(Update::Personal(Reply::Closed(start.tab)))
+                            .await;
                     }
                     continue;
                 }
                 Request::Navigate(action) => {
-                    let Some(context) = browser.context() else {
-                        continue;
-                    };
                     let tab = match &action {
                         Action::Submit(tab, _)
                         | Action::Back(tab)
                         | Action::Forward(tab)
                         | Action::Reload(tab) => tab.clone(),
                         _ => unreachable!("only personal navigation reaches this channel"),
+                    };
+                    let Some(context) = browser.context_for(&TabId(tab.0.clone())) else {
+                        continue;
                     };
                     if let Some(previous) = loads.remove(&tab.0) {
                         previous.abort();
@@ -171,11 +180,18 @@ async fn navigate(
 pub(super) struct Page {
     pub(super) tab: Tab,
     pub(super) info: Option<TabInfo>,
+    pub(super) webkit: Option<open_in::NativePage>,
+    pub(super) isolated: bool,
 }
 
 impl Page {
-    fn new(tab: Tab) -> Self {
-        Self { tab, info: None }
+    pub(super) fn new(tab: Tab) -> Self {
+        Self {
+            tab,
+            info: None,
+            webkit: None,
+            isolated: false,
+        }
     }
 }
 
@@ -255,6 +271,11 @@ impl Shell {
     }
 
     pub(super) fn send_personal(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
+        if let Request::Navigate(action) = &request
+            && self.navigate_private_webkit(action, cx)
+        {
+            return true;
+        }
         let sent = self
             .personal
             .requests
@@ -304,7 +325,16 @@ impl Shell {
         }
     }
 
-    pub(super) fn close_personal(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(super) fn close_personal(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .personal
+            .tabs
+            .iter()
+            .any(|p| p.tab == tab && p.webkit.is_some())
+        {
+            self.personal_reply(Reply::Closed(tab), window, cx);
+            return;
+        }
         self.send_personal(Request::Close(tab), cx);
     }
 
@@ -325,8 +355,17 @@ impl Shell {
         if self.personal_tab() == Some(&tab) {
             return;
         }
-        let (watch, start) = Watching::personal(tab);
-        if !self.send_personal(Request::Show(start), cx) {
+        let focus_address = url.is_empty() && !page.isolated;
+        let (mut watch, start) = Watching::personal(tab);
+        if page.isolated {
+            let engine = if page.webkit.is_some() {
+                "WebKit"
+            } else {
+                "Chromium"
+            };
+            watch.banner = format!("{engine} · Isolated session · No agent access");
+        }
+        if page.webkit.is_none() && !self.send_personal(Request::Show(start), cx) {
             return;
         }
         self.stop_watching(cx);
@@ -343,7 +382,7 @@ impl Shell {
         self.focus_page_on_mount = false;
         focus_chrome(window);
         self.focus.focus(window, cx);
-        if url.is_empty() {
+        if focus_address {
             self.focus_address(window, cx);
         }
         cx.notify();
@@ -380,8 +419,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match reply {
-            Reply::Popup(tab) => {
-                self.personal.tabs.push(Page::new(tab.clone()));
+            Reply::Isolated(tab, url) => {
+                self.personal.opening = false;
+                let mut page = Page::new(tab.clone());
+                page.isolated = true;
+                self.personal.tabs.push(page);
+                self.select_personal(tab.clone(), window, cx);
+                self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx);
+            }
+            Reply::Popup(tab, isolated) => {
+                let mut page = Page::new(tab.clone());
+                page.isolated = isolated;
+                self.personal.tabs.push(page);
                 if self.personal_tab().is_some() {
                     self.select_personal(tab, window, cx);
                 }
@@ -410,8 +459,11 @@ impl Shell {
                 self.error = Some(format!("Chromium: {error}"));
             }
             Reply::Exited => {
-                self.personal.tabs.clear();
-                if self.personal_tab().is_some() {
+                self.personal.tabs.retain(|p| p.webkit.is_some());
+                if self
+                    .personal_tab()
+                    .is_some_and(|tab| !self.personal.tabs.iter().any(|p| &p.tab == tab))
+                {
                     self.stop_watching(cx);
                 }
                 self.error = Some("Chromium stopped. Open a new Chromium tab to try again.".into());
@@ -463,6 +515,45 @@ fn visible_url(info: &TabInfo) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn isolated_open_reports_an_unavailable_browser_and_a_failed_load() {
+        let (updates, mut rx) = mpsc::channel(8);
+        let (tx, _task) = start(None, updates);
+        tx.send(Request::Isolated("https://example.org/".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Personal(Reply::Failed(_)))
+        ));
+
+        let state = tempfile::tempdir().unwrap();
+        let (updates, mut rx) = mpsc::channel(8);
+        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        tx.send(Request::Open).await.unwrap();
+        let Some(Update::Personal(Reply::Opened(original))) = rx.recv().await else {
+            panic!("original")
+        };
+        tx.send(Request::Isolated("http://127.0.0.1:1/".into()))
+            .await
+            .unwrap();
+        let Some(Update::Personal(Reply::Isolated(tab, url))) = rx.recv().await else {
+            panic!("isolated tab")
+        };
+        tx.send(Request::Navigate(Action::Submit(tab.clone(), url)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(Update::Personal(Reply::NavigationFailed(id, _))) if id == tab)
+        );
+        for id in [tab, original] {
+            tx.send(Request::Close(id.clone())).await.unwrap();
+            assert!(
+                matches!(rx.recv().await, Some(Update::Personal(Reply::Closed(closed))) if closed == id)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn failed_start_keeps_existing_data_and_allows_another_attempt() {
@@ -580,7 +671,7 @@ mod tests {
                 }
                 click(&watch);
                 let child = loop {
-                    if let Update::Personal(Reply::Popup(id)) = rx.recv().await.unwrap() {
+                    if let Update::Personal(Reply::Popup(id, false)) = rx.recv().await.unwrap() {
                         break id;
                     }
                 };

@@ -762,6 +762,34 @@ fn menu_action(cx: &mut AsyncApp, env: &Env<'_>, menu_name: &str, title: &str) {
         .unwrap();
 }
 
+async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answer: &str) {
+    use objc2_app_kit::NSButton;
+    fn find(view: Retained<NSView>, answer: &str) -> Option<Retained<NSButton>> {
+        let children = view.subviews();
+        view.downcast::<NSButton>()
+            .ok()
+            .filter(|button| button.title().to_string() == answer)
+            .or_else(|| children.iter().find_map(|child| find(child, answer)))
+    }
+    file_action(cx, env, "Open in Other Engine…");
+    let button = wait_for(cx, answer, |_| {
+        find(native.attachedSheet()?.contentView()?, answer)
+    })
+    .await;
+    if answer == "Cancel" {
+        cx.background_executor()
+            .timer(Duration::from_millis(400))
+            .await;
+        capture(native, "open-in-confirmation");
+    }
+    // SAFETY: The live sheet owns the button and its action on the main thread.
+    unsafe { button.performClick(None) };
+    wait_for(cx, "engine sheet dismissed", |_| {
+        native.attachedSheet().is_none().then_some(())
+    })
+    .await;
+}
+
 async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, state_dir: &Path) {
     use objc2_foundation::{NSNotFound, NSRange};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -773,7 +801,7 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
                 tokio::spawn(async move {
                     let mut request = [0; 4096];
                     if client.read(&mut request).await.is_ok() {
-                        let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Personal form</title><input style='position:fixed;inset:0;width:100%;height:100%;font-size:48px' oninput='location.hash=this.value'><script>location.hash='ready'</script>").await;
+                        let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Personal form</title><input style='position:fixed;inset:0;width:100%;height:100%;font-size:48px' oninput='location.hash=this.value'><script>document.querySelector('input').focus(); location.hash=document.cookie || localStorage.seen ? 'shared' : 'ready'; document.cookie='seen=yes'; localStorage.seen='yes'</script>").await;
                     }
                 });
             }
@@ -854,7 +882,95 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
         .timer(Duration::from_millis(300))
         .await;
     capture(native, "personal-chromium");
+    other_engine(cx, env, native, "Cancel").await;
+    assert!(cx.read_entity(&env.shell, |shell, cx| {
+        shell.address_text(cx).ends_with("#hi")
+    }));
+    other_engine(cx, env, native, "Open in WebKit").await;
+    wait_for(cx, "isolated WebKit form", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).ends_with("#ready") && shell.watched_frame().is_none())
+                .then_some(())
+        })
+    })
+    .await;
+    assert_eq!(before.len(), env.sessions().await.len());
+    let webkit = wait_for(cx, "visible isolated WebKit view", |_| {
+        fn find(view: Retained<NSView>) -> Option<Retained<WKWebView>> {
+            if view.isHidden() {
+                return None;
+            }
+            let children = view.subviews();
+            view.downcast::<WKWebView>()
+                .ok()
+                .or_else(|| children.iter().find_map(find))
+        }
+        find(native.contentView()?)
+    })
+    .await;
+    menu_action(cx, env, "View", "Focus Page");
+    wait_for(cx, "WebKit input focus", |_| {
+        native
+            .firstResponder()?
+            .downcast::<NSView>()
+            .ok()?
+            .isDescendantOf(&webkit)
+            .then_some(())
+    })
+    .await;
+    send_mouse_down(&webkit);
+    send_mouse(&webkit, NSEventType::LeftMouseUp, 0.);
+    send_key(native, "w", 13);
+    wait_for(cx, "WebKit edited independently", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).ends_with("#w").then_some(())
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, "open-in-webkit");
     clast_browser_sdk::settings::set(state_dir, "newtab.engine", "automatic").unwrap();
+    other_engine(cx, env, native, "Open in Chromium").await;
+    wait_for(cx, "isolated Chromium form", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).ends_with("#ready") && shell.watched_frame().is_some())
+                .then_some(())
+        })
+    })
+    .await;
+    assert_eq!(before.len(), env.sessions().await.len());
+    let destination = wait_for(cx, "isolated Chromium view", |_| watch_view(native)).await;
+    send_mouse_down(&destination);
+    send_mouse(&destination, NSEventType::LeftMouseUp, 0.);
+    send_key(native, "c", 8);
+    wait_for(cx, "Chromium edited independently", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            shell.address_text(cx).ends_with("#c").then_some(())
+        })
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, "open-in-chromium");
+    file_action(cx, env, "Close Tab");
+    wait_for(cx, "return to WebKit", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).ends_with("#w") && shell.watched_frame().is_none())
+                .then_some(())
+        })
+    })
+    .await;
+    file_action(cx, env, "Close Tab");
+    wait_for(cx, "edited original survives both closes", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.address_text(cx).ends_with("#hi") && shell.watched_frame().is_some())
+                .then_some(())
+        })
+    })
+    .await;
     file_action(cx, env, "New Chromium Tab");
     wait_for(cx, "second Chromium tab", |cx| {
         cx.read_entity(&env.shell, |shell, cx| {
