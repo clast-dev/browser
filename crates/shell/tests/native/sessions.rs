@@ -762,7 +762,7 @@ fn menu_action(cx: &mut AsyncApp, env: &Env<'_>, menu_name: &str, title: &str) {
         .unwrap();
 }
 
-async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answer: &str) {
+async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answer: &'static str) {
     use objc2_app_kit::NSButton;
     fn find(view: Retained<NSView>, answer: &str) -> Option<Retained<NSButton>> {
         let children = view.subviews();
@@ -770,6 +770,29 @@ async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answe
             .ok()
             .filter(|button| button.title().to_string() == answer)
             .or_else(|| children.iter().find_map(|child| find(child, answer)))
+    }
+    // AppKit activates the app when it presents a sheet. In background
+    // runs answer the same prompt through GPUI's in-window renderer.
+    if !crate::native_focus::focus_tests_enabled() {
+        let index = usize::from(answer != "Cancel");
+        let (send, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+        let observer = cx.update(|cx| {
+            cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
+                assert_eq!(actions[index].label().as_ref(), answer);
+                gpui::fallback_prompt_renderer(level, message, detail, actions, handle, window, cx)
+            });
+            cx.observe_new::<gpui::FallbackPromptRenderer>(move |_, _, cx| {
+                send.send(cx.entity()).unwrap();
+            })
+        });
+        file_action(cx, env, "Open in Other Engine…");
+        let prompt = wait_for(cx, answer, |_| prompts.try_recv().ok()).await;
+        drop(observer);
+        cx.update(|cx| {
+            cx.reset_prompt_builder();
+            prompt.update(cx, |_, cx| cx.emit(gpui::PromptResponse(index)));
+        });
+        return;
     }
     file_action(cx, env, "Open in Other Engine…");
     let button = wait_for(cx, answer, |_| {
@@ -1614,6 +1637,15 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
             }
         };
         wait_for(cx, "the claimed notes", badges((true, false))).await;
+        // A join can notify without selecting its tab. The toolbar acts on
+        // the selected row, so click the second agent's tab in the rail.
+        click_at(native, 26., 150.);
+        wait_for(cx, "the second agent's tab to be selected", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                (shell.own_page()?.tab == *tab).then_some(())
+            })
+        })
+        .await;
         let hand = native.contentView().unwrap().bounds().size.width - 90.;
         click_toolbar(hand);
         wait_for(cx, "the person to hold the tab", badges((true, true))).await;
