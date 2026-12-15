@@ -5,9 +5,10 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSButton, NSEventMask, NSEventModifierFlags, NSTextField, NSView, NSWindowOrderingMode,
+    NSButton, NSEventMask, NSEventModifierFlags, NSTextField, NSTextView, NSView,
+    NSWindowOrderingMode,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -49,13 +50,8 @@ struct Editor {
 impl Editor {
     fn text(&self) -> String {
         // The field editor owns uncommitted typing until focus leaves.
-        // SAFETY: NSControl returns the active NSText editor, or nil.
-        let current: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![&*self.field, currentEditor] };
-        if let Some(current) = current {
-            // SAFETY: NSText.string is a nonnull NSString.
-            let text: Retained<NSString> = unsafe { msg_send![&*current, string] };
-            return text.to_string();
+        if let Some(current) = self.field.currentEditor() {
+            return current.string().to_string();
         }
         self.field.stringValue().to_string()
     }
@@ -164,12 +160,9 @@ impl Composer {
                 return false;
             }
             let editor = view.ivars();
-            // SAFETY: Only intercept shortcuts while this field owns the editor.
-            let editing: *mut objc2::runtime::AnyObject =
-                unsafe { msg_send![&*editor.field, currentEditor] };
-            if editing.is_null() {
+            let Some(editing) = editor.field.currentEditor() else {
                 return false;
-            }
+            };
             let flags = event.modifierFlags();
             if event.keyCode() == 53 {
                 (editor.send)(NotesAction::Discard(editor.tab.clone()));
@@ -180,12 +173,21 @@ impl Composer {
             {
                 return false;
             }
-            match event.keyCode() {
-                36 => editor.add(),
-                6 if editor.boundary.borrow().as_ref() == Some(&editor.text()) => {
-                    (editor.send)(NotesAction::UndoMove(editor.tab.clone()))
-                }
-                _ => return false,
+            if event.keyCode() == 36 {
+                editor.add();
+                return true;
+            }
+            // Physical key 6 is Y on QWERTZ. Follow the active layout.
+            if !event
+                .charactersIgnoringModifiers()
+                .is_some_and(|s| s.to_string().eq_ignore_ascii_case("z"))
+            {
+                return false;
+            }
+            if editor.boundary.borrow().as_ref() == Some(&editor.text()) {
+                (editor.send)(NotesAction::UndoMove(editor.tab.clone()));
+            } else if let Some(manager) = editing.undoManager().filter(|m| m.canUndo()) {
+                manager.undo();
             }
             true
         });
@@ -306,6 +308,15 @@ impl Shell {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
             native.makeFirstResponder(Some(&controls.field));
+            // Refocusing a text field selects everything. Continue typing after
+            // the existing text, with a separate undo group for the new pick.
+            if let Some(field) = controls.field.currentEditor() {
+                field.setSelectedRange(NSRange::new(field.string().length(), 0));
+                if let Some(view) = field.downcast_ref::<NSTextView>() {
+                    view.setAllowsUndo(true);
+                    view.breakUndoCoalescing();
+                }
+            }
         }
     }
 }
