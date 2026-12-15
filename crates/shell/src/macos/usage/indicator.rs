@@ -105,9 +105,17 @@ impl Trend {
 
     pub fn slots(&self, now: Instant) -> [Shares; SLOTS] {
         let mut slots = [[None; 2]; SLOTS];
+        let Some(&(latest, _)) = self.0.back() else {
+            return slots;
+        };
+        // Anchor intervals to the last poll so a redraw between ticks
+        // cannot move two adjacent readings apart.
+        let elapsed = now.duration_since(latest).as_secs() / POLL_EVERY.as_secs();
         for &(at, shares) in &self.0 {
-            let age = now.duration_since(at).as_secs() / POLL_EVERY.as_secs();
-            if age < SLOTS as u64 {
+            let offset =
+                (latest.duration_since(at) + POLL_EVERY / 2).as_secs() / POLL_EVERY.as_secs();
+            let age = elapsed + offset;
+            if age < SLOTS as u64 && now.duration_since(at) < POLL_EVERY * SLOTS as u32 {
                 slots[SLOTS - 1 - age as usize] = shares;
             }
         }
@@ -130,6 +138,18 @@ mod tests {
             &[[Some(95.), None], [None, None], [Some(1.), Some(90.)]]
         );
         assert_eq!(trend.slots(now + POLL_EVERY * 12), [[None; 2]; SLOTS]);
+    }
+
+    #[test]
+    fn polling_jitter_does_not_invent_a_missing_sample() {
+        let now = Instant::now();
+        let mut trend = Trend::default();
+        for ms in [10100, 4900] {
+            trend
+                .0
+                .push_back((now - std::time::Duration::from_millis(ms), [Some(1.); 2]));
+        }
+        assert_eq!(&trend.slots(now)[10..], &[[Some(1.); 2]; 2]);
     }
 
     #[test]

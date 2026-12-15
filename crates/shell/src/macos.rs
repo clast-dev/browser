@@ -1283,7 +1283,7 @@ impl Shell {
     /// Drops everything tied to the connection; `None` while connecting
     /// again after a restart, which keeps the restart in progress until the
     /// window is ready or fails.
-    fn disconnect(&mut self, error: Option<String>) {
+    fn disconnect(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.stop();
         if error.is_some() {
             self.restarting = false;
@@ -1310,6 +1310,9 @@ impl Shell {
         self.workspace = None;
         self.sessions.list = None;
         self.sessions.stats = None;
+        if self.usage_focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
         self.usage.disconnect();
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
@@ -1729,14 +1732,14 @@ impl Shell {
             }
             Update::Restarting => {
                 self.close_viewer(window, cx);
-                self.disconnect(None);
+                self.disconnect(None, window, cx);
                 self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
             }
             Update::Disconnected(error) => {
                 self.close_viewer(window, cx);
-                self.disconnect(Some(error));
+                self.disconnect(Some(error), window, cx);
                 self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
@@ -3045,7 +3048,7 @@ mod tests {
                 shell.connected = true;
                 shell.update(stats(), window, cx);
                 assert!(shell.stats_totals().is_some());
-                shell.disconnect(None);
+                shell.disconnect(None, window, cx);
                 assert_eq!(shell.stats_totals(), None, "cleared");
                 shell.update(stats(), window, cx);
                 assert_eq!(shell.stats_totals(), None, "a late read is dropped");
@@ -4362,6 +4365,15 @@ mod tests {
             Ok(Command::Sessions(SessionCommand::Refresh))
         ));
         assert!(commands.try_recv().is_err());
+        cx.simulate_keystrokes("cmd-alt-u");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(shell.usage_focus.is_focused(window));
+                shell.update(Update::Disconnected("Offline".into()), window, cx);
+                assert!(shell.focus.is_focused(window));
+            })
+        });
     }
 
     #[gpui::test]
