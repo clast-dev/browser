@@ -631,6 +631,15 @@ impl Engine for Chromium {
 }
 
 impl Chromium {
+    /// A disposable session alongside the personal profile. Namespace its
+    /// tabs (including popups) so the window can route them independently.
+    pub async fn isolated_context(&self) -> Result<ChromiumContext> {
+        let mut context = self.context_with(json!({"disposeOnDetach": false})).await?;
+        let shared = Arc::get_mut(&mut context.0).expect("new context has one owner");
+        shared.tab_prefix = format!("{}-", shared.context);
+        Ok(context)
+    }
+
     /// A new context made with `Target.createBrowserContext` `params`.
     async fn context_with(&self, params: Value) -> Result<ChromiumContext> {
         let cdp = self.browser.cdp.clone();
@@ -662,6 +671,7 @@ impl Chromium {
             tabs: Mutex::default(),
             gone: std::sync::Mutex::default(),
             next_tab: AtomicU64::new(1),
+            tab_prefix: String::new(),
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
@@ -703,6 +713,7 @@ mod shared {
         /// the `tabs` lock, never across an await.
         pub(crate) gone: std::sync::Mutex<std::collections::VecDeque<String>>,
         pub(crate) next_tab: AtomicU64,
+        pub(crate) tab_prefix: String,
         /// Locked only inside the `tabs` lock, never across an await.
         pub(crate) budget: std::sync::Mutex<Budget>,
         /// Tab events for [`Context::events`], from each tab's watcher.
@@ -3110,7 +3121,8 @@ impl ChromiumContext {
             target: Some(target_id.clone()),
         };
         let id = TabId(format!(
-            "t{}",
+            "{}t{}",
+            self.tab_prefix,
             self.next_tab.fetch_add(1, Ordering::Relaxed)
         ));
         // Its events wait until it is announced.

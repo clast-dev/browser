@@ -234,7 +234,9 @@ impl Shell {
                                     .text_size(theme::TEXT_SM)
                                     .cursor_pointer()
                                     .child(if self.sidebar_collapsed {
-                                        "Cr".to_owned()
+                                        if page.webkit.is_some() { "Wk" } else { "Cr" }.to_owned()
+                                    } else if page.webkit.is_some() {
+                                        format!("WebKit · {title}")
                                     } else {
                                         format!("Chromium · {title}")
                                     })
@@ -251,9 +253,13 @@ impl Shell {
                                     .ghost()
                                     .size(px(22.))
                                     .icon(IconName::Close)
-                                    .accessibility_label("Close Chromium tab")
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.close_personal(close.clone(), cx)
+                                    .accessibility_label(if page.webkit.is_some() {
+                                        "Close WebKit tab"
+                                    } else {
+                                        "Close Chromium tab"
+                                    })
+                                    .on_click(cx.listener(move |shell, _, window, cx| {
+                                        shell.close_personal(close.clone(), window, cx)
                                     })),
                                 )
                             })

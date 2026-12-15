@@ -10,6 +10,7 @@ mod login;
 mod menu_bar;
 mod notes;
 mod notify;
+mod open_in;
 mod page_slot;
 mod pairing;
 mod passwords;
@@ -98,6 +99,7 @@ actions!(
         NewTab,
         NewWebKitTab,
         NewChromiumTab,
+        OpenInOtherEngine,
         CloseTab,
         ImportSiteSignIn,
         CopyWorkspaceToken,
@@ -1432,6 +1434,11 @@ impl Shell {
     }
 
     fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_private_webkit() {
+            self.focus.focus(window, cx);
+            self.restore_personal_address(window, cx);
+            return;
+        }
         if self.personal_tab().is_some() {
             focus_chrome(window);
             let focus = self.page_keys.read(cx).focus.clone();
@@ -1889,6 +1896,7 @@ impl Shell {
         let driving = self.driving();
         self.watch_view
             .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
+        self.layout_private_webkit(window, bounds, viewing);
         self.page_keys.update(cx, |keys, _| {
             keys.set_drive(drive.filter(|_| frame.is_some()))
         });
@@ -2255,6 +2263,7 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("New WebKit Tab", NewWebKitTab),
             MenuItem::action("New Chromium Tab", NewChromiumTab),
+            MenuItem::action("Open in Other Engine…", OpenInOtherEngine),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Import This Site's Sign-in from Chrome", ImportSiteSignIn),
             MenuItem::separator(),
@@ -2385,9 +2394,12 @@ impl Render for Shell {
                     .on_action(
                         cx.listener(|shell, _: &NewChromiumTab, _, cx| shell.open_personal(cx)),
                     )
-                    .on_action(cx.listener(|shell, _: &CloseTab, _, cx| {
+                    .on_action(cx.listener(|shell, _: &OpenInOtherEngine, window, cx| {
+                        shell.confirm_other_engine(window, cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &CloseTab, window, cx| {
                         if let Some(tab) = shell.personal_tab() {
-                            shell.close_personal(tab.clone(), cx);
+                            shell.close_personal(tab.clone(), window, cx);
                         } else if let Some(tab) = shell.frame.active() {
                             shell.send(Action::Close(tab.tab.clone()), cx);
                         }
@@ -2605,7 +2617,7 @@ impl Render for Shell {
                                                         {
                                                             "New WebKit tab"
                                                         } else if chromium.is_some() {
-                                                            "Back to WebKit"
+                                                            "Back to workspace"
                                                         } else {
                                                             "Stop watching"
                                                         },
