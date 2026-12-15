@@ -332,8 +332,10 @@ crash handler), `browser engine cpu% memory` for their total (`browser
 asleep` while no browser runs), `session id loaded tabs heap` and `tab session tab
 loaded|unloaded heap_used heap_total`. Sizes are bytes, `-` where the engine
 reports nothing, including a heap not read within 2 s. Values are
-estimates: CPU is sampled over 1 s (percent of one core, so above 100 on
-several), memory is proportional on Linux (`Pss` + `SwapPss`) and the physical
+estimates. CPU samples overlap and last about one second. The Mac app
+samples itself across the full request, including the time to collect the
+reply. CPU can exceed 100% when more than one core is busy.
+Memory is proportional on Linux (`Pss` + `SwapPss`) and the physical
 footprint on macOS (Activity Monitor's "Memory"), and a tab's heap is its renderer's,
 which other tabs can share. A hosted WebKit session lists its tabs with their
 loaded state and no heap. It never starts the browser

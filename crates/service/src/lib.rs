@@ -5917,9 +5917,9 @@ impl<E: Engine> Service<E> {
         );
         let firefox_processes = firefox_processes
             .into_iter()
-            .map(|(host, row)| {
-                usage::record_owner(&mut owners, row.pid, &host_owners[&host]);
-                row
+            .filter_map(|(host, row)| {
+                usage::record_owner(&mut owners, row.pid, host_owners.get(&host)?);
+                Some(row)
             })
             .collect();
         let mut stats = Stats {

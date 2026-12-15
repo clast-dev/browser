@@ -277,7 +277,7 @@ fn card(
 pub const HEAP_NOTE: &str = "Estimate: tabs can share a renderer, so a heap may count twice";
 
 /// The footer's tooltip after the engine's name.
-pub const TOTALS_NOTE: &str = "processes, estimated. CPU: 1 s sample, 100% = one core. \
+pub const TOTALS_NOTE: &str = "processes, estimated. CPU: about 1 s, 100% = one core. \
                                Memory: physical footprint, as in Activity Monitor.";
 
 /// Adds each session's tabs and heap from `stats` to its hover card, after

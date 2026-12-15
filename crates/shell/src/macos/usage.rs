@@ -24,7 +24,7 @@ impl UsageUi {
     fn reading(&self) -> Option<&Reading> {
         self.detail
             .as_ref()
-            .filter(|reading| reading.engines.is_some() && (self.open || fresh(reading.at)))
+            .filter(|reading| reading.engines.is_some() && fresh(reading.at))
             .or(self.reading.as_ref())
     }
 
@@ -41,16 +41,19 @@ struct Cost {
 
 impl Cost {
     fn sum(costs: impl IntoIterator<Item = Self>) -> Self {
-        let mut total = Self::default();
-        for cost in costs {
-            if let Some(cpu) = cost.cpu {
-                *total.cpu.get_or_insert(0.) += cpu;
-            }
-            if let Some(memory) = cost.memory {
-                *total.memory.get_or_insert(0) += memory;
-            }
-        }
-        total
+        // No running engine contributes zero. A missing counter on a
+        // measured process makes only that metric unavailable.
+        let zero = Self {
+            cpu: Some(0.),
+            memory: Some(0),
+        };
+        costs.into_iter().fold(zero, |sum, cost| Self {
+            cpu: sum.cpu.zip(cost.cpu).map(|(a, b)| a + b),
+            memory: sum
+                .memory
+                .zip(cost.memory)
+                .and_then(|(a, b)| a.checked_add(b)),
+        })
     }
 
     fn summary(self) -> String {
@@ -324,10 +327,10 @@ fn engine_summary(stats: Option<&Stats>, at: Option<Instant>, hosted_firefox: bo
         ));
     }
     if hosted_firefox || !firefox_rows.is_empty() {
-        let cost = Cost::sum(firefox_rows.into_iter().map(Cost::from));
+        let (cpu, memory) = ProcessStats::totals(firefox_rows);
         lines.push(format!(
             "Firefox · Partial · {} · {}",
-            cost.summary(),
+            Cost { cpu, memory }.summary(),
             age(at)
         ));
     }
@@ -474,7 +477,7 @@ impl Shell {
             .child(format!("Service   ·   {}", service.summary()))
             .child(div().mt_1().child(engine))
             .child(div().text_color(theme::FG_2).child(format!(
-                "{cores}. CPU is estimated. 100% in a row means one full core."
+                "{cores}. CPU estimates use overlapping samples. 100% means one full core."
             )))
             .when(legacy, |details| {
                 details.child(
@@ -521,7 +524,7 @@ mod tests {
             assert!(summary.contains(expected), "{summary}");
         }
         reading.service.cpu = None;
-        assert_eq!(reading.capacity(), Some(21.875));
+        assert_eq!(reading.capacity(), None);
         reading.at -= Duration::from_secs(30);
         assert_eq!(reading.capacity(), None);
         assert!(reading.summary().contains("Stale"));
@@ -555,8 +558,15 @@ mod tests {
         let mut reading = Reading::from_stats(&stats, 1, app, Instant::now());
         reading.cores = Some(8);
         assert_eq!(reading.capacity(), Some(8.375));
-        assert_eq!(reading.total().memory, Some(7168));
+        assert_eq!(reading.total().memory, None);
+        assert!(engine_summary(Some(&stats), Some(reading.at), true).contains("RAM unavailable"));
         assert_eq!(reading.scope(), "Measured total · Partial");
+        let mut asleep = stats.clone();
+        asleep.browser = None;
+        asleep.firefox_processes.clear();
+        let idle = Reading::from_stats(&asleep, 1, app, Instant::now());
+        assert_eq!(idle.total().memory, Some(3072));
+        assert_eq!(idle.total().cpu, Some(25.));
         reading.at -= POLL_EVERY * 3;
         assert_eq!(reading.capacity(), None);
         assert_eq!(reading.total().memory, None);
@@ -578,6 +588,20 @@ mod tests {
             detail: Some(Reading::from_stats(&legacy, 1, app, Instant::now())),
         };
         assert_eq!(local.reading().and_then(Reading::capacity), Some(1.));
+    }
+
+    #[test]
+    fn usage_open_panel_falls_back_to_local_after_a_stalled_request() {
+        let ui = UsageUi {
+            open: true,
+            reading: Some(sample(None)),
+            detail: Some(Reading {
+                at: Instant::now() - POLL_EVERY * 3,
+                engines: Some(Cost::default()),
+                ..sample(None)
+            }),
+        };
+        assert!(ui.reading().unwrap().engines.is_none());
     }
 
     #[test]
@@ -613,7 +637,7 @@ mod tests {
         ]}))
         .unwrap();
         let firefox = engine_summary(Some(&stats), Some(Instant::now()), true);
-        assert!(firefox.contains("1.5%") && firefox.contains("RAM unavailable"));
+        assert!(firefox.contains("CPU unavailable") && firefox.contains("RAM unavailable"));
         for name in ["webkit", "firefox", "chromium"] {
             let line = describe(serde_json::json!({"engine":name,"processes":[]}));
             assert!(

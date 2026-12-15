@@ -95,12 +95,11 @@ pub(super) fn finish(
     }
     if webkit {
         notes.push(
-            "WebKit runs in the app. Its system processes have no verified ownership mapping."
-                .into(),
+            "WebKit system processes lack a verified link to the app and are excluded.".into(),
         );
     }
     if firefox {
-        notes.push("Firefox includes verified processes only. Unverified or exited processes are excluded.".into());
+        notes.push("Unverified or exited Firefox processes are excluded.".into());
     }
     if missing {
         notes.push("Missing process values mean the OS or engine did not supply a counter.".into());
