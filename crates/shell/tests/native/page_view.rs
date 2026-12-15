@@ -3812,11 +3812,11 @@ async fn check_shell_page(
     })
     .await;
     let first = tab.clone();
-    runtime
+    let mut traffic_agent = runtime
         .spawn(async move {
             traffic_evidence::check(&mut traffic_agent, &traffic_tab).await;
             traffic_agent.close_tab(&traffic_tab).await.unwrap();
-            traffic_agent.select_tab(&first).await.unwrap();
+            traffic_agent
         })
         .await
         .unwrap();
@@ -3824,6 +3824,12 @@ async fn check_shell_page(
         (mounted(cx, window).as_ref() == Some(&page)).then_some(())
     })
     .await;
+    // Closing the fixture selects the remaining tab before WebKit has
+    // mounted it. An explicit agent selection requires that live view.
+    runtime
+        .spawn(async move { traffic_agent.select_tab(&first).await.unwrap() })
+        .await
+        .unwrap();
     check_join_prompt(cx, window, &page, &socket, &tab, runtime).await;
     ref_actions_show_the_agent_cursor(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     let original = tab.clone();

@@ -12,8 +12,8 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSTextField,
-    NSView, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSImageView,
+    NSScreen, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
@@ -859,20 +859,10 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
     .await;
     assert!(frame(cx).is_none());
     assert_eq!(before.len(), env.sessions().await.len(), "no agent session");
-    // The streamed frame can arrive before GPUI installs the address
-    // field's input handler. Frame callbacks precede drawing, so let one
-    // complete draw finish before sending text to AppKit.
-    let (drawn, mut ready) = tokio::sync::oneshot::channel();
-    env.window
-        .update(cx, |_, window, _| {
-            window.on_next_frame(move |window, _| {
-                window.on_next_frame(move |_, _| {
-                    let _ = drawn.send(());
-                });
-            });
-        })
+    // Install the input handler before sending text. An occluded window
+    // can stop receiving frame callbacks while Home is idle.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
         .unwrap();
-    wait_for(cx, "Chromium address field draw", |_| ready.try_recv().ok()).await;
     assert!(
         env.window
             .update(cx, |_, window, cx| {
@@ -1063,7 +1053,8 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
 
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
-    // An occluded GPUI window does not draw its frames.
+    // Keep the inactive test window drawing while AppKit mounts each view.
+    native.setLevel(NSFloatingWindowLevel);
     native.orderFrontRegardless();
     let token = wait_for(cx, "the shell's workspace", |cx| {
         cx.read_entity(&env.shell, |shell, _| {

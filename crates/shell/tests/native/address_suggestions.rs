@@ -370,6 +370,10 @@ async fn check(
         })
     }).await;
     capture(cx, window, "home-first-launch").await;
+    // An empty selection can match before the first input handler is
+    // installed. Finish drawing Home before sending the first URL.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
     env.type_address(cx, &atlas);
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
