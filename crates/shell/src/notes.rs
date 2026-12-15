@@ -249,11 +249,48 @@ pub(crate) struct TargetBox {
     pub(crate) bounds: clast_browser_sdk::Bounds,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum MovePicker {
+    #[default]
+    Idle,
+    Armed,
+    // The recording and the pick's terminal event can finish in either order.
+    #[cfg(target_os = "macos")]
+    Pausing,
+    #[cfg(target_os = "macos")]
+    Recording,
+    #[cfg(target_os = "macos")]
+    AwaitingPickEnd,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Annotation {
-    pub(super) armed: bool,
+    picker: MovePicker,
     pub(super) picks: u64,
     targets: Vec<TargetBox>,
+}
+
+impl Annotation {
+    fn armed(&self) -> bool {
+        self.picker == MovePicker::Armed
+    }
+
+    fn pick_ended(&mut self) {
+        self.picker = match self.picker {
+            #[cfg(target_os = "macos")]
+            MovePicker::Pausing | MovePicker::Recording => MovePicker::Recording,
+            _ => MovePicker::Idle,
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn recording_finished(&mut self) {
+        self.picker = match self.picker {
+            MovePicker::Pausing => MovePicker::AwaitingPickEnd,
+            MovePicker::Recording => MovePicker::Idle,
+            other => other,
+        };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -327,7 +364,7 @@ impl NotesFrame {
     }
 
     fn arm_move(&mut self, tab: &Tab) {
-        self.annotations.entry(tab.0.clone()).or_default().armed = true;
+        self.annotations.entry(tab.0.clone()).or_default().picker = MovePicker::Armed;
     }
 
     pub(crate) fn previous_target(&self, tab: &Tab) -> Option<&TargetBox> {
@@ -495,6 +532,15 @@ impl NotesFrame {
         let Some(update) = PickerUpdate::from_event(event) else {
             return Vec::new();
         };
+        if let PickerUpdate::Picked { tab, .. } | PickerUpdate::Cancelled(tab) = &update
+            && let Some(annotation) = self.annotations.get_mut(*tab)
+            && !annotation.armed()
+        {
+            // A click can win the race with cancel. Neither outcome moves
+            // the draft or dismisses it while the page owns input.
+            annotation.pick_ended();
+            return Vec::new();
+        }
         match update {
             PickerUpdate::Picked {
                 tab,
@@ -503,12 +549,12 @@ impl NotesFrame {
             } => match self.picker.get(tab) {
                 Some(PickerState::Picking | PickerState::Picked { .. })
                     if self.picker.get(tab) == Some(&PickerState::Picking)
-                        || self.annotations.get(tab).is_some_and(|a| a.armed) =>
+                        || self.annotations.get(tab).is_some_and(Annotation::armed) =>
                 {
                     if let Event::Picked { bounds, .. } = event
                         && let Some(annotation) = self.annotations.get_mut(tab)
                     {
-                        annotation.armed = false;
+                        annotation.pick_ended();
                         annotation.picks += 1;
                         let target = TargetBox {
                             reference: reference.into(),
@@ -533,7 +579,7 @@ impl NotesFrame {
                 _ => {}
             },
             PickerUpdate::Cancelled(tab) => {
-                if self.annotations.get(tab).is_some_and(|a| a.armed)
+                if self.annotations.get(tab).is_some_and(Annotation::armed)
                     || matches!(
                         self.picker.get(tab),
                         Some(PickerState::Picking | PickerState::Cancelling)
@@ -571,6 +617,27 @@ impl NotesFrame {
 }
 
 impl Session {
+    #[cfg(target_os = "macos")]
+    pub(super) async fn pause_annotation(&mut self, tab: &Tab) -> Result<()> {
+        if let Some(annotation) = self.frame.notes.annotations.get_mut(&tab.0)
+            && annotation.armed()
+        {
+            self.requests.pick_cancel(tab).await?;
+            annotation.picker = MovePicker::Pausing;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn rearm_annotation(&mut self, tab: &Tab) -> Result<()> {
+        if let Some(annotation) = self.frame.notes.annotations.get_mut(&tab.0)
+            && annotation.picker == MovePicker::Idle
+        {
+            self.requests.pick_start(tab).await?;
+            annotation.picker = MovePicker::Armed;
+        }
+        Ok(())
+    }
+
     pub(super) async fn act_on_notes(&mut self, action: NotesAction) -> Result<()> {
         match action {
             NotesAction::Annotate(tab) => {
@@ -623,7 +690,7 @@ impl Session {
                     .notes
                     .annotations
                     .get(&tab.0)
-                    .is_some_and(|a| a.armed)
+                    .is_some_and(Annotation::armed)
                 {
                     self.requests.pick_cancel(&tab).await?;
                 }
@@ -679,7 +746,7 @@ impl Session {
                     .notes
                     .annotations
                     .remove(&tab.0)
-                    .is_some_and(|a| a.armed)
+                    .is_some_and(|a| a.armed())
                 {
                     self.requests.pick_cancel(&tab).await?;
                 }
@@ -1402,6 +1469,49 @@ mod tests {
         state.undo_move(&tab, Some(8));
         assert!(state.target(&tab).is_none());
         assert_eq!(state.picker(&tab), Some(&PickerState::Picking));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recording_keeps_the_draft_until_both_stop_and_pick_end() {
+        let tab = Tab("a".into());
+        let pick = |name: &str| Event::Picked {
+            tab: tab.0.clone(),
+            r#ref: name.into(),
+            revision: 7,
+            bounds: Bounds {
+                x: 10.,
+                y: 10.,
+                width: 40.,
+                height: 20.,
+            },
+        };
+        for end in [
+            Event::PickCancelled { tab: tab.0.clone() },
+            pick("racing click"),
+        ] {
+            for stop_first in [true, false] {
+                let mut state = NotesFrame::default();
+                state.picker.insert(tab.0.clone(), PickerState::Picking);
+                state.arm_move(&tab);
+                state.apply_picker_event(&pick("original"));
+                let original = state.clone();
+                state.annotations.get_mut("a").unwrap().picker = MovePicker::Pausing;
+                if stop_first {
+                    state.annotations.get_mut("a").unwrap().recording_finished();
+                    assert!(state.annotations["a"].picker == MovePicker::AwaitingPickEnd);
+                    state.apply_picker_event(&end);
+                } else {
+                    state.apply_picker_event(&end);
+                    assert!(state.annotations["a"].picker == MovePicker::Recording);
+                    state.annotations.get_mut("a").unwrap().recording_finished();
+                }
+                assert!(state == original);
+                state.arm_move(&tab);
+                state.apply_picker_event(&pick("next"));
+                assert_eq!(state.target(&tab).unwrap().reference, "next");
+            }
+        }
     }
 
     #[test]

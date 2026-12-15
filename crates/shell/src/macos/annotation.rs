@@ -254,7 +254,11 @@ impl Shell {
         covered: bool,
         cx: &mut Context<Self>,
     ) {
-        let active = self.frame.active().filter(|_| !covered).map(|t| &t.tab);
+        let active = self
+            .frame
+            .active()
+            .filter(|_| !covered && !self.recording.recording_local())
+            .map(|t| &t.tab);
         for (id, editor) in &self.notes.editors {
             if active.is_none_or(|t| t.0 != *id) {
                 editor.card.setHidden(true);

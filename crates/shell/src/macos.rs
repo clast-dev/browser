@@ -413,6 +413,7 @@ async fn drive(
         // A stats read samples CPU for a second, so it runs beside the
         // loop, one at a time, and ends with this connection.
         let mut stats: Option<StatsRead> = None;
+        let (clip_done, mut finished_clips) = mpsc::unbounded_channel::<Tab>();
         let service = session
             .requests
             .peer_pid()
@@ -423,6 +424,13 @@ async fn drive(
             idle.observe(frame.tabs(), active.as_ref(), Instant::now());
             let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
+                Some(tab) = finished_clips.recv() => {
+                    if let Some(annotation) = session.frame.notes.annotations.get_mut(&tab.0) {
+                        annotation.recording_finished();
+                        session.rearm_annotation(&tab).await?;
+                    }
+                    Update::Changed(session.frame().clone())
+                }
                 Ok(()) = signins.changed() => {
                     let waiting = signins.borrow_and_update().clone();
                     Update::Pairing(PairingUpdate::SigninRequests(waiting))
@@ -506,7 +514,7 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Record(request)) => {
-                            request.start(&endpoint, &session.token);
+                            request.start(&endpoint, &mut session, clip_done.clone()).await;
                             continue;
                         }
                         Some(Command::Watch(start)) => {

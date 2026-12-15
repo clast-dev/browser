@@ -225,6 +225,7 @@ impl Shell {
             .flex_shrink_0()
             .disabled(
                 !self.can_act()
+                    || self.recording.recording_local()
                     || active.is_none()
                     || matches!(picker, Some(PickerState::Cancelling)),
             )
