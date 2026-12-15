@@ -6,21 +6,46 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{Endpoint, ProcessStats, Stats};
 use gpui::{Context, div, prelude::*, px, relative};
 use gpui_component::{
-    Selectable as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
 use super::{Shell, sessions::SessionCommand, sidebar_hint, theme};
 use crate::sessions::{POLL_EVERY, size};
+mod indicator;
+use indicator::{Mode, Options, RAM, Trend};
 
 #[derive(Default)]
 pub(super) struct UsageUi {
     pub(super) open: bool,
     pub(super) reading: Option<Reading>,
     pub(super) detail: Option<Reading>,
+    options: Options,
+    trend: Trend,
 }
 
 impl UsageUi {
+    pub(super) fn load(dir: Option<&std::path::Path>) -> Self {
+        Self {
+            options: dir.map(Options::load).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        *self = Self {
+            options: self.options,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn record(&mut self, reading: Reading) {
+        if self.options.history {
+            self.trend.record(&reading);
+        }
+        self.reading = Some(reading);
+    }
+
     fn reading(&self) -> Option<&Reading> {
         self.detail
             .as_ref()
@@ -275,7 +300,7 @@ impl Reading {
     }
 
     fn capacity(&self) -> Option<f64> {
-        let cores = self.cores? as f64;
+        let cores = self.cores.filter(|n| *n > 0)? as f64;
         Some((self.total().cpu? / cores).min(100.))
     }
 
@@ -289,8 +314,11 @@ impl Reading {
         } else {
             (Cost::default(), Cost::default())
         };
+        let ram = self
+            .memory_share(*RAM)
+            .map_or_else(|| "unavailable".into(), percent);
         format!(
-            "Clast CPU · {share} · {}\nApp   {}\nService   {}\n100% per row = one core\n{}",
+            "Clast CPU · {share} · {}\nRAM · {ram} of physical memory\nApp   {}\nService   {}\n100% per row = one core\n{}",
             age(self.at),
             app.summary(),
             service.summary(),
@@ -341,11 +369,16 @@ fn engine_summary(stats: Option<&Stats>, at: Option<Instant>, hosted_firefox: bo
 }
 
 impl Shell {
-    pub(super) fn toggle_usage(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_usage(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.settings_open() || self.history_open() {
             return;
         }
         self.usage.open = !self.usage.open;
+        if self.usage.open {
+            self.usage_focus.focus(window, cx);
+        } else if self.usage_focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
         if self.usage.open && self.connected {
             let _ = self.actions.try_send(SessionCommand::Stats.into());
         }
@@ -353,18 +386,65 @@ impl Shell {
     }
 
     pub(super) fn usage_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let share = self.usage.reading().and_then(Reading::capacity);
-        let label = share.map_or_else(
-            || "—".into(),
-            |v| {
-                if v > 0. && v < 1. {
-                    "<1%".into()
-                } else {
-                    format!("{v:.0}%")
-                }
-            },
-        );
+        let reading = self.usage.reading();
+        let mode = self.usage.options.mode;
+        let cpu = reading.and_then(Reading::capacity);
+        let ram = reading.and_then(|r| r.memory_share(*RAM));
+        let label = |share: Option<f64>| {
+            share.map_or_else(
+                || "—".into(),
+                |v| {
+                    if v > 0. && v < 1. {
+                        "<1%".into()
+                    } else {
+                        format!("{v:.0}%")
+                    }
+                },
+            )
+        };
         let shell = cx.weak_entity();
+        let line = |name: &'static str, share: Option<f64>| {
+            div()
+                .w_full()
+                .flex()
+                .justify_between()
+                .text_size(theme::TEXT_XS)
+                .line_height(px(12.))
+                .child(name)
+                .child(label(share))
+        };
+        let track = |name: &'static str, share: Option<f64>| {
+            div()
+                .w(px(62.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(line(name, share))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded(theme::RADIUS_XS)
+                        .bg(theme::SURFACE_3)
+                        .when_some(share, |bar, value| {
+                            bar.child(
+                                div()
+                                    .h_full()
+                                    .w(relative((value / 100.).min(1.) as f32))
+                                    .bg(theme::INFO),
+                            )
+                        }),
+                )
+        };
+        let description = match mode {
+            Mode::Cpu => format!("CPU {} of capacity", label(cpu)),
+            Mode::Memory => format!("RAM {} of physical memory", label(ram)),
+            Mode::Both => format!(
+                "CPU {} of capacity, RAM {} of physical memory",
+                label(cpu),
+                label(ram)
+            ),
+        };
         div()
             .id("usage-gauge")
             .debug_selector(|| "usage-gauge".to_owned())
@@ -391,43 +471,125 @@ impl Shell {
                     .px_1()
                     .tab_stop(true)
                     .accessibility_label(format!(
-                        "Clast CPU {label} of capacity, partial. Toggle resource details"
+                        "Clast {description}, partial. Toggle resource details"
                     ))
-                    .child(
-                        div()
+                    .child(match mode {
+                        Mode::Cpu => track("CPU", cpu),
+                        Mode::Memory => track("RAM", ram),
+                        Mode::Both => div()
                             .w(px(62.))
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(theme::TEXT_XS)
-                                    .child("CPU")
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(3.))
-                                    .rounded(theme::RADIUS_XS)
-                                    .bg(theme::SURFACE_3)
-                                    .when_some(share, |bar, value| {
-                                        bar.child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(value as f32 / 100.))
-                                                .bg(theme::INFO),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .on_click(cx.listener(|shell, _, _, cx| shell.toggle_usage(cx))),
+                            .child(line("CPU", cpu))
+                            .child(line("RAM", ram)),
+                    })
+                    .on_click(cx.listener(|shell, _, window, cx| shell.toggle_usage(window, cx))),
             )
     }
 
-    pub(super) fn usage_details(&self) -> impl IntoElement + use<> {
+    fn choose_usage(&mut self, choice: &str, cx: &mut Context<Self>) {
+        let options = &mut self.usage.options;
+        match choice {
+            "1" => options.mode = Mode::Cpu,
+            "2" => options.mode = Mode::Memory,
+            "3" => options.mode = Mode::Both,
+            "h" => {
+                options.history = !options.history;
+                if options.history
+                    && let Some(local) = &self.usage.reading
+                {
+                    self.usage.trend.record(local);
+                }
+            }
+            "r" => *options = Options::default(),
+            _ => return,
+        }
+        if !options.history {
+            self.usage.trend = Trend::default();
+        }
+        if let Some(dir) = &self.preferences
+            && let Err(error) = options.save(dir)
+        {
+            self.error = Some(format!("Could not save the usage indicator: {error}"));
+        }
+        cx.notify();
+    }
+
+    fn usage_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let options = self.usage.options;
+        let control = |key: &'static str, title: &'static str, selected: bool| {
+            Button::new(format!("usage-option-{key}"))
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .selected(selected)
+                .label(format!("{title}  {}", key.to_ascii_uppercase()))
+                .on_click(cx.listener(move |shell, _, _, cx| shell.choose_usage(key, cx)))
+        };
+        div()
+            .debug_selector(move || format!("usage-{}", options.mode.name()))
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(control("1", "CPU", options.mode == Mode::Cpu))
+            .child(control("2", "Memory", options.mode == Mode::Memory))
+            .child(control("3", "Both", options.mode == Mode::Both))
+            .child(control(
+                "h",
+                if options.history {
+                    "History on"
+                } else {
+                    "History off"
+                },
+                options.history,
+            ))
+            .child(control("r", "Reset", false))
+    }
+
+    fn usage_history(&self) -> impl IntoElement + use<> {
+        let slots = self.usage.trend.slots(Instant::now());
+        let row = |index: usize, title: &'static str| {
+            div()
+                .flex()
+                .items_end()
+                .gap_1()
+                .child(div().w(px(38.)).child(title))
+                .children(slots.iter().map(|slot| {
+                    let mut cell = div()
+                        .w(px(26.))
+                        .h(px(20.))
+                        .flex()
+                        .items_end()
+                        .justify_center();
+                    if let Some(value) = slot[index] {
+                        cell = cell.child(
+                            div()
+                                .w_full()
+                                .h(px((value as f32 * 0.2).clamp(1., 20.)))
+                                .bg(theme::INFO),
+                        );
+                    } else {
+                        cell = cell.child("—");
+                    }
+                    cell
+                }))
+        };
+        div()
+            .debug_selector(|| "usage-history".to_owned())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(theme::TEXT_XS)
+            .child("App and service · Last minute · 5s intervals · 0–100% · — unavailable")
+            .when(self.usage.options.mode != Mode::Memory, |chart| {
+                chart.child(row(0, "CPU"))
+            })
+            .when(self.usage.options.mode != Mode::Cpu, |chart| {
+                chart.child(row(1, "RAM"))
+            })
+    }
+
+    pub(super) fn usage_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let reading = self.usage.reading();
         let age_text = reading.map_or_else(|| "Waiting for a sample".into(), |r| age(r.at));
         let cores = reading.and_then(|r| r.cores).map_or_else(
@@ -454,9 +616,23 @@ impl Shell {
             .unwrap_or_else(|| "RAM is macOS physical footprint. WebKit system processes and unreported helpers are unavailable.".into());
         div()
             .id("usage-details")
+            .track_focus(&self.usage_focus)
+            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if !event.keystroke.modifiers.modified()
+                    && matches!(key, "1" | "2" | "3" | "h" | "r")
+                {
+                    if !event.is_held {
+                        shell.choose_usage(key, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .debug_selector(|| "usage-details".to_owned())
             .flex()
             .flex_col()
+            .max_h(relative(0.65))
+            .overflow_y_scroll()
             .gap_1()
             .px_4()
             .py_3()
@@ -472,7 +648,17 @@ impl Shell {
                     .child("Clast resource usage")
                     .child(div().text_color(theme::FG_2).child(age_text)),
             )
+            .child(self.usage_controls(cx))
+            .when(self.usage.options.history, |panel| {
+                panel.child(self.usage_history())
+            })
             .child(format!("{scope}   ·   {}", total.summary()))
+            .child(div().text_color(theme::FG_2).child(match *RAM {
+                Some(bytes) => {
+                    format!("RAM share uses {} of physical memory as 100%.", size(bytes))
+                }
+                None => "Physical memory capacity unavailable.".into(),
+            }))
             .child(format!("App   ·   {}", app.summary()))
             .child(format!("Service   ·   {}", service.summary()))
             .child(div().mt_1().child(engine))
@@ -496,6 +682,65 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_independent_shares_require_fresh_counters_and_valid_denominators() {
+        let mut reading = Reading {
+            at: Instant::now(),
+            app: Cost {
+                cpu: Some(360.),
+                memory: Some(10),
+            },
+            service: Cost {
+                cpu: Some(0.),
+                memory: Some(0),
+            },
+            engines: None,
+            cores: Some(4),
+        };
+        assert_eq!(reading.capacity(), Some(90.));
+        assert_eq!(reading.memory_share(Some(100)), Some(10.));
+        reading.app = Cost {
+            cpu: Some(4.),
+            memory: Some(90),
+        };
+        assert_eq!(reading.capacity(), Some(1.));
+        assert_eq!(reading.memory_share(Some(100)), Some(90.));
+        assert_eq!(reading.memory_share(None), None);
+        assert_eq!(reading.memory_share(Some(0)), None);
+        reading.cores = None;
+        assert_eq!(reading.capacity(), None);
+        assert_eq!(reading.memory_share(Some(100)), Some(90.));
+        reading.at -= POLL_EVERY * 3;
+        assert_eq!(reading.memory_share(Some(100)), None);
+    }
+
+    #[test]
+    fn usage_history_only_collects_when_enabled_and_clears_on_disconnect() {
+        let mut ui = UsageUi::default();
+        let now = Instant::now();
+        let local = || Reading {
+            at: now,
+            app: Cost {
+                cpu: Some(50.),
+                memory: None,
+            },
+            service: Cost {
+                cpu: Some(0.),
+                memory: None,
+            },
+            engines: None,
+            cores: Some(2),
+        };
+        ui.record(local());
+        assert!(ui.trend.slots(now).iter().all(|slot| *slot == [None; 2]));
+        ui.options.history = true;
+        ui.record(local());
+        assert_eq!(ui.trend.slots(now).last(), Some(&[Some(25.), None]));
+        ui.disconnect();
+        assert!(ui.options.history);
+        assert!(ui.trend.slots(now).iter().all(|slot| *slot == [None; 2]));
+    }
 
     #[test]
     fn usage_scales_one_core_percentages_and_flags_partial_or_stale_samples() {
@@ -586,6 +831,7 @@ mod tests {
                 cores: Some(8),
             }),
             detail: Some(Reading::from_stats(&legacy, 1, app, Instant::now())),
+            ..UsageUi::default()
         };
         assert_eq!(local.reading().and_then(Reading::capacity), Some(1.));
     }
@@ -600,6 +846,7 @@ mod tests {
                 engines: Some(Cost::default()),
                 ..sample(None)
             }),
+            ..UsageUi::default()
         };
         assert!(ui.reading().unwrap().engines.is_none());
     }

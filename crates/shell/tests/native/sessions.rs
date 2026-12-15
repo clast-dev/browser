@@ -723,6 +723,21 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
     .unwrap();
     cx.background_executor().timer(Duration::from_secs(2)).await;
     capture(native, &format!("usage-{engine}-details"));
+    for (key, name) in [
+        ("2", "memory"),
+        ("3", "both"),
+        ("h", "history"),
+        ("r", "reset"),
+    ] {
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(native, &format!("usage-{engine}-{name}"));
+    }
     if engine == "webkit" {
         click_at(native, 440., 360.);
     }
