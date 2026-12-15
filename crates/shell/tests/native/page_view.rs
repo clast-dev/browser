@@ -231,6 +231,16 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
             .is_some_and(|r| r.downcast_ref::<objc2_app_kit::NSTextView>().is_some());
     if crate::native_focus::focus_tests_enabled() || editor_command {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    } else if c == "v"
+        && modifiers == NSEventModifierFlags::Command
+        && let Ok(editor) = window
+            .firstResponder()
+            .unwrap()
+            .downcast::<objc2_app_kit::NSTextView>()
+    {
+        // The Edit menu has no key window to deliver Paste to in this mode.
+        // SAFETY: AppKit's field editor is live on the main thread.
+        unsafe { editor.paste(None) };
     } else {
         // NSApplication routes key events through the key window. Use this
         // window's responder chain when the fixture is running in the background.
@@ -983,11 +993,11 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     let page = mounted(cx, window).unwrap();
     let original_width = page.frame().size.width;
-    // Leave room beside the heading for the composer so it cannot cover
-    // the next pick (the button directly below the heading).
+    // Keep the button clear of the composer below the heading without
+    // changing the heading's aspect ratio in the pinned note capture.
     javascript(
         &page,
-        "document.querySelector('h1').style.width = 'max-content'",
+        "document.querySelector('button').style.marginTop = '140px'",
     )
     .await;
     let editing = || {
@@ -1077,6 +1087,9 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     let first = picking(cx).unwrap();
     let point = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + 5, r.y + 5].join(','); })()").await;
     let (x, y) = point.split_once(',').unwrap();
+    if !native.isKeyWindow() {
+        native.makeFirstResponder(Some(&page));
+    }
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(
         cx,
@@ -1091,6 +1104,9 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     key(&native, "x", 7, NSEventModifierFlags::empty());
     assert_eq!(editing().as_deref(), Some("Check the counter headingx"));
     let second = picking(cx).unwrap();
+    if !native.isKeyWindow() {
+        native.makeFirstResponder(Some(&page));
+    }
     heading();
     wait_for(cx, "move back to the heading", |cx| {
         (picking(cx).as_ref() == Some(&first)).then_some(())
@@ -1132,6 +1148,11 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         "Count: 0"
     );
 
+    javascript(
+        &page,
+        "document.querySelector('button').style.marginTop = ''",
+    )
+    .await;
     let button = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].join(','); })()").await;
     let (x, y) = button.split_once(',').unwrap();
     click(&page, x.parse().unwrap(), y.parse().unwrap());
