@@ -1,7 +1,7 @@
 # Shell UI stack spike: results
 
-> Design record from before this repository was public. `#` numbers refer to
-> the earlier private tracker and do not link here.
+> This record predates the standalone Browser project. Its issue numbers
+> refer to the original design work and do not link to issues here.
 
 Follows the WKWebView choice in [the embedded view prototype](embedded-view-prototype.md).
 

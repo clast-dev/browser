@@ -273,13 +273,13 @@ mod tests {
             groups,
             [
                 (
-                    Some("clast"),
-                    vec!["api.clast.localhost", "web.clast.localhost"]
+                    Some("orchard"),
+                    vec!["api.orchard.localhost", "web.orchard.localhost"]
                 ),
-                (Some("glim"), vec!["app.glim.localhost"]),
+                (Some("studio"), vec!["app.studio.localhost"]),
             ]
         );
-        assert_eq!(list[0].servers[1].url, "https://web.clast.localhost:1355");
+        assert_eq!(list[0].servers[1].url, "https://web.orchard.localhost:1355");
         assert_eq!(list[0].servers[1].reported_worktree, None);
     }
 
@@ -293,7 +293,7 @@ mod tests {
         std::fs::write(
             &routes,
             serde_json::json!([{
-                "hostname": "api.clast.localhost", "port": port, "pid": std::process::id(),
+                "hostname": "api.orchard.localhost", "port": port, "pid": std::process::id(),
             }])
             .to_string(),
         )

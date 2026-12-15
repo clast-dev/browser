@@ -129,6 +129,9 @@ impl Shell {
 
     pub(super) fn suggest_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_address_suggestions(cx);
+        if self.personal_tab().is_some() {
+            return;
+        }
         if !self.can_act() || !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
             return;
         }

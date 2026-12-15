@@ -96,16 +96,25 @@ impl Anchor {
         revision: u64,
         resolved: &str,
     ) -> NoteCaptureTarget {
-        // Ordinal lookup can find a different sibling after a reorder.
-        // Only the same live ref can confirm identity in a repeated group.
-        if self
-            .element
-            .as_ref()
-            .is_some_and(|element| element.count > 1)
-        {
+        // Within a document, a label can move to another live node.
+        if revision == self.pinned_revision {
             return capture_target(tab, revision, resolved);
         }
-        capture_target(tab, self.pinned_revision, &self.pinned_ref)
+        // Across documents, an ordinal can find an answer but cannot
+        // distinguish siblings that traded places.
+        let unique = match &self.element {
+            Some(element) => element.count == 1,
+            None => self
+                .dom
+                .as_deref()
+                .and_then(|dom| clast_browser_engine::from_page_json::<serde_json::Value>(dom).ok())
+                .is_some_and(|anchor| anchor["lookalikes"] == 1),
+        };
+        if unique {
+            capture_target(tab, self.pinned_revision, &self.pinned_ref)
+        } else {
+            capture_target(tab, revision, resolved)
+        }
     }
 }
 
@@ -821,6 +830,31 @@ mod tests {
         );
         assert_eq!(locate(PAGE, "e5").unwrap().line, "- textbox \"Name\"");
         assert_eq!(locate(PAGE, "e1"), None);
+    }
+
+    #[test]
+    fn a_unique_label_can_move_to_another_live_element() {
+        let page = "- button \"Save\" [ref=e1]\n- button \"Archive\" [ref=e2]\n";
+        let anchor = Anchor {
+            element: locate(page, "e1"),
+            dom: None,
+            url: "http://a/".into(),
+            pinned_revision: 2,
+            pinned_ref: "e1".into(),
+        };
+        let swapped = clast_browser_engine::PageSnapshot {
+            text: "- button \"Save\" [ref=e2]\n- button \"Archive\" [ref=e1]\n".into(),
+            url: anchor.url.clone(),
+            revision: 2,
+        };
+        let resolved = anchor.answer_ref(&swapped).unwrap();
+        assert_eq!(resolved, "e2");
+        let pinned = capture_target("t1", 2, "e1");
+        assert_ne!(
+            anchor.capture_target("t1", swapped.revision, &resolved),
+            pinned
+        );
+        assert_eq!(anchor.capture_target("t1", 3, &resolved), pinned);
     }
 
     #[test]

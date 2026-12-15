@@ -1,0 +1,476 @@
+//! The shell's personal Chromium process and persistent profile.
+
+use std::collections::HashSet;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+pub mod webkit;
+
+pub use clast_browser_engine::{
+    Bounds, DriveInput, Driven, EngineError, FrameStream, Popup, TabEvent, TabEventKind, TabId,
+    TabInfo,
+};
+use clast_browser_engine::{Context, Engine, Result as EngineResult};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, HeldChrome, LaunchOptions, PageDiscovery, default_cache_dir,
+    hold_chrome,
+};
+
+/// Only presentation and navigation reach the window. Opening, closing
+/// and the lifetime of the profile stay with the view host.
+pub struct PersonalContext(ChromiumContext);
+
+impl PersonalContext {
+    pub fn events(&self) -> EngineResult<tokio::sync::broadcast::Receiver<TabEvent>> {
+        self.0.events()
+    }
+
+    pub async fn frames(&self, tab: &TabId) -> EngineResult<FrameStream> {
+        self.0.frames(tab).await
+    }
+
+    pub async fn tab_info(&self, tab: &TabId) -> EngineResult<TabInfo> {
+        self.0.tab_info(tab).await
+    }
+
+    /// The streamed view has no native dialog sheet. Never approve a prompt
+    /// on the person's behalf, or leave the renderer blocked on its answer.
+    pub async fn dismiss_dialog(&self, tab: &TabId) -> EngineResult<Option<&'static str>> {
+        let Some(dialog) = self.0.dialog(tab).await? else {
+            return Ok(None);
+        };
+        self.0.answer_dialog(tab, false, None).await?;
+        Ok(Some(dialog.kind.name()))
+    }
+
+    pub async fn navigate(&self, tab: &TabId, url: &str) -> EngineResult<()> {
+        self.0.navigate(tab, url).await
+    }
+
+    pub async fn back(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.back(tab).await
+    }
+
+    pub async fn forward(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.forward(tab).await
+    }
+
+    pub async fn reload(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.reload(tab).await
+    }
+
+    pub async fn drive(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.0.drive(tab, input).await
+    }
+
+    pub async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.0.drive_popups(tab, input).await
+    }
+}
+
+/// Owns the window's personal browser. Its context never enters the
+/// workspace service, so there is no session, token, or agent endpoint.
+pub struct Personal {
+    profile: PathBuf,
+    running: Option<Running>,
+}
+
+struct Running {
+    isolated: Vec<Session>,
+    discovery: PageDiscovery,
+    engine: Chromium,
+    context: Arc<PersonalContext>,
+    tabs: HashSet<TabId>,
+    _held: HeldChrome,
+}
+
+struct Session {
+    context: Arc<PersonalContext>,
+    discovery: PageDiscovery,
+    tabs: HashSet<TabId>,
+}
+
+impl Personal {
+    pub async fn pages_changed(&mut self) {
+        match &mut self.running {
+            Some(running) => running.discovery.changed().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub async fn sync_pages(&mut self) -> Result<(Vec<TabId>, Vec<TabId>), String> {
+        let Some(running) = &mut self.running else {
+            return Ok(Default::default());
+        };
+        let mut tabs = running
+            .context
+            .0
+            .sync_pages(&mut running.discovery)
+            .await
+            .map_err(|e| e.to_string())?;
+        for session in &mut running.isolated {
+            session.tabs = session
+                .context
+                .0
+                .sync_pages(&mut session.discovery)
+                .await
+                .map_err(|e| e.to_string())?;
+            tabs.extend(session.tabs.iter().cloned());
+        }
+        running.isolated.retain(|s| !s.tabs.is_empty());
+        let opened = tabs.difference(&running.tabs).cloned().collect();
+        let closed = running.tabs.difference(&tabs).cloned().collect();
+        running.tabs = tabs;
+        if running.tabs.is_empty() {
+            self.shutdown().await;
+        }
+        Ok((opened, closed))
+    }
+
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            profile: state_dir.join("personal-chromium"),
+            running: None,
+        }
+    }
+
+    pub fn context(&self) -> Option<&Arc<PersonalContext>> {
+        let running = self.running.as_ref()?;
+        (!running.engine.exited() && !running.tabs.is_empty()).then_some(&running.context)
+    }
+
+    pub fn exited(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.engine.exited())
+    }
+
+    pub async fn open(&mut self) -> Result<TabId, String> {
+        self.open_in(false).await
+    }
+
+    pub async fn open_isolated(&mut self) -> Result<TabId, String> {
+        self.open_in(true).await
+    }
+
+    pub fn context_for(&self, tab: &TabId) -> Option<&Arc<PersonalContext>> {
+        let running = self.running.as_ref()?;
+        if running.engine.exited() || !running.tabs.contains(tab) {
+            return None;
+        }
+        Some(running.context_for(tab))
+    }
+
+    pub fn is_isolated(&self, tab: &TabId) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.isolated.iter().any(|s| s.tabs.contains(tab)))
+    }
+
+    async fn open_in(&mut self, isolated: bool) -> Result<TabId, String> {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.engine.exited() || running.tabs.is_empty())
+        {
+            self.shutdown().await;
+        }
+        if let Some(running) = &mut self.running {
+            return running.open(isolated).await;
+        }
+
+        let mut running = Running::launch(&self.profile).await?;
+        match running.open(isolated).await {
+            Ok(tab) => {
+                self.running = Some(running);
+                Ok(tab)
+            }
+            Err(error) => {
+                running.engine.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn close(&mut self, tab: &TabId) -> Result<(), String> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        if !running.engine.exited() && running.tabs.contains(tab) {
+            let closed = running.context_for(tab).0.close_tab(tab).await;
+            if !running.engine.exited() {
+                closed.map_err(|error| error.to_string())?;
+            }
+            running.tabs.remove(tab);
+            running.isolated.retain_mut(|s| {
+                s.tabs.remove(tab);
+                !s.tabs.is_empty()
+            });
+        }
+        if running.tabs.is_empty() || running.engine.exited() {
+            self.shutdown().await;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(running) = &mut self.running {
+            // Keep the process until it is reaped, even if this call is
+            // cancelled. The next open will finish closing it first.
+            running.tabs.clear();
+            running.engine.close().await;
+            self.running = None;
+        }
+    }
+}
+
+impl Running {
+    async fn launch(profile: &Path) -> Result<Self, String> {
+        let held = tokio::task::spawn_blocking(|| hold_chrome(&default_cache_dir()))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("Could not prepare Chromium: {error}"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(profile)
+            .map_err(|error| format!("Could not create the personal Chromium profile: {error}"))?;
+        let engine = Chromium::launch(
+            &held.exe,
+            &LaunchOptions {
+                profile: Some(profile.to_owned()),
+                ..LaunchOptions::default()
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let context = match engine.create_context().await {
+            Ok(context) => Arc::new(PersonalContext(context)),
+            Err(error) => {
+                engine.close().await;
+                return Err(error.to_string());
+            }
+        };
+        let discovery = match context.0.discover_pages().await {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                engine.close().await;
+                return Err(error.to_string());
+            }
+        };
+        Ok(Self {
+            isolated: Vec::new(),
+            discovery,
+            engine,
+            context,
+            tabs: HashSet::new(),
+            _held: held,
+        })
+    }
+
+    fn context_for(&self, tab: &TabId) -> &Arc<PersonalContext> {
+        self.isolated
+            .iter()
+            .find(|s| s.tabs.contains(tab))
+            .map_or(&self.context, |s| &s.context)
+    }
+
+    async fn open(&mut self, isolated: bool) -> Result<TabId, String> {
+        if isolated {
+            let context = self
+                .engine
+                .isolated_context()
+                .await
+                .map_err(|e| e.to_string())?;
+            let discovery = context.discover_pages().await.map_err(|e| e.to_string())?;
+            let tab = context.open_tab(None).await.map_err(|e| e.to_string())?;
+            self.isolated.push(Session {
+                context: Arc::new(PersonalContext(context)),
+                discovery,
+                tabs: HashSet::from([tab.clone()]),
+            });
+            self.tabs.insert(tab.clone());
+            return Ok(tab);
+        }
+        let tab = self
+            .context
+            .0
+            .open_tab(None)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.tabs.insert(tab.clone());
+        Ok(tab)
+    }
+}
+
+// The native shell runs on macOS. Linux CI may lack Chromium's sandbox.
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn isolated_tabs_never_reuse_the_profile_or_each_other() {
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().into());
+        let normal = browser.open().await.unwrap();
+        let first = browser.open_isolated().await.unwrap();
+        let second = browser.open_isolated().await.unwrap();
+        assert_ne!(normal, first);
+        assert_ne!(first, second);
+        let profile = browser.context_for(&normal).unwrap().clone();
+        let isolated = browser.context_for(&first).unwrap().clone();
+        assert!(!Arc::ptr_eq(&profile, &isolated));
+        assert!(!Arc::ptr_eq(
+            &isolated,
+            browser.context_for(&second).unwrap()
+        ));
+        assert!(profile.tab_info(&first).await.is_err());
+        let origin = storage_fixture().await;
+        profile
+            .navigate(&normal, &format!("{origin}/write"))
+            .await
+            .unwrap();
+        isolated
+            .navigate(&first, &format!("{origin}/read"))
+            .await
+            .unwrap();
+        assert_eq!(isolated.tab_info(&first).await.unwrap().title, "empty");
+        isolated
+            .navigate(&first, &format!("{origin}/write"))
+            .await
+            .unwrap();
+        let other = browser.context_for(&second).unwrap();
+        other
+            .navigate(&second, &format!("{origin}/read"))
+            .await
+            .unwrap();
+        assert_eq!(other.tab_info(&second).await.unwrap().title, "empty");
+        browser.close(&first).await.unwrap();
+        assert!(browser.context_for(&first).is_none());
+        browser.close(&normal).await.unwrap();
+        browser
+            .context_for(&second)
+            .unwrap()
+            .tab_info(&second)
+            .await
+            .unwrap();
+        browser.close(&second).await.unwrap();
+        assert!(browser.context().is_none());
+    }
+
+    #[tokio::test]
+    async fn uses_one_browser_until_the_last_tab_closes() {
+        let state = tempfile::tempdir().unwrap();
+        let mut personal = Personal::new(state.path().join("shell"));
+        assert!(personal.context().is_none());
+        assert!(!state.path().join("shell").exists());
+        let first = personal.open().await.unwrap();
+        let context = Arc::clone(personal.context().unwrap());
+        let second = personal.open().await.unwrap();
+        assert_ne!(first, second);
+        assert!(Arc::ptr_eq(&context, personal.context().unwrap()));
+        assert_eq!(context.0.list_tabs().await.unwrap().len(), 2);
+
+        personal.close(&first).await.unwrap();
+        assert!(Arc::ptr_eq(&context, personal.context().unwrap()));
+        let remaining = context.0.list_tabs().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, second);
+        personal.close(&second).await.unwrap();
+        assert!(personal.context().is_none());
+        assert!(context.0.list_tabs().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn site_storage_survives_restarting_the_shell_and_stays_in_its_profile() {
+        let state = tempfile::tempdir().unwrap();
+        let origin = storage_fixture().await;
+        let mut personal = Personal::new(state.path().join("shell"));
+        let tab = personal.open().await.unwrap();
+        let context = personal.context().unwrap();
+        context
+            .navigate(&tab, &format!("{origin}/write"))
+            .await
+            .unwrap();
+        assert_eq!(
+            context.tab_info(&tab).await.unwrap().title,
+            "stored fixture=kept",
+        );
+        personal.shutdown().await;
+        drop(personal);
+
+        for (dir, expected) in [("shell", "stored fixture=kept"), ("other", "empty")] {
+            let mut personal = Personal::new(state.path().join(dir));
+            let tab = personal.open().await.unwrap();
+            let context = personal.context().unwrap();
+            context
+                .navigate(&tab, &format!("{origin}/read"))
+                .await
+                .unwrap();
+            assert_eq!(context.tab_info(&tab).await.unwrap().title, expected);
+            personal.close(&tab).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crashed_browser_is_replaced_on_the_next_open() {
+        let state = tempfile::tempdir().unwrap();
+        let mut personal = Personal::new(state.path().to_path_buf());
+        personal.open().await.unwrap();
+        let before = Arc::clone(personal.context().unwrap());
+        let pid = personal.running.as_ref().unwrap().engine.pid().to_string();
+        let status = Command::new("kill").args(["-KILL", &pid]).status().unwrap();
+        assert!(status.success());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !personal.exited() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the killed browser disconnected");
+        assert!(personal.context().is_none());
+        let tab = personal.open().await.unwrap();
+        let context = personal.context().unwrap();
+        assert!(!Arc::ptr_eq(&before, context));
+        assert_eq!(context.tab_info(&tab).await.unwrap().url, "about:blank",);
+        personal.close(&tab).await.unwrap();
+    }
+
+    async fn storage_fixture() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    if stream.read_line(&mut request).await.is_err() {
+                        return;
+                    }
+                    let set = if request.starts_with("GET /write ") {
+                        "localStorage.setItem('test', 'stored'); document.cookie = 'fixture=kept; Max-Age=3600';"
+                    } else {
+                        ""
+                    };
+                    let body = format!(
+                        "<script>{set}\ndocument.title = (localStorage.getItem('test') || 'empty') + (document.cookie ? ' ' + document.cookie : '');</script>"
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        origin
+    }
+}

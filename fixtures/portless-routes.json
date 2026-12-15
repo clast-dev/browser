@@ -1,12 +1,12 @@
 [
 	{
-		"hostname": "web.clast.localhost",
+		"hostname": "web.orchard.localhost",
 		"port": 4100,
 		"pid": 0,
 		"tailscaleUrl": "https://web.example.ts.net",
 		"registeredAt": 1700000000000
 	},
-	{ "hostname": "app.glim.localhost", "port": 4200, "pid": 0 },
-	{ "hostname": "dead.clast.localhost", "port": 4300, "pid": 2147483647 },
-	{ "hostname": "api.clast.localhost", "port": 4101, "pid": 0 }
+	{ "hostname": "app.studio.localhost", "port": 4200, "pid": 0 },
+	{ "hostname": "dead.orchard.localhost", "port": 4300, "pid": 2147483647 },
+	{ "hostname": "api.orchard.localhost", "port": 4101, "pid": 0 }
 ]

@@ -23,6 +23,7 @@ clast-browser-engine-hosted = { path = "crates/engine-hosted" }
 clast-browser-engine-webkit = { path = "crates/engine-webkit" }
 clast-browser-import = { path = "crates/import" }
 clast-browser-mcp = { path = "crates/mcp" }
+clast-browser-movie = { path = "crates/movie" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 clast-browser-view = { path = "crates/view" }

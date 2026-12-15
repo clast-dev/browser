@@ -6,11 +6,12 @@ mod download;
 mod events;
 mod evidence;
 mod keys;
-mod movie;
+use clast_browser_movie as movie;
 mod navigation;
 mod pick;
 mod pointer;
 mod popup;
+mod recording;
 mod release;
 mod scripts;
 mod site_data;
@@ -630,6 +631,15 @@ impl Engine for Chromium {
 }
 
 impl Chromium {
+    /// A disposable session alongside the personal profile. Namespace its
+    /// tabs (including popups) so the window can route them independently.
+    pub async fn isolated_context(&self) -> Result<ChromiumContext> {
+        let mut context = self.context_with(json!({"disposeOnDetach": false})).await?;
+        let shared = Arc::get_mut(&mut context.0).expect("new context has one owner");
+        shared.tab_prefix = format!("{}-", shared.context);
+        Ok(context)
+    }
+
     /// A new context made with `Target.createBrowserContext` `params`.
     async fn context_with(&self, params: Value) -> Result<ChromiumContext> {
         let cdp = self.browser.cdp.clone();
@@ -661,6 +671,7 @@ impl Chromium {
             tabs: Mutex::default(),
             gone: std::sync::Mutex::default(),
             next_tab: AtomicU64::new(1),
+            tab_prefix: String::new(),
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
@@ -702,6 +713,7 @@ mod shared {
         /// the `tabs` lock, never across an await.
         pub(crate) gone: std::sync::Mutex<std::collections::VecDeque<String>>,
         pub(crate) next_tab: AtomicU64,
+        pub(crate) tab_prefix: String,
         /// Locked only inside the `tabs` lock, never across an await.
         pub(crate) budget: std::sync::Mutex<Budget>,
         /// Tab events for [`Context::events`], from each tab's watcher.
@@ -1134,6 +1146,8 @@ struct Refs {
     by_ref: HashMap<u64, i64>,
     by_node: HashMap<i64, u64>,
     picked: PickedRefs,
+    /// A recording survives a hand back but pins only its original node.
+    recording: Option<(String, i64)>,
 }
 
 impl Refs {
@@ -1141,6 +1155,7 @@ impl Refs {
         if self.revision != revision {
             self.revision = revision;
             self.forget();
+            self.recording = None;
         }
     }
 
@@ -1175,6 +1190,17 @@ impl Refs {
             None if n >= 1 && n <= self.next => Err(EngineError::StaleRef(r.to_owned())),
             None => Err(EngineError::UnknownRef(r.to_owned())),
         }
+    }
+
+    fn recording_node(&mut self, r: &str) -> Result<i64> {
+        if let Some((reference, node)) = &self.recording
+            && reference == r
+        {
+            return Ok(*node);
+        }
+        let node = self.resolve(r)?;
+        self.recording = Some((r.to_owned(), node));
+        Ok(node)
     }
 }
 
@@ -3000,7 +3026,158 @@ impl Shared {
     }
 }
 
+/// Opt-in discovery for the window's dedicated browser. Workspace contexts
+/// continue to expose only tabs opened through their API.
+pub struct PageDiscovery {
+    events: tokio::sync::broadcast::Receiver<cdp::Event>,
+    seen: HashSet<String>,
+}
+
+impl PageDiscovery {
+    pub async fn changed(&mut self) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match self.events.recv().await {
+                Ok(e)
+                    if e.session.is_none()
+                        && matches!(
+                            e.method.as_str(),
+                            "Target.targetCreated" | "Target.targetDestroyed"
+                        ) =>
+                {
+                    return;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => return,
+                Err(RecvError::Closed) => return std::future::pending().await,
+            }
+        }
+    }
+}
+
 impl ChromiumContext {
+    pub async fn discover_pages(&self) -> Result<PageDiscovery> {
+        let events = self.cdp.subscribe();
+        self.cdp
+            .call(
+                None,
+                "Target.setDiscoverTargets",
+                json!({"discover":true,"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        Ok(PageDiscovery {
+            events,
+            seen: HashSet::new(),
+        })
+    }
+
+    /// Run serially with open and close. A snapshot also recovers missed
+    /// events. Attach to the real popup so its opener and POST data survive.
+    pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
+        let reply = self
+            .cdp
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        let infos = reply["targetInfos"]
+            .as_array()
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut pages = HashSet::new();
+        let mut popups = Vec::new();
+        for info in infos {
+            if info["browserContextId"].as_str() != Some(&self.context)
+                || info["type"] != "page"
+                || info["subtype"].is_string()
+            {
+                continue;
+            }
+            let target = str_field(info, "targetId")?;
+            if info["openerId"].is_string() && !discovery.seen.contains(&target) {
+                popups.push(target.clone());
+            }
+            pages.insert(target);
+        }
+        // A successful explicit close may precede target destruction. Never
+        // adopt that same popup again while it is finishing its close.
+        discovery.seen.retain(|target| pages.contains(target));
+        let mut registry = self.tabs.lock().await;
+        let gone: Vec<_> = registry
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Live(t) if !pages.contains(&t.target) => Some((id.clone(), t.target.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, target) in gone {
+            self.forget_gone(&mut registry, &id, &target);
+        }
+        drop(registry);
+        for target in popups {
+            let admission = self.admit().await?;
+            if let Err(error) = self.register_target(target.clone(), admission).await {
+                // A short-lived popup can already be gone. Still register
+                // any other popups from the same snapshot.
+                if self.live_targets().await?.contains_key(&target) {
+                    return Err(error);
+                }
+                continue;
+            }
+            discovery.seen.insert(target);
+        }
+        Ok(self.tabs.lock().await.keys().cloned().map(TabId).collect())
+    }
+
+    async fn register_target(
+        &self,
+        target_id: String,
+        admission: Admission<'_>,
+    ) -> Result<(TabId, Arc<Tab>)> {
+        // A cancelled open must not leave a page behind either.
+        let mut guard = TargetGuard {
+            cdp: self.cdp.clone(),
+            target: Some(target_id.clone()),
+        };
+        let id = TabId(format!(
+            "{}t{}",
+            self.tab_prefix,
+            self.next_tab.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Its events wait until it is announced.
+        let (announced, gate) = tokio::sync::oneshot::channel();
+        let tab = match self
+            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
+            .await
+        {
+            Ok(tab) => Arc::new(tab),
+            Err(e) => {
+                // The client never gets an id for it, so nobody else could
+                // close it: a failed open must not leave a tab behind.
+                guard.target = None;
+                self.close_target(&target_id).await;
+                return Err(e);
+            }
+        };
+        tab.touch();
+        // Registered and announced before its first load, so a subscriber
+        // can list, use or close it while a slow page loads.
+        // Announced under the registry lock: no close can come first.
+        let mut registry = self.tabs.lock().await;
+        registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
+        self.emit(&id, TabEventKind::Opened);
+        // Inside the registry lock, so no admission counts the tab twice.
+        drop(admission);
+        drop(registry);
+        guard.target = None;
+        let _ = announced.send(());
+        Ok((id, tab))
+    }
+
     /// [`Context::drive`], or with `popups` [`Context::drive_popups`].
     async fn drive_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
@@ -3390,43 +3567,7 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        // A cancelled open must not leave a page behind either.
-        let mut guard = TargetGuard {
-            cdp: self.cdp.clone(),
-            target: Some(target_id.clone()),
-        };
-        let id = TabId(format!(
-            "t{}",
-            self.next_tab.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Its events wait until it is announced.
-        let (announced, gate) = tokio::sync::oneshot::channel();
-        let tab = match self
-            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
-            .await
-        {
-            Ok(tab) => Arc::new(tab),
-            Err(e) => {
-                // The client never gets an id for it, so nobody else could
-                // close it: a failed open must not leave a tab behind.
-                guard.target = None;
-                self.close_target(&target_id).await;
-                return Err(e);
-            }
-        };
-        tab.touch();
-        // Registered and announced before its first load, so a subscriber
-        // can list, use or close it while a slow page loads.
-        // Announced under the registry lock: no close can come first.
-        let mut registry = self.tabs.lock().await;
-        registry.insert(id.0.clone(), Slot::Live(tab.clone()));
-        self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
-        self.emit(&id, TabEventKind::Opened);
-        // Inside the registry lock, so no admission counts the tab twice.
-        drop(admission);
-        drop(registry);
-        guard.target = None;
-        let _ = announced.send(());
+        let (id, tab) = self.register_target(target_id, admission).await?;
         let Some(url) = url else {
             return Ok(id);
         };
@@ -3743,6 +3884,9 @@ impl Context for ChromiumContext {
     ) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        // A watch can read the viewport without taking the busy lock. Do
+        // not let that read interleave with an agent's pointer gesture.
+        let _capture = tab.capture.lock().await;
         tab.mark_input();
         let pointed = self.point(&tab, r, pointer, frame).await;
         // A dialog opened before the release went out, if it is still down.
@@ -4354,6 +4498,17 @@ impl Context for ChromiumContext {
             Area::Viewport => None,
             _ => Some(tab.busy.lock().await),
         };
+        // A clipped screenshot temporarily changes the compositor's origin.
+        // Never sample the viewport during that override or a live drag.
+        let _viewport = if matches!(area, Area::Viewport) {
+            let guard = tab.capture.lock().await;
+            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
+                return Err(EngineError::CannotCapture("pointer button held".into()));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
         // what lies outside the viewport instead of leaving it blank.
@@ -4372,6 +4527,7 @@ impl Context for ChromiumContext {
                 Some((0.0, 0.0, size("width")?, size("height")?))
             }
             Area::Element(r) => Some(self.element_box(&tab, r).await?),
+            Area::Recording(r) => return self.recording_frame(&tab, r, revision).await,
         };
         // An element is captured at CSS scale, so its pixels line up with
         // the points `pointer` takes; the page and viewport at device scale.
@@ -4449,6 +4605,7 @@ impl Context for ChromiumContext {
                     });
                 }
                 Some(ElementShot {
+                    pointer: None,
                     scale: 1.0,
                     content: [
                         x.min(cut_w),
@@ -5370,6 +5527,163 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    #[tokio::test]
+    async fn a_recording_follows_only_its_visible_element_and_trusted_pointer() {
+        const PAGE: &str = "data:text/html,<body style='background:blue;min-height:1800px'>\
+            <button style='position:absolute;top:200px;left:100px;width:80px;height:60px;\
+            background:red;border:none;border-radius:0;padding:0;appearance:none'></button></body>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let target = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        let area = Area::Recording(target.clone());
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let take = async || context.screenshot(&tab, &area).await;
+        let assert_red_crop = |shot: &Screenshot, size| {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(&shot.png))
+                .read_info()
+                .unwrap();
+            let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut bytes).unwrap();
+            assert_eq!((info.width, info.height), size);
+            assert!(
+                bytes[..info.buffer_size()]
+                    .chunks_exact(info.color_type.samples())
+                    .all(|p| p.starts_with(&[255, 0, 0])),
+                "the crop contains pixels from the surrounding blue page"
+            );
+        };
+
+        assert_eq!(eval("scrollTo(0, 100); scrollY").await, json!(100));
+        let first = take().await.unwrap();
+        assert_red_crop(&first, (80, 60));
+        assert_eq!(first.element.unwrap().pointer, None);
+
+        let moved = DriveInput::Move {
+            at: [140.0, 145.0],
+            pressed: false,
+        };
+        context.drive(&tab, &moved).await.unwrap();
+        eval("dispatchEvent(new PointerEvent('pointerdown', {clientX:120,clientY:120,buttons:1,isPrimary:true}))")
+            .await;
+        let hover = take().await.unwrap().element.unwrap();
+        assert_eq!(hover.pointer, Some([40.0, 45.0, 0.0]));
+        context
+            .pointer(
+                &tab,
+                &target,
+                &Pointer::Click([40.0, 45.0]),
+                PointFrame::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            take().await.unwrap().element.unwrap().pointer,
+            Some([40.0, 45.0, 1.0])
+        );
+        assert_eq!(
+            context
+                .screenshot(&tab, &Area::Element(target.clone()))
+                .await
+                .unwrap()
+                .element
+                .unwrap()
+                .pointer,
+            None
+        );
+        eval("scrollTo(0, 110)").await;
+        let scrolled = take().await.unwrap();
+        assert_red_crop(&scrolled, (80, 60));
+        let [x, y, _pressed] = scrolled.element.unwrap().pointer.unwrap();
+        assert_eq!([x, y], [40.0, 55.0]);
+        eval("scrollTo(0, 100)").await;
+
+        eval("document.querySelector('button').style.transform='scale(1.5)'").await;
+        assert_red_crop(&take().await.unwrap(), (120, 90));
+        eval("document.querySelector('button').style.transform='none'").await;
+        eval(concat!(
+            "const clipper=document.body.appendChild(document.createElement('div'));",
+            "clipper.style='position:fixed;left:0;top:0;width:130px;height:200px;overflow:hidden';",
+            "const fixed=clipper.appendChild(document.querySelector('button'));",
+            "fixed.style.position='fixed'; fixed.style.top='100px'"
+        ))
+        .await;
+        assert_red_crop(&take().await.unwrap(), (80, 60));
+        eval("clipper.style.willChange='opacity, transform-origin'").await;
+        assert_red_crop(&take().await.unwrap(), (80, 60));
+        eval("clipper.style.willChange='opacity, transform'").await;
+        assert!(matches!(
+            take().await,
+            Err(EngineError::NotInteractable(_, _))
+        ));
+        eval("document.body.appendChild(fixed); fixed.style.position='absolute'; fixed.style.top='200px'; clipper.remove()").await;
+
+        // Handing back clears interaction refs. The recorder still has the
+        // same DOM node and observes its current position and size.
+        context.forget_refs(&tab).await.unwrap();
+        context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+        eval(concat!(
+            "Object.assign(document.querySelector('button').style, ",
+            "{left:'124.5px',top:'216.5px',width:'90px'})"
+        ))
+        .await;
+        let crop = take().await.unwrap();
+        assert_red_crop(&crop, (89, 59));
+        let [x, y, _pressed] = crop.element.unwrap().pointer.unwrap();
+        assert_eq!([x, y], [15.0, 28.0]);
+        context
+            .drive(
+                &tab,
+                &DriveInput::Move {
+                    at: [250.0, 250.0],
+                    pressed: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(take().await.unwrap().element.unwrap().pointer, None);
+        context.drive(&tab, &moved).await.unwrap();
+        assert!(take().await.unwrap().element.unwrap().pointer.is_some());
+
+        assert_eq!(
+            eval("typeof globalThis.__clastRecordingPointer").await,
+            "undefined"
+        );
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(take().await.unwrap().element.unwrap().pointer, None);
+
+        eval("document.querySelector('button').style.top = '50px'").await;
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::NotInteractable(r, reason) if r == target && reason == "offscreen"
+        ));
+        assert_eq!(eval("scrollY").await, json!(100));
+        eval("document.querySelector('button').style.top = '200px'").await;
+        assert_red_crop(&take().await.unwrap(), (89, 60));
+        eval("document.querySelector('button').replaceWith(document.querySelector('button').cloneNode())")
+            .await;
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::StaleRef(r) if r == target
+        ));
+        context.navigate(&tab, PAGE).await.unwrap();
+        assert!(matches!(
+            take().await.unwrap_err(),
+            EngineError::StaleRef(r) if r == target
+        ));
     }
 
     /// V8 frees a script that ran once. It stays listed with its id and

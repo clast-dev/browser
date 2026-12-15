@@ -192,7 +192,7 @@ impl Shell {
                         .accessibility_label("New tab")
                         .disabled(!self.can_act())
                         .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.send(Action::Open, cx);
+                            shell.open_default_tab(cx);
                         })),
                 ),
             )
@@ -207,7 +207,80 @@ impl Shell {
                     .px(px(6.))
                     .overflow_y_scroll()
                     .track_scroll(&self.tab_scroll)
-                    .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx))),
+                    .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx)))
+                    .children(self.personal.tabs.iter().map(|page| {
+                        let tab = page.tab.clone();
+                        let close = tab.clone();
+                        let active = self.personal_tab() == Some(&tab);
+                        let title = page
+                            .info
+                            .as_ref()
+                            .map(|i| i.title.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("New tab");
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(ROW_HEIGHT))
+                            .flex_shrink_0()
+                            .rounded(theme::RADIUS_SM)
+                            .when(active, |row| row.bg(theme::SURFACE_2))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chromium-{}", tab.0)))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme::TEXT_SM)
+                                    .cursor_pointer()
+                                    .child(if self.sidebar_collapsed {
+                                        if page.webkit.is_some() { "Wk" } else { "Cr" }.to_owned()
+                                    } else if page.webkit.is_some() {
+                                        format!("WebKit · {title}")
+                                    } else {
+                                        format!("Chromium · {title}")
+                                    })
+                                    .on_click(cx.listener(move |shell, _, window, cx| {
+                                        shell.select_personal(tab.clone(), window, cx)
+                                    })),
+                            )
+                            .when(!self.sidebar_collapsed, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "close-chromium-{}",
+                                        close.0
+                                    )))
+                                    .ghost()
+                                    .size(px(22.))
+                                    .icon(IconName::Close)
+                                    .accessibility_label(if page.webkit.is_some() {
+                                        "Close WebKit tab"
+                                    } else {
+                                        "Close Chromium tab"
+                                    })
+                                    .on_click(cx.listener(move |shell, _, window, cx| {
+                                        shell.close_personal(close.clone(), window, cx)
+                                    })),
+                                )
+                            })
+                    }))
+                    .child(
+                        Button::new("new-chromium-tab")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .when(!self.sidebar_collapsed, |button| {
+                                button.label(if self.personal.opening {
+                                    "Starting…"
+                                } else {
+                                    "Chromium"
+                                })
+                            })
+                            .tooltip("New Chromium tab · Personal profile")
+                            .accessibility_label("New Chromium tab")
+                            .disabled(!self.can_act() || self.personal.opening)
+                            .on_click(cx.listener(|shell, _, _, cx| shell.open_personal(cx))),
+                    ),
             )
     }
 
@@ -348,7 +421,11 @@ impl Shell {
     }
 
     fn usage_footer(&self) -> impl IntoElement {
-        let usage = self.frame.usage();
+        let mut totals = self.frame.usage().cloned();
+        if let Some(usage) = &mut totals {
+            usage.loaded_tabs += self.personal.tabs.len() as u64;
+        }
+        let usage = totals.as_ref();
         let label = usage.map(usage_label);
         div()
             .id("usage")

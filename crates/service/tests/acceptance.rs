@@ -6,6 +6,9 @@
 //! This suite keeps its own executable because its TCP listener probe
 //! checks the test process's file descriptors.
 
+#[path = "acceptance/clip.rs"]
+mod clip;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -4809,6 +4812,8 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
 /// moves into that place but never inherits the note.
 #[tokio::test]
 async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
+    use clast_browser_sdk::NoteImage;
+
     let (service, base) = (Service::start().await, fixtures().await);
     let (mut ws, mut events) = service.subscribed().await;
     let tab = ws
@@ -4827,7 +4832,7 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
         panic!("the click did not pick the div");
     };
     let note = ws
-        .create_note(&tab, &r#ref, revision, "This one", false)
+        .create_note(&tab, &r#ref, revision, "This one", true)
         .await
         .unwrap();
     let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
@@ -4839,6 +4844,14 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
         .await
         .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
+
+    // The ordinal is enough to return a capture, but cannot prove alignment.
+    let before = ws.note_image(&note.note, NoteImage::Pinned).await.unwrap();
+    let after = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    assert_ne!(
+        before.note_capture.unwrap().target,
+        after.note_capture.unwrap().target
+    );
 
     let snap = ws.snapshot(&tab).await.unwrap();
     ws.click(

@@ -2,6 +2,7 @@
 //! source, with and without a running service, and `set` leaves the file
 //! unchanged on a bad value.
 
+use clast_browser_engine::Engine as _;
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::Client;
 use clast_browser_sdk::settings::{Setting, Source};
@@ -42,6 +43,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n\
          view.agent_open\tshow_inactive\tdefault\n\
+         newtab.engine\tautomatic\tdefault\n\
+         sessions.engine\tautomatic\tdefault\n\
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\
@@ -123,11 +126,101 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
 }
 
 #[tokio::test]
+async fn workspace_engine_flag_and_environment_override_the_saved_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::<FakeEngine>::unstarted(
+        FakeEngine.name(),
+        FakeEngine.capabilities(),
+        Config {
+            files_dir: state.to_owned(),
+            max_loaded_tabs: None,
+            relaunch: None,
+            settings: Vec::new(),
+        },
+    );
+    std::fs::write(state.join("owner-token"), owner).unwrap();
+    let listener = tokio::net::UnixListener::bind(state.join("browser.sock")).unwrap();
+    tokio::spawn(service.serve(listener));
+
+    let command = |engine: Option<&str>| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"));
+        cmd.env_clear()
+            .env("CLAST_BROWSER_STATE_DIR", state)
+            .env("CLAST_BROWSER_AUTOSTART", "off");
+        if let Some(engine) = engine {
+            cmd.env("CLAST_BROWSER_ENGINE", engine);
+        }
+        cmd
+    };
+    let (code, out, err) = run(state, &["config", "set", "sessions.engine", "chromium"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("the next agent workspace"), "{out}");
+
+    let out = command(Some("firefox"))
+        .arg("workspace")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Unsupported: Firefox"), "{stderr}");
+
+    let (code, _, err) = run(state, &["config", "set", "sessions.engine", "firefox"]).await;
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = run(state, &["workspace"]).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Unsupported: Firefox"), "{err}");
+
+    for (args, env) in [
+        (&["workspace"][..], "chromium"),
+        (&["workspace", "--engine", "chromium"][..], "firefox"),
+    ] {
+        let out = command(Some(env)).args(args).output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.starts_with(b"export CLAST_BROWSER_TOKEN="));
+    }
+
+    let out = command(Some("firefox"))
+        .args(["workspace", "--engine", "auto"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if cfg!(target_os = "macos") {
+        assert!(
+            stderr.contains("Unsupported: WebKit unavailable"),
+            "{stderr}"
+        );
+    } else {
+        assert!(out.status.success(), "{stderr}");
+    }
+
+    let (code, _, err) = run(state, &["config", "set", "sessions.engine", "chromium"]).await;
+    assert_eq!(code, 0, "{err}");
+    let out = command(Some("firefox"))
+        .args(["run", "missing"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Unsupported: Firefox"), "{stderr}");
+}
+
+#[tokio::test]
 async fn list_asks_a_running_service_for_its_effective_values() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     // The file says 4, but the service started with a flag that says 2.
-    std::fs::write(state.join("settings.toml"), "[tabs]\nmax_loaded = 4\n").unwrap();
+    std::fs::write(
+        state.join("settings.toml"),
+        "[tabs]\nmax_loaded = 4\n[sessions]\nengine = 'chromium'\n",
+    )
+    .unwrap();
     let setting = |key: &str, value: &str, source| Setting {
         key: key.into(),
         value: value.into(),
@@ -161,6 +254,8 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\
          view.agent_open\tshow_inactive\tdefault\n\
+         newtab.engine\tautomatic\tdefault\n\
+         sessions.engine\tchromium\tfile\n\
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\

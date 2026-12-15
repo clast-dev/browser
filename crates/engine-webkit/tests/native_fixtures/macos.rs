@@ -24,6 +24,8 @@ mod keys;
 mod picker;
 #[path = "pointer.rs"]
 mod pointer;
+#[path = "recording.rs"]
+mod recording;
 #[path = "sign_in.rs"]
 mod sign_in;
 #[path = "support.rs"]
@@ -61,6 +63,10 @@ pub(super) fn run() {
             .enable_all()
             .build()
             .expect("start fixture test runtime");
+        if std::env::args().nth(1).as_deref() == Some("recording") {
+            recording::exercise_recording(mtm, &runtime, &run_loop);
+            return;
+        }
         run_on_worker(&runtime, &run_loop, async move {
             a_refused_call_focuses_nothing(&engine).await;
         });
@@ -71,6 +77,7 @@ pub(super) fn run() {
         held_keys::exercise_held_keys(mtm, &runtime, &run_loop);
         sign_in::exercise_sign_in(mtm, &runtime, &run_loop);
         full_page::exercise_full_page(mtm, &runtime, &run_loop);
+        recording::exercise_recording(mtm, &runtime, &run_loop);
         exercise_host(mtm, &runtime, &run_loop);
         if let Some(watch) = activation_watch {
             watch.assert_inactive();

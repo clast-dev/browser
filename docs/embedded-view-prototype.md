@@ -1,7 +1,7 @@
 # Embedded view prototype: results
 
-> Design record from before this repository was public. `#` numbers refer to
-> the earlier private tracker and do not link here.
+> This record predates the standalone Browser project. Its issue numbers
+> refer to the original design work and do not link to issues here.
 
 The prototype and its measurement script are in
 [`../prototypes/embedded-view`](../prototypes/embedded-view/README.md).

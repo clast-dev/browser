@@ -971,6 +971,7 @@ impl Context for FirefoxContext {
         match area {
             Area::Viewport => {}
             Area::FullPage => params["origin"] = json!("document"),
+            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
             Area::Element(r) => {
                 let (number, issued) = self.number(&context, r)?;
                 let measure = format!("({ELEMENT_BOX})({number})");

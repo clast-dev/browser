@@ -61,6 +61,10 @@ struct Stage {
 }
 
 impl Stage {
+    fn origin(self, pan: Point<Pixels>, radius: Point<Pixels>) -> Point<Pixels> {
+        self.half + self.clamp_to_image(pan, radius) - radius
+    }
+
     fn fit(self) -> f32 {
         let extent = self.half - point(px(24.), px(24.));
         (extent.x / self.image.x)
@@ -70,7 +74,11 @@ impl Stage {
     }
 
     fn clamp(self, pan: Point<Pixels>, zoom: f32) -> Point<Pixels> {
-        let margin = self.image * (zoom / self.scale) - self.half;
+        self.clamp_to_image(pan, self.image * (zoom / self.scale))
+    }
+
+    fn clamp_to_image(self, pan: Point<Pixels>, radius: Point<Pixels>) -> Point<Pixels> {
+        let margin = radius - self.half;
         let bound = |v: Pixels, limit: Pixels| {
             let limit = limit.max(px(0.));
             v.clamp(-limit, limit)
@@ -478,7 +486,7 @@ impl Shell {
                     viewer.transform.zoom.unwrap_or_else(|| geometry.fit()) / geometry.scale;
                 let radius =
                     point(px(size.width.0 as f32), px(size.height.0 as f32)) * (scale / 2.);
-                let mut pos = pane + viewer.transform.pan - radius;
+                let mut pos = geometry.origin(viewer.transform.pan, radius);
                 if divider {
                     pos.x -= left;
                 }
@@ -906,6 +914,24 @@ mod tests {
         bytes.extend(16384u32.to_be_bytes());
         bytes.extend(16384u32.to_be_bytes());
         assert_eq!(dimensions(&bytes), Err("Capture too large to display"));
+    }
+
+    #[test]
+    fn panning_a_viewport_keeps_the_smaller_pin_in_its_pane() {
+        let stage = Stage {
+            half: point(px(250.), px(200.)),
+            image: point(px(700.), px(500.)),
+            scale: 1.,
+        };
+        let pin = point(px(60.), px(20.));
+        for direction in [-1., 1.] {
+            let pan = stage.clamp(point(px(900.), px(900.)) * direction, 1.);
+            assert_eq!(stage.origin(pan, pin), stage.half - pin);
+            assert_eq!(
+                stage.origin(pan, stage.image),
+                stage.half + pan - stage.image
+            );
+        }
     }
 
     #[test]

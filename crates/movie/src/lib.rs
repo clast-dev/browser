@@ -1,4 +1,4 @@
-//! A QuickTime movie of JPEG frames ("Photo - JPEG"), written while the
+//! QuickTime movies with JPEG or PNG frames. JPEGs are written while the
 //! frames arrive. Chromium's screencast sends a frame only when the page
 //! paints, so each frame lasts until the next one: the movie keeps the real
 //! timing without repeating frames, and a still page costs nothing.
@@ -6,6 +6,8 @@
 //! Layout: `ftyp`, then `mdat` with the frames as they come (its 64-bit size
 //! is patched at the end), then `moov` with the sample tables. QuickTime
 //! Player, VLC, mpv and ffmpeg play it; browsers do not play JPEG video.
+
+#![cfg(unix)]
 
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -127,7 +129,7 @@ impl Movie {
         let end = self.full.unwrap_or(end);
         let durations = durations(&self.samples, end);
         let total: u64 = durations.iter().map(|&d| u64::from(d)).sum();
-        let moov = self.moov(&durations, total);
+        let moov = moov(&self.samples, self.size, &durations, total, b"jpeg");
         let mdat_size = self.end - self.mdat;
         let mut file = self.file.take().expect("open until finished");
         file.write_all(&moov)?;
@@ -143,95 +145,156 @@ impl Movie {
             truncated: self.full.is_some(),
         })
     }
+}
 
-    fn moov(&self, durations: &[u32], total: u64) -> Vec<u8> {
-        let total = u32::try_from(total).unwrap_or(u32::MAX);
-        let (w, h) = self.size;
-        let count = self.samples.len() as u32;
-
-        let mut stts = full(0);
-        let runs = runs(durations);
-        put32(&mut stts, runs.len() as u32);
-        for (n, d) in runs {
-            put32(&mut stts, n);
-            put32(&mut stts, d);
+/// A lossless QuickTime video from the shell's bounded, equal-size RGB PNGs.
+/// The returned bytes stay private until the person chooses a new file.
+pub fn png_movie<'a>(
+    frames: impl Iterator<Item = (&'a [u8], Duration)>,
+    last: Duration,
+) -> io::Result<Vec<u8>> {
+    let mut out = atom(
+        b"ftyp",
+        &[b"qt  ", &0x200u32.to_be_bytes()[..], b"qt  "].concat(),
+    );
+    let mdat = out.len();
+    out.extend(atom(b"mdat", &[]));
+    let mut samples = Vec::new();
+    let mut size = None;
+    let mut first = None;
+    for (png, at) in frames {
+        // The target may be offscreen at the start. Playback and APNG
+        // both begin at the first captured frame.
+        let at = at.saturating_sub(*first.get_or_insert(at));
+        let invalid = || io::Error::other("expected equal-size PNG frames");
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            return Err(invalid());
         }
-        let mut stsc = full(0);
-        for v in [1, 1, 1, 1] {
-            put32(&mut stsc, v); // one entry: every chunk holds one sample
-        }
-        let mut stsz = full(0);
-        put32(&mut stsz, 0);
-        put32(&mut stsz, count);
-        let mut co64 = full(0);
-        put32(&mut co64, count);
-        for s in &self.samples {
-            put32(&mut stsz, s.size);
-            co64.extend_from_slice(&s.offset.to_be_bytes());
-        }
-        let stbl = atom(
-            b"stbl",
-            &[
-                atom(b"stsd", &stsd(w, h)),
-                atom(b"stts", &stts),
-                atom(b"stsc", &stsc),
-                atom(b"stsz", &stsz),
-                atom(b"co64", &co64),
-            ]
-            .concat(),
+        let dimension = |offset: usize| {
+            let bytes = png.get(offset..offset + 4)?.try_into().ok()?;
+            u16::try_from(u32::from_be_bytes(bytes))
+                .ok()
+                .filter(|n| *n > 0)
+        };
+        let current = (
+            dimension(16).ok_or_else(invalid)?,
+            dimension(20).ok_or_else(invalid)?,
         );
-
-        let mut vmhd = full(1);
-        vmhd.extend_from_slice(&[0; 8]); // copy mode, no opcolor
-        let mut dref = full(0);
-        put32(&mut dref, 1);
-        dref.extend(atom(b"alis", &full(1))); // the data is in this file
-        let minf = atom(
-            b"minf",
-            &[
-                atom(b"vmhd", &vmhd),
-                atom(b"hdlr", &hdlr(b"dhlr", b"alis", "DataHandler")),
-                atom(b"dinf", &atom(b"dref", &dref)),
-                stbl,
-            ]
-            .concat(),
-        );
-        let mut mdhd = full(0);
-        for v in [0, 0, TIMESCALE, total] {
-            put32(&mut mdhd, v); // creation, modification, timescale, duration
+        if size
+            .replace(current)
+            .is_some_and(|previous| previous != current)
+        {
+            return Err(invalid());
         }
-        mdhd.extend_from_slice(&[0; 4]); // language, quality
-        let mdia = atom(
-            b"mdia",
-            &[
-                atom(b"mdhd", &mdhd),
-                atom(b"hdlr", &hdlr(b"mhlr", b"vide", "VideoHandler")),
-                minf,
-            ]
-            .concat(),
-        );
-
-        let mut tkhd = full(0x3); // enabled, in the movie
-        for v in [0, 0, 1, 0, total, 0, 0] {
-            put32(&mut tkhd, v); // times, track 1, reserved, duration, reserved
-        }
-        tkhd.extend_from_slice(&[0; 8]); // layer, group, volume, reserved
-        tkhd.extend(MATRIX);
-        put32(&mut tkhd, u32::from(w) << 16);
-        put32(&mut tkhd, u32::from(h) << 16);
-        let trak = atom(b"trak", &[atom(b"tkhd", &tkhd), mdia].concat());
-
-        let mut mvhd = full(0);
-        for v in [0, 0, TIMESCALE, total, 0x0001_0000] {
-            put32(&mut mvhd, v); // times, timescale, duration, rate 1.0
-        }
-        mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-        mvhd.extend_from_slice(&[0; 10]);
-        mvhd.extend(MATRIX);
-        mvhd.extend_from_slice(&[0; 24]); // preview, poster, selection, current
-        put32(&mut mvhd, 2); // next track id
-        atom(b"moov", &[atom(b"mvhd", &mvhd), trak].concat())
+        samples.push(Sample {
+            offset: out.len() as u64,
+            size: u32::try_from(png.len()).map_err(|_| invalid())?,
+            at,
+        });
+        out.extend_from_slice(png);
     }
+    let size = size.ok_or_else(|| io::Error::other("no frames to save"))?;
+    let length =
+        u32::try_from(out.len() - mdat).map_err(|_| io::Error::other("movie too large"))?;
+    out[mdat..mdat + 4].copy_from_slice(&length.to_be_bytes());
+    let durations = durations(&samples, samples.last().unwrap().at.saturating_add(last));
+    let total = durations.iter().map(|&d| u64::from(d)).sum();
+    out.extend(moov(&samples, size, &durations, total, b"png "));
+    Ok(out)
+}
+
+fn moov(
+    samples: &[Sample],
+    (w, h): (u16, u16),
+    durations: &[u32],
+    total: u64,
+    codec: &[u8; 4],
+) -> Vec<u8> {
+    let total = u32::try_from(total).unwrap_or(u32::MAX);
+    let count = samples.len() as u32;
+
+    let mut stts = full(0);
+    let runs = runs(durations);
+    put32(&mut stts, runs.len() as u32);
+    for (n, d) in runs {
+        put32(&mut stts, n);
+        put32(&mut stts, d);
+    }
+    let mut stsc = full(0);
+    for v in [1, 1, 1, 1] {
+        put32(&mut stsc, v); // one entry: every chunk holds one sample
+    }
+    let mut stsz = full(0);
+    put32(&mut stsz, 0);
+    put32(&mut stsz, count);
+    let mut co64 = full(0);
+    put32(&mut co64, count);
+    for s in samples {
+        put32(&mut stsz, s.size);
+        co64.extend_from_slice(&s.offset.to_be_bytes());
+    }
+    let stbl = atom(
+        b"stbl",
+        &[
+            atom(b"stsd", &stsd(w, h, codec)),
+            atom(b"stts", &stts),
+            atom(b"stsc", &stsc),
+            atom(b"stsz", &stsz),
+            atom(b"co64", &co64),
+        ]
+        .concat(),
+    );
+
+    let mut vmhd = full(1);
+    vmhd.extend_from_slice(&[0; 8]); // copy mode, no opcolor
+    let mut dref = full(0);
+    put32(&mut dref, 1);
+    dref.extend(atom(b"alis", &full(1))); // the data is in this file
+    let minf = atom(
+        b"minf",
+        &[
+            atom(b"vmhd", &vmhd),
+            atom(b"hdlr", &hdlr(b"dhlr", b"alis", "DataHandler")),
+            atom(b"dinf", &atom(b"dref", &dref)),
+            stbl,
+        ]
+        .concat(),
+    );
+    let mut mdhd = full(0);
+    for v in [0, 0, TIMESCALE, total] {
+        put32(&mut mdhd, v); // creation, modification, timescale, duration
+    }
+    mdhd.extend_from_slice(&[0; 4]); // language, quality
+    let mdia = atom(
+        b"mdia",
+        &[
+            atom(b"mdhd", &mdhd),
+            atom(b"hdlr", &hdlr(b"mhlr", b"vide", "VideoHandler")),
+            minf,
+        ]
+        .concat(),
+    );
+
+    let mut tkhd = full(0x3); // enabled, in the movie
+    for v in [0, 0, 1, 0, total, 0, 0] {
+        put32(&mut tkhd, v); // times, track 1, reserved, duration, reserved
+    }
+    tkhd.extend_from_slice(&[0; 8]); // layer, group, volume, reserved
+    tkhd.extend(MATRIX);
+    put32(&mut tkhd, u32::from(w) << 16);
+    put32(&mut tkhd, u32::from(h) << 16);
+    let trak = atom(b"trak", &[atom(b"tkhd", &tkhd), mdia].concat());
+
+    let mut mvhd = full(0);
+    for v in [0, 0, TIMESCALE, total, 0x0001_0000] {
+        put32(&mut mvhd, v); // times, timescale, duration, rate 1.0
+    }
+    mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd.extend_from_slice(&[0; 10]);
+    mvhd.extend(MATRIX);
+    mvhd.extend_from_slice(&[0; 24]); // preview, poster, selection, current
+    put32(&mut mvhd, 2); // next track id
+    atom(b"moov", &[atom(b"mvhd", &mvhd), trak].concat())
 }
 
 impl Drop for Movie {
@@ -277,7 +340,7 @@ fn runs(durations: &[u32]) -> Vec<(u32, u32)> {
     runs
 }
 
-fn stsd(w: u16, h: u16) -> Vec<u8> {
+fn stsd(w: u16, h: u16, codec: &[u8; 4]) -> Vec<u8> {
     let mut entry = Vec::new();
     entry.extend_from_slice(&[0; 6]);
     entry.extend_from_slice(&1u16.to_be_bytes()); // data reference 1
@@ -291,7 +354,11 @@ fn stsd(w: u16, h: u16) -> Vec<u8> {
     put32(&mut entry, 72 << 16);
     put32(&mut entry, 0);
     entry.extend_from_slice(&1u16.to_be_bytes()); // one frame per sample
-    let name = b"Photo - JPEG";
+    let name: &[u8] = if codec == b"png " {
+        b"PNG"
+    } else {
+        b"Photo - JPEG"
+    };
     let mut compressor = [0u8; 32];
     compressor[0] = name.len() as u8;
     compressor[1..=name.len()].copy_from_slice(name);
@@ -300,7 +367,7 @@ fn stsd(w: u16, h: u16) -> Vec<u8> {
     entry.extend_from_slice(&(-1i16).to_be_bytes()); // no color table
     let mut stsd = full(0);
     put32(&mut stsd, 1);
-    stsd.extend(atom(b"jpeg", &entry));
+    stsd.extend(atom(codec, &entry));
     stsd
 }
 
@@ -332,7 +399,7 @@ fn put32(out: &mut Vec<u8>, v: u32) {
 }
 
 /// Width and height from a JPEG's frame header.
-pub(crate) fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
+pub fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
@@ -394,6 +461,21 @@ mod tests {
 
     fn be32(b: &[u8], i: usize) -> u32 {
         u32::from_be_bytes(b[i..i + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn png_movie_excludes_the_wait_for_the_first_visible_frame() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10";
+        let frames = [10_000, 10_167]
+            .into_iter()
+            .map(|ms| (png.as_slice(), Duration::from_millis(ms)));
+        let data = png_movie(frames, Duration::from_millis(167)).unwrap();
+        let stts = find(
+            &data,
+            &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"],
+        );
+        assert_eq!((be32(stts, 8), be32(stts, 12)), (2, 167));
+        assert_eq!(be32(find(&data, &[b"moov", b"mvhd"]), 16), 334);
     }
 
     #[test]

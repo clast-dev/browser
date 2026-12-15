@@ -26,7 +26,9 @@ pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
 };
-pub use endpoint::{Endpoint, HostedTokens, parse_workspace_engine, session_key};
+pub use endpoint::{
+    Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
+};
 pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args};
 
@@ -582,9 +584,10 @@ impl Client {
         self.close_reason
     }
 
-    /// Owner only: a new isolated workspace on the platform default engine
-    /// (WebKit on macOS and Chromium elsewhere). A WebKit grant has no
-    /// client host token because the Mac app hosts it.
+    /// Owner only: a new isolated workspace on the service's saved agent
+    /// engine, or the platform default (WebKit on macOS and Chromium
+    /// elsewhere). A WebKit grant has no client host token because the Mac
+    /// app hosts it.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(None, Provenance::Explicit).await
     }
@@ -1744,6 +1747,50 @@ impl Client {
             text: text.map(str::to_owned),
         })
         .await
+    }
+
+    /// Pick once on an owner's dedicated connection. Dropping the connection
+    /// cancels a pending pick. Input continues over the watch's driver.
+    pub async fn pick_clip(&mut self, session: &str, tab: &Tab) -> Result<(String, u64)> {
+        match self
+            .request(Op::WatchClip {
+                session: session.into(),
+                tab: tab.0.clone(),
+                reference: None,
+            })
+            .await?
+        {
+            Reply::ClipTarget {
+                reference,
+                revision,
+            } => Ok((reference, revision)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// One page-only frame in a watched session, on an owner connection.
+    pub async fn clip_frame(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        reference: &str,
+    ) -> Result<Screenshot> {
+        match self
+            .request(Op::WatchClip {
+                session: session.into(),
+                tab: tab.0.clone(),
+                reference: Some(reference.into()),
+            })
+            .await?
+        {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+                element,
+                note_capture,
+            } => Screenshot::decode(png_base64, revision, element, note_capture),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// PNG of the tab's viewport and the revision it shows.

@@ -37,6 +37,8 @@ type ShellWindow = WindowHandle<Root>;
 
 #[path = "menu_keys.rs"]
 mod menu_keys;
+#[path = "recording_clip.rs"]
+mod recording_clip;
 #[path = "traffic_evidence.rs"]
 mod traffic_evidence;
 use menu_keys::type_into_next_menu;
@@ -511,6 +513,7 @@ async fn serve_fixtures() -> Fixtures {
                         "<!doctype html><title>Page A</title><a id='next' href='/b'>Page B</a>"
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
+                    Some("/recording") => recording_clip::PAGE,
                     Some("/sign-in") => include_str!("../../../../fixtures/sign-in.html"),
                     // A single-page sign-in that keeps its address. The test
                     // lets each response through after the form has gone.
@@ -3767,6 +3770,10 @@ async fn check_shell_page(
         mounted(cx, window)
     })
     .await;
+    if std::env::var_os("CLAST_TEST_ELEMENT_RECORDING_ONLY").is_some() {
+        recording_clip::check(cx, window, &shell, &fixtures, &socket, runtime).await;
+        return;
+    }
     let (token, tab) = cx.update(|cx| {
         let shell = shell.read(cx);
         (
@@ -4260,6 +4267,7 @@ async fn check_shell_page(
     }
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
+    recording_clip::check(cx, window, &shell, &fixtures, &socket, runtime).await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;
 }
 

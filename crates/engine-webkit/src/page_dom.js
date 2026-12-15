@@ -24,6 +24,7 @@
 			state.ids = new WeakMap();
 			state.nodes.clear();
 			state.stopMarkers?.();
+			state.recordingPointer?.stop();
 			// What upload.rs keeps of an upload the navigation cut short.
 			delete globalThis.__clastUpload;
 		};
@@ -85,6 +86,8 @@
 	function containsFixed(style) {
 		return (
 			style.transform !== 'none' ||
+			style.willChange.split(',').some(key =>
+				/^(transform|perspective|filter|backdrop-filter|scale|translate|rotate)$/.test(key.trim())) ||
 			style.perspective !== 'none' ||
 			style.filter !== 'none' ||
 			/paint|layout|strict|content/.test(style.contain)
@@ -158,6 +161,32 @@
 		return left < right && top < bottom ? [left, top, right, bottom] : null;
 	}
 
+	function isShown(node) {
+		if (node.checkVisibility) {
+			return node.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+		}
+		const style = getComputedStyle(node);
+		return style.visibility === 'visible' && style.opacity !== '0';
+	}
+
+	// An enclosing rectangle would also show the page between fragments or
+	// around a rotated or projected box.
+	function isRecordingRectangle(node) {
+		if (node.getClientRects().length !== 1) return false;
+		for (let element = node; element; element = parentOf(element)) {
+			const style = getComputedStyle(element);
+			if (
+				(style.rotate && style.rotate !== 'none') ||
+				style.perspective !== 'none' ||
+				(style.offsetPath && style.offsetPath !== 'none')
+			) return false;
+			if (style.transform === 'none') continue;
+			const transform = new DOMMatrixReadOnly(style.transform);
+			if (!transform.is2D || transform.b || transform.c) return false;
+		}
+		return true;
+	}
+
 	// The focused element, inside open shadow roots too: from the document,
 	// a focused shadow control shows as its host.
 	function focused() {
@@ -173,6 +202,91 @@
 		state.ids.set(node, candidate);
 		state.nodes.set(candidate, node);
 		return candidate;
+	}
+
+	// Retain one point while the sampler keeps renewing the listeners.
+	function samplePointer() {
+		const idle = 2000;
+		const now = performance.now();
+		if (state.recordingPointer?.until <= now) state.recordingPointer.stop();
+		if (!state.recordingPointer) {
+			const controller = new AbortController();
+			const pointer = {
+				point: null,
+				clickedAt: -Infinity,
+				stop() {
+					controller.abort();
+					clearTimeout(pointer.timer);
+					delete state.recordingPointer;
+				},
+				clear() {
+					pointer.point = null;
+					pointer.clickedAt = -Infinity;
+				},
+				update(x, y, down, clicked) {
+					const time = performance.now();
+					if (time >= pointer.until) return;
+					pointer.point = [x, y, down];
+					if (clicked) pointer.clickedAt = time;
+				}
+			};
+			const options = { capture: true, passive: true, signal: controller.signal };
+			const track = (event) => {
+				const type = event.type;
+				if (!event.isTrusted || (type === 'click' ? !event.detail : !event.isPrimary)) return;
+				if (type === 'pointerout' || type === 'pointercancel') {
+					if (type === 'pointercancel' || !event.relatedTarget) pointer.clear();
+					return;
+				}
+				pointer.update(event.clientX, event.clientY, !!event.buttons, type === 'click');
+			};
+			for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointerout', 'pointercancel', 'click']) {
+				addEventListener(type, track, options);
+			}
+			addEventListener(
+				'blur',
+				(event) => {
+					if (event.isTrusted && event.target === window) pointer.clear();
+				},
+				options
+			);
+			state.recordingPointer = pointer;
+		}
+		const pointer = state.recordingPointer;
+		clearTimeout(pointer.timer);
+		pointer.until = now + idle;
+		pointer.timer = setTimeout(pointer.stop, idle);
+		if (!pointer.point) return null;
+		const [x, y, down] = pointer.point;
+		return [x, y, down || now - pointer.clickedAt < 250 ? 1 : 0];
+	}
+
+	if (operation === 'recording_box') {
+		const [number, measure, sampling] = argument;
+		const node = state.nodes.get(number);
+		if (node?.ownerDocument !== document) return JSON.stringify({ status: 'stale' });
+		const measured = measure(node, false);
+		if (measured.status !== 'ok') return JSON.stringify(measured);
+		if (!isShown(node)) return JSON.stringify({ status: 'offscreen' });
+		if (!isRecordingRectangle(node)) {
+			return JSON.stringify({
+				status: 'unsupported',
+				reason: 'this element does not have a rectangular box in the main viewport'
+			});
+		}
+		const root = document.documentElement;
+		const view = visualViewport;
+		const visible = visibleArea(node, [
+			view.offsetLeft,
+			view.offsetTop,
+			Math.min(root.clientWidth, view.offsetLeft + view.width),
+			Math.min(root.clientHeight, view.offsetTop + view.height)
+		]);
+		const [x, y, width, height] = measured.frame.rect;
+		if (!visible || visible[0] > x || visible[1] > y || visible[2] < x + width || visible[3] < y + height) {
+			return JSON.stringify({ status: 'offscreen' });
+		}
+		return JSON.stringify({ ...measured, pointer: sampling ? samplePointer() : null });
 	}
 
 	if (operation === 'pick') {
@@ -205,14 +319,7 @@
 		const node = state.nodes.get(argument);
 		if (!node) return JSON.stringify({ status: 'stale' });
 		const box = node.getBoundingClientRect();
-		const shown = () => {
-			if (node.checkVisibility) {
-				return node.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-			}
-			const style = getComputedStyle(node);
-			return style.visibility === 'visible' && style.opacity !== '0';
-		};
-		const visible = node.isConnected && box.width >= 1 && box.height >= 1 && shown();
+		const visible = node.isConnected && box.width >= 1 && box.height >= 1 && isShown(node);
 		return JSON.stringify({ status: 'ok', visible });
 	}
 
@@ -489,6 +596,9 @@
 		markPassword(node);
 		if (operation === 'reach') return JSON.stringify({ status: 'ok' });
 		if (operation === 'click') {
+			// The agent's explicit click is delivered as an untrusted DOM event,
+			// so report the point here, before the page handles the click.
+			state.recordingPointer?.update((left + right) / 2, (top + bottom) / 2, false, true);
 			// The modifiers `key_down` holds, which click() cannot carry.
 			const held = argument[1];
 			// SVG and MathML elements have no click().

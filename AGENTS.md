@@ -6,11 +6,12 @@ Before changing UI or behavior, read [docs/acceptance.md](docs/acceptance.md).
 
 ## Public repository
 
-Everything here is public. Never commit or write in an issue, PR or commit
-message anything from the private Clast product: internal issue numbers, links
-to private `clast-dev` repositories, hostnames, credentials or customer data.
-Issue numbers from #600 to #999 that already appear in code comments and
-`docs/` refer to the earlier private tracker; leave them, and never add new ones.
+Keep credentials, customer data, internal hostnames, personal paths and
+private project details out of all repository content. This includes code,
+commit messages, issues, PRs, comments, automation output and attachments.
+Use fictional projects in fixtures. Preserve existing legacy issue numbers
+in design records and comments. Never add private ticket numbers or links
+to private repositories. Cite Browser issues or public sources instead.
 
 ## Branches and PRs
 

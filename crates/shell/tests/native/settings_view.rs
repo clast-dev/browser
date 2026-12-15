@@ -194,6 +194,9 @@ async fn gear_at_foot(
         |cx| settings_open(cx, shell).then_some(()),
     )
     .await;
+    if name == "gear-5-tabs" {
+        capture(cx, &native, "settings-engines").await;
+    }
     click(chrome, width / 2., foot);
     wait_for(
         cx,

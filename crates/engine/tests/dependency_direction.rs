@@ -1,6 +1,6 @@
 //! #608's dependency direction, checked on the workspace's real graph:
 //! `mcp, cli, bench, shell → sdk → protocol ← service → engine`. The backends
-//! depend on `engine`. Native views use the SDK and WebKit on the app side,
+//! depend on `engine`. Native views host WebKit and personal Chromium,
 //! and draw the agent cursor with `cursor`, which depends on none of them.
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
@@ -17,7 +17,11 @@ use serde_json::Value;
 const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
     ("clast-browser-engine", &[]),
-    ("clast-browser-engine-chromium", &["clast-browser-engine"]),
+    ("clast-browser-movie", &[]),
+    (
+        "clast-browser-engine-chromium",
+        &["clast-browser-engine", "clast-browser-movie"],
+    ),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
     ("clast-browser-engine-firefox", &["clast-browser-engine"]),
     (
@@ -50,6 +54,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "clast-browser-sdk",
             "clast-browser-engine",
+            // Personal Chromium is hosted by the view, outside agent workspaces.
+            "clast-browser-engine-chromium",
             "clast-browser-engine-webkit",
             "clast-browser-cursor",
         ],
@@ -72,6 +78,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-view",
             "clast-browser-cursor",
             "clast-browser-avatar",
+            "clast-browser-movie",
             // The shell reads a Chrome profile when the person requests import.
             "clast-browser-import",
         ],

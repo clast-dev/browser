@@ -305,8 +305,9 @@ the script prints the command.
 
 The script builds release binaries and renders the third-party notices with
 `scripts/licenses.sh notices`. It puts the shell and `clast-browser` in
-`Contents/MacOS` and the notices in `Contents/Resources/THIRD-PARTY-NOTICES.md`,
-then ad-hoc signs the bundle. Double-click the app to open a window. It needs
+`Contents/MacOS` and copies `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md`
+into `Contents/Resources` before signing the bundle. Double-click the app
+to open a window. It needs
 no terminal and no environment variables. It uses the default state directory
 (`~/.local/state/clast-browser`), so `clast-browser` and `clast-browser mcp`
 reach its service with no variables set. Pass the token from **File → Copy

@@ -202,10 +202,6 @@ impl Daemon {
         self.dir.path().join("cache")
     }
 
-    fn start() -> (Self, Instant) {
-        Self::start_with(&[])
-    }
-
     fn start_with(env: &[(&str, &str)]) -> (Self, Instant) {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
@@ -249,7 +245,12 @@ impl Drop for Daemon {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
-    let (daemon, started) = Daemon::start();
+    let daemon_engine = if cfg!(target_os = "macos") {
+        "firefox"
+    } else {
+        "webkit"
+    };
+    let (daemon, started) = Daemon::start_with(&[("CLAST_BROWSER_ENGINE", daemon_engine)]);
     while UnixStream::connect(daemon.socket()).is_err() {
         assert!(started.elapsed() < Duration::from_secs(5), "never bound");
         std::thread::sleep(Duration::from_millis(2));
@@ -266,11 +267,12 @@ async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
         "hello after {answered:?}"
     );
 
-    let grant = if cfg!(target_os = "macos") {
-        owner.create_chromium_workspace().await.unwrap()
-    } else {
-        owner.create_workspace().await.unwrap()
-    };
+    std::fs::write(
+        daemon.dir.path().join("state/settings.toml"),
+        "[sessions]\nengine = 'chromium'\n",
+    )
+    .unwrap();
+    let grant = owner.create_workspace().await.unwrap();
     let created = owner.last_identity().unwrap();
     assert_eq!(created.engine.as_deref(), Some("chromium"));
     let mut ws = Client::connect(&daemon.socket(), &grant.token)

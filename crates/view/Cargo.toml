@@ -11,20 +11,24 @@ publish.workspace = true
 clast-browser-sdk.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+clast-browser-engine.workspace = true
+clast-browser-engine-chromium.workspace = true
+tokio.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
 block2.workspace = true
 clast-browser-cursor.workspace = true
-clast-browser-engine.workspace = true
 clast-browser-engine-webkit.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSImage", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSError", "NSGeometry"] }
 objc2-web-kit = { workspace = true, features = ["block2", "objc2-app-kit", "WKSnapshotConfiguration", "WKWebView"] }
-tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile.workspace = true
 clast-browser-engine-hosted.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSGraphics", "NSRunningApplication"] }
 objc2-foundation = { workspace = true, features = ["NSDate", "NSRunLoop", "NSString"] }

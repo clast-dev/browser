@@ -9,9 +9,9 @@
 # The bundle's executable is the shell, which comes forward when opened as
 # the app (Finder, the Dock, `open`). The shell finds
 # clast-browser beside itself in Contents/MacOS and starts `clast-browser
-# serve` for auto-start. The
-# third-party notices go to Contents/Resources. The app is ad-hoc signed for
-# local use only, unless CLAST_BROWSER_SIGN_IDENTITY names a Developer ID
+# serve` for auto-start. The license and notices go to Contents/Resources.
+# The app is ad-hoc signed for local use only, unless
+# CLAST_BROWSER_SIGN_IDENTITY names a Developer ID
 # Application identity in the keychain: then every executable is signed with
 # it, the hardened runtime and a secure timestamp, ready for notarization
 # (scripts/release-package.sh).
@@ -108,7 +108,7 @@ cat >"$agent" <<'EOF'
 </plist>
 EOF
 plutil -lint "$agent" >/dev/null
-cp target/THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
+cp LICENSE NOTICE target/THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
