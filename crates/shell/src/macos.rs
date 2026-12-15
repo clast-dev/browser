@@ -1812,6 +1812,9 @@ impl Shell {
         }
         let url_changed =
             self.frame.active().map(|tab| &tab.url) != frame.active().map(|tab| &tab.url);
+        // OpenUrl selects a blank WebKit tab before its first URL arrives.
+        // A submitted destination should take focus even on that first frame.
+        let submitted_from_home = self.home.as_ref().is_some_and(|home| home.opening);
         let leaving_home = !keep_home
             && (selected || selected_from_chrome || selected_by_agent)
             && self.home.take().is_some();
@@ -1868,7 +1871,9 @@ impl Shell {
                 // The person keeps the focus they had, in this window or not.
                 _ if personal || keep_home => {}
                 Some(_) if selected_by_agent => {}
-                Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
+                Some(_) if submitted_from_home || self.page_should_have_focus => {
+                    self.focus_page(window, cx);
+                }
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
                 Some(_) if selected_from_chrome => {
                     focus_chrome(window);
@@ -4646,6 +4651,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_refreshes_discovery_on_each_explicit_request(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                for _ in 0..2 {
+                    shell.show_home(window, cx);
+                    assert!(matches!(commands.try_recv(), Ok(Command::Discover)));
+                    assert!(shell.frame.tabs().is_empty());
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn home_defers_opening_until_submission(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (actions, mut commands) = mpsc::channel(16);
@@ -4689,6 +4714,15 @@ mod tests {
                 shell.submit_address(window, cx);
                 shell.submit_address(window, cx);
                 assert_eq!(shell.frame.tabs().len(), 2);
+                let mut destination = shell.frame.clone();
+                destination.apply(&Event::TabOpened {
+                    tab: "destination".into(),
+                    identity: None,
+                });
+                destination.active = Some(Tab("destination".into()));
+                shell.update(Update::Finished(destination, None), window, cx);
+                assert!(!shell.address_has_focus(window, cx));
+                assert!(shell.focus_page_on_mount);
             })
             .unwrap();
         let mut opened = Vec::new();

@@ -35,9 +35,7 @@ impl Shell {
             .cloned()
             .or_else(|| self.home.as_ref()?.previous.clone());
         self.stop_watching(cx);
-        if self.home.is_none() {
-            self.send(Command::Discover, cx);
-        }
+        self.send(Command::Discover, cx);
         self.home = Some(Home {
             previous,
             ..Home::default()

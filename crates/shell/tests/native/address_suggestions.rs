@@ -377,6 +377,10 @@ async fn check(
     env.type_address(cx, &atlas);
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
+    assert!(
+        !env.address_has_focus(cx),
+        "Home kept the destination's keyboard focus"
+    );
     // Wait for the person's visit to commit before replacing the page.
     let mut committed = false;
     for _ in 0..400 {
