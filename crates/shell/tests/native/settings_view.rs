@@ -496,9 +496,10 @@ async fn update_button_follows_the_check(
     // The rail's update button sits right above the gear. The pointer
     // reaches it first, as a person's does.
     let tabs = tab_count(cx, shell);
-    mouse(chrome, NSEventType::MouseMoved, RAIL / 2., foot - 36.);
+    let rail_edge = RAIL - 10.;
+    mouse(chrome, NSEventType::MouseMoved, rail_edge, foot - 36.);
     delay(cx, Duration::from_millis(300)).await;
-    click(chrome, RAIL / 2., foot - 36.);
+    click(chrome, rail_edge, foot - 36.);
     wait_for(cx, "Update to open the release page in a new tab", |cx| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();

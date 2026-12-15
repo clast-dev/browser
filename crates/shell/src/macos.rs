@@ -3724,6 +3724,32 @@ mod tests {
             assert!(!cx.read(|cx| shell.read(cx).settings_are_open()));
             cx.update(|_, cx| shell.update(cx, |shell, cx| shell.toggle_sidebar(cx)));
         }
+
+        // While a check is running, keyboard navigation skips the busy
+        // update row and reaches Back to tabs.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.updates.update(cx, |updates, _| {
+                    updates.installed = crate::update::Build::installed("0.1.0-alpha.2+633078a");
+                    updates.start().unwrap();
+                });
+                assert!(shell.show_settings(window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        assert!(!cx.read(|cx| shell.read(cx).settings_are_open()));
     }
 
     #[gpui::test]
