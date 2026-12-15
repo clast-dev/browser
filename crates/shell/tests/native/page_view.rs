@@ -55,6 +55,7 @@ const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
 // The icon actions at the header's trailing edge, before its 12-point
 // padding: activity, control, picker, notes.
 const PICK_FROM_RIGHT: f64 = 58.;
+const NOTES_FROM_RIGHT: f64 = 26.;
 const CONTROL_FROM_RIGHT: f64 = 90.;
 const ACTIVITY_FROM_RIGHT: f64 = 122.;
 // Inside the Notes panel's first card, from the window's trailing edge and
@@ -195,8 +196,24 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
         code,
     )
     .unwrap();
-    if crate::native_focus::focus_tests_enabled() {
+    let field = window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<objc2_app_kit::NSTextView>().ok());
+    // The inline editor handles Undo and Add in an application event
+    // monitor. Calling keyDown directly bypasses that monitor.
+    if crate::native_focus::focus_tests_enabled()
+        || (field.is_some()
+            && modifiers.contains(NSEventModifierFlags::Command)
+            && matches!(c, "z" | "\r"))
+    {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    } else if let Some(field) = field
+        && modifiers.contains(NSEventModifierFlags::Command)
+        && c == "v"
+    {
+        // SAFETY: The field editor is the responder in this window. A
+        // background window cannot use the active application's Edit menu.
+        unsafe { field.paste(None) };
     } else {
         // NSApplication routes key events through the key window. Use this
         // window's responder chain when the fixture is running in the background.
@@ -552,6 +569,12 @@ async fn serve_fixtures() -> Fixtures {
                         "<input id='pressed' aria-label='Press here'>",
                         "<select id='selected' aria-label='Choose here'>",
                         "<option>First</option><option>Second</option></select>",
+                    ),
+                    // Keep the heading the same size with the panel open or
+                    // closed. Leave the button clear of the inline editor.
+                    Some("/counter") => concat!(
+                        include_str!("../../../../fixtures/counter.html"),
+                        "<style>h1 { max-width: 280px; margin-bottom: 140px }</style>",
                     ),
                     _ => concat!(
                         include_str!("../../../../fixtures/counter.html"),
@@ -985,10 +1008,10 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(
         cx,
-        "picked element opens the composer and narrows the page slot",
+        "the inline composer leaves the page at its original width",
         |cx| {
             (matches!(picking(cx), Some(PickerState::Picked { .. }))
-                && page.frame().size.width < original_width)
+                && page.frame().size.width == original_width)
                 .then_some(())
         },
     )
@@ -1001,12 +1024,75 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     )
     .await;
     capture(&native, "note-composing");
+    // Cancel from WebKit, not from the native field's Escape handler.
+    native.makeFirstResponder(Some(&page));
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "page cancellation removes the outline", |cx| {
+        (picking(cx).is_none() && !has_marker_overlay(&page)).then_some(())
+    })
+    .await;
+    pick();
+    wait_for(cx, "restart after page cancellation", |cx| {
+        (picking(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+    let heading = || click(&page, x.parse().unwrap(), y.parse().unwrap());
+    heading();
+    wait_for(cx, "heading selected again", |cx| {
+        (matches!(picking(cx), Some(PickerState::Picked { .. })) && !page_has_focus(&page))
+            .then_some(())
+    })
+    .await;
+    // A background-window click need not move focus. Require the repeat
+    // pick to return it before sending the next click to the rearmed picker.
+    assert!(native.makeFirstResponder(Some(&page)));
+    heading();
+    wait_for(cx, "repeat pick returns focus to the editor", |_| {
+        (!page_has_focus(&page)).then_some(())
+    })
+    .await;
 
     {
         let mut clipboard = Clipboard::save();
         clipboard.write("Check the counter heading");
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    let first = picking(cx).unwrap();
+    let point = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + 5, r.y + 5].join(','); })()").await;
+    let (x, y) = point.split_once(',').unwrap();
+    click(&page, x.parse().unwrap(), y.parse().unwrap());
+    wait_for(
+        cx,
+        "second click moves the note without activating the button",
+        |cx| {
+            let next = picking(cx)?;
+            (matches!(next, PickerState::Picked { .. }) && next != first && !page_has_focus(&page))
+                .then_some(())
+        },
+    )
+    .await;
+    key(&native, "x", 7, NSEventModifierFlags::empty());
+    let second = picking(cx).unwrap();
+    heading();
+    wait_for(cx, "move back to the heading", |cx| {
+        (picking(cx).as_ref() == Some(&first) && !page_has_focus(&page)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "undo returns to the edited button", |cx| {
+        (picking(cx).as_ref() == Some(&second)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    assert_ne!(picking(cx).as_ref(), Some(&first));
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "second undo restores the heading", |cx| {
+        (picking(cx).as_ref() == Some(&first)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {
@@ -1381,6 +1467,14 @@ async fn notes_follow_the_active_tab(
 
     // Reload restores the picked heading. A new answer should pair the
     // current element with the original, even after the viewport fallback.
+    // The pin predates the Notes panel opening. Restore that viewport.
+    let panel = (chrome.bounds().size.width - NOTES_FROM_RIGHT, TOOLBAR_Y);
+    click_toolbar(cx, window, &chrome, panel).await;
+    wait_for(cx, "the page fills the window beside the sidebar", |cx| {
+        let width = mounted(cx, window)?.frame().size.width;
+        (width == chrome.bounds().size.width - SIDEBAR_WIDTH - 2. * PAGE_INSET).then_some(())
+    })
+    .await;
     let id = note.clone();
     let reload = first.clone();
     agent = runtime
@@ -1427,6 +1521,7 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
+    click_toolbar(cx, window, &chrome, panel).await;
     capture_note_state(cx, &native, "note-expanded").await;
     click(&chrome, right, NOTE_CARD.1);
     wait_for(cx, "close the note for side-by-side previews", |cx| {

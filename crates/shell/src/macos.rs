@@ -1,5 +1,6 @@
 mod activity;
 mod address_suggestions;
+mod annotation;
 mod engine_host;
 mod fill_offer;
 mod history;
@@ -175,7 +176,6 @@ enum Update {
         Option<String>,
     ),
     Changed(Frame),
-    PickerChanged(Tab, Option<PickerState>),
     Pairing(PairingUpdate),
     PairedTabOpened {
         tab: Tab,
@@ -413,6 +413,7 @@ async fn drive(
         // A stats read samples CPU for a second, so it runs beside the
         // loop, one at a time, and ends with this connection.
         let mut stats: Option<StatsRead> = None;
+        let (clip_done, mut finished_clips) = mpsc::unbounded_channel::<Tab>();
         let service = session
             .requests
             .peer_pid()
@@ -423,6 +424,13 @@ async fn drive(
             idle.observe(frame.tabs(), active.as_ref(), Instant::now());
             let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
+                Some(tab) = finished_clips.recv() => {
+                    if let Some(annotation) = session.frame.notes.annotations.get_mut(&tab.0) {
+                        annotation.recording_finished();
+                        session.rearm_annotation(&tab).await?;
+                    }
+                    Update::Changed(session.frame().clone())
+                }
                 Ok(()) = signins.changed() => {
                     let waiting = signins.borrow_and_update().clone();
                     Update::Pairing(PairingUpdate::SigninRequests(waiting))
@@ -506,7 +514,7 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Record(request)) => {
-                            request.start(&endpoint, &session.token);
+                            request.start(&endpoint, &mut session, clip_done.clone()).await;
                             continue;
                         }
                         Some(Command::Watch(start)) => {
@@ -595,11 +603,6 @@ async fn drive(
                         }
                         SessionEvent::Browser(Event::PairedTabOpened { tab, grant, name }) => {
                             Update::PairedTabOpened { tab: Tab(tab), grant, name }
-                        }
-                        SessionEvent::Browser(Event::Picked { tab, .. } | Event::PickCancelled { tab }) => {
-                            let tab = Tab(tab);
-                            let picker = session.frame().notes().picker(&tab).cloned();
-                            Update::PickerChanged(tab, picker)
                         }
                         SessionEvent::Browser(Event::TabOpened { .. } | Event::TabClosed { .. }) => {
                             if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
@@ -1638,11 +1641,6 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            Update::PickerChanged(tab, state) => {
-                let mut frame = self.frame.clone();
-                frame.notes.set_picker(tab, state);
-                frame
-            }
             Update::Finished(frame, error) => {
                 if error.is_some() {
                     self.error = error;
@@ -1799,7 +1797,7 @@ impl Shell {
         if selected && !personal {
             self.close_viewer(window, cx);
         }
-        let note_focus = self.notes.sync(&self.frame, &frame, window, cx);
+        self.notes.sync(&self.frame, &frame, cx);
         let before: Vec<Tab> = self
             .frame
             .tabs()
@@ -1838,12 +1836,6 @@ impl Shell {
                     self.focus.focus(window, cx);
                 }
             }
-        }
-        if let Some(focus) = note_focus.filter(|_| self.viewer.is_none()) {
-            self.page_should_have_focus = false;
-            self.focus_page_on_mount = false;
-            focus_chrome(window);
-            focus.focus(window, cx);
         }
         self.wake_selected_tab(cx);
         if show
@@ -1900,10 +1892,17 @@ impl Shell {
         self.page_keys.update(cx, |keys, _| {
             keys.set_drive(drive.filter(|_| frame.is_some()))
         });
-        if let Err(error) = self.page.layout(window, bounds, active, covered || viewing) {
+        let covered = covered || viewing;
+        let page_bounds = if covered {
+            bounds
+        } else {
+            self.annotation_page(bounds)
+        };
+        if let Err(error) = self.page.layout(window, page_bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
         }
+        self.layout_annotation(window, bounds, covered, cx);
         // A woken tab may fall back to Safari inspection. This rebuilds the
         // menus only when the checkmark changes.
         self.sync_menus(cx);
@@ -2514,6 +2513,19 @@ impl Render for Shell {
                                 .when(chromium.is_none(), |bar| {
                                     bar.child(self.activity_button(cx))
                                         .child(self.control_button(cx))
+                                        .when_some(
+                                            self.frame.active().filter(|entry| {
+                                                self.watching.is_none()
+                                                    && self
+                                                        .frame
+                                                        .notes()
+                                                        .target(&entry.tab)
+                                                        .is_some()
+                                            }),
+                                            |bar, entry| {
+                                                bar.child(self.record_button(entry.tab.clone(), cx))
+                                            },
+                                        )
                                         .child(self.picker_button(cx))
                                         .child(self.notes_button(cx))
                                 }),

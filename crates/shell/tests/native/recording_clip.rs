@@ -210,7 +210,7 @@ pub(super) async fn check(
     })
     .await;
     let page = mounted(cx, window).expect("the local WebKit view");
-    click_button(cx, window, &view, "Pick element").await;
+    click_button(cx, window, &view, "Annotate").await;
     let picker = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
@@ -240,11 +240,10 @@ pub(super) async fn check(
     let active = cx.read_entity(shell, |shell, _| {
         shell.frame().active().unwrap().tab.clone()
     });
-    wait_for_next_frame(cx, window).await;
-    super::tab_control(&view);
+    // Record element shifts the control button while the target is selected.
+    click_button(cx, window, &view, "Take control").await;
     super::wait_for_lease(cx, shell, &active, true).await;
-    wait_for_next_frame(cx, window).await;
-    super::tab_control(&view);
+    click_button(cx, window, &view, "Hand back").await;
     super::wait_for_lease(cx, shell, &active, false).await;
     click_center(&page);
     let mut title = String::new();
@@ -259,7 +258,7 @@ pub(super) async fn check(
     }
     assert_eq!(title, "Clip clicked", "click in the mounted WebKit page");
     finish_review(cx, window, shell, &view, state, "webkit").await;
-    click_button(cx, window, &view, "Cancel").await;
+    click_button(cx, window, &view, "Cancel pick").await;
     wait_for(cx, "the note composer to close", |cx| {
         picker(cx).is_none().then_some(())
     })

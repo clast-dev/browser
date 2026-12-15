@@ -24,9 +24,22 @@ enum Progress {
 }
 
 impl Request {
-    pub(super) fn start(mut self, endpoint: &Endpoint, token: &str) {
+    pub(super) async fn start(
+        mut self,
+        endpoint: &Endpoint,
+        session: &mut Session,
+        done: mpsc::UnboundedSender<Tab>,
+    ) {
+        let local = self.watched.is_none();
+        if local && let Err(error) = session.pause_annotation(&self.tab).await {
+            let _ = self
+                .progress
+                .send(Progress::Done(Clip::default(), error.to_string()))
+                .await;
+            return;
+        }
         let endpoint = endpoint.clone();
-        let token = token.to_owned();
+        let token = session.token.clone();
         tokio::spawn(async move {
             let mut clip = Clip::default();
             let reason = tokio::select! {
@@ -35,6 +48,9 @@ impl Request {
                 result = record(&endpoint, &token, &self.tab, self.watched.as_deref(),
                     self.target, &self.progress, &mut clip) => result,
             };
+            if local {
+                let _ = done.send(self.tab);
+            }
             let _ = self.progress.send(Progress::Done(clip, reason)).await;
         });
     }
@@ -144,6 +160,10 @@ pub(super) struct Ui {
 }
 
 impl Ui {
+    pub(super) fn recording_local(&self) -> bool {
+        !self.watched && self.stop.is_some()
+    }
+
     pub(super) fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
