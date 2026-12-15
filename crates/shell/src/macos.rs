@@ -781,6 +781,7 @@ pub struct Shell {
     recording: recording::Ui,
     activity: ActivityUi,
     usage: usage::UsageUi,
+    usage_focus: gpui::FocusHandle,
     pairing: PairingUi,
     agent_tabs: AgentTabs,
     wake_on_selection: bool,
@@ -890,7 +891,7 @@ impl Shell {
                         return escape;
                     }
                     if escape && shell.usage.open {
-                        shell.toggle_usage(cx);
+                        shell.toggle_usage(window, cx);
                         return true;
                     }
                     if shell.page.has_focus(window) {
@@ -987,7 +988,8 @@ impl Shell {
             viewer: None,
             recording: recording::Ui::default(),
             activity: ActivityUi::default(),
-            usage: usage::UsageUi::default(),
+            usage: usage::UsageUi::load(preferences.as_deref()),
+            usage_focus: cx.focus_handle(),
             pairing: PairingUi::default(),
             agent_tabs: AgentTabs::default(),
             wake_on_selection: false,
@@ -1281,7 +1283,7 @@ impl Shell {
     /// Drops everything tied to the connection; `None` while connecting
     /// again after a restart, which keeps the restart in progress until the
     /// window is ready or fails.
-    fn disconnect(&mut self, error: Option<String>) {
+    fn disconnect(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.stop();
         if error.is_some() {
             self.restarting = false;
@@ -1308,7 +1310,10 @@ impl Shell {
         self.workspace = None;
         self.sessions.list = None;
         self.sessions.stats = None;
-        self.usage = usage::UsageUi::default();
+        if self.usage_focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        self.usage.disconnect();
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         if self.personal_tab().is_none() {
@@ -1691,7 +1696,7 @@ impl Shell {
             }
             Update::Usage(reading) => {
                 if self.connected {
-                    self.usage.reading = Some(reading);
+                    self.usage.record(reading);
                     cx.notify();
                 }
                 return;
@@ -1727,14 +1732,14 @@ impl Shell {
             }
             Update::Restarting => {
                 self.close_viewer(window, cx);
-                self.disconnect(None);
+                self.disconnect(None, window, cx);
                 self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
             }
             Update::Disconnected(error) => {
                 self.close_viewer(window, cx);
-                self.disconnect(Some(error));
+                self.disconnect(Some(error), window, cx);
                 self.sync_joins(None, window, cx);
                 cx.notify();
                 return;
@@ -2420,13 +2425,17 @@ impl Render for Shell {
                     .on_action(
                         cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)),
                     )
-                    .on_action(cx.listener(|shell, _: &ToggleUsage, _, cx| shell.toggle_usage(cx)))
-                    .capture_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                        if shell.usage.open && event.keystroke.key == "escape" {
-                            shell.toggle_usage(cx);
-                            cx.stop_propagation();
-                        }
+                    .on_action(cx.listener(|shell, _: &ToggleUsage, window, cx| {
+                        shell.toggle_usage(window, cx)
                     }))
+                    .capture_key_down(cx.listener(
+                        |shell, event: &gpui::KeyDownEvent, window, cx| {
+                            if shell.usage.open && event.keystroke.key == "escape" {
+                                shell.toggle_usage(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
                     .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
                         shell.show_settings(window, cx);
                     }))
@@ -2531,7 +2540,9 @@ impl Render for Shell {
                         )
                     })
                     .when_some(self.clip_bar(cx), |column, bar| column.child(bar))
-                    .when(self.usage.open, |column| column.child(self.usage_details()))
+                    .when(self.usage.open, |column| {
+                        column.child(self.usage_details(cx))
+                    })
                     .when_some(self.request_banners(cx), |frame, banners| {
                         frame.child(banners)
                     })
@@ -3037,7 +3048,7 @@ mod tests {
                 shell.connected = true;
                 shell.update(stats(), window, cx);
                 assert!(shell.stats_totals().is_some());
-                shell.disconnect(None);
+                shell.disconnect(None, window, cx);
                 assert_eq!(shell.stats_totals(), None, "cleared");
                 shell.update(stats(), window, cx);
                 assert_eq!(shell.stats_totals(), None, "a late read is dropped");
@@ -4320,11 +4331,27 @@ mod tests {
                 shell.focus.focus(window, cx);
             })
         });
-        assert!(cx.debug_bounds("usage-gauge").is_some());
+        let gauge_width = cx.debug_bounds("usage-gauge").unwrap().size.width;
+        assert_eq!(gauge_width, px(76.));
         assert!(cx.debug_bounds("usage-details").is_none());
         cx.simulate_keystrokes("cmd-alt-u");
         cx.run_until_parked();
         assert!(cx.debug_bounds("usage-details").is_some());
+        for (key, selector) in [
+            ("2", "usage-Memory"),
+            ("3", "usage-Both"),
+            ("h", "usage-history"),
+            ("r", "usage-CPU"),
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            assert_eq!(
+                cx.debug_bounds("usage-gauge").unwrap().size.width,
+                gauge_width
+            );
+        }
+        assert!(cx.debug_bounds("usage-history").is_none());
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Sessions(SessionCommand::Stats))
@@ -4338,6 +4365,15 @@ mod tests {
             Ok(Command::Sessions(SessionCommand::Refresh))
         ));
         assert!(commands.try_recv().is_err());
+        cx.simulate_keystrokes("cmd-alt-u");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(shell.usage_focus.is_focused(window));
+                shell.update(Update::Disconnected("Offline".into()), window, cx);
+                assert!(shell.focus.is_focused(window));
+            })
+        });
     }
 
     #[gpui::test]

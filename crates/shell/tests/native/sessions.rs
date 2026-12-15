@@ -723,6 +723,21 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
     .unwrap();
     cx.background_executor().timer(Duration::from_secs(2)).await;
     capture(native, &format!("usage-{engine}-details"));
+    for (key, name) in [
+        ("2", "memory"),
+        ("3", "both"),
+        ("h", "history"),
+        ("r", "reset"),
+    ] {
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(native, &format!("usage-{engine}-{name}"));
+    }
     if engine == "webkit" {
         click_at(native, 440., 360.);
     }
@@ -838,6 +853,27 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
         |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
     let blank = wait_for(cx, "personal Chromium frame", frame).await;
     assert_eq!(before.len(), env.sessions().await.len(), "no agent session");
+    // The streamed frame can arrive before GPUI installs the address
+    // field's input handler. Frame callbacks precede drawing, so let one
+    // complete draw finish before sending text to AppKit.
+    let (drawn, mut ready) = tokio::sync::oneshot::channel();
+    env.window
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = drawn.send(());
+                });
+            });
+        })
+        .unwrap();
+    wait_for(cx, "Chromium address field draw", |_| ready.try_recv().ok()).await;
+    assert!(
+        env.window
+            .update(cx, |_, window, cx| {
+                env.shell.read(cx).address_has_focus(window, cx)
+            })
+            .unwrap()
+    );
     let responder = native.firstResponder().unwrap();
     assert!(responder.respondsToSelector(objc2::sel!(insertText:replacementRange:)));
     let text = NSString::from_str(&url);
