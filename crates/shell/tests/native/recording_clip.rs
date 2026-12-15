@@ -210,7 +210,7 @@ pub(super) async fn check(
     })
     .await;
     let page = mounted(cx, window).expect("the local WebKit view");
-    click_button(cx, window, &view, "Pick element").await;
+    click_button(cx, window, &view, "Annotate").await;
     let picker = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
