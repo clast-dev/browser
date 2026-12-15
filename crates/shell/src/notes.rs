@@ -252,7 +252,15 @@ pub(crate) struct TargetBox {
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Annotation {
     pub(super) armed: bool,
+    pub(super) picks: u64,
     targets: Vec<TargetBox>,
+}
+
+#[cfg(target_os = "macos")]
+impl Annotation {
+    pub(super) fn moves(&self) -> usize {
+        self.targets.len().saturating_sub(1)
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -501,6 +509,7 @@ impl NotesFrame {
                         && let Some(annotation) = self.annotations.get_mut(tab)
                     {
                         annotation.armed = false;
+                        annotation.picks += 1;
                         let target = TargetBox {
                             reference: reference.into(),
                             revision,
@@ -1371,6 +1380,14 @@ mod tests {
         state.arm_move(&tab);
         state.apply_picker_event(&pick("first", 10.));
         state.arm_move(&tab);
+        let before = state.clone();
+        state.apply_picker_event(&pick("first", 10.));
+        state.arm_move(&tab);
+        assert!(
+            state != before,
+            "a repeat pick must reach the focused editor"
+        );
+        assert!(state.previous_target(&tab).is_none());
         state.apply_picker_event(&pick("second", 200.));
         assert!(
             matches!(state.picker(&tab), Some(PickerState::Picked { reference, .. }) if reference == "second")

@@ -44,7 +44,7 @@ struct Editor {
     field: Retained<NSTextField>,
     send: Box<dyn Fn(NotesAction)>,
     tab: Tab,
-    boundary: RefCell<Option<String>>,
+    boundaries: RefCell<Vec<String>>,
 }
 
 impl Editor {
@@ -93,6 +93,7 @@ pub(super) struct Composer {
     undo: Retained<NSButton>,
     add: Retained<NSButton>,
     target: Option<TargetBox>,
+    picks: u64,
     docked: bool,
     outline: Rc<Cell<Option<Bounds>>>,
     observer: Rc<dyn Fn([f64; 4])>,
@@ -126,7 +127,7 @@ impl Composer {
             field,
             send,
             tab,
-            boundary: RefCell::default(),
+            boundaries: RefCell::default(),
         });
         // SAFETY: NSView's designated initializer, on the main thread.
         let card: Retained<Card> = unsafe { msg_send![super(card), initWithFrame: NSRect::ZERO] };
@@ -184,7 +185,7 @@ impl Composer {
             {
                 return false;
             }
-            if editor.boundary.borrow().as_ref() == Some(&editor.text()) {
+            if editor.boundaries.borrow().last() == Some(&editor.text()) {
                 (editor.send)(NotesAction::UndoMove(editor.tab.clone()));
             } else if let Some(manager) = editing.undoManager().filter(|m| m.canUndo()) {
                 manager.undo();
@@ -213,6 +214,7 @@ impl Composer {
             undo,
             add,
             target: None,
+            picks: 0,
             docked: false,
             _keys: keys,
         }
@@ -255,6 +257,9 @@ impl Shell {
         let (Some(tab), Some(chrome)) = (active, chrome_view(window)) else {
             return;
         };
+        let Some(annotation) = self.frame.notes().annotations.get(&tab.0) else {
+            return;
+        };
         let target = self.frame.notes().target(tab);
         if target.is_none() && !self.notes.editors.contains_key(&tab.0) {
             return;
@@ -265,15 +270,21 @@ impl Shell {
             .entry(tab.0.clone())
             .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
         let changed = editor.target.as_ref() != target;
-        let focus = changed || editor.card.isHidden();
-        let can_undo = self.frame.notes().previous_target(tab).is_some();
+        let focus = changed || editor.picks != annotation.picks || editor.card.isHidden();
+        editor.picks = annotation.picks;
+        let moves = annotation.moves();
         let controls = editor.card.ivars();
         if changed {
             editor.outline.set(None);
-            *controls.boundary.borrow_mut() = can_undo.then(|| controls.text());
+            // Going back must reveal the text from the earlier move, not
+            // replace it with what was typed after that move.
+            controls
+                .boundaries
+                .borrow_mut()
+                .resize_with(moves, || controls.text());
             editor.target = target.cloned();
         }
-        editor.undo.setEnabled(can_undo);
+        editor.undo.setEnabled(moves > 0);
         editor.add.setEnabled(target.is_some());
         editor
             .undo

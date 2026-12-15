@@ -808,6 +808,7 @@ impl Session {
             | Event::UrlChanged { tab, .. }
             | Event::NoteAnchorLost { tab }
             | Event::Picked { tab, .. }
+            | Event::PickCancelled { tab }
             | Event::LoadState {
                 tab,
                 state: LoadState::Complete,

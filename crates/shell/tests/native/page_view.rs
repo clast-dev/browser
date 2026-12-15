@@ -1001,6 +1001,29 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     )
     .await;
     capture(&native, "note-composing");
+    // Cancel from WebKit, not from the native field's Escape handler.
+    native.makeFirstResponder(Some(&page));
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "page cancellation removes the outline", |cx| {
+        (picking(cx).is_none() && !has_marker_overlay(&page)).then_some(())
+    })
+    .await;
+    pick();
+    wait_for(cx, "restart after page cancellation", |cx| {
+        (picking(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+    let heading = || click(&page, x.parse().unwrap(), y.parse().unwrap());
+    heading();
+    wait_for(cx, "heading selected again", |cx| {
+        matches!(picking(cx), Some(PickerState::Picked { .. })).then_some(())
+    })
+    .await;
+    heading();
+    wait_for(cx, "repeat pick returns focus to the editor", |_| {
+        (!page_has_focus(&page)).then_some(())
+    })
+    .await;
 
     {
         let mut clipboard = Clipboard::save();
@@ -1021,6 +1044,17 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     )
     .await;
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    let second = picking(cx).unwrap();
+    heading();
+    wait_for(cx, "move back to the heading", |cx| {
+        (picking(cx).as_ref() == Some(&first)).then_some(())
+    })
+    .await;
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "undo returns to the edited button", |cx| {
+        (picking(cx).as_ref() == Some(&second)).then_some(())
+    })
+    .await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
     assert_ne!(picking(cx).as_ref(), Some(&first));
     key(&native, "z", 6, NSEventModifierFlags::Command);
