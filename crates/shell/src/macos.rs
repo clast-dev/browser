@@ -1586,11 +1586,10 @@ impl Shell {
             Update::SelectedByAgent(_) | Update::OpenedByAgent { .. }
         );
         let show = matches!(&update, Update::OpenedByAgent { show: true, .. });
-        // The first TabOpened implicitly selects its tab and can arrive
-        // before or after the paired agent's selection. Neither background
-        // update should replace a draft on an empty Home.
+        // Opening the first tab or closing the active one can change the
+        // selection behind Home. Only an explicit selection or a completed
+        // navigation should replace the person's draft.
         let keep_home = self.home_visible()
-            && self.frame.active().is_none()
             && matches!(
                 &update,
                 Update::Changed(_) | Update::OpenedByAgent { show: false, .. }
@@ -1842,6 +1841,7 @@ impl Shell {
         self.frame = frame;
         if (ready || selected)
             && !personal
+            && !keep_home
             && self.frame.active().is_none()
             && self.frame.browser_exit_message().is_none()
         {
@@ -4565,6 +4565,41 @@ mod tests {
             assert_eq!(tabs[0].tab.0, "yours");
             assert!(tabs[0].agent.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn home_keeps_a_draft_when_the_underlying_tab_closes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(16);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let mut frame = Frame::default();
+                for id in ["one", "two"] {
+                    frame.apply(&Event::TabOpened {
+                        tab: id.into(),
+                        identity: None,
+                    });
+                }
+                shell.update(Update::Selected(frame.clone()), window, cx);
+                shell.show_home(window, cx);
+                shell
+                    .address
+                    .update(cx, |state, cx| state.set_value("draft", window, cx));
+                for id in ["one", "two"] {
+                    assert_eq!(frame.active().unwrap().tab.0, id);
+                    frame.apply(&Event::TabClosed { tab: id.into() });
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                    assert!(shell.home_visible());
+                    assert_eq!(shell.address.read(cx).value().as_ref(), "draft");
+                }
+                assert!(shell.frame.tabs().is_empty());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
