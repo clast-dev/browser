@@ -3709,6 +3709,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_row_accepts_clicks_beyond_the_icon(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let (shell, cx) = cx.add_window_view(move |window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, Some(home.clone()));
+            shell.use_agents_env(crate::agents::Env {
+                path: home.clone().into_os_string(),
+                link: home.join("clast-browser"),
+                home,
+                bundled: None,
+            });
+            shell
+        });
+        for width in [sidebar::SIDEBAR_WIDTH, sidebar::RAIL_WIDTH] {
+            cx.run_until_parked();
+            let y = cx.update(|window, _| window.viewport_size().height) - px(18.);
+            cx.simulate_click(point(px(width - 10.), y), gpui::Modifiers::none());
+            assert!(cx.read(|cx| shell.read(cx).settings_are_open()), "{width}");
+            cx.simulate_click(point(px(10.), y), gpui::Modifiers::none());
+            assert!(!cx.read(|cx| shell.read(cx).settings_are_open()));
+            cx.update(|_, cx| shell.update(cx, |shell, cx| shell.toggle_sidebar(cx)));
+        }
+
+        // While a check is running, keyboard navigation skips the busy
+        // update row and reaches Back to tabs.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.updates.update(cx, |updates, _| {
+                    updates.installed = crate::update::Build::installed("0.1.0-alpha.2+633078a");
+                    updates.start().unwrap();
+                });
+                assert!(shell.show_settings(window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        assert!(!cx.read(|cx| shell.read(cx).settings_are_open()));
+    }
+
+    #[gpui::test]
     fn shortcut_toggles_the_sidebar(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);

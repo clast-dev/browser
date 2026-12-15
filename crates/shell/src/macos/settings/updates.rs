@@ -1,4 +1,4 @@
-//! The update check and install: its button beside the settings gear and
+//! The update check and install: its button above the settings gear and
 //! the Updates section (`crate::update`, `crate::install`). The state is
 //! the app's, shared by its windows, so a download outlives the window
 //! that started it and a closed window reopens on Restart.
@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{AnyElement, App, AppContext as _, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
-    Disableable as _, Icon, Placement, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     progress::ProgressCircle,
 };
@@ -214,29 +214,29 @@ impl Shell {
         self.updates.read(cx).button()
     }
 
-    /// The button beside the settings gear; none for a local build.
+    /// Local builds have no update action.
     pub(in crate::macos) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let button = Button::new("check-updates")
-            .ghost()
-            .small()
-            .tooltip_placement(Placement::Right);
+        let button = |label| self.footer_button("check-updates", label);
         Some(match self.updates.read(cx).button()? {
-            UpdateButton::Checking => button
+            UpdateButton::Checking => button("Checking…")
+                .disabled(true)
+                .tab_stop(false)
                 .icon(IconName::RefreshCw)
                 .loading(true)
                 .tooltip("Checking for updates…")
                 .accessibility_label("Checking for updates"),
-            UpdateButton::Check { tooltip } => button
+            UpdateButton::Check { tooltip } => button("Check for updates")
                 .icon(IconName::RefreshCw)
                 .tooltip(tooltip)
-                .accessibility_label("Check for updates")
                 .on_click(cx.listener(|shell, _, _, cx| shell.check_for_updates(cx))),
-            UpdateButton::Update { tooltip, release } => button
+            UpdateButton::Update { tooltip, release } => button("Update")
                 .icon(Icon::new(IconName::CircleArrowDown).text_color(theme::INFO))
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip)
                 .on_click(cx.listener(move |shell, _, _, cx| shell.update_to(&release, cx))),
-            UpdateButton::Downloading { tooltip, percent } => button
+            UpdateButton::Downloading { tooltip, percent } => button("Downloading…")
+                .disabled(true)
+                .tab_stop(false)
                 .icon(
                     ProgressCircle::new("update-progress")
                         .color(theme::INFO)
@@ -245,7 +245,7 @@ impl Shell {
                 )
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip),
-            UpdateButton::Restart { tooltip } => button
+            UpdateButton::Restart { tooltip } => button("Restart to update")
                 .icon(Icon::new(IconName::RotateCw).text_color(theme::INFO))
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip)
