@@ -16,6 +16,8 @@ use gpui::{
     PlatformInput, Window, WindowHandle, point, px,
 };
 use gpui_component::Root;
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 use objc2::{
     MainThreadMarker,
     rc::Retained,
@@ -70,7 +72,7 @@ const OTHER_TABS_CARD_Y: f64 = 220.;
 
 /// The vertical center of the sidebar's tab row `index`.
 fn tab_row(index: u32) -> f64 {
-    87. + 32. * f64::from(index)
+    105. + 32. * f64::from(index)
 }
 
 fn chrome(window: &Window) -> &NSView {
@@ -713,12 +715,11 @@ async fn hosted_toolbar_controls_the_mounted_page(
         .unwrap();
     let native = chrome.window().unwrap();
     key(&native, "t", 17, NSEventModifierFlags::Command);
-    let page = wait_for(cx, "history tab to mount", |cx| mounted(cx, window)).await;
-
     let a = fixtures.url("a");
     let b = fixtures.url("b");
     enter_address(&native, &a);
     wait_for_page_chrome(cx, shell, &a, "Page A", (true, false), "typed URL A").await;
+    let page = wait_for(cx, "history tab to mount", |cx| mounted(cx, window)).await;
     assert_eq!(javascript(&page, "location.href").await, a);
     enter_address(&native, &b);
     wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "typed URL B").await;
@@ -3705,7 +3706,8 @@ async fn check_shell_page(
         cx.read_entity(&shell, |shell, _| shell.workspace_token().map(|_| ()))
     })
     .await;
-    let page = wait_for(cx, "default launch to mount a WKWebView", |cx| {
+    first_tab::open_first_tab(cx, &shell, window).await;
+    let page = wait_for(cx, "the first tab to mount a WKWebView", |cx| {
         mounted(cx, window)
     })
     .await;
@@ -3951,6 +3953,11 @@ async fn check_shell_page(
         "the docked inspector needs no Safari access"
     );
     key(&native_window, "t", 17, NSEventModifierFlags::Command);
+    wait_for(cx, "Home before opening the second page", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.home_visible().then_some(()))
+    })
+    .await;
+    enter_address(&native_window, &fixtures.url("b"));
     let second = wait_for(cx, "second tab to replace the mounted view", |cx| {
         mounted(cx, window).filter(|mounted| mounted != &page)
     })

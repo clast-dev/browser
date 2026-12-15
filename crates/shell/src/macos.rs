@@ -4,6 +4,7 @@ mod annotation;
 mod engine_host;
 mod fill_offer;
 mod history;
+mod home;
 mod idle;
 mod import_keychain;
 mod last_look;
@@ -124,6 +125,7 @@ gpui_kit_assets::icon_assets!(
         CircleArrowDown,
         Download,
         Hand,
+        House,
         KeyRound,
         Lock,
         MousePointer2,
@@ -165,7 +167,6 @@ const WINDOW_TITLE: &str = "Clast Browser";
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
-    OpenPersonalChromium,
     /// The agents' workspace token, when known, for Copy Workspace Token,
     /// and the window's workspace id. The connection always sends its
     /// host; a test without views sends none.
@@ -236,6 +237,7 @@ impl Drop for StatsRead {
 }
 
 enum Command {
+    Discover,
     Record(recording::Request),
     Browser(Action),
     Pairing(PairingCommand),
@@ -278,7 +280,6 @@ impl From<PairingCommand> for Command {
 /// restart of the service: the restarted service has none of them.
 #[derive(Debug, Default, PartialEq)]
 struct Reopen {
-    initial_chromium: bool,
     urls: Vec<String>,
     active: Option<usize>,
 }
@@ -287,7 +288,6 @@ impl Reopen {
     fn of(frame: &Frame) -> Self {
         let tabs = frame.tabs();
         Self {
-            initial_chromium: false,
             urls: tabs.iter().map(|tab| tab.url.clone()).collect(),
             active: frame
                 .active()
@@ -355,9 +355,6 @@ async fn drive(
         let mut session = Session::connect(&endpoint).await?;
         let fresh =
             session.frame().active().is_none() && session.frame().browser_exit_message().is_none();
-        if fresh && reopen.urls.is_empty() && !reopen.initial_chromium {
-            session.act(Action::Open).await?;
-        }
         // A window on the person's profile asks before any agent joins (#105).
         let profile = host
             .store_id()
@@ -390,9 +387,6 @@ async fn drive(
             .is_err()
         {
             return Ok(None);
-        }
-        if fresh && reopen.initial_chromium {
-            let _ = updates.send(Update::OpenPersonalChromium).await;
         }
         let pressure = Arc::new(Notify::new());
         let _pressure = (!timeout.is_zero()).then(|| MemoryPressure::new(pressure.clone()));
@@ -439,6 +433,10 @@ async fn drive(
                     let action = match action {
                         None => return Ok(None),
                         Some(Command::Browser(action)) => action,
+                        Some(Command::Discover) => {
+                            session.refresh_dev_servers();
+                            continue;
+                        }
                         Some(Command::SelectOpenedTab { tab, show }) => {
                             if !session.select_now(&tab) {
                                 // The operation's event can reach the host
@@ -765,6 +763,7 @@ pub struct Shell {
     frame: Frame,
     address: Entity<InputState>,
     synced_address: String,
+    home: Option<home::Home>,
     address_suggestions: AddressSuggestions,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
@@ -974,6 +973,7 @@ impl Shell {
             frame: Frame::default(),
             address,
             synced_address: String::new(),
+            home: None,
             address_suggestions: AddressSuggestions::default(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
@@ -1375,15 +1375,16 @@ impl Shell {
         if self.personal_tab().is_some() {
             return;
         }
-        let Some(tab) = self.frame.active().map(|tab| tab.tab.clone()) else {
-            return;
-        };
         let value = self
             .address
             .update(cx, |state, cx| submitted_address(state, window, cx));
         let Some(value) = value else {
             return;
         };
+        if let Some(url) = self.home.as_ref().and_then(|home| home.selected.clone()) {
+            self.open_tile(&url, window, cx);
+            return;
+        }
         if let Some(suggestion) = self.address_suggestions.selected(&value).cloned() {
             self.pick_address_suggestion(&suggestion, window, cx);
             return;
@@ -1399,22 +1400,42 @@ impl Shell {
                 return;
             }
         };
-        self.submit_address_url(tab, url, &value, window, cx);
+        self.submit_address_url(url, &value, window, cx);
     }
 
     fn submit_address_url(
         &mut self,
-        tab: Tab,
         url: String,
         value: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.send(Action::Submit(tab, url), cx) {
+        let action = if self.home_visible() {
+            if self.home.as_ref().is_some_and(|home| home.opening) {
+                return;
+            }
+            if personal::prefers_chromium(self.preferences.as_deref()) {
+                if !self.personal.opening && self.send_personal(personal::Request::OpenUrl(url), cx)
+                {
+                    self.personal.opening = true;
+                }
+                return;
+            }
+            Action::OpenUrl(url)
+        } else if let Some(tab) = self.frame.active() {
+            Action::Submit(tab.tab.clone(), url)
+        } else {
+            return;
+        };
+        if self.send(action, cx) {
             // Once submitted, a navigation event may replace this value
             // with the committed URL unless the user has started a new edit.
             self.synced_address = value.to_string();
-            self.focus_page(window, cx);
+            if let Some(home) = &mut self.home {
+                home.opening = true;
+            } else {
+                self.focus_page(window, cx);
+            }
         }
     }
 
@@ -1428,7 +1449,7 @@ impl Shell {
             });
             return;
         }
-        if self.connected && self.frame.active().is_some() {
+        if self.connected && (self.home.is_some() || self.frame.active().is_some()) {
             // The field is the window's own page's: that page shows again.
             self.stop_watching(cx);
             self.page_should_have_focus = false;
@@ -1558,22 +1579,26 @@ impl Shell {
     }
 
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = matches!(&update, Update::Ready(..));
         let selected_from_chrome = matches!(&update, Update::Selected(_));
         let selected_by_agent = matches!(
             &update,
             Update::SelectedByAgent(_) | Update::OpenedByAgent { .. }
         );
         let show = matches!(&update, Update::OpenedByAgent { show: true, .. });
+        // The first TabOpened implicitly selects its tab and can arrive
+        // before or after the paired agent's selection. Neither background
+        // update should replace a draft on an empty Home.
+        let keep_home = self.home_visible()
+            && self.frame.active().is_none()
+            && matches!(
+                &update,
+                Update::Changed(_) | Update::OpenedByAgent { show: false, .. }
+            );
         if selected_from_chrome || selected_by_agent {
             self.wake_on_selection = true;
         }
         let frame = match update {
-            Update::OpenPersonalChromium => {
-                if !self.settings_open() && !self.history_open() {
-                    self.open_personal(cx);
-                }
-                return;
-            }
             Update::Personal(reply) => return self.personal_reply(reply, window, cx),
             Update::PersonalPage(slot, info) => return self.personal_page(&slot, info, window, cx),
             Update::Ready(frame, host, token, workspace) => {
@@ -1602,7 +1627,7 @@ impl Shell {
                 let in_use = native.as_deref().is_none_or(|native| {
                     window_visibility(native) == WindowVisibility::Unavailable
                 });
-                if (in_use || self.personal_tab().is_some())
+                if (in_use || self.personal_tab().is_some() || (!show && self.home_visible()))
                     && let Some(previous) = self.frame.active.clone()
                 {
                     self.wake_on_selection = false;
@@ -1648,6 +1673,9 @@ impl Shell {
             }
             Update::Finished(frame, error) => {
                 if error.is_some() {
+                    if let Some(home) = &mut self.home {
+                        home.opening = false;
+                    }
                     self.error = error;
                 }
                 frame
@@ -1779,14 +1807,17 @@ impl Shell {
         // Explicit WebKit actions already leave Chromium in send(). A
         // background selection change must not take the person's keyboard.
         let personal = self.personal_tab().is_some();
-        if selected && !personal {
+        if selected && !personal && !keep_home {
             self.dismiss_address_suggestions(cx);
             self.stop_watching(cx);
         }
         let url_changed =
             self.frame.active().map(|tab| &tab.url) != frame.active().map(|tab| &tab.url);
-        if selected || url_changed {
-            self.sync_address(frame.active(), selected, window, cx);
+        let leaving_home = !keep_home
+            && (selected || selected_from_chrome || selected_by_agent)
+            && self.home.take().is_some();
+        if leaving_home || (self.home.is_none() && (selected || url_changed)) {
+            self.sync_address(frame.active(), selected || leaving_home, window, cx);
         }
         if selected
             && !personal
@@ -1809,6 +1840,17 @@ impl Shell {
             .map(|tab| tab.tab.clone())
             .collect();
         self.frame = frame;
+        if (ready || selected)
+            && !personal
+            && self.frame.active().is_none()
+            && self.frame.browser_exit_message().is_none()
+        {
+            self.home = Some(home::Home::default());
+            self.send(Command::Discover, cx);
+            if self.home_visible() {
+                self.focus_address(window, cx);
+            }
+        }
         self.drop_save_offer_of_closed_tab();
         self.drop_fill_offers_of_closed_tabs(&before);
         if !selected {
@@ -1824,7 +1866,7 @@ impl Shell {
             self.page.unmount();
             match self.frame.active() {
                 // The person keeps the focus they had, in this window or not.
-                _ if personal => {}
+                _ if personal || keep_home => {}
                 Some(_) if selected_by_agent => {}
                 Some(_) if self.page_should_have_focus => self.focus_page(window, cx),
                 Some(tab) if tab.url == "about:blank" => self.focus_address(window, cx),
@@ -1833,6 +1875,7 @@ impl Shell {
                     self.focus.focus(window, cx);
                 }
                 Some(_) => self.focus_page(window, cx),
+                None if self.home.is_some() => {}
                 None => {
                     self.page_should_have_focus = false;
                     self.focus_page_on_mount = false;
@@ -1885,8 +1928,11 @@ impl Shell {
         }
         let active = self.frame.active().map(|tab| &tab.tab);
         let watching = self.watching.is_some() || self.showing.is_some();
-        let covered =
-            self.frame.shows_new_tab() || self.settings_open() || self.history_open() || watching;
+        let covered = self.home.is_some()
+            || self.frame.shows_new_tab()
+            || self.settings_open()
+            || self.history_open()
+            || watching;
         let frame = self.shown_frame().filter(|_| !viewing).cloned();
         let drive = self.watch_drive().cloned();
         let driving = self.driving();
@@ -1985,7 +2031,7 @@ impl Shell {
     /// watched tab's address is only shown: the window's field keeps its own
     /// text, and what is typed there goes to the window's tab.
     fn address_field(&self) -> AnyElement {
-        let active = self.frame.active();
+        let active = self.own_page();
         let url = self
             .personal_tab()
             .and_then(|tab| self.personal.tabs.iter().find(|p| &p.tab == tab))
@@ -2052,7 +2098,7 @@ impl Shell {
             .rounded(theme::RADIUS_SM)
             .prefix(icon)
             .when_some(state, |field, state| field.suffix(state))
-            .disabled(!self.connected || active.is_none())
+            .disabled(!self.connected || (active.is_none() && self.home.is_none()))
             .into_any_element()
     }
 
@@ -2388,8 +2434,8 @@ impl Render for Shell {
                         focus_chrome(window);
                         shell.focus.focus(window, cx);
                     }))
-                    .on_action(cx.listener(|shell, _: &NewTab, _, cx| {
-                        shell.open_default_tab(cx);
+                    .on_action(cx.listener(|shell, _: &NewTab, window, cx| {
+                        shell.show_home(window, cx);
                     }))
                     .on_action(cx.listener(|shell, _: &NewWebKitTab, _, cx| {
                         shell.open_webkit_tab(cx);
@@ -2401,7 +2447,9 @@ impl Render for Shell {
                         shell.confirm_other_engine(window, cx);
                     }))
                     .on_action(cx.listener(|shell, _: &CloseTab, window, cx| {
-                        if let Some(tab) = shell.personal_tab() {
+                        if shell.home_visible() {
+                            shell.leave_home(window, cx);
+                        } else if let Some(tab) = shell.personal_tab() {
                             shell.close_personal(tab.clone(), window, cx);
                         } else if let Some(tab) = shell.frame.active() {
                             shell.send(Action::Close(tab.tab.clone()), cx);
@@ -2718,8 +2766,12 @@ impl Render for Shell {
                                         .left_0()
                                         .size_full(),
                                     )
+                                    .when(self.home_visible(), |page| {
+                                        page.child(self.home_page(cx))
+                                    })
                                     .when(
-                                        self.frame.shows_new_tab()
+                                        self.home.is_none()
+                                            && self.frame.shows_new_tab()
                                             && self.watched().is_none()
                                             && !self.settings_open()
                                             && !self.history_open(),
@@ -2837,16 +2889,7 @@ fn open_window(
         personal::start(preferences.clone(), updates.clone())
     };
     cx.spawn(async move |_| {
-        let mut reopen = Reopen {
-            initial_chromium: focus
-                && show
-                && endpoint.as_ref().is_ok_and(|e| {
-                    e.host_token.is_none()
-                        && e.token.is_none()
-                        && personal::prefers_chromium(e.state_dir.as_deref())
-                }),
-            ..Reopen::default()
-        };
+        let mut reopen = Reopen::default();
         let (mut endpoint, mut commands) = (endpoint, commands);
         loop {
             let (connected, token, host) =
@@ -3658,6 +3701,7 @@ mod tests {
             IconName::Close,
             IconName::Globe,
             IconName::Hand,
+            IconName::House,
             IconName::KeyRound,
             IconName::Lock,
             IconName::Moon,
@@ -3832,7 +3876,6 @@ mod tests {
         assert_eq!(
             Reopen::of(&frame),
             Reopen {
-                initial_chromium: false,
                 urls: vec![
                     "https://a.test/".into(),
                     "about:blank".into(),
@@ -4522,6 +4565,163 @@ mod tests {
             assert_eq!(tabs[0].tab.0, "yours");
             assert!(tabs[0].agent.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn home_keeps_the_first_draft_when_an_agent_opens_a_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        for event_first in [false, true] {
+            let (actions, _commands) = mpsc::channel(16);
+            let window = cx.add_window(move |window, cx| {
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, None)
+            });
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.connected = true;
+                    shell.show_home(window, cx);
+                    shell
+                        .address
+                        .update(cx, |state, cx| state.set_value("draft", window, cx));
+                    let mut frame = Frame::default();
+                    frame.apply(&Event::TabOpened {
+                        tab: "agent".into(),
+                        identity: None,
+                    });
+                    if event_first {
+                        shell.update(Update::Changed(frame.clone()), window, cx);
+                    }
+                    shell.update(
+                        Update::OpenedByAgent {
+                            frame: frame.clone(),
+                            show: false,
+                        },
+                        window,
+                        cx,
+                    );
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                    assert!(shell.home_visible());
+                    assert_eq!(shell.address.read(cx).value().as_ref(), "draft");
+                    assert_eq!(shell.frame.tabs().len(), 1);
+                    shell.update(Update::Selected(frame), window, cx);
+                    assert!(!shell.home_visible());
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn home_defers_opening_until_submission(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.show_home(window, cx);
+                assert!(!shell.home_key("escape", window, cx));
+                let mut frame = Frame::default();
+                for id in ["one", "two"] {
+                    frame.apply(&Event::TabOpened {
+                        tab: id.into(),
+                        identity: None,
+                    });
+                }
+                shell.update(Update::Changed(frame), window, cx);
+                let prior = shell.frame.active().unwrap().tab.clone();
+                shell.show_home(window, cx);
+                shell.show_home(window, cx);
+                assert!(shell.own_page().is_none());
+                shell.leave_home(window, cx);
+                assert_eq!(shell.own_page().unwrap().tab, prior);
+                shell.show_home(window, cx);
+                shell.address.update(cx, |state, cx| {
+                    state.set_value("localhost:3000", window, cx)
+                });
+                shell.update(
+                    Update::OpenedByAgent {
+                        frame: shell.frame.clone(),
+                        show: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(shell.home_visible());
+                assert_eq!(shell.address.read(cx).value().as_ref(), "localhost:3000");
+                shell.submit_address(window, cx);
+                shell.submit_address(window, cx);
+                assert_eq!(shell.frame.tabs().len(), 2);
+            })
+            .unwrap();
+        let mut opened = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Browser(action) = command {
+                match action {
+                    Action::OpenUrl(url) => opened.push(url),
+                    Action::Open | Action::Submit(..) => panic!("unexpected navigation"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(opened, ["http://localhost:3000/"]);
+    }
+
+    #[gpui::test]
+    fn home_filters_duplicate_titles_and_skips_stopped_servers(cx: &mut gpui::TestAppContext) {
+        use clast_browser_sdk::{DevServer, DevServerProject};
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(16);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                let mut frame = Frame::default();
+                let mut servers = Vec::new();
+                for port in 3000..3003 {
+                    let url = format!("http://localhost:{port}/");
+                    frame.opened(Tab(port.to_string()));
+                    let tab = frame.tabs.last_mut().unwrap();
+                    tab.title = "Atlas".into();
+                    tab.url = url.clone();
+                    tab.loading = false;
+                    servers.push(DevServer {
+                        label: port.to_string(),
+                        url,
+                        up: port != 3000,
+                        reported_worktree: None,
+                    });
+                }
+                frame.dev_servers = DevServers::Available(vec![DevServerProject {
+                    project: None,
+                    servers,
+                }]);
+                shell.update(Update::Changed(frame), window, cx);
+                shell.show_home(window, cx);
+                shell
+                    .address
+                    .update(cx, |state, cx| state.set_value("ATLAS", window, cx));
+                assert!(shell.home_key("down", window, cx));
+                assert_eq!(
+                    shell.home.as_ref().unwrap().selected.as_deref(),
+                    Some("http://localhost:3001/")
+                );
+                shell.home_key("down", window, cx);
+                shell.submit_address(window, cx);
+            })
+            .unwrap();
+        let mut urls = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Browser(Action::OpenUrl(url)) = command {
+                urls.push(url);
+            }
+        }
+        assert_eq!(urls, ["http://localhost:3002/"]);
     }
 
     /// #96: a query opens the results page of the engine `settings.toml`

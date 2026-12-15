@@ -45,12 +45,12 @@ struct Edit {
 }
 
 impl Edit {
-    fn merge(&mut self, frame: &Frame) {
+    fn merge(&mut self, frame: &Frame, home: bool) {
         let selected = self.selected.map(|index| &self.rows[index]);
         let rows = suggest::merge(
             &self.text,
             frame.tabs(),
-            frame.active().map(|tab| &tab.tab),
+            frame.active().filter(|_| !home).map(|tab| &tab.tab),
             &self.history,
             &self.queries,
             &self.engine,
@@ -132,6 +132,10 @@ impl Shell {
         if self.personal_tab().is_some() {
             return;
         }
+        if let Some(home) = &mut self.home {
+            home.selected = None;
+            cx.notify();
+        }
         if !self.can_act() || !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
             return;
         }
@@ -197,7 +201,7 @@ impl Shell {
             _remote_task: remote_task,
             _remote: remote,
         };
-        edit.merge(&self.frame);
+        edit.merge(&self.frame, self.home.is_some());
         self.address_suggestions.edit = Some(edit);
         cx.notify();
     }
@@ -225,7 +229,7 @@ impl Shell {
             && self.address.read(cx).value().as_ref() == edit.text
         {
             update(edit);
-            edit.merge(&self.frame);
+            edit.merge(&self.frame, self.home.is_some());
             if edit.rows.is_empty()
                 && let Some(overlay) = &self.address_suggestions.overlay
             {
@@ -235,9 +239,12 @@ impl Shell {
         }
     }
 
-    fn suggestion_key(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn suggestion_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
             return false;
+        }
+        if self.home_key(key, window, cx) {
+            return true;
         }
         let Some(edit) = &mut self.address_suggestions.edit else {
             return false;
@@ -283,9 +290,7 @@ impl Shell {
                 }
             }
             Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
-                if let Some(tab) = self.frame.active() {
-                    self.submit_address_url(tab.tab.clone(), url.clone(), &value, window, cx);
-                }
+                self.submit_address_url(url.clone(), &value, window, cx);
             }
         }
     }

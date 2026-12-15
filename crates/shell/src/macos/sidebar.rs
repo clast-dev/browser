@@ -182,6 +182,18 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         sidebar
             .child(
+                Button::new("home-entry")
+                    .ghost()
+                    .small()
+                    .icon(IconName::House)
+                    .when(!self.sidebar_collapsed, |button| button.label("Home"))
+                    .selected(self.home_visible())
+                    .accessibility_label("Home")
+                    .tooltip("Home")
+                    .disabled(!self.can_act())
+                    .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
+            )
+            .child(
                 section_header("TABS", self.sidebar_collapsed).child(
                     Button::new("new-tab")
                         .ghost()
@@ -191,9 +203,7 @@ impl Shell {
                         .tooltip_placement(Placement::Right)
                         .accessibility_label("New tab")
                         .disabled(!self.can_act())
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.open_default_tab(cx);
-                        })),
+                        .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
                 ),
             )
             .child(
