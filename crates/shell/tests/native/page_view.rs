@@ -182,9 +182,14 @@ async fn javascript(page: &WKWebView, script: &str) -> String {
     value.unwrap_or_else(|| panic!("JavaScript did not return a string: {script}: {error:?}"))
 }
 
-fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
+fn key_event(
+    window: &NSWindow,
+    c: &str,
+    code: u16,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSEvent> {
     let chars = NSString::from_str(c);
-    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
         NSPoint::ZERO,
         modifiers,
@@ -196,8 +201,35 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
         false,
         code,
     )
-    .unwrap();
-    if crate::native_focus::focus_tests_enabled() {
+    .unwrap()
+}
+
+fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
+    // AppKit and WebKit can use the physical key as well as the supplied
+    // characters. On QWERTZ, for example, key 6 produces Y instead of Z.
+    let mut event = key_event(window, c, code, modifiers);
+    if modifiers == NSEventModifierFlags::Command
+        && matches!(c.as_bytes(), [b'a'..=b'z'])
+        && event
+            .charactersByApplyingModifiers(modifiers)
+            .is_some_and(|s| s.to_string() != c)
+        && let Some(mapped) = (0..=50)
+            .map(|code| key_event(window, c, code, modifiers))
+            .find(|e| {
+                e.charactersByApplyingModifiers(modifiers)
+                    .is_some_and(|s| s.to_string() == c)
+            })
+    {
+        event = mapped;
+    }
+    // The note editor handles its commands in an application event monitor,
+    // before the window's responder chain, even in a background fixture.
+    let editor_command = modifiers.contains(NSEventModifierFlags::Command)
+        && matches!(c, "z" | "\r")
+        && window
+            .firstResponder()
+            .is_some_and(|r| r.downcast_ref::<objc2_app_kit::NSTextView>().is_some());
+    if crate::native_focus::focus_tests_enabled() || editor_command {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
     } else {
         // NSApplication routes key events through the key window. Use this
@@ -951,6 +983,20 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     let page = mounted(cx, window).unwrap();
     let original_width = page.frame().size.width;
+    // Leave room beside the heading for the composer so it cannot cover
+    // the next pick (the button directly below the heading).
+    javascript(
+        &page,
+        "document.querySelector('h1').style.width = 'max-content'",
+    )
+    .await;
+    let editing = || {
+        native
+            .firstResponder()?
+            .downcast::<objc2_app_kit::NSTextView>()
+            .ok()
+            .map(|view| view.string().to_string())
+    };
     let pick = || {
         click(
             &chrome,
@@ -1021,10 +1067,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     })
     .await;
     heading();
-    wait_for(cx, "repeat pick returns focus to the editor", |_| {
-        (!page_has_focus(&page)).then_some(())
-    })
-    .await;
+    wait_for(cx, "repeat pick returns focus to the editor", |_| editing()).await;
 
     {
         let mut clipboard = Clipboard::save();
@@ -1044,25 +1087,31 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         },
     )
     .await;
+    wait_for(cx, "button pick focuses the note editor", |_| editing()).await;
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    assert_eq!(editing().as_deref(), Some("Check the counter headingx"));
     let second = picking(cx).unwrap();
     heading();
     wait_for(cx, "move back to the heading", |cx| {
         (picking(cx).as_ref() == Some(&first)).then_some(())
     })
     .await;
+    wait_for(cx, "heading pick focuses the note editor", |_| editing()).await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
     wait_for(cx, "undo returns to the edited button", |cx| {
         (picking(cx).as_ref() == Some(&second)).then_some(())
     })
     .await;
+    wait_for_next_frame(cx, window).await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
+    assert_eq!(editing().as_deref(), Some("Check the counter heading"));
     assert_ne!(picking(cx).as_ref(), Some(&first));
     key(&native, "z", 6, NSEventModifierFlags::Command);
     wait_for(cx, "second undo restores the heading", |cx| {
         (picking(cx).as_ref() == Some(&first)).then_some(())
     })
     .await;
+    wait_for_next_frame(cx, window).await;
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {
