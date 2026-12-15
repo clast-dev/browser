@@ -181,6 +181,10 @@ async fn javascript(page: &WKWebView, script: &str) -> String {
     value.unwrap_or_else(|| panic!("JavaScript did not return a string: {script}: {error:?}"))
 }
 
+fn field_editor(window: &NSWindow) -> Option<Retained<objc2_app_kit::NSTextView>> {
+    window.firstResponder()?.downcast().ok()
+}
+
 fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
     let chars = NSString::from_str(c);
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -196,9 +200,7 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
         code,
     )
     .unwrap();
-    let field = window
-        .firstResponder()
-        .and_then(|responder| responder.downcast::<objc2_app_kit::NSTextView>().ok());
+    let field = field_editor(window);
     // The inline editor handles Undo and Add in an application event
     // monitor. Calling keyDown directly bypasses that monitor.
     if crate::native_focus::focus_tests_enabled()
@@ -1074,13 +1076,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     // The picker state arrives before AppKit installs the new target's
     // undo boundary. Type only after the editor renders that move.
     wait_for_next_frame(cx, window).await;
-    let editor_text = || {
-        let field = native
-            .firstResponder()?
-            .downcast::<objc2_app_kit::NSTextView>()
-            .ok()?;
-        Some(field.string().to_string())
-    };
+    let editor_text = || field_editor(&native).map(|field| field.string().to_string());
     key(&native, "x", 7, NSEventModifierFlags::empty());
     assert_eq!(editor_text().as_deref(), Some("Check the counter headingx"));
     let second = picking(cx).unwrap();
@@ -1572,6 +1568,7 @@ async fn notes_follow_the_active_tab(
     let (x, y) = center.split_once(',').unwrap();
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(cx, "second note composer", |cx| {
+        field_editor(&native)?;
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
             matches!(
