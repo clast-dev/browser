@@ -60,10 +60,9 @@ total; the tables include it.
 
 ## Pages
 
-`pages.txt` has two fixture pages and five public pages from the owner's
-everyday stack: a GitHub pull request, and the Svelte, Go, Tokio and MDN
-docs. Signed-in pages (the clast app, private GitHub) are left out so the
-bench needs no credentials. Pass `--pages` to measure others.
+`pages.txt` lists two local fixtures, a public GitHub pull request and
+documentation for Svelte, Go, Tokio and MDN. None requires sign-in.
+Pass `--pages` to measure other pages.
 
 ## Results
 

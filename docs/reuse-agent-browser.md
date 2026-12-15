@@ -1,7 +1,7 @@
 # Reuse check: agent-browser
 
-> Design record from before this repository was public. `#` numbers refer to
-> the earlier private tracker and do not link here.
+> This record predates the standalone Browser project. Its issue numbers
+> refer to the original design work and do not link to issues here.
 
 **Read:** [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser)
 at commit `53384771fbafc261ba67608ac806dd5aa70b84f0` (2026-11-15, v0.43.0),
