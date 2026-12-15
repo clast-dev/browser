@@ -204,6 +204,10 @@ fn key_event(
     .unwrap()
 }
 
+fn field_editor(window: &NSWindow) -> Option<Retained<objc2_app_kit::NSTextView>> {
+    window.firstResponder()?.downcast().ok()
+}
+
 fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
     // AppKit and WebKit can use the physical key as well as the supplied
     // characters. On QWERTZ, for example, key 6 produces Y instead of Z.
@@ -226,17 +230,12 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
     // before the window's responder chain, even in a background fixture.
     let editor_command = modifiers.contains(NSEventModifierFlags::Command)
         && matches!(c, "z" | "\r")
-        && window
-            .firstResponder()
-            .is_some_and(|r| r.downcast_ref::<objc2_app_kit::NSTextView>().is_some());
+        && field_editor(window).is_some();
     if crate::native_focus::focus_tests_enabled() || editor_command {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
     } else if c == "v"
         && modifiers == NSEventModifierFlags::Command
-        && let Ok(editor) = window
-            .firstResponder()
-            .unwrap()
-            .downcast::<objc2_app_kit::NSTextView>()
+        && let Some(editor) = field_editor(window)
     {
         // The Edit menu has no key window to deliver Paste to in this mode.
         // SAFETY: AppKit's field editor is live on the main thread.
@@ -1000,13 +999,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         "document.querySelector('button').style.marginTop = '140px'",
     )
     .await;
-    let editing = || {
-        native
-            .firstResponder()?
-            .downcast::<objc2_app_kit::NSTextView>()
-            .ok()
-            .map(|view| view.string().to_string())
-    };
+    let editing = || field_editor(&native).map(|view| view.string().to_string());
     let pick = || {
         click(
             &chrome,
@@ -1571,11 +1564,19 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
+    wait_for(cx, "text-only note editor to receive focus", |_| {
+        field_editor(&native)
+    })
+    .await;
     {
         let mut clipboard = Clipboard::save();
         clipboard.write("The heading disappeared");
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    assert_eq!(
+        field_editor(&native).unwrap().string().to_string(),
+        "The heading disappeared"
+    );
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "failed WebKit capture keeps a text-only draft", |cx| {
         cx.read_entity(shell, |shell, _| {
