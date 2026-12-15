@@ -16,6 +16,8 @@ use gpui::{
     PlatformInput, Window, WindowHandle, point, px,
 };
 use gpui_component::Root;
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 use objc2::{
     MainThreadMarker,
     rc::Retained,
@@ -70,7 +72,7 @@ const OTHER_TABS_CARD_Y: f64 = 220.;
 
 /// The vertical center of the sidebar's tab row `index`.
 fn tab_row(index: u32) -> f64 {
-    87. + 32. * f64::from(index)
+    105. + 32. * f64::from(index)
 }
 
 fn chrome(window: &Window) -> &NSView {
@@ -180,9 +182,14 @@ async fn javascript(page: &WKWebView, script: &str) -> String {
     value.unwrap_or_else(|| panic!("JavaScript did not return a string: {script}: {error:?}"))
 }
 
-fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
+fn key_event(
+    window: &NSWindow,
+    c: &str,
+    code: u16,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSEvent> {
     let chars = NSString::from_str(c);
-    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
         NSPoint::ZERO,
         modifiers,
@@ -194,9 +201,45 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
         false,
         code,
     )
-    .unwrap();
-    if crate::native_focus::focus_tests_enabled() {
+    .unwrap()
+}
+
+fn field_editor(window: &NSWindow) -> Option<Retained<objc2_app_kit::NSTextView>> {
+    window.firstResponder()?.downcast().ok()
+}
+
+fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
+    // AppKit and WebKit can use the physical key as well as the supplied
+    // characters. On QWERTZ, for example, key 6 produces Y instead of Z.
+    let mut event = key_event(window, c, code, modifiers);
+    if modifiers == NSEventModifierFlags::Command
+        && matches!(c.as_bytes(), [b'a'..=b'z'])
+        && event
+            .charactersByApplyingModifiers(modifiers)
+            .is_some_and(|s| s.to_string() != c)
+        && let Some(mapped) = (0..=50)
+            .map(|code| key_event(window, c, code, modifiers))
+            .find(|e| {
+                e.charactersByApplyingModifiers(modifiers)
+                    .is_some_and(|s| s.to_string() == c)
+            })
+    {
+        event = mapped;
+    }
+    // The note editor handles its commands in an application event monitor,
+    // before the window's responder chain, even in a background fixture.
+    let editor_command = modifiers.contains(NSEventModifierFlags::Command)
+        && matches!(c, "z" | "\r")
+        && field_editor(window).is_some();
+    if crate::native_focus::focus_tests_enabled() || editor_command {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    } else if c == "v"
+        && modifiers == NSEventModifierFlags::Command
+        && let Some(editor) = field_editor(window)
+    {
+        // The Edit menu has no key window to deliver Paste to in this mode.
+        // SAFETY: AppKit's field editor is live on the main thread.
+        unsafe { editor.paste(None) };
     } else {
         // NSApplication routes key events through the key window. Use this
         // window's responder chain when the fixture is running in the background.
@@ -713,12 +756,11 @@ async fn hosted_toolbar_controls_the_mounted_page(
         .unwrap();
     let native = chrome.window().unwrap();
     key(&native, "t", 17, NSEventModifierFlags::Command);
-    let page = wait_for(cx, "history tab to mount", |cx| mounted(cx, window)).await;
-
     let a = fixtures.url("a");
     let b = fixtures.url("b");
     enter_address(&native, &a);
     wait_for_page_chrome(cx, shell, &a, "Page A", (true, false), "typed URL A").await;
+    let page = wait_for(cx, "history tab to mount", |cx| mounted(cx, window)).await;
     assert_eq!(javascript(&page, "location.href").await, a);
     enter_address(&native, &b);
     wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "typed URL B").await;
@@ -950,6 +992,14 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     let page = mounted(cx, window).unwrap();
     let original_width = page.frame().size.width;
+    // Keep the button clear of the composer below the heading without
+    // changing the heading's aspect ratio in the pinned note capture.
+    javascript(
+        &page,
+        "document.querySelector('button').style.marginTop = '140px'",
+    )
+    .await;
+    let editing = || field_editor(&native).map(|view| view.string().to_string());
     let pick = || {
         click(
             &chrome,
@@ -1020,10 +1070,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     })
     .await;
     heading();
-    wait_for(cx, "repeat pick returns focus to the editor", |_| {
-        (!page_has_focus(&page)).then_some(())
-    })
-    .await;
+    wait_for(cx, "repeat pick returns focus to the editor", |_| editing()).await;
 
     {
         let mut clipboard = Clipboard::save();
@@ -1033,6 +1080,9 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     let first = picking(cx).unwrap();
     let point = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + 5, r.y + 5].join(','); })()").await;
     let (x, y) = point.split_once(',').unwrap();
+    if !native.isKeyWindow() {
+        native.makeFirstResponder(Some(&page));
+    }
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(
         cx,
@@ -1043,25 +1093,34 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         },
     )
     .await;
+    wait_for(cx, "button pick focuses the note editor", |_| editing()).await;
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    assert_eq!(editing().as_deref(), Some("Check the counter headingx"));
     let second = picking(cx).unwrap();
+    if !native.isKeyWindow() {
+        native.makeFirstResponder(Some(&page));
+    }
     heading();
     wait_for(cx, "move back to the heading", |cx| {
         (picking(cx).as_ref() == Some(&first)).then_some(())
     })
     .await;
+    wait_for(cx, "heading pick focuses the note editor", |_| editing()).await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
     wait_for(cx, "undo returns to the edited button", |cx| {
         (picking(cx).as_ref() == Some(&second)).then_some(())
     })
     .await;
+    wait_for_next_frame(cx, window).await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
+    assert_eq!(editing().as_deref(), Some("Check the counter heading"));
     assert_ne!(picking(cx).as_ref(), Some(&first));
     key(&native, "z", 6, NSEventModifierFlags::Command);
     wait_for(cx, "second undo restores the heading", |cx| {
         (picking(cx).as_ref() == Some(&first)).then_some(())
     })
     .await;
+    wait_for_next_frame(cx, window).await;
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {
@@ -1082,6 +1141,11 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         "Count: 0"
     );
 
+    javascript(
+        &page,
+        "document.querySelector('button').style.marginTop = ''",
+    )
+    .await;
     let button = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].join(','); })()").await;
     let (x, y) = button.split_once(',').unwrap();
     click(&page, x.parse().unwrap(), y.parse().unwrap());
@@ -1500,11 +1564,19 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     javascript(&page, "document.querySelector('h1').remove(); 'ok'").await;
+    wait_for(cx, "text-only note editor to receive focus", |_| {
+        field_editor(&native)
+    })
+    .await;
     {
         let mut clipboard = Clipboard::save();
         clipboard.write("The heading disappeared");
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    assert_eq!(
+        field_editor(&native).unwrap().string().to_string(),
+        "The heading disappeared"
+    );
     key(&native, "\r", 36, NSEventModifierFlags::Command);
     wait_for(cx, "failed WebKit capture keeps a text-only draft", |cx| {
         cx.read_entity(shell, |shell, _| {
@@ -3705,7 +3777,8 @@ async fn check_shell_page(
         cx.read_entity(&shell, |shell, _| shell.workspace_token().map(|_| ()))
     })
     .await;
-    let page = wait_for(cx, "default launch to mount a WKWebView", |cx| {
+    first_tab::open_first_tab(cx, &shell, window).await;
+    let page = wait_for(cx, "the first tab to mount a WKWebView", |cx| {
         mounted(cx, window)
     })
     .await;
@@ -3739,11 +3812,11 @@ async fn check_shell_page(
     })
     .await;
     let first = tab.clone();
-    runtime
+    let mut traffic_agent = runtime
         .spawn(async move {
             traffic_evidence::check(&mut traffic_agent, &traffic_tab).await;
             traffic_agent.close_tab(&traffic_tab).await.unwrap();
-            traffic_agent.select_tab(&first).await.unwrap();
+            traffic_agent
         })
         .await
         .unwrap();
@@ -3751,6 +3824,12 @@ async fn check_shell_page(
         (mounted(cx, window).as_ref() == Some(&page)).then_some(())
     })
     .await;
+    // Closing the fixture selects the remaining tab before WebKit has
+    // mounted it. An explicit agent selection requires that live view.
+    runtime
+        .spawn(async move { traffic_agent.select_tab(&first).await.unwrap() })
+        .await
+        .unwrap();
     check_join_prompt(cx, window, &page, &socket, &tab, runtime).await;
     ref_actions_show_the_agent_cursor(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     let original = tab.clone();
@@ -3951,6 +4030,11 @@ async fn check_shell_page(
         "the docked inspector needs no Safari access"
     );
     key(&native_window, "t", 17, NSEventModifierFlags::Command);
+    wait_for(cx, "Home before opening the second page", |cx| {
+        cx.read_entity(&shell, |shell, _| shell.home_visible().then_some(()))
+    })
+    .await;
+    enter_address(&native_window, &fixtures.url("b"));
     let second = wait_for(cx, "second tab to replace the mounted view", |cx| {
         mounted(cx, window).filter(|mounted| mounted != &page)
     })

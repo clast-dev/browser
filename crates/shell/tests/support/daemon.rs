@@ -28,7 +28,7 @@ impl Drop for Daemon {
 
 #[allow(dead_code, reason = "each test binary uses one of the starts")]
 pub async fn start() -> (Daemon, Endpoint) {
-    start_with_settings(None).await
+    start_with_settings(Some("[newtab]\nscan_ports = \"off\"\n")).await
 }
 
 pub async fn start_with_settings(settings: Option<&str>) -> (Daemon, Endpoint) {
@@ -50,6 +50,8 @@ pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (
     let socket = state.path().join("browser.sock");
     let mut daemon = Daemon(
         Command::new(daemon)
+            // Discovery in a test window must never offer the developer's sites.
+            .env("PORTLESS_ROUTES", state.path().join("routes.json"))
             .arg("--socket")
             .arg(&socket)
             .arg("--state-dir")

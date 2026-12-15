@@ -232,7 +232,7 @@ fn tab_page(n: usize) -> String {
     format!("data:text/html,%3Ctitle%3ETab%20{n}%3C%2Ftitle%3E")
 }
 
-/// Opens tabs `numbers`; tab 1 is the launch tab, which is navigated.
+/// Opens tabs `numbers` from Home.
 async fn open_tabs(
     agent: &mut Option<Client>,
     runtime: &tokio::runtime::Runtime,
@@ -242,12 +242,7 @@ async fn open_tabs(
     let client = runtime
         .spawn(async move {
             for n in numbers {
-                if n == 1 {
-                    let launch = client.list_tabs().await.unwrap().remove(0).tab;
-                    client.navigate(&launch, &tab_page(n)).await.unwrap();
-                } else {
-                    client.open_tab(Some(&tab_page(n))).await.unwrap();
-                }
+                client.open_tab(Some(&tab_page(n))).await.unwrap();
             }
             client
         })
@@ -278,10 +273,8 @@ async fn check_settings_view(
         })
     })
     .await;
-    wait_for(cx, "the launch tab", |cx| {
-        (tab_count(cx, &shell) == 1).then_some(())
-    })
-    .await;
+    assert_eq!(tab_count(cx, &shell), 0);
+    assert!(cx.read_entity(&shell, |shell, _| shell.home_visible()));
     let agent_socket = socket.clone();
     let mut agent = Some(
         runtime
@@ -685,6 +678,17 @@ async fn agent_cursor_follows_the_view(
         })
     })
     .await;
+    // A mounted WebKit view can still be covered by Home. Select the
+    // first row as the person would before checking the live overlay.
+    if cx.read_entity(shell, |shell, _| shell.home_visible()) {
+        click(chrome, 80., 105.);
+        wait_for(cx, "the pad tab to be visible", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                shell.own_page().filter(|row| row.tab == tab).map(|_| ())
+            })
+        })
+        .await;
+    }
     let client = hover(runtime, client, tab.clone(), 100.).await;
     let size = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {

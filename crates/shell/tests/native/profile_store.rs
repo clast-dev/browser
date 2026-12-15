@@ -13,6 +13,8 @@ use clast_browser_sdk::{Client, Endpoint, Tab};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, OwnedMenuItem, WindowHandle};
 use gpui_component::Root;
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 use objc2_app_kit::NSView;
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use rusqlite::Connection;
@@ -80,6 +82,7 @@ async fn open_window(
             .unwrap();
         (handle, shell)
     });
+    first_tab::open_first_tab(cx, &shell, handle).await;
     let mut waited = 0;
     let (token, tab) = loop {
         let ready = cx.update(|cx| {
@@ -320,8 +323,11 @@ async fn imports_only_the_current_site_and_reloads(
                     .into_iter()
                     .find(|menu| menu.name == "File")
                     .unwrap();
+                let mut items = file.items.into_iter();
+                items.find(|item| matches!(item, OwnedMenuItem::Action { name, .. } if name == "Close Tab"))
+                    .expect("File menu contains Close Tab");
                 let Some(OwnedMenuItem::Action { name, action, .. }) =
-                    file.items.into_iter().nth(2)
+                    items.next()
                 else {
                     panic!("expected the import action after Close Tab");
                 };

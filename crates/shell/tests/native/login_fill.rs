@@ -17,6 +17,8 @@ use clast_browser_shell::logins::{Login, Site};
 use clast_browser_shell::{LoginStore, Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 use objc2_app_kit::{NSFloatingWindowLevel, NSView};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -768,6 +770,7 @@ async fn run_all(cx: &mut AsyncApp, runtime: &tokio::runtime::Handle, endpoint: 
             .unwrap();
         (window, shell)
     });
+    first_tab::open_first_tab(cx, &shell, window).await;
     let (token, tab) = until(cx, "the window to connect", |cx| {
         cx.read_entity(&shell, |shell, _| {
             Some((

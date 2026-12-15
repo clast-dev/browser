@@ -11,6 +11,7 @@ pub(super) fn prefers_chromium(dir: Option<&std::path::Path>) -> bool {
 
 pub(super) enum Request {
     Open,
+    OpenUrl(String),
     Isolated(String),
     Show(WatchStart),
     Navigate(Action),
@@ -20,6 +21,7 @@ pub(super) enum Request {
 pub(super) enum Reply {
     NavigationFailed(Tab, String),
     Opened(Tab),
+    Destination(Tab, String),
     Isolated(Tab, String),
     Popup(Tab, bool),
     Closed(Tab),
@@ -78,7 +80,10 @@ pub(super) fn start(
                 }
                 browser.shutdown().await;
                 let _ = updates.send(Update::Personal(Reply::Exited)).await;
-                if !matches!(request, Request::Open | Request::Isolated(_)) {
+                if !matches!(
+                    request,
+                    Request::Open | Request::OpenUrl(_) | Request::Isolated(_)
+                ) {
                     continue;
                 }
             }
@@ -87,6 +92,10 @@ pub(super) fn start(
                     .open_isolated()
                     .await
                     .map(|id| Some(Reply::Isolated(Tab(id.0), url))),
+                Request::OpenUrl(url) => browser
+                    .open()
+                    .await
+                    .map(|id| Some(Reply::Destination(Tab(id.0), url))),
                 Request::Open => browser
                     .open()
                     .await
@@ -301,17 +310,6 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_default_tab(&mut self, cx: &mut Context<Self>) {
-        if !self.can_act() {
-            return;
-        }
-        if prefers_chromium(self.preferences.as_deref()) {
-            self.open_personal(cx);
-        } else {
-            self.open_webkit_tab(cx);
-        }
-    }
-
     pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) {
         if self.send(Action::Open, cx) {
             self.page_should_have_focus = false;
@@ -369,6 +367,7 @@ impl Shell {
             return;
         }
         self.stop_watching(cx);
+        self.home = None;
         self.dismiss_address_suggestions(cx);
         self.history = None;
         self.settings = None;
@@ -419,13 +418,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match reply {
-            Reply::Isolated(tab, url) => {
+            Reply::Isolated(ref tab, ref url) | Reply::Destination(ref tab, ref url) => {
                 self.personal.opening = false;
                 let mut page = Page::new(tab.clone());
-                page.isolated = true;
+                page.isolated = matches!(reply, Reply::Isolated(..));
                 self.personal.tabs.push(page);
                 self.select_personal(tab.clone(), window, cx);
-                self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx);
+                self.focus.focus(window, cx);
+                self.send_personal(
+                    Request::Navigate(Action::Submit(tab.clone(), url.clone())),
+                    cx,
+                );
             }
             Reply::Popup(tab, isolated) => {
                 let mut page = Page::new(tab.clone());
@@ -446,6 +449,8 @@ impl Shell {
                     self.stop_watching(cx);
                     if let Some(page) = self.personal.tabs.last() {
                         self.select_personal(page.tab.clone(), window, cx);
+                    } else if self.frame.active().is_none() {
+                        self.show_home(window, cx);
                     }
                 }
             }

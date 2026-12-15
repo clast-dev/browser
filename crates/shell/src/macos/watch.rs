@@ -1222,7 +1222,9 @@ impl Shell {
     /// The window's own selected tab while its page is on screen, not a
     /// watched one.
     pub fn own_page(&self) -> Option<&FrameTab> {
-        self.frame.active().filter(|_| self.watched().is_none())
+        self.frame
+            .active()
+            .filter(|_| self.watched().is_none() && self.home.is_none())
     }
 
     /// Whether the person drives the watched tab.
