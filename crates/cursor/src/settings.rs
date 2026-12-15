@@ -94,6 +94,14 @@ macro_rules! group {
                 }
             }
 
+            fn set(&mut self, name: &str, value: f32) {
+                match name {
+                    $(stringify!($field) => self.$field = value,)*
+                    _ => return,
+                }
+                self.clamp();
+            }
+
             fn clamp(&mut self) {
                 $(self.$field = if self.$field.is_finite() {
                     self.$field.clamp($min, $max)
@@ -270,6 +278,18 @@ impl Settings {
             _ => None,
         };
         value.unwrap_or(knob.default)
+    }
+
+    /// Applies a slider value in memory using the same limits as file loading.
+    pub fn set(&mut self, knob: &Knob, value: f32) {
+        match knob.group {
+            "glass" => self.glass.set(knob.name, value),
+            "colour" => self.colour.set(knob.name, value),
+            "light" => self.light.set(knob.name, value),
+            "visibility" => self.visibility.set(knob.name, value),
+            "motion" => self.motion.set(knob.name, value),
+            _ => {}
+        }
     }
 
     /// The shader's `Params`: 10 vec4s, read by name in `glass.wgsl`.
@@ -593,6 +613,20 @@ mod tests {
         assert_eq!(settings.visibility.opacity, 0.0);
         assert_eq!(settings.motion.ripple_time, 0.2);
         assert_eq!(settings.motion.idle, Motion::default().idle, "not finite");
+    }
+
+    #[test]
+    fn preview_values_round_trip_for_every_slider() {
+        let mut settings = Settings::default();
+        for knob in Settings::knobs() {
+            let value = if knob.default == knob.min {
+                knob.max
+            } else {
+                knob.min
+            };
+            settings.set(knob, value);
+            assert_eq!(settings.get(knob), value);
+        }
     }
 
     #[test]

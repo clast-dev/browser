@@ -395,6 +395,11 @@ impl Shell {
                             cx.notify();
                         }
                     }
+                    if ui.section == Section::AgentCursor
+                        && ui.preview.update(cx, |preview, _| preview.refresh_motion())
+                    {
+                        cx.notify();
+                    }
                     if ui.stamps() != ui.read {
                         // Unsaved typing, and any refusal of it, stay: the
                         // reload shows the file only in untouched fields.
@@ -1012,7 +1017,7 @@ impl Shell {
         let motion = primary("glide_speed");
         let tint = setting_row(
             "Tint",
-            Some("Hex colour, for example #8ccaff".into()),
+            Some("Hex colour, e.g. #8ccaff. Clear to reset.".into()),
             None,
             ui.errors.get("colour.tint").cloned(),
             div()

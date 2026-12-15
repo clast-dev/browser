@@ -144,6 +144,8 @@ pub(super) struct Preview {
     target: Option<[f32; 2]>,
     started: Option<Instant>,
     paused: Option<f64>,
+    dragging: bool,
+    reduce_motion: bool,
 }
 
 impl Preview {
@@ -159,7 +161,17 @@ impl Preview {
             }
         })
         .detach();
-        Self::default()
+        Self {
+            reduce_motion: reduced(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn refresh_motion(&mut self) -> bool {
+        let current = reduced();
+        let changed = self.reduce_motion != current;
+        self.reduce_motion = current;
+        changed
     }
 
     pub(super) fn stop(&mut self) {
@@ -216,13 +228,12 @@ pub(super) fn panel(
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     for (knob, slider) in &ui.sliders {
-        match knob.name {
-            "size_px" => settings.visibility.size_px = slider.read(cx).value().start(),
-            "glide_speed" => settings.motion.glide_speed = slider.read(cx).value().start(),
-            _ => {}
-        }
+        settings.set(knob, slider.read(cx).value().start());
     }
-    if let Ok(tint) = ui.tint.read(cx).value().trim().parse() {
+    let text = ui.tint.read(cx).value();
+    if text.trim().is_empty() {
+        settings.colour.tint = Settings::default().colour.tint;
+    } else if let Ok(tint) = text.trim().parse() {
         settings.colour.tint = tint;
     }
     let preview = ui.preview.clone();
@@ -230,7 +241,7 @@ pub(super) fn panel(
     if let Some(error) = &state.error {
         return problem(format!("Preview unavailable: {error}"));
     }
-    let still = reduced();
+    let still = state.reduce_motion;
     let playing = state.started.is_some() && !still;
     let image = state.image.clone();
     let loading = image.is_none();
@@ -298,6 +309,8 @@ pub(super) fn panel(
     .size_full();
     let move_to = preview.clone();
     let drag = preview.clone();
+    let release = preview.clone();
+    let outside = preview.clone();
     let replay = preview.clone();
     div()
         .flex()
@@ -321,12 +334,19 @@ pub(super) fn panel(
                 .child(area)
                 .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                     move_to.update(cx, |p, cx| {
+                        p.dragging = true;
                         p.place(event.position);
                         cx.notify();
                     });
                 })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    release.update(cx, |p, _| p.dragging = false);
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    outside.update(cx, |p, _| p.dragging = false);
+                })
                 .on_mouse_move(move |event, _, cx| {
-                    if event.pressed_button == Some(MouseButton::Left) {
+                    if event.pressed_button == Some(MouseButton::Left) && drag.read(cx).dragging {
                         drag.update(cx, |p, cx| {
                             p.place(event.position);
                             cx.notify();
