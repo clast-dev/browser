@@ -1071,7 +1071,18 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         },
     )
     .await;
+    // The picker state arrives before AppKit installs the new target's
+    // undo boundary. Type only after the editor renders that move.
+    wait_for_next_frame(cx, window).await;
+    let editor_text = || {
+        let field = native
+            .firstResponder()?
+            .downcast::<objc2_app_kit::NSTextView>()
+            .ok()?;
+        Some(field.string().to_string())
+    };
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    assert_eq!(editor_text().as_deref(), Some("Check the counter headingx"));
     let second = picking(cx).unwrap();
     heading();
     wait_for(cx, "move back to the heading", |cx| {
@@ -1086,6 +1097,10 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     .await;
     wait_for_next_frame(cx, window).await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "undo removes only the typed x", |_| {
+        (editor_text().as_deref() == Some("Check the counter heading")).then_some(())
+    })
+    .await;
     assert_ne!(picking(cx).as_ref(), Some(&first));
     key(&native, "z", 6, NSEventModifierFlags::Command);
     wait_for(cx, "second undo restores the heading", |cx| {
