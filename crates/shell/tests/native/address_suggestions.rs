@@ -381,6 +381,19 @@ async fn check(
         !env.address_has_focus(cx),
         "Home kept the destination's keyboard focus"
     );
+    wait_for(cx, "WebKit to receive focus after Return", |_| {
+        let responder = window.firstResponder()?.downcast::<NSView>().ok()?;
+        env.chrome.subviews().iter().find_map(|slot| {
+            (!slot.isHidden()
+                && slot.subviews().iter().any(|page| {
+                    page.downcast_ref::<WKWebView>().is_some()
+                        && !page.isHidden()
+                        && responder.isDescendantOf(&page)
+                }))
+            .then_some(())
+        })
+    })
+    .await;
     // Wait for the person's visit to commit before replacing the page.
     let mut committed = false;
     for _ in 0..400 {

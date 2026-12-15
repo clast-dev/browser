@@ -1963,7 +1963,16 @@ impl Shell {
         self.sync_menus(cx);
         if !viewing && self.page.is_mounted() {
             self.wake_on_selection = false;
-            if self.focus_page_on_mount && (self.page.has_focus(window) || self.page.focus()) {
+            // WebKit can accept first responder for the initial blank view
+            // before the destination document can receive keyboard input.
+            if self.focus_page_on_mount
+                && !covered
+                && self
+                    .frame
+                    .active()
+                    .is_some_and(|tab| tab.url != "about:blank")
+                && (self.page.has_focus(window) || self.page.focus())
+            {
                 self.focus_page_on_mount = false;
             }
         }
