@@ -419,6 +419,21 @@ impl AppKitHost {
         }
     }
 
+    /// Follow the selected element without taking additional snapshots.
+    pub fn observe_outline(
+        &self,
+        tab: &Tab,
+        observer: std::rc::Weak<dyn Fn([f64; 4])>,
+    ) -> Result<()> {
+        let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
+        let views = self.views.upgrade().ok_or(Error::Disconnected)?;
+        let page = views.page(&tab.0)?;
+        views
+            .context
+            .observe_outline(mtm, &page, observer)
+            .map_err(engine_error)
+    }
+
     fn view(&self, tab: &Tab) -> Result<Retained<WKWebView>> {
         let mtm = MainThreadMarker::new().ok_or(Error::WrongThread)?;
         let views = self.views.upgrade().ok_or(Error::Disconnected)?;

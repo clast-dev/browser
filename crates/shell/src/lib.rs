@@ -733,6 +733,9 @@ impl Session {
     /// history-changing events since those events do not carry the flags.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
         let cancel = self.frame.notes.apply_picker_event(event);
+        if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = event {
+            self.rearm_annotation(&Tab(tab.clone())).await?;
+        }
         self.frame.apply(event);
         match event {
             Event::Lagged { .. } => {
@@ -801,6 +804,7 @@ impl Session {
             | Event::UrlChanged { tab, .. }
             | Event::NoteAnchorLost { tab }
             | Event::Picked { tab, .. }
+            | Event::PickCancelled { tab }
             | Event::LoadState {
                 tab,
                 state: LoadState::Complete,

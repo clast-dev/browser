@@ -204,6 +204,10 @@ impl Picker {
         self.ivars().picked.borrow().anchor(revision, reference)
     }
 
+    pub(super) fn observe_outline(&self, observer: std::rc::Weak<dyn Fn([f64; 4])>) {
+        self.ivars().markers.observer.replace(Some(observer));
+    }
+
     pub(super) fn clear_markers(&self) {
         self.ivars().markers.clear();
     }
