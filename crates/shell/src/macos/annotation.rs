@@ -185,13 +185,21 @@ impl Composer {
             {
                 return false;
             }
-            if editor.boundaries.borrow().last() == Some(&editor.text()) {
+            let current = editor.text();
+            if editor.boundaries.borrow().last() == Some(&current) {
                 (editor.send)(NotesAction::UndoMove(editor.tab.clone()));
-            } else if let Some(manager) = editing.undoManager().filter(|m| m.canUndo()) {
+                return true;
+            }
+            if let Some(manager) = editing.undoManager().filter(|m| m.canUndo()) {
                 manager.undo();
-            } else if let Some(before) = editor.boundaries.borrow().last() {
-                // WebKit can take focus during a pick, ending the field
-                // editor's undo session. Restore this move's text first.
+                if editor.text() != current {
+                    return true;
+                }
+            }
+            if let Some(before) = editor.boundaries.borrow().last() {
+                // After WebKit takes focus during a pick, the field editor
+                // can still report an undo group that leaves its text intact.
+                // Restore this move's text before undoing the move itself.
                 let text = NSString::from_str(before);
                 editing.setString(&text);
                 editing.setSelectedRange(NSRange::new(text.length(), 0));
