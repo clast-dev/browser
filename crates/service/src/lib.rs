@@ -5319,13 +5319,12 @@ impl<E: Engine> Service<E> {
         show_revealed_passwords: bool,
     ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
-        let engine = resolve_workspace_engine(engine, self.prefer_webkit);
         let key = session_key.as_deref().map(digest);
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session.
         let mut keyed = None;
         if let Some(key) = &key {
-            if engine == WorkspaceEngine::Hosted {
+            if engine == Some(WorkspaceEngine::Hosted) {
                 let refused =
                     "a session key names an agent's own workspace, which is not hosted by an app";
                 return Err(err(ErrorCode::BadRequest, refused));
@@ -5336,16 +5335,12 @@ impl<E: Engine> Service<E> {
                 started(startup).await?;
                 return Ok(reply);
             }
-            // An ending session keeps no claim on the key: if its end is
-            // cancelled, the new one still answers for it (codex review on
-            // d943b04a).
-            for w in workspaces(&grants) {
-                if w.session.holds_key(key) {
-                    w.session.drop_key();
-                }
-            }
             keyed = Some(grants);
         }
+        let engine = resolve_workspace_engine(
+            engine.or_else(|| self.saved_agent_engine()),
+            self.prefer_webkit,
+        );
         let events = Stream::new();
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
@@ -5386,6 +5381,16 @@ impl<E: Engine> Service<E> {
             Some(grants) => grants,
             None => self.grants.write().await,
         };
+        // An ending session keeps no claim on the key: if its end is
+        // cancelled, the new one still answers for it (codex review on
+        // d943b04a).
+        if let Some(key) = &key {
+            for w in workspaces(&grants) {
+                if w.session.holds_key(key) {
+                    w.session.drop_key();
+                }
+            }
+        }
         // Assigned under the write lock, so two new sessions never pick the
         // same glyph.
         let live: Vec<_> = workspaces(&grants)
@@ -5484,6 +5489,16 @@ impl<E: Engine> Service<E> {
             token,
             host_token,
         })
+    }
+
+    fn saved_agent_engine(&self) -> Option<WorkspaceEngine> {
+        let file = settings::File::read(&self.files_dir).ok()?;
+        match file.get(Key::AgentEngine)? {
+            "chromium" => Some(WorkspaceEngine::Chromium),
+            "webkit" => Some(WorkspaceEngine::Webkit),
+            "firefox" => Some(WorkspaceEngine::Firefox),
+            _ => None,
+        }
     }
 
     /// The tabs of a workspace an app hosts, feeding `events` and `tabs`.

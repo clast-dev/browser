@@ -26,7 +26,9 @@ pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
 };
-pub use endpoint::{Endpoint, HostedTokens, parse_workspace_engine, session_key};
+pub use endpoint::{
+    Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
+};
 pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args};
 
@@ -573,9 +575,10 @@ impl Client {
         self.close_reason
     }
 
-    /// Owner only: a new isolated workspace on the platform default engine
-    /// (WebKit on macOS and Chromium elsewhere). A WebKit grant has no
-    /// client host token because the Mac app hosts it.
+    /// Owner only: a new isolated workspace on the service's saved agent
+    /// engine, or the platform default (WebKit on macOS and Chromium
+    /// elsewhere). A WebKit grant has no client host token because the Mac
+    /// app hosts it.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
         self.new_workspace(None, Provenance::Explicit).await
     }

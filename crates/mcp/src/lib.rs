@@ -84,6 +84,7 @@ impl From<String> for WorkspaceToken {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceChoice {
     Default(Option<WorkspaceEngine>),
+    Headless(WorkspaceEngine),
     Visible,
     /// The project's own space in the visible browser, not the person's
     /// window.
@@ -132,7 +133,8 @@ pub fn serve() -> std::process::ExitCode {
 }
 
 /// [`serve`] with the engine the server's own workspace runs on: `engine`
-/// (`--engine`), else `CLAST_BROWSER_ENGINE`, else the platform default.
+/// (`--engine`), else `CLAST_BROWSER_ENGINE`, else the service's saved
+/// agent engine or platform default.
 pub fn serve_on(engine: Option<&str>) -> std::process::ExitCode {
     serve_with_options(engine, None)
 }
@@ -159,7 +161,14 @@ fn selected_workspace(
     mode_env: Option<&str>,
 ) -> Result<WorkspaceChoice, String> {
     match mode.or(mode_env.filter(|v| !v.is_empty())) {
-        None => selected_engine(engine, engine_env).map(WorkspaceChoice::Default),
+        None => {
+            let selected = engine.or(engine_env.filter(|v| !v.is_empty()));
+            let engine = parse_workspace_engine(selected)?;
+            Ok(match engine {
+                Some(engine) if selected != Some("auto") => WorkspaceChoice::Headless(engine),
+                _ => WorkspaceChoice::Default(engine),
+            })
+        }
         Some("visible") if engine.is_none() => Ok(WorkspaceChoice::Visible),
         Some("own-space") if engine.is_none() => Ok(WorkspaceChoice::OwnSpace),
         Some(value @ ("visible" | "own-space")) => {
@@ -171,13 +180,6 @@ fn selected_workspace(
     }
 }
 
-fn selected_engine(
-    flag: Option<&str>,
-    env: Option<&str>,
-) -> Result<Option<WorkspaceEngine>, String> {
-    parse_workspace_engine(flag.or(env.filter(|v| !v.is_empty())))
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
     let endpoint = match Endpoint::from_env() {
@@ -187,7 +189,7 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    if matches!(choice, WorkspaceChoice::Default(Some(_))) && endpoint.token.is_some() {
+    if matches!(choice, WorkspaceChoice::Headless(_)) && endpoint.token.is_some() {
         eprintln!(
             "clast-browser-mcp: CLAST_BROWSER_TOKEN names the workspace; the engine choice is ignored"
         );
@@ -1188,11 +1190,12 @@ impl Session {
                 // might be unavailable here.
                 VisibleJoin::Headless(reason) => (Some(WorkspaceEngine::Chromium), Some(reason)),
             },
+            WorkspaceChoice::Headless(engine) => (Some(engine), None),
             WorkspaceChoice::Default(engine) => {
                 // Keep the pairing socket in the call so cancellation withdraws the request.
                 let mut pairing = Client::pair(&self.endpoint.socket).await?;
                 let discovery = pairing.list_joinable().await?;
-                if discovery.host_connected && engine.is_none() {
+                if discovery.host_connected {
                     match self.join_first(&mut pairing, &discovery).await {
                         Ok(token) => {
                             *slot = Some(token.clone().into());
@@ -2456,20 +2459,29 @@ fn every_listed_tool_is_callable_and_every_help_topic_answers() {
 
 #[test]
 fn the_engine_flag_wins_over_the_variable_and_unknown_engines_fail() {
-    assert_eq!(selected_engine(None, None), Ok(None));
-    assert_eq!(selected_engine(None, Some("")), Ok(None));
-    assert_eq!(selected_engine(Some("auto"), Some("chromium")), Ok(None));
+    let selected_engine = |flag, env| selected_workspace(flag, env, None, None);
+    use WorkspaceChoice::{Default, Headless};
+    let automatic = if cfg!(target_os = "macos") {
+        WorkspaceEngine::Webkit
+    } else {
+        WorkspaceEngine::Chromium
+    };
+    assert_eq!(
+        selected_engine(Some("auto"), Some("firefox")),
+        Ok(Default(Some(automatic)))
+    );
+    assert_eq!(selected_engine(None, Some("")), Ok(Default(None)));
     assert_eq!(
         selected_engine(None, Some("firefox")),
-        Ok(Some(WorkspaceEngine::Firefox))
+        Ok(Headless(WorkspaceEngine::Firefox))
     );
     assert_eq!(
         selected_engine(Some("chromium"), Some("firefox")),
-        Ok(Some(WorkspaceEngine::Chromium))
+        Ok(Headless(WorkspaceEngine::Chromium))
     );
     assert_eq!(
         selected_engine(Some("webkit"), Some("chromium")),
-        Ok(Some(WorkspaceEngine::Webkit))
+        Ok(Headless(WorkspaceEngine::Webkit))
     );
     assert!(selected_engine(None, Some("Firefox")).is_err());
 }

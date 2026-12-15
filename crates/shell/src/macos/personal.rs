@@ -1,7 +1,13 @@
 //! Personal tabs never receive a workspace token. Only this window has
 //! the sender for its Chromium process and the input channel for its view.
 use super::*;
+use clast_browser_sdk::settings::{File, Key};
 use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
+
+pub(super) fn prefers_chromium(dir: Option<&std::path::Path>) -> bool {
+    dir.and_then(|dir| File::read(dir).ok())
+        .is_some_and(|file| file.get(Key::PersonalEngine) == Some("chromium"))
+}
 
 pub(super) enum Request {
     Open,
@@ -264,6 +270,32 @@ impl Shell {
             .as_ref()
             .filter(|w| w.personal)
             .map(|w| &w.tab)
+    }
+
+    pub(super) fn leave_watch(&mut self, cx: &mut Context<Self>) {
+        if self.personal_tab().is_some() && self.frame.active().is_none() {
+            self.open_webkit_tab(cx);
+        } else {
+            self.stop_watching(cx);
+        }
+    }
+
+    pub(super) fn open_default_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.can_act() {
+            return;
+        }
+        if prefers_chromium(self.preferences.as_deref()) {
+            self.open_personal(cx);
+        } else {
+            self.open_webkit_tab(cx);
+        }
+    }
+
+    pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) {
+        if self.send(Action::Open, cx) {
+            self.page_should_have_focus = false;
+            self.focus_page_on_mount = false;
+        }
     }
 
     pub(super) fn open_personal(&mut self, cx: &mut Context<Self>) {

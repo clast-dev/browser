@@ -762,7 +762,7 @@ fn menu_action(cx: &mut AsyncApp, env: &Env<'_>, menu_name: &str, title: &str) {
         .unwrap();
 }
 
-async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, state_dir: &Path) {
     use objc2_foundation::{NSNotFound, NSRange};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let (url, server) = env.runtime.spawn(async {
@@ -781,7 +781,8 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) 
         (url, server)
     }).await.unwrap();
     let before = env.sessions().await;
-    file_action(cx, env, "New Chromium Tab");
+    clast_browser_sdk::settings::set(state_dir, "newtab.engine", "chromium").unwrap();
+    file_action(cx, env, "New Tab");
     let frame =
         |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
     let blank = wait_for(cx, "personal Chromium frame", frame).await;
@@ -853,6 +854,7 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) 
         .timer(Duration::from_millis(300))
         .await;
     capture(native, "personal-chromium");
+    clast_browser_sdk::settings::set(state_dir, "newtab.engine", "automatic").unwrap();
     file_action(cx, env, "New Chromium Tab");
     wait_for(cx, "second Chromium tab", |cx| {
         cx.read_entity(&env.shell, |shell, cx| {
@@ -887,7 +889,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         })
     })
     .await;
-    personal_chromium(cx, &env, &native).await;
+    personal_chromium(cx, &env, &native, &state_dir).await;
     let socket = env.endpoint.socket.clone();
     // An agent connection keeps the shell's own workspace from settling.
     let _own = env

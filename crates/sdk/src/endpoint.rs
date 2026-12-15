@@ -17,13 +17,19 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Client, Ensured, Error, Provenance, Result, WorkspaceEngine, start};
 
-/// Converts a CLI or MCP engine name into the wire choice. An absent name
-/// and `auto` both defer to the service's platform default.
+/// Converts a caller's engine name into the wire choice. An absent name
+/// leaves the service to use its saved default. Explicit `auto` selects
+/// the same platform engine as an unconfigured daemon on this host.
 pub fn parse_workspace_engine(
     name: Option<&str>,
 ) -> std::result::Result<Option<WorkspaceEngine>, String> {
     match name {
-        None | Some("auto") => Ok(None),
+        None => Ok(None),
+        Some("auto") => Ok(Some(if cfg!(target_os = "macos") {
+            WorkspaceEngine::Webkit
+        } else {
+            WorkspaceEngine::Chromium
+        })),
         Some("chromium") => Ok(Some(WorkspaceEngine::Chromium)),
         Some("webkit") => Ok(Some(WorkspaceEngine::Webkit)),
         Some("firefox") => Ok(Some(WorkspaceEngine::Firefox)),
@@ -31,6 +37,18 @@ pub fn parse_workspace_engine(
             "unknown engine {other:?}: use auto, chromium, webkit or firefox"
         )),
     }
+}
+
+/// Resolves an engine flag and the calling process's environment. With
+/// neither set, the service looks up the saved default at workspace creation.
+pub fn workspace_engine_from_env(
+    engine: Option<WorkspaceEngine>,
+) -> Result<Option<WorkspaceEngine>> {
+    if engine.is_some() {
+        return Ok(engine);
+    }
+    let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
+    parse_workspace_engine(env.as_deref().filter(|v| !v.is_empty())).map_err(Error::Protocol)
 }
 
 #[derive(Clone)]
@@ -166,11 +184,12 @@ impl Endpoint {
     }
 
     /// [`Endpoint::workspace_token`] with an optional engine for the new
-    /// workspace.
+    /// workspace, ahead of the environment and saved default.
     pub async fn workspace_token_on(&self, engine: Option<WorkspaceEngine>) -> Result<String> {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
+        let engine = workspace_engine_from_env(engine)?;
         Ok(self
             .owner()
             .await?
@@ -182,6 +201,7 @@ impl Endpoint {
     /// Mints a new test workspace, using the owner token even if an agent
     /// token is configured on this endpoint.
     pub async fn test_workspace_token(&self, engine: Option<WorkspaceEngine>) -> Result<String> {
+        let engine = workspace_engine_from_env(engine)?;
         Ok(self
             .owner()
             .await?
@@ -209,6 +229,7 @@ impl Endpoint {
         if let Some(token) = &self.token {
             return Ok(token.clone());
         }
+        let engine = workspace_engine_from_env(engine)?;
         let mut owner = self.owner().await?;
         Ok(match session_key {
             Some(key) => owner.keyed_workspace(engine, key).await?.token,

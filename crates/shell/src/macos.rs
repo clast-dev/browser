@@ -96,6 +96,7 @@ actions!(
         FocusAddress,
         FocusPage,
         NewTab,
+        NewWebKitTab,
         NewChromiumTab,
         CloseTab,
         ImportSiteSignIn,
@@ -161,6 +162,7 @@ const WINDOW_TITLE: &str = "Clast Browser";
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
+    OpenPersonalChromium,
     /// The agents' workspace token, when known, for Copy Workspace Token,
     /// and the window's workspace id. The connection always sends its
     /// host; a test without views sends none.
@@ -274,6 +276,7 @@ impl From<PairingCommand> for Command {
 /// restart of the service: the restarted service has none of them.
 #[derive(Debug, Default, PartialEq)]
 struct Reopen {
+    initial_chromium: bool,
     urls: Vec<String>,
     active: Option<usize>,
 }
@@ -282,6 +285,7 @@ impl Reopen {
     fn of(frame: &Frame) -> Self {
         let tabs = frame.tabs();
         Self {
+            initial_chromium: false,
             urls: tabs.iter().map(|tab| tab.url.clone()).collect(),
             active: frame
                 .active()
@@ -349,7 +353,7 @@ async fn drive(
         let mut session = Session::connect(&endpoint).await?;
         let fresh =
             session.frame().active().is_none() && session.frame().browser_exit_message().is_none();
-        if fresh && reopen.urls.is_empty() {
+        if fresh && reopen.urls.is_empty() && !reopen.initial_chromium {
             session.act(Action::Open).await?;
         }
         // A window on the person's profile asks before any agent joins (#105).
@@ -384,6 +388,9 @@ async fn drive(
             .is_err()
         {
             return Ok(None);
+        }
+        if fresh && reopen.initial_chromium {
+            let _ = updates.send(Update::OpenPersonalChromium).await;
         }
         let pressure = Arc::new(Notify::new());
         let _pressure = (!timeout.is_zero()).then(|| MemoryPressure::new(pressure.clone()));
@@ -1546,6 +1553,12 @@ impl Shell {
             self.wake_on_selection = true;
         }
         let frame = match update {
+            Update::OpenPersonalChromium => {
+                if !self.settings_open() && !self.history_open() {
+                    self.open_personal(cx);
+                }
+                return;
+            }
             Update::Personal(reply) => return self.personal_reply(reply, window, cx),
             Update::PersonalPage(slot, info) => return self.personal_page(&slot, info, window, cx),
             Update::Ready(frame, host, token, workspace) => {
@@ -2240,6 +2253,7 @@ fn install_menus(cx: &App, inspectable: bool) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
+            MenuItem::action("New WebKit Tab", NewWebKitTab),
             MenuItem::action("New Chromium Tab", NewChromiumTab),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Import This Site's Sign-in from Chrome", ImportSiteSignIn),
@@ -2363,10 +2377,10 @@ impl Render for Shell {
                         shell.focus.focus(window, cx);
                     }))
                     .on_action(cx.listener(|shell, _: &NewTab, _, cx| {
-                        if shell.send(Action::Open, cx) {
-                            shell.page_should_have_focus = false;
-                            shell.focus_page_on_mount = false;
-                        }
+                        shell.open_default_tab(cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &NewWebKitTab, _, cx| {
+                        shell.open_webkit_tab(cx);
                     }))
                     .on_action(
                         cx.listener(|shell, _: &NewChromiumTab, _, cx| shell.open_personal(cx)),
@@ -2585,13 +2599,19 @@ impl Render for Shell {
                                                 Button::new("stop-watching")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label(if chromium.is_some() {
-                                                        "Back to WebKit"
-                                                    } else {
-                                                        "Stop watching"
-                                                    })
+                                                    .label(
+                                                        if chromium.is_some()
+                                                            && self.frame.active().is_none()
+                                                        {
+                                                            "New WebKit tab"
+                                                        } else if chromium.is_some() {
+                                                            "Back to WebKit"
+                                                        } else {
+                                                            "Stop watching"
+                                                        },
+                                                    )
                                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                                        shell.stop_watching(cx);
+                                                        shell.leave_watch(cx);
                                                     })),
                                             ),
                                     ),
@@ -2783,7 +2803,17 @@ fn open_window(
         personal::start(preferences.clone(), updates.clone())
     };
     cx.spawn(async move |_| {
-        let (mut endpoint, mut commands, mut reopen) = (endpoint, commands, Reopen::default());
+        let mut reopen = Reopen {
+            initial_chromium: focus
+                && show
+                && endpoint.as_ref().is_ok_and(|e| {
+                    e.host_token.is_none()
+                        && e.token.is_none()
+                        && personal::prefers_chromium(e.state_dir.as_deref())
+                }),
+            ..Reopen::default()
+        };
+        let (mut endpoint, mut commands) = (endpoint, commands);
         loop {
             let (connected, token, host) =
                 match connect_workspace(endpoint, &runtime, &updates).await {
@@ -3314,6 +3344,32 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn leaving_personal_chromium_opens_webkit_only_when_missing(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(2);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.connected = true;
+                shell.watching = Some(Watching::personal(Tab("chromium".into())).0);
+                shell.leave_watch(cx);
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(Command::Browser(Action::Open))
+                ));
+                shell.frame.opened(Tab("webkit".into()));
+                shell.watching = Some(Watching::personal(Tab("chromium".into())).0);
+                shell.leave_watch(cx);
+                assert!(shell.personal_tab().is_none());
+                assert!(commands.try_recv().is_err());
+            })
+            .unwrap();
+    }
+
     /// #9: a watch shows only its own stream's newest frame, and ends when
     /// the person acts on a window tab or the stream ends. Stopping needs
     /// no queued command.
@@ -3677,6 +3733,7 @@ mod tests {
         assert_eq!(
             Reopen::of(&frame),
             Reopen {
+                initial_chromium: false,
                 urls: vec![
                     "https://a.test/".into(),
                     "about:blank".into(),

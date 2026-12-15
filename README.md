@@ -232,6 +232,7 @@ engine_sleep_after = "off"   # --engine-sleep-after, CLAST_BROWSER_ENGINE_SLEEP_
 max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "off" for no cap
 
 [sessions]
+engine = "automatic"      # new agent workspaces only, also accepts "webkit", "chromium" or "firefox"
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
 auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
@@ -252,6 +253,7 @@ max_size = "512MiB"       # --journal-max-size, CLAST_BROWSER_JOURNAL_MAX_SIZE; 
 full_urls = "off"         # --journal-full-urls, CLAST_BROWSER_JOURNAL_FULL_URLS; "on" includes paths and queries
 
 [newtab]
+engine = "automatic"      # personal Mac tabs, also accepts "webkit" or "chromium"
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
 port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
 
@@ -272,7 +274,13 @@ the default. The file's sections are `sessions`, `tabs`, `journal`, `view`,
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
-The shell's New Tab lists portless routes from `~/.portless/routes.json`
+On Mac, choose both defaults in **Settings → Tabs**. Automatic opens personal
+tabs in WebKit. File → New WebKit Tab and File → New Chromium Tab override
+the choice for one tab. Chromium uses a separate personal profile. Changing
+either default leaves existing tabs and workspaces on their current engine.
+The search provider stays in **Settings → Search**.
+
+The shell's WebKit New Tab lists portless routes from `~/.portless/routes.json`
 (`PORTLESS_ROUTES` overrides the path) and adds listening loopback ports
 when scanning is on. Open a new tab to refresh the list.
 
@@ -674,7 +682,8 @@ seconds, leaves the agent headless. Choose **Open Browser** in the menu-bar
 item to see the agent's tabs.
 
 `--engine` takes `auto`, `chromium`, `webkit`, or `firefox`. The flag wins over
-`CLAST_BROWSER_ENGINE`. For a new workspace, `auto` uses WebKit on macOS and
+`CLAST_BROWSER_ENGINE`, which wins over `sessions.engine` in the settings file.
+For a new workspace, `auto` uses WebKit on macOS and
 Chromium on Linux and Windows, including headless sessions. WebKit needs the
 Mac app and a graphical login session. If the app cannot host the workspace,
 the call fails with the cause. Select `--engine chromium` to use Chromium.

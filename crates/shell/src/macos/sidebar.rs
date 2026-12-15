@@ -187,12 +187,12 @@ impl Shell {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .tooltip("New WebKit tab (⌘T)")
+                        .tooltip("New tab (⌘T)")
                         .tooltip_placement(Placement::Right)
                         .accessibility_label("New tab")
                         .disabled(!self.can_act())
                         .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.send(Action::Open, cx);
+                            shell.open_default_tab(cx);
                         })),
                 ),
             )
