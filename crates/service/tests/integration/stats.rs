@@ -20,6 +20,9 @@ async fn the_owner_reads_processes_sessions_and_tabs() {
     agent.open_tab(None).await.unwrap();
 
     let stats = owner.stats().await.unwrap();
+    let wire = serde_json::to_value(&stats).unwrap();
+    assert_eq!(wire["service"]["pid"], std::process::id());
+    assert!(wire["sessions"][0]["tabs"][0]["process_cost_unavailable"].is_string());
     let browser = stats.browser.expect("the fake browser runs");
     assert_eq!(browser.engine, "fake");
     let processes = browser.processes.unwrap();

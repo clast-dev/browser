@@ -585,10 +585,9 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     if args == ["stats"] {
         endpoint.ensure_service().await?;
-        print!("{}", stats_table(&endpoint.stats().await?));
-        eprintln!(
-            "clast-browser: estimates: cpu is sampled over 1 s and memory is proportional; a tab's heap is its renderer's, which other tabs can share"
-        );
+        let stats = endpoint.stats().await?;
+        print!("{}", stats_table(&stats));
+        explain_stats(&stats);
         return Ok(());
     }
     if args.first() == Some(&"run") {
@@ -939,6 +938,46 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
+fn explain_stats(stats: &clast_browser_sdk::Stats) {
+    eprintln!(
+        "clast-browser: estimates over about 1 s, 100% CPU per core. Tabs can share a renderer, so its JS heap is separate and per-tab CPU and RAM are unavailable."
+    );
+    if let Some(service) = &stats.service {
+        let processes: std::collections::BTreeMap<_, _> =
+            stats.measured_processes().map(|p| (p.pid, p)).collect();
+        eprintln!("service PID {} · {}", service.pid, process_cost([service]));
+        eprintln!(
+            "measured total (service and reported engines, excludes shell) · {}",
+            process_cost(processes.values().copied())
+        );
+        for session in &stats.sessions {
+            if !session.process_ids.is_empty() {
+                let rows = session
+                    .process_ids
+                    .iter()
+                    .filter_map(|pid| processes.get(pid).copied());
+                eprintln!(
+                    "{} exclusive processes · {}",
+                    session.id,
+                    process_cost(rows)
+                );
+            }
+        }
+    }
+    for note in &stats.coverage_notes {
+        eprintln!("{note}");
+    }
+}
+
+fn process_cost<'a>(rows: impl IntoIterator<Item = &'a clast_browser_sdk::ProcessStats>) -> String {
+    let (cpu, memory) = clast_browser_sdk::ProcessStats::totals(rows);
+    format!(
+        "CPU {}, memory {}",
+        cpu.map_or_else(|| "unavailable".into(), |v| format!("{v:.1}%")),
+        memory.map_or_else(|| "unavailable".into(), |v| format!("{v} bytes"))
+    )
+}
+
 /// `stats` as tab-separated rows, bytes and percents unformatted, `-` for a
 /// value the engine does not report: each browser process, the browser's
 /// total, then each session and its tabs.
@@ -949,7 +988,14 @@ fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
     let percent = |p: Option<f64>| or_dash(p.map(|p| format!("{p:.1}")));
     let mut out = String::new();
     match &stats.browser {
-        None if stats.firefox_processes.is_empty() => out.push_str("browser\tasleep\n"),
+        None if stats.firefox_processes.is_empty()
+            && !stats
+                .sessions
+                .iter()
+                .any(|s| s.tabs.iter().flatten().any(|t| t.loaded)) =>
+        {
+            out.push_str("browser\tasleep\n")
+        }
         None => {}
         Some(b) => {
             let processes = b.processes.as_deref();
@@ -957,9 +1003,8 @@ fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
                 let (cpu, memory) = (percent(p.cpu_percent), bytes(p.memory_bytes));
                 let _ = writeln!(out, "process\t{}\t{}\t{cpu}\t{memory}", p.pid, p.kind);
             }
-            // A total only when every process reported its value.
-            let cpu = processes.and_then(|p| p.iter().map(|p| p.cpu_percent).sum());
-            let memory = processes.and_then(|p| p.iter().map(|p| p.memory_bytes).sum());
+            let (cpu, memory) =
+                clast_browser_sdk::ProcessStats::totals(processes.unwrap_or_default());
             let (cpu, memory) = (percent(cpu), bytes(memory));
             let _ = writeln!(out, "browser\t{}\t{cpu}\t{memory}", b.engine);
         }
@@ -973,7 +1018,7 @@ fn stats_table(stats: &clast_browser_sdk::Stats) -> String {
         );
     }
     if !stats.firefox_processes.is_empty() {
-        out.push_str("firefox\tpartial\trenderer unavailable\n");
+        out.push_str("firefox\tpartial\tper-tab costs unavailable\n");
     }
     for s in &stats.sessions {
         let Some(tabs) = &s.tabs else {

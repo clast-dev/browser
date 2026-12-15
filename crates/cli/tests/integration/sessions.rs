@@ -135,6 +135,11 @@ async fn stats_prints_processes_sessions_and_tabs() {
         )
     );
     assert!(err.contains("estimates"), "{err}");
+    assert!(
+        err.contains(&format!("service PID {}", std::process::id())),
+        "{err}"
+    );
+    assert!(err.contains("measured total"), "{err}");
     let (code, _, _) = run(state, &["stats", "--json"]).await;
     assert_eq!(code, 2, "no options");
 }
