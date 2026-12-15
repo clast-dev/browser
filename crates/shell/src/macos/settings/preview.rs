@@ -105,7 +105,11 @@ impl Painter {
             scale,
             clip,
         };
-        let mut pixels = self.renderer.image(w, h, &scene, &settings);
+        let mut pixels = if elapsed.is_none() {
+            self.renderer.still_image(w, h, &scene, &settings)
+        } else {
+            self.renderer.image(w, h, &scene, &settings)
+        };
         for (pixel, bg) in pixels
             .as_chunks_mut::<4>()
             .0
