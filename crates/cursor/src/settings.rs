@@ -402,6 +402,40 @@ pub fn reset(path: &Path) -> std::io::Result<()> {
     )
 }
 
+/// The file's known keys as they were, for [`restore`]: a key the file did
+/// not have is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot(Vec<Edit>);
+
+/// Takes the file's known keys. Keys this version does not know are not in
+/// it, so restoring leaves them as they are then.
+pub fn snapshot(path: &Path) -> std::io::Result<Snapshot> {
+    let root = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+        Err(error) => return Err(error),
+    };
+    Ok(Snapshot(
+        Settings::default()
+            .edits()
+            .into_iter()
+            .map(|(group, name, _)| {
+                (
+                    group,
+                    name,
+                    root.get(group).and_then(|g| g.get(name)).cloned(),
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// Puts the known keys back as [`snapshot`] found them.
+pub fn restore(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
+    write_all(path, snapshot.0.clone())
+}
+
 fn write_all(path: &Path, edits: Vec<Edit>) -> std::io::Result<()> {
     let lock = std::fs::File::create(path.with_extension("json.lock"))?;
     lock.lock()?;
@@ -773,6 +807,79 @@ mod tests {
             let expected = f64::from(u32::try_from(i * 100 + 24).unwrap());
             assert_eq!(root["glass"][name].as_f64(), Some(expected), "{text}");
         }
+    }
+
+    #[test]
+    fn the_tint_follows_the_glass_knobs_in_the_edits() {
+        let mut settings = Settings::default();
+        settings.colour.tint = Tint([1, 2, 3]);
+        let edits = settings.edits();
+        let names: Vec<_> = edits.iter().map(|(g, n, _)| (*g, *n)).collect();
+        let knobs: Vec<_> = Settings::knobs().map(|k| (k.group, k.name)).collect();
+        let at = Glass::KNOBS.len();
+        assert_eq!(names[at], ("colour", "tint"));
+        assert_eq!(edits[at].2, "#010203");
+        let mut without = names.clone();
+        without.remove(at);
+        assert_eq!(without, knobs);
+        assert_eq!(names.len(), knobs.len() + 1);
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        reset(&path).unwrap();
+        assert!(!path.exists(), "resetting no file creates none");
+
+        let mut settings = Settings::default();
+        settings.visibility.size_px = 33.;
+        apply(&path, &settings).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        apply(&path, &settings).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+    }
+
+    #[test]
+    fn a_snapshot_restores_known_keys_and_leaves_unknown_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        std::fs::write(&path, r#"{ "glass": { "frost": 2, "sparkle": 1 } }"#).unwrap();
+        let before = snapshot(&path).unwrap();
+        let mut settings = Settings::default();
+        settings.visibility.size_px = 40.;
+        apply(&path, &settings).unwrap();
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\"sparkle\": 1", "\"sparkle\": 5"),
+        )
+        .unwrap();
+        restore(&path, &before).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let read = Settings::from_json(&text).unwrap();
+        assert_eq!(read.glass.frost, 2.);
+        assert_eq!(
+            read.visibility.size_px,
+            Settings::default().visibility.size_px
+        );
+        assert!(!text.contains("visibility"), "{text}");
+        assert!(text.contains("\"sparkle\": 5"), "{text}");
+        assert!(snapshot(&dir.path().join("none.json")).unwrap() == snapshot_of_defaults());
+    }
+
+    fn snapshot_of_defaults() -> Snapshot {
+        Snapshot(
+            Settings::default()
+                .edits()
+                .into_iter()
+                .map(|(g, n, _)| (g, n, None))
+                .collect(),
+        )
     }
 
     #[test]

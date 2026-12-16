@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use clast_browser_cursor::presets::{self, Library};
 use clast_browser_cursor::{
-    Knob, Settings as CursorSettings, Tint, apply_settings, reset_settings, write_settings,
+    Knob, Settings as CursorSettings, Snapshot, Tint, apply_settings, reset_settings,
+    restore_settings, snapshot_settings, write_settings,
 };
 use clast_browser_sdk::settings::{self, Key, Setting, Source};
 
@@ -419,16 +420,20 @@ pub fn cursor_presets(state_dir: &Path) -> (Library, Option<String>) {
     presets::load(&presets_path(state_dir))
 }
 
-fn change_presets<T>(
+/// Runs `change` on the presets file. The notice says a corrupt file was
+/// set aside on the way.
+fn change_presets(
     state_dir: &Path,
-    change: impl FnOnce(&mut Library) -> Result<T, presets::Error>,
-) -> Result<T, String> {
-    presets::update(&presets_path(state_dir), change).map_err(|e| e.to_string())
+    change: impl FnOnce(&mut Library) -> Result<(), presets::Error>,
+) -> Result<Option<String>, String> {
+    presets::update(&presets_path(state_dir), change)
+        .map(|((), notice)| notice)
+        .map_err(|e| e.to_string())
 }
 
 /// Makes the preset the cursor's settings: its values go to
 /// `agent-cursor.json`, other keys there stay.
-pub fn use_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+pub fn use_preset(state_dir: &Path, name: &str) -> Result<Option<String>, String> {
     change_presets(state_dir, |library| {
         let entry = library
             .find(name)
@@ -439,28 +444,61 @@ pub fn use_preset(state_dir: &Path, name: &str) -> Result<(), String> {
 }
 
 /// Saves the cursor's current settings under a new name.
-pub fn save_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+pub fn save_preset(state_dir: &Path, name: &str) -> Result<Option<String>, String> {
     let current = cursor_settings(state_dir)?;
     change_presets(state_dir, |library| library.add(name, &current).map(drop))
 }
 
-pub fn duplicate_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+/// Saves the cursor's current settings over a saved preset.
+pub fn update_preset(state_dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let current = cursor_settings(state_dir)?;
+    change_presets(state_dir, |library| library.replace(name, &current))
+}
+
+pub fn duplicate_preset(state_dir: &Path, name: &str) -> Result<Option<String>, String> {
     change_presets(state_dir, |library| library.duplicate(name).map(drop))
 }
 
-pub fn rename_preset(state_dir: &Path, from: &str, to: &str) -> Result<(), String> {
+pub fn rename_preset(state_dir: &Path, from: &str, to: &str) -> Result<Option<String>, String> {
     change_presets(state_dir, |library| library.rename(from, to).map(drop))
 }
 
-pub fn delete_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+pub fn delete_preset(state_dir: &Path, name: &str) -> Result<Option<String>, String> {
     change_presets(state_dir, |library| library.delete(name))
 }
 
 /// Brings every default back; saved presets stay.
-pub fn restore_cursor_defaults(state_dir: &Path) -> Result<(), String> {
+pub fn restore_cursor_defaults(state_dir: &Path) -> Result<Option<String>, String> {
     change_presets(state_dir, |library| {
         reset_settings(&cursor_path(state_dir))?;
         library.deactivate();
+        Ok(())
+    })
+}
+
+/// The cursor's values and active preset from before a preset was used or
+/// the defaults came back, so one step can be undone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Undo {
+    values: Snapshot,
+    active: Option<String>,
+}
+
+/// What to keep before a change that replaces the cursor's values. `None`
+/// when the file cannot be read; that change then reports its own error.
+pub fn undo_point(state_dir: &Path, library: &Library) -> Option<Undo> {
+    Some(Undo {
+        values: snapshot_settings(&cursor_path(state_dir)).ok()?,
+        active: library.active().map(|e| e.name),
+    })
+}
+
+/// Puts back the values and active preset of the undo point; keys the
+/// settings file has beyond the cursor's own stay as they are.
+pub fn undo_cursor(state_dir: &Path, undo: &Undo) -> Result<Option<String>, String> {
+    change_presets(state_dir, |library| {
+        restore_settings(&cursor_path(state_dir), &undo.values)?;
+        library.restore_active(undo.active.as_deref());
         Ok(())
     })
 }
@@ -528,6 +566,48 @@ mod tests {
             cursor_settings(dir.path()).unwrap(),
             CursorSettings::default()
         );
+    }
+
+    #[test]
+    fn update_and_undo_put_values_and_the_active_preset_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = |dir: &Path| cursor_settings(dir).unwrap().visibility.size_px;
+        let knob = CursorSettings::knobs()
+            .find(|k| k.name == "size_px")
+            .unwrap();
+        std::fs::write(cursor_path(dir.path()), r#"{ "future": { "kept": 1 } }"#).unwrap();
+        set_knob(dir.path(), knob, Some(30.)).unwrap();
+        save_preset(dir.path(), "Mine").unwrap();
+        set_knob(dir.path(), knob, Some(31.)).unwrap();
+        update_preset(dir.path(), "Mine").unwrap();
+        assert_eq!(
+            cursor_presets(dir.path())
+                .0
+                .find("Mine")
+                .unwrap()
+                .settings
+                .visibility
+                .size_px,
+            31.
+        );
+        assert!(update_preset(dir.path(), "Restrained").is_err());
+
+        set_knob(dir.path(), knob, Some(35.)).unwrap();
+        let point = undo_point(dir.path(), &cursor_presets(dir.path()).0).unwrap();
+        use_preset(dir.path(), "Presentation").unwrap();
+        assert_eq!(size(dir.path()), 40.);
+        undo_cursor(dir.path(), &point).unwrap();
+        assert_eq!(size(dir.path()), 35.);
+        assert_eq!(cursor_presets(dir.path()).0.active().unwrap().name, "Mine");
+
+        let point = undo_point(dir.path(), &cursor_presets(dir.path()).0).unwrap();
+        restore_cursor_defaults(dir.path()).unwrap();
+        assert!(cursor_presets(dir.path()).0.active().is_none());
+        undo_cursor(dir.path(), &point).unwrap();
+        assert_eq!(size(dir.path()), 35.);
+        assert_eq!(cursor_presets(dir.path()).0.active().unwrap().name, "Mine");
+        let text = std::fs::read_to_string(cursor_path(dir.path())).unwrap();
+        assert!(text.contains("future"), "{text}");
     }
 
     #[test]

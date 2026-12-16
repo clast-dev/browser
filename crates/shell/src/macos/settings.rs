@@ -49,6 +49,9 @@ pub(super) struct SettingsUi {
     presets: Library,
     /// Set when the presets file was unreadable and was kept aside.
     preset_notice: Option<String>,
+    /// The cursor values before the last preset was used or the defaults
+    /// came back; kept while this view is open.
+    undo: Option<model::Undo>,
     preset_name: Entity<InputState>,
     preview: Entity<preview::Preview>,
     advanced: bool,
@@ -444,6 +447,7 @@ impl Shell {
             cursor: Ok(CursorSettings::default()),
             presets: Library::default(),
             preset_notice: None,
+            undo: None,
             preset_name,
             inputs,
             sliders,
@@ -1136,12 +1140,51 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Runs a presets-file change, and shows the notice when it set a
+    /// corrupt file aside.
+    fn edit_presets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&Path) -> Result<Option<String>, String>,
+    ) {
+        let mut notice = None;
+        self.edit_settings(PRESETS, window, cx, |dir| write(dir).map(|n| notice = n));
+        if let Some(ui) = &mut self.settings
+            && notice.is_some()
+        {
+            ui.preset_notice = notice;
+            cx.notify();
+        }
+    }
+
+    /// Like [`Self::edit_presets`] for a change that replaces the cursor's
+    /// values: on success the values from before can be put back.
+    fn replace_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&Path) -> Result<Option<String>, String>,
+    ) {
+        let point = self
+            .settings
+            .as_ref()
+            .and_then(|ui| model::undo_point(&ui.state_dir, &ui.presets));
+        self.edit_presets(window, cx, write);
+        if let Some(ui) = &mut self.settings
+            && !ui.errors.contains_key(PRESETS)
+            && point.is_some()
+        {
+            ui.undo = point;
+        }
+    }
+
     fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = &self.settings else {
             return;
         };
         let name = ui.preset_name.read(cx).value().to_string();
-        self.edit_settings(PRESETS, window, cx, |dir| model::save_preset(dir, &name));
+        self.edit_presets(window, cx, |dir| model::save_preset(dir, &name));
         if let Some(ui) = &self.settings
             && !ui.errors.contains_key(PRESETS)
         {
@@ -1178,7 +1221,7 @@ impl Shell {
                     button("duplicate", "Duplicate").on_click(cx.listener({
                         let name = name.clone();
                         move |shell, _, window, cx| {
-                            shell.edit_settings(PRESETS, window, cx, |dir| {
+                            shell.edit_presets(window, cx, |dir| {
                                 model::duplicate_preset(dir, &name)
                             });
                         }
@@ -1188,9 +1231,7 @@ impl Shell {
                     buttons = buttons.child(button("delete", "Delete").on_click(cx.listener({
                         let name = name.clone();
                         move |shell, _, window, cx| {
-                            shell.edit_settings(PRESETS, window, cx, |dir| {
-                                model::delete_preset(dir, &name)
-                            });
+                            shell.edit_presets(window, cx, |dir| model::delete_preset(dir, &name));
                         }
                     })));
                 }
@@ -1224,23 +1265,27 @@ impl Shell {
                     .border_b_1()
                     .border_color(theme::LINE)
                     .child(
-                        div()
-                            .id(SharedString::from(format!("preset-use-{i}")))
+                        Button::new(SharedString::from(format!("preset-use-{i}")))
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(format!("Use {}", entry.name))
                             .flex_1()
-                            .py(px(4.))
-                            .rounded(theme::RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(|row| row.bg(theme::SURFACE_2))
+                            .justify_start()
                             .child(label)
                             .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.edit_settings(PRESETS, window, cx, |dir| {
+                                shell.replace_cursor(window, cx, |dir| {
                                     model::use_preset(dir, &name)
                                 });
                             })),
                     )
                     .child(buttons)
             });
-        let can_rename = active.as_ref().is_some_and(|e| !e.builtin);
+        let custom = active.clone().filter(|e| !e.builtin);
+        let can_rename = custom.is_some();
+        let rename_label = custom.as_ref().map_or_else(
+            || "Rename".to_owned(),
+            |e| format!("Rename \u{201c}{}\u{201d}", e.name),
+        );
         let controls = div()
             .flex()
             .items_center()
@@ -1265,7 +1310,7 @@ impl Shell {
             .child(
                 Button::new("preset-rename")
                     .small()
-                    .label("Rename in use")
+                    .label(rename_label)
                     .disabled(!can_rename)
                     .on_click(cx.listener(|shell, _, window, cx| {
                         let Some(ui) = &shell.settings else {
@@ -1275,9 +1320,7 @@ impl Shell {
                         let Some(from) = ui.presets.active().map(|e| e.name) else {
                             return;
                         };
-                        shell.edit_settings(PRESETS, window, cx, |dir| {
-                            model::rename_preset(dir, &from, &to)
-                        });
+                        shell.edit_presets(window, cx, |dir| model::rename_preset(dir, &from, &to));
                         if let Some(ui) = &shell.settings
                             && !ui.errors.contains_key(PRESETS)
                         {
@@ -1285,14 +1328,37 @@ impl Shell {
                         }
                     })),
             )
+            .children(custom.filter(|_| edited).map(|entry| {
+                let name = entry.name.clone();
+                Button::new("preset-update")
+                    .small()
+                    .label(format!("Update \u{201c}{}\u{201d}", entry.name))
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.edit_presets(window, cx, |dir| model::update_preset(dir, &name));
+                    }))
+            }))
             .child(
                 Button::new("preset-restore")
                     .small()
                     .label("Restore defaults")
                     .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.edit_settings(PRESETS, window, cx, model::restore_cursor_defaults);
+                        shell.replace_cursor(window, cx, model::restore_cursor_defaults);
                     })),
-            );
+            )
+            .children(ui.undo.clone().map(|undo| {
+                Button::new("preset-undo")
+                    .small()
+                    .label("Undo")
+                    .accessibility_label("Undo the last preset or restore")
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.edit_presets(window, cx, |dir| model::undo_cursor(dir, &undo));
+                        if let Some(ui) = &mut shell.settings
+                            && !ui.errors.contains_key(PRESETS)
+                        {
+                            ui.undo = None;
+                        }
+                    }))
+            }));
         let note = |text: String, color: theme::Oklch| {
             div()
                 .px(px(14.))
