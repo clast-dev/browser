@@ -1,5 +1,35 @@
 use super::{Command, DevServers, Shell, theme};
 use gpui::{App, Context, Window, div, prelude::*, px};
+use gpui_component::{
+    Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    Grid,
+    List,
+}
+
+impl Layout {
+    const FILE: &str = "shell-home-layout";
+
+    pub(super) fn load(dir: Option<&Path>) -> Self {
+        match dir.and_then(|dir| std::fs::read_to_string(dir.join(Self::FILE)).ok()) {
+            Some(value) if value.trim() == "list" => Self::List,
+            _ => Self::Grid,
+        }
+    }
+
+    fn save(self, dir: &Path) -> std::io::Result<()> {
+        let value = match self {
+            Self::Grid => "grid\n",
+            Self::List => "list\n",
+        };
+        std::fs::write(dir.join(Self::FILE), value)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Home {
@@ -140,7 +170,37 @@ impl Shell {
         }
     }
 
+    pub(super) fn choose_layout(
+        &mut self,
+        layout: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.home_layout != layout {
+            self.home_layout = layout;
+            if let Some(dir) = &self.preferences
+                && let Err(error) = layout.save(dir)
+            {
+                self.error = Some(format!("Could not save the Home layout: {error}"));
+            }
+            cx.notify();
+        }
+        self.address.update(cx, |state, cx| state.focus(window, cx));
+    }
+
     pub(super) fn home_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let list = self.home_layout == Layout::List;
+        let option = |layout, label: &'static str| {
+            Button::new(label)
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .selected(self.home_layout == layout)
+                .label(label)
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.choose_layout(layout, window, cx);
+                }))
+        };
         let panel = div()
             .id("home")
             .size_full()
@@ -149,7 +209,21 @@ impl Shell {
             .flex_col()
             .p_5()
             .gap_4()
-            .child(div().text_lg().child("Local dev servers"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_lg()
+                            .child("Local dev servers"),
+                    )
+                    .child(option(Layout::Grid, "Grid"))
+                    .child(option(Layout::List, "List")),
+            );
         let tiles = self.tiles(cx);
         match self.frame.dev_servers() {
             DevServers::Loading => return panel.child("Looking for local dev servers…"),
@@ -164,17 +238,17 @@ impl Shell {
         panel.child(
             div()
                 .flex()
-                .flex_wrap()
-                .gap_3()
+                .when(list, |rows| rows.flex_col().gap_1())
+                .when(!list, |rows| rows.flex_wrap().gap_3())
                 .children(tiles.into_iter().enumerate().map(|(i, tile)| {
                     let active = Some(&tile.url) == selected;
                     div()
                         .id(("local-site", i))
-                        .w(px(250.))
                         .max_w_full()
-                        .p_3()
                         .flex()
-                        .flex_col()
+                        .flex_none()
+                        .when(list, |row| row.w_full().items_center().px_3().py_1())
+                        .when(!list, |card| card.w(px(250.)).flex_col().p_3())
                         .gap_2()
                         .rounded(theme::RADIUS_MD)
                         .border_1()
@@ -184,9 +258,15 @@ impl Shell {
                         } else {
                             theme::SURFACE
                         })
-                        .child(div().truncate().child(tile.title))
                         .child(
                             div()
+                                .when(list, |title| title.flex_1())
+                                .truncate()
+                                .child(tile.title),
+                        )
+                        .child(
+                            div()
+                                .when(list, |url| url.flex_1())
                                 .truncate()
                                 .text_size(theme::TEXT_SM)
                                 .text_color(theme::FG_2)
@@ -195,6 +275,7 @@ impl Shell {
                         .when_some(tile.worktree, |card, path| {
                             card.child(
                                 div()
+                                    .when(list, |path| path.flex_1())
                                     .truncate()
                                     .text_size(theme::TEXT_XS)
                                     .text_color(theme::FG_3)
@@ -203,6 +284,7 @@ impl Shell {
                         })
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(theme::TEXT_XS)
                                 .text_color(if tile.up {
                                     theme::POSITIVE
@@ -220,5 +302,23 @@ impl Shell {
                         })
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+
+    #[test]
+    fn home_layout_survives_relaunch_and_defaults_to_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || Layout::load(Some(dir.path()));
+        assert_eq!(read(), Layout::Grid);
+        Layout::List.save(dir.path()).unwrap();
+        assert_eq!(read(), Layout::List);
+        Layout::Grid.save(dir.path()).unwrap();
+        assert_eq!(read(), Layout::Grid);
+        std::fs::write(dir.path().join(Layout::FILE), "unknown").unwrap();
+        assert_eq!(read(), Layout::Grid);
     }
 }

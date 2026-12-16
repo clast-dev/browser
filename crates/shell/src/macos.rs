@@ -764,6 +764,7 @@ pub struct Shell {
     address: Entity<InputState>,
     synced_address: String,
     home: Option<home::Home>,
+    home_layout: home::Layout,
     address_suggestions: AddressSuggestions,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
@@ -974,6 +975,7 @@ impl Shell {
             address,
             synced_address: String::new(),
             home: None,
+            home_layout: home::Layout::load(preferences.as_deref()),
             address_suggestions: AddressSuggestions::default(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
@@ -4748,6 +4750,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_reopens_in_list_mode_and_submits_once_to_chromium(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        clast_browser_sdk::settings::set(dir.path(), "newtab.engine", "chromium").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for launch in 0..2 {
+            let preferences = dir.path().to_owned();
+            let (actions, _commands) = mpsc::channel(16);
+            let window = cx.add_window(move |window, cx| {
+                let (_, updates) = mpsc::channel(1);
+                Shell::new(window, cx, actions, updates, Some(preferences))
+            });
+            let (requests, mut received) = mpsc::channel(8);
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.connected = true;
+                    shell
+                        .personal
+                        .connect((requests, runtime.spawn(async {})), cx);
+                    shell.show_home(window, cx);
+                    if launch == 0 {
+                        assert_eq!(shell.home_layout, home::Layout::Grid);
+                        shell.choose_layout(home::Layout::List, window, cx);
+                        return;
+                    }
+                    shell.show_home(window, cx);
+                    assert_eq!(shell.home_layout, home::Layout::List);
+                    shell.address.update(cx, |state, cx| {
+                        state.set_value("localhost:3000", window, cx)
+                    });
+                    shell.submit_address(window, cx);
+                    shell.submit_address(window, cx);
+                })
+                .unwrap();
+            if launch == 1 {
+                assert!(
+                    matches!(received.try_recv(), Ok(personal::Request::OpenUrl(url)) if url == "http://localhost:3000/")
+                );
+            }
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[gpui::test]
     fn home_filters_duplicate_titles_and_skips_stopped_servers(cx: &mut gpui::TestAppContext) {
         use clast_browser_sdk::{DevServer, DevServerProject};
         cx.update(gpui_component::init);
@@ -4789,16 +4835,22 @@ mod tests {
                     shell.home.as_ref().unwrap().selected.as_deref(),
                     Some("http://localhost:3001/")
                 );
+                shell.choose_layout(home::Layout::List, window, cx);
+                assert_eq!(shell.address_text(cx).as_ref(), "ATLAS");
                 shell.home_key("down", window, cx);
                 shell.submit_address(window, cx);
             })
             .unwrap();
         let mut urls = Vec::new();
+        let mut discoveries = 0;
         while let Ok(command) = commands.try_recv() {
-            if let Command::Browser(Action::OpenUrl(url)) = command {
-                urls.push(url);
+            match command {
+                Command::Browser(Action::OpenUrl(url)) => urls.push(url),
+                Command::Discover => discoveries += 1,
+                _ => {}
             }
         }
+        assert_eq!(discoveries, 1);
         assert_eq!(urls, ["http://localhost:3002/"]);
     }
 
