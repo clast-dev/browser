@@ -870,6 +870,9 @@ pub fn usage_label(usage: &Usage) -> String {
 /// (`docs/agent-cursor.md`). The window re-reads it whenever it changes.
 pub const AGENT_CURSOR_FILE: &str = "agent-cursor.json";
 
+/// The cursor presets the settings view keeps beside it.
+pub const AGENT_CURSOR_PRESETS_FILE: &str = "agent-cursor-presets.json";
+
 const SIDEBAR_FILE: &str = "shell-sidebar";
 
 /// Whether the window's tab sidebar was last collapsed. The choice is kept
