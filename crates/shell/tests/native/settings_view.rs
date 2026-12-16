@@ -275,6 +275,32 @@ async fn check_settings_view(
     .await;
     assert_eq!(tab_count(cx, &shell), 0);
     assert!(cx.read_entity(&shell, |shell, _| shell.home_visible()));
+    wait_for(cx, "Home to discover the fixture sites", |cx| {
+        cx.read_entity(&shell, |shell, _| {
+            matches!(shell.frame().dev_servers(), clast_browser_shell::DevServers::Available(groups)
+                if groups.len() == 2)
+            .then_some(())
+        })
+    })
+    .await;
+    cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    capture(cx, &native, "home-grid").await;
+    let preference = socket.parent().unwrap().join("shell-home-layout");
+    click(&chrome, WINDOW.0 - 44., 76.);
+    wait_for(cx, "List to be remembered", |_| {
+        (std::fs::read_to_string(&preference).ok()?.trim() == "list").then_some(())
+    })
+    .await;
+    capture(cx, &native, "home-list").await;
+    assert_eq!(tab_count(cx, &shell), 0);
+    assert!(
+        window
+            .update(cx, |_, window, cx| shell
+                .read(cx)
+                .address_has_focus(window, cx))
+            .unwrap()
+    );
     let agent_socket = socket.clone();
     let mut agent = Some(
         runtime
@@ -763,6 +789,11 @@ pub(crate) fn run() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let socket = endpoint.socket.clone();
+    std::fs::write(
+        daemon.1.path().join("routes.json"),
+        include_bytes!("../../../../fixtures/portless-routes.json"),
+    )
+    .unwrap();
 
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)
