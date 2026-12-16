@@ -495,6 +495,19 @@ impl Renderer {
         settling
     }
 
+    /// Render a single still with the backdrop fully adapted at its new position.
+    /// Unlike an animation, a cached still has no later frames to settle on.
+    pub fn still_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        settings: &Settings,
+    ) -> Vec<u8> {
+        self.follow = Follow::default();
+        self.image(width, height, scene, settings)
+    }
+
     /// Draws `scene` offscreen and returns its `width * height`
     /// premultiplied sRGB pixels, rows from the top: for tests and captures.
     pub fn image(
