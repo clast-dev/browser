@@ -371,7 +371,19 @@ fn read(path: &Path) -> Result<(Library, Option<String>), Error> {
 /// was set aside or could not be read. An unreadable file shows as empty
 /// here; [`update`] refuses to write over it.
 pub fn load(path: &Path) -> (Library, Option<String>) {
-    read(path).unwrap_or_else(|error| (Library::default(), Some(error.to_string())))
+    if !path.exists() {
+        return (Library::default(), None);
+    }
+    locked(path, || read(path))
+        .unwrap_or_else(|error| (Library::default(), Some(error.to_string())))
+}
+
+/// Runs `body` holding the presets lock, so a corrupt file is set aside by
+/// one reader only and never after another window saved a new library.
+fn locked<T>(path: &Path, body: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    body()
 }
 
 /// Changes the presets file: reads it, runs `change` and writes the result
@@ -383,21 +395,21 @@ pub fn update<T>(
     path: &Path,
     change: impl FnOnce(&mut Library) -> Result<T, Error>,
 ) -> Result<(T, Option<String>), Error> {
-    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
-    lock.lock()?;
-    let (mut library, notice) = read(path)?;
-    let result = change(&mut library)?;
-    library.other.entry("version").or_insert(1.into());
-    let text = serde_json::to_string_pretty(&library)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        + "\n";
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
-    Ok((result, notice))
+    locked(path, || {
+        let (mut library, notice) = read(path)?;
+        let result = change(&mut library)?;
+        library.other.entry("version").or_insert(1.into());
+        let text = serde_json::to_string_pretty(&library)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            + "\n";
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+        Ok((result, notice))
+    })
 }
 
 #[cfg(test)]
