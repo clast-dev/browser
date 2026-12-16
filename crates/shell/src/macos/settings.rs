@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use clast_browser_cursor::presets::Library;
 use clast_browser_cursor::{Knob, Settings as CursorSettings};
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
@@ -45,6 +46,10 @@ pub(super) struct SettingsUi {
     running: Option<Vec<Setting>>,
     rows: Result<Vec<ServiceRow>, String>,
     cursor: Result<CursorSettings, String>,
+    presets: Library,
+    /// Set when the presets file was unreadable and was kept aside.
+    preset_notice: Option<String>,
+    preset_name: Entity<InputState>,
     preview: Entity<preview::Preview>,
     advanced: bool,
     inputs: HashMap<&'static str, Entity<InputState>>,
@@ -59,7 +64,7 @@ pub(super) struct SettingsUi {
     /// the file has since moved past.
     typed: HashSet<String>,
     /// The files' modification times when last read.
-    read: [Option<SystemTime>; 2],
+    read: [Option<SystemTime>; 3],
     pub(super) restart: Restart,
     /// Start at login, as the system last reported it.
     login: LoginItem,
@@ -97,10 +102,11 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 impl SettingsUi {
-    fn stamps(&self) -> [Option<SystemTime>; 2] {
+    fn stamps(&self) -> [Option<SystemTime>; 3] {
         [
             modified(&service::path(&self.state_dir)),
             modified(&model::cursor_path(&self.state_dir)),
+            modified(&model::presets_path(&self.state_dir)),
         ]
     }
 
@@ -114,6 +120,9 @@ impl SettingsUi {
         self.read = self.stamps();
         self.rows = model::service_rows(&self.state_dir, self.running.as_deref());
         self.cursor = model::cursor_settings(&self.state_dir);
+        let (presets, notice) = model::cursor_presets(&self.state_dir);
+        self.presets = presets;
+        self.preset_notice = notice.or(self.preset_notice.take());
         let values: Vec<_> = Key::ALL
             .iter()
             .filter_map(|&key| Some((key.name(), self.row(key)?.value.clone())))
@@ -137,6 +146,8 @@ impl SettingsUi {
 }
 
 const TINT: &str = "colour.tint";
+/// The presets card's error key.
+const PRESETS: &str = "presets";
 /// The Start at login switch's id and error key.
 const LOGIN: &str = "start-at-login";
 
@@ -353,6 +364,14 @@ impl Shell {
                 }
             }),
         );
+        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        subscriptions.push(
+            cx.subscribe_in(&preset_name, window, |shell, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    shell.save_preset(window, cx);
+                }
+            }),
+        );
         let sliders = CursorSettings::knobs()
             .map(|knob| {
                 let step = ((knob.max - knob.min) / 200.).max(0.001);
@@ -423,12 +442,15 @@ impl Shell {
             running: None,
             rows: Ok(Vec::new()),
             cursor: Ok(CursorSettings::default()),
+            presets: Library::default(),
+            preset_notice: None,
+            preset_name,
             inputs,
             sliders,
             tint,
             errors: HashMap::new(),
             typed: HashSet::new(),
-            read: [None; 2],
+            read: [None; 3],
             restart: Restart::Idle,
             login: login::status(),
             agents: AgentApps::default(),
@@ -476,6 +498,9 @@ impl Shell {
             Ok(()) => {
                 ui.errors.remove(id);
                 ui.typed.remove(id);
+                if id == PRESETS {
+                    ui.preset_notice = None;
+                }
                 ui.reload(window, cx);
                 // The running service's values change only for settings
                 // it reads live; ask again so their notes stay true.
@@ -1050,6 +1075,7 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(preview::panel(ui, *cursor, cx))
+            .child(self.preset_card(ui, cursor, cx))
             .child(card().child(size).child(tint).child(motion))
             .child(
                 Button::new("advanced-cursor")
@@ -1107,6 +1133,192 @@ impl Shell {
                         model::cursor_path(&ui.state_dir).display()
                     )),
             )
+            .into_any_element()
+    }
+
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ui) = &self.settings else {
+            return;
+        };
+        let name = ui.preset_name.read(cx).value().to_string();
+        self.edit_settings(PRESETS, window, cx, |dir| model::save_preset(dir, &name));
+        if let Some(ui) = &self.settings
+            && !ui.errors.contains_key(PRESETS)
+        {
+            show(&ui.preset_name, "", window, cx);
+        }
+    }
+
+    fn preset_card(
+        &self,
+        ui: &SettingsUi,
+        cursor: &CursorSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = ui.presets.active();
+        let edited = active
+            .as_ref()
+            .is_some_and(|e| e.settings.to_value() != cursor.to_value());
+        let rows = ui
+            .presets
+            .entries()
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let is_active = active.as_ref().is_some_and(|a| a.name == entry.name);
+                let name = entry.name.clone();
+                let button = |id: &'static str, label: &'static str| {
+                    Button::new(SharedString::from(format!("preset-{id}-{i}")))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .accessibility_label(format!("{label} {}", entry.name))
+                };
+                let mut buttons = div().flex().items_center().gap_1().child(
+                    button("duplicate", "Duplicate").on_click(cx.listener({
+                        let name = name.clone();
+                        move |shell, _, window, cx| {
+                            shell.edit_settings(PRESETS, window, cx, |dir| {
+                                model::duplicate_preset(dir, &name)
+                            });
+                        }
+                    })),
+                );
+                if !entry.builtin {
+                    buttons = buttons.child(button("delete", "Delete").on_click(cx.listener({
+                        let name = name.clone();
+                        move |shell, _, window, cx| {
+                            shell.edit_settings(PRESETS, window, cx, |dir| {
+                                model::delete_preset(dir, &name)
+                            });
+                        }
+                    })));
+                }
+                let mut label = div().flex().items_center().gap_2().child(
+                    div()
+                        .when(is_active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(entry.name.clone()),
+                );
+                for tag in [
+                    entry.builtin.then_some("Built in"),
+                    (is_active && !edited).then_some("In use"),
+                    (is_active && edited).then_some("In use, edited"),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    label = label.child(
+                        div()
+                            .text_size(theme::TEXT_XS)
+                            .text_color(theme::FG_3)
+                            .child(tag),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(theme::LINE)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("preset-use-{i}")))
+                            .flex_1()
+                            .py(px(4.))
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(|row| row.bg(theme::SURFACE_2))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.edit_settings(PRESETS, window, cx, |dir| {
+                                    model::use_preset(dir, &name)
+                                });
+                            })),
+                    )
+                    .child(buttons)
+            });
+        let can_rename = active.as_ref().is_some_and(|e| !e.builtin);
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(14.))
+            .py(px(10.))
+            .child(
+                div().flex_1().child(
+                    Input::new(&ui.preset_name)
+                        .small()
+                        .bg(theme::BG)
+                        .border_color(theme::LINE)
+                        .rounded(theme::RADIUS_SM),
+                ),
+            )
+            .child(
+                Button::new("preset-save")
+                    .small()
+                    .label("Save current as new")
+                    .on_click(cx.listener(|shell, _, window, cx| shell.save_preset(window, cx))),
+            )
+            .child(
+                Button::new("preset-rename")
+                    .small()
+                    .label("Rename in use")
+                    .disabled(!can_rename)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        let Some(ui) = &shell.settings else {
+                            return;
+                        };
+                        let to = ui.preset_name.read(cx).value().to_string();
+                        let Some(from) = ui.presets.active().map(|e| e.name) else {
+                            return;
+                        };
+                        shell.edit_settings(PRESETS, window, cx, |dir| {
+                            model::rename_preset(dir, &from, &to)
+                        });
+                        if let Some(ui) = &shell.settings
+                            && !ui.errors.contains_key(PRESETS)
+                        {
+                            show(&ui.preset_name, "", window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("preset-restore")
+                    .small()
+                    .label("Restore defaults")
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.edit_settings(PRESETS, window, cx, model::restore_cursor_defaults);
+                    })),
+            );
+        let note = |text: String, color: theme::Oklch| {
+            div()
+                .px(px(14.))
+                .pb(px(8.))
+                .text_size(theme::TEXT_XS)
+                .text_color(color)
+                .child(text)
+        };
+        card()
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG_3)
+                    .child("PRESETS"),
+            )
+            .children(rows)
+            .child(controls)
+            .children(
+                ui.errors
+                    .get(PRESETS)
+                    .map(|error| note(error.clone(), theme::NEGATIVE)),
+            )
+            .children(ui.preset_notice.clone().map(|text| note(text, theme::FG_3)))
             .into_any_element()
     }
 

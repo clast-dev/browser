@@ -292,6 +292,35 @@ impl Settings {
         }
     }
 
+    /// Every value as the file writes it: numbers to three decimals, the
+    /// tint as `#rrggbb`.
+    pub fn edits(&self) -> Vec<(&'static str, &'static str, serde_json::Value)> {
+        let mut edits: Vec<_> = Self::knobs()
+            .map(|knob| {
+                let value = (f64::from(self.get(knob)) * 1000.).round() / 1000.;
+                (knob.group, knob.name, value.into())
+            })
+            .collect();
+        edits.insert(
+            Glass::KNOBS.len(),
+            ("colour", "tint", self.colour.tint.to_string().into()),
+        );
+        edits
+    }
+
+    /// The settings as the file's JSON object.
+    pub fn to_value(&self) -> serde_json::Value {
+        let mut root = serde_json::Map::new();
+        for (group, name, value) in self.edits() {
+            root.entry(group)
+                .or_insert_with(|| serde_json::Map::new().into())
+                .as_object_mut()
+                .expect("a group is an object")
+                .insert(name.to_owned(), value);
+        }
+        root.into()
+    }
+
     /// The shader's `Params`: 10 vec4s, read by name in `glass.wgsl`.
     /// `opacity` scales the cursor's own.
     pub(crate) fn pack(&self, opacity: f32) -> [[f32; 4]; 10] {
@@ -328,6 +357,9 @@ impl Settings {
     }
 }
 
+/// One key of the settings file: `None` removes it.
+type Edit = (&'static str, &'static str, Option<serde_json::Value>);
+
 /// Sets `group.name` in the settings file at `path`, keeping its other keys;
 /// `None` removes the key, which brings its default back. The file is
 /// replaced in one rename. A file that is not a JSON object is left as it
@@ -337,21 +369,46 @@ impl Settings {
 /// rename, so two processes editing different keys keep both edits.
 pub fn write(
     path: &Path,
-    group: &str,
-    name: &str,
+    group: &'static str,
+    name: &'static str,
     value: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
-    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
-    lock.lock()?;
-    write_locked(path, group, name, value)
+    write_all(path, vec![(group, name, value)])
 }
 
-fn write_locked(
-    path: &Path,
-    group: &str,
-    name: &str,
-    value: Option<serde_json::Value>,
-) -> std::io::Result<()> {
+/// Writes every value of `settings` to the file, keeping the keys this
+/// version does not know.
+pub fn apply(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    write_all(
+        path,
+        settings
+            .edits()
+            .into_iter()
+            .map(|(group, name, value)| (group, name, Some(value)))
+            .collect(),
+    )
+}
+
+/// Removes every known key from the file, which brings back the defaults,
+/// and keeps the others.
+pub fn reset(path: &Path) -> std::io::Result<()> {
+    write_all(
+        path,
+        Settings::default()
+            .edits()
+            .into_iter()
+            .map(|(group, name, _)| (group, name, None))
+            .collect(),
+    )
+}
+
+fn write_all(path: &Path, edits: Vec<Edit>) -> std::io::Result<()> {
+    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    write_locked(path, edits)
+}
+
+fn write_locked(path: &Path, edits: Vec<Edit>) -> std::io::Result<()> {
     use serde_json::{Map, Value};
     let bad = |reason: String| {
         std::io::Error::new(
@@ -368,26 +425,32 @@ fn write_locked(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(error) => return Err(error),
     };
-    let section = match root.get_mut(group) {
-        Some(Value::Object(section)) => section,
-        Some(_) => return Err(bad(format!("{group} is not an object"))),
-        None if value.is_none() => return Ok(()),
-        None => root
-            .entry(group)
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .expect("inserted an object"),
-    };
-    match value {
-        Some(value) => {
-            section.insert(name.to_owned(), value);
-        }
-        None => {
-            section.remove(name);
-            if section.is_empty() {
-                root.remove(group);
+    let before = root.clone();
+    for (group, name, value) in edits {
+        let section = match root.get_mut(group) {
+            Some(Value::Object(section)) => section,
+            Some(_) => return Err(bad(format!("{group} is not an object"))),
+            None if value.is_none() => continue,
+            None => root
+                .entry(group)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .expect("inserted an object"),
+        };
+        match value {
+            Some(value) => {
+                section.insert(name.to_owned(), value);
+            }
+            None => {
+                section.remove(name);
+                if section.is_empty() {
+                    root.remove(group);
+                }
             }
         }
+    }
+    if root == before {
+        return Ok(());
     }
     let text = serde_json::to_string_pretty(&root).map_err(|e| bad(e.to_string()))? + "\n";
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));

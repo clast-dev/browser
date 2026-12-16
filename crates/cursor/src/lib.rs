@@ -8,6 +8,7 @@
 //! them; without, it is drawn from its lighting alone.
 
 mod motion;
+pub mod presets;
 mod renderer;
 mod settings;
 mod shape;
@@ -16,5 +17,5 @@ pub use motion::{Cursor, IDLE_FRAME, Point, Pose, Rect};
 pub use renderer::{Backdrop, Renderer, Scene, SurfaceTargetUnsafe, backdrop_side};
 pub use settings::{
     Colour, Glass, Knob, Light, Motion, Settings, SettingsFile, Tint, Visibility,
-    write as write_settings,
+    apply as apply_settings, reset as reset_settings, write as write_settings,
 };

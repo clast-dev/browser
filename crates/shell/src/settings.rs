@@ -5,10 +5,13 @@
 
 use std::path::{Path, PathBuf};
 
-use clast_browser_cursor::{Knob, Settings as CursorSettings, Tint, write_settings};
+use clast_browser_cursor::presets::{self, Library};
+use clast_browser_cursor::{
+    Knob, Settings as CursorSettings, Tint, apply_settings, reset_settings, write_settings,
+};
 use clast_browser_sdk::settings::{self, Key, Setting, Source};
 
-use crate::AGENT_CURSOR_FILE;
+use crate::{AGENT_CURSOR_FILE, AGENT_CURSOR_PRESETS_FILE};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
@@ -407,6 +410,61 @@ pub fn set_tint(state_dir: &Path, text: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+pub fn presets_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(AGENT_CURSOR_PRESETS_FILE)
+}
+
+/// The saved presets, and a notice when the file had to be set aside.
+pub fn cursor_presets(state_dir: &Path) -> (Library, Option<String>) {
+    presets::load(&presets_path(state_dir))
+}
+
+fn change_presets<T>(
+    state_dir: &Path,
+    change: impl FnOnce(&mut Library) -> Result<T, presets::Error>,
+) -> Result<T, String> {
+    presets::update(&presets_path(state_dir), change).map_err(|e| e.to_string())
+}
+
+/// Makes the preset the cursor's settings: its values go to
+/// `agent-cursor.json`, other keys there stay.
+pub fn use_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+    change_presets(state_dir, |library| {
+        let entry = library
+            .find(name)
+            .ok_or_else(|| presets::Error::Missing(name.to_owned()))?;
+        apply_settings(&cursor_path(state_dir), &entry.settings)?;
+        library.activate(&entry.name)
+    })
+}
+
+/// Saves the cursor's current settings under a new name.
+pub fn save_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+    let current = cursor_settings(state_dir)?;
+    change_presets(state_dir, |library| library.add(name, &current).map(drop))
+}
+
+pub fn duplicate_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+    change_presets(state_dir, |library| library.duplicate(name).map(drop))
+}
+
+pub fn rename_preset(state_dir: &Path, from: &str, to: &str) -> Result<(), String> {
+    change_presets(state_dir, |library| library.rename(from, to).map(drop))
+}
+
+pub fn delete_preset(state_dir: &Path, name: &str) -> Result<(), String> {
+    change_presets(state_dir, |library| library.delete(name))
+}
+
+/// Brings every default back; saved presets stay.
+pub fn restore_cursor_defaults(state_dir: &Path) -> Result<(), String> {
+    change_presets(state_dir, |library| {
+        reset_settings(&cursor_path(state_dir))?;
+        library.deactivate();
+        Ok(())
+    })
+}
+
 /// The cursor groups in the file's order, with their headings.
 pub const CURSOR_GROUPS: [(&str, &str); 5] = [
     ("glass", "Glass"),
@@ -436,6 +494,40 @@ mod tests {
             value: value.into(),
             source,
         }
+    }
+
+    #[test]
+    fn two_presets_survive_a_restart_and_switch_the_cursor_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cursor_path(dir.path());
+        std::fs::write(&path, r#"{ "future": { "kept": 1 } }"#).unwrap();
+        set_knob(
+            dir.path(),
+            CursorSettings::knobs()
+                .find(|k| k.name == "size_px")
+                .unwrap(),
+            Some(40.),
+        )
+        .unwrap();
+        save_preset(dir.path(), "Big").unwrap();
+        use_preset(dir.path(), "Restrained").unwrap();
+        save_preset(dir.path(), "Small").unwrap();
+        // A restart reads the same files.
+        let (library, notice) = cursor_presets(dir.path());
+        assert!(notice.is_none());
+        assert_eq!(library.active().unwrap().name, "Small");
+        use_preset(dir.path(), "big").unwrap();
+        assert_eq!(cursor_settings(dir.path()).unwrap().visibility.size_px, 40.);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("future"));
+        assert!(save_preset(dir.path(), "SMALL").is_err());
+        delete_preset(dir.path(), "Big").unwrap();
+        assert_eq!(cursor_settings(dir.path()).unwrap().visibility.size_px, 40.);
+        assert!(cursor_presets(dir.path()).0.active().is_none());
+        restore_cursor_defaults(dir.path()).unwrap();
+        assert_eq!(
+            cursor_settings(dir.path()).unwrap(),
+            CursorSettings::default()
+        );
     }
 
     #[test]
