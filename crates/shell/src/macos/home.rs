@@ -235,6 +235,7 @@ impl Shell {
             _ => {}
         }
         let selected = self.home.as_ref().and_then(|home| home.selected.as_ref());
+        let worktree_column = list && tiles.iter().any(|tile| tile.worktree.is_some());
         panel.child(
             div()
                 .flex()
@@ -267,24 +268,29 @@ impl Shell {
                         .child(
                             div()
                                 .when(list, |url| url.flex_1())
+                                .debug_selector(move || format!("home-url-{i}"))
                                 .truncate()
                                 .text_size(theme::TEXT_SM)
                                 .text_color(theme::FG_2)
                                 .child(tile.url.clone()),
                         )
-                        .when_some(tile.worktree, |card, path| {
+                        .when(worktree_column || tile.worktree.is_some(), |card| {
                             card.child(
                                 div()
                                     .when(list, |path| path.flex_1())
                                     .truncate()
                                     .text_size(theme::TEXT_XS)
                                     .text_color(theme::FG_3)
-                                    .child(format!("Reported worktree: {path}")),
+                                    .children(
+                                        tile.worktree
+                                            .map(|path| format!("Reported worktree: {path}")),
+                                    ),
                             )
                         })
                         .child(
                             div()
                                 .flex_none()
+                                .when(list, |status| status.w(px(64.)).text_right())
                                 .text_size(theme::TEXT_XS)
                                 .text_color(if tile.up {
                                     theme::POSITIVE

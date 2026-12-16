@@ -4750,6 +4750,44 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn home_list_aligns_urls_across_mixed_worktrees_and_statuses(cx: &mut gpui::TestAppContext) {
+        use clast_browser_sdk::{DevServer, DevServerProject};
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                let servers = (0..3)
+                    .map(|i| DevServer {
+                        label: format!("Site {i}"),
+                        url: format!("http://localhost:300{i}"),
+                        up: i != 2,
+                        reported_worktree: (i == 0).then(|| "/projects/orchard".into()),
+                    })
+                    .collect();
+                shell.frame.dev_servers = DevServers::Available(vec![DevServerProject {
+                    project: None,
+                    servers,
+                }]);
+                shell.show_home(window, cx);
+                shell.choose_layout(home::Layout::List, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("home-url-0").unwrap();
+        for id in ["home-url-1", "home-url-2"] {
+            let row = cx.debug_bounds(id).unwrap();
+            assert_eq!(row.origin.x, first.origin.x);
+            assert_eq!(row.size.width, first.size.width);
+        }
+    }
+
+    #[gpui::test]
     fn home_reopens_in_list_mode_and_submits_once_to_chromium(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();
