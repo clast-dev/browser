@@ -1151,9 +1151,13 @@ impl Shell {
         let mut notice = None;
         self.edit_settings(PRESETS, window, cx, |dir| write(dir).map(|n| notice = n));
         if let Some(ui) = &mut self.settings
-            && notice.is_some()
+            && !ui.errors.contains_key(PRESETS)
         {
-            ui.preset_notice = notice;
+            // Only the change that replaces the values keeps an undo point.
+            ui.undo = None;
+            if notice.is_some() {
+                ui.preset_notice = notice;
+            }
             cx.notify();
         }
     }
@@ -1265,12 +1269,17 @@ impl Shell {
                     .border_b_1()
                     .border_color(theme::LINE)
                     .child(
-                        Button::new(SharedString::from(format!("preset-use-{i}")))
-                            .ghost()
+                        div()
+                            .id(SharedString::from(format!("preset-use-{i}")))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Use {}", entry.name))
                             .tab_stop(true)
-                            .accessibility_label(format!("Use {}", entry.name))
                             .flex_1()
-                            .justify_start()
+                            .py(px(4.))
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(|row| row.bg(theme::SURFACE_2))
+                            .focus_visible(|row| row.bg(theme::SURFACE_3))
                             .child(label)
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.replace_cursor(window, cx, |dir| {
@@ -1288,12 +1297,13 @@ impl Shell {
         );
         let controls = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .px(px(14.))
             .py(px(10.))
             .child(
-                div().flex_1().child(
+                div().flex_1().min_w(px(160.)).child(
                     Input::new(&ui.preset_name)
                         .small()
                         .bg(theme::BG)
