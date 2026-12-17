@@ -146,6 +146,7 @@ jobs:
         run: |
           programs=$(sed -nE 's/^ +`(-p [^ ]+ )?--test ([a-z_]+)`$/\2/p' "$RUNNER_TEMP/window.log" | sort -u)
           [ -n "$programs" ] || exit 0
+          mkdir -p "$CLAST_SHELL_CAPTURE_DIR"
           cargo run -q --manifest-path scripts/check/Cargo.toml -- window $programs
 
       - name: Upload captures
