@@ -20,6 +20,9 @@ use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSView, NSWindow};
 use objc2_foundation::NSString;
 use objc2_web_kit::WKWebView;
 
+#[path = "../support/first_tab.rs"]
+mod first_tab;
+
 const PROJECT: &str = "/work/shop";
 const SPACE: &str = "w7";
 /// Draws an id at load and counts on, so a reload shows.
@@ -211,6 +214,12 @@ async fn check(
     if !cx.read_entity(&env.shell, |shell, _| shell.sessions_open()) {
         env.act(cx, |shell, cx| shell.toggle_sessions(cx));
     }
+    // Home has no page; the person's own tab is opened explicitly.
+    first_tab::open_first_tab(cx, &env.shell, window.downcast::<Root>().unwrap()).await;
+    wait_for(cx, "the person's own tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.frame().active().map(|_| ()))
+    })
+    .await;
     // The start page lists this Mac's dev servers, which no capture should
     // show.
     let token = cx.read_entity(&env.shell, |shell, _| {

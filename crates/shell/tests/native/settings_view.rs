@@ -358,6 +358,10 @@ async fn check_settings_view(
         (tab_count(cx, &shell) == 0).then_some(())
     })
     .await;
+    // Closing the last tab rebuilds the window around Home. A click before
+    // that draw hit-tests the old frame and is lost on a slow runner.
+    cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
     gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-0-tabs").await;
 
     agent_apps_connect_and_fix(cx, window, &chrome, &shell).await;
@@ -686,15 +690,20 @@ async fn agent_cursor_follows_the_view(
 ) {
     let native = chrome.window().unwrap();
     let file = socket.parent().unwrap().join(AGENT_CURSOR_FILE);
-    let (client, tab) = runtime
-        .spawn(async move {
-            let mut client = client;
-            let tab = client.open_tab(Some(PAD)).await.unwrap();
-            client.select_tab(&tab).await.unwrap();
-            (client, tab)
-        })
-        .await
-        .unwrap();
+    let select = runtime.spawn(async move {
+        let mut client = client;
+        let tab = client.open_tab(Some(PAD)).await.unwrap();
+        client.select_tab(&tab).await.unwrap();
+        (client, tab)
+    });
+    // Selecting waits for a draw to mount the view, and the hosted Mac's
+    // window may not draw on its own before the wait ends.
+    while !select.is_finished() {
+        cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        delay(cx, Duration::from_millis(50)).await;
+    }
+    let (client, tab) = select.await.unwrap();
     wait_for(cx, "the pad tab to be active", |cx| {
         cx.read_entity(shell, |shell, _| {
             shell

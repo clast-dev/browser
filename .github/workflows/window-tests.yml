@@ -134,6 +134,28 @@ jobs:
               | sort -u | head -n 50 || true
             echo 'END_OF_FAILED'
           } >> "$GITHUB_OUTPUT"
+
+      # A failure seen only on the hosted Mac needs its screen. The failed
+      # programs run again and save their captures; other programs change
+      # their steps when capturing, so the first run does not.
+      - name: Captures of the failed programs
+        if: failure()
+        continue-on-error: true
+        env:
+          CLAST_SHELL_CAPTURE_DIR: ${{ runner.temp }}/captures
+        run: |
+          programs=$(sed -nE 's/^ +`(-p [^ ]+ )?--test ([a-z_]+)`$/\2/p' "$RUNNER_TEMP/window.log" | sort -u)
+          [ -n "$programs" ] || exit 0
+          mkdir -p "$CLAST_SHELL_CAPTURE_DIR"
+          cargo run -q --manifest-path scripts/check/Cargo.toml -- window $programs
+
+      - name: Upload captures
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: window-captures
+          path: ${{ runner.temp }}/captures
+          if-no-files-found: ignore
     outputs:
       failed: ${{ steps.failed.outputs.list }}
 
