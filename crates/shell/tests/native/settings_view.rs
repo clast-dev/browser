@@ -690,18 +690,20 @@ async fn agent_cursor_follows_the_view(
 ) {
     let native = chrome.window().unwrap();
     let file = socket.parent().unwrap().join(AGENT_CURSOR_FILE);
-    let (client, tab) = runtime
-        .spawn(async move {
-            let mut client = client;
-            let tab = client.open_tab(Some(PAD)).await.unwrap();
-            // Selecting needs a live view, which a slow runner may not have
-            // mounted yet; a snapshot wakes it.
-            client.snapshot(&tab).await.unwrap();
-            client.select_tab(&tab).await.unwrap();
-            (client, tab)
-        })
-        .await
-        .unwrap();
+    let select = runtime.spawn(async move {
+        let mut client = client;
+        let tab = client.open_tab(Some(PAD)).await.unwrap();
+        client.select_tab(&tab).await.unwrap();
+        (client, tab)
+    });
+    // Selecting waits for a draw to mount the view, and the hosted Mac's
+    // window may not draw on its own before the wait ends.
+    while !select.is_finished() {
+        cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        delay(cx, Duration::from_millis(50)).await;
+    }
+    let (client, tab) = select.await.unwrap();
     wait_for(cx, "the pad tab to be active", |cx| {
         cx.read_entity(shell, |shell, _| {
             shell
