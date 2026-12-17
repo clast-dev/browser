@@ -694,6 +694,9 @@ async fn agent_cursor_follows_the_view(
         .spawn(async move {
             let mut client = client;
             let tab = client.open_tab(Some(PAD)).await.unwrap();
+            // Selecting needs a live view, which a slow runner may not have
+            // mounted yet; a snapshot wakes it.
+            client.snapshot(&tab).await.unwrap();
             client.select_tab(&tab).await.unwrap();
             (client, tab)
         })
