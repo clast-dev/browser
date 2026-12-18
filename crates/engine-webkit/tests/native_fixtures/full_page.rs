@@ -89,6 +89,34 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
     }
     // SAFETY: as above.
     unsafe { view.setPageZoom(1.0) };
+
+    // An element capture records its crop in document coordinates, as
+    // Chromium does, so a scroll between two captures keeps them comparable.
+    eval(
+        run_loop,
+        &view,
+        "document.body.insertAdjacentHTML('beforeend', '<button style=\"position: absolute; \
+         top: 900px; left: 20px; width: 120px; height: 30px\">Probe</button>'); ''",
+    );
+    let probe = {
+        let (context, tab) = (context.clone(), tab.clone());
+        let page = run_on_worker(runtime, run_loop, async move {
+            context.snapshot(&tab).await.unwrap().text
+        });
+        let line = page.lines().find(|l| l.contains("\"Probe\"")).unwrap();
+        super::ref_of(line).to_owned()
+    };
+    let mut crops = Vec::new();
+    for scroll in [600, 700] {
+        eval(run_loop, &view, &format!("scrollTo(0, {scroll}); ''"));
+        let (context, tab, probe) = (context.clone(), tab.clone(), probe.clone());
+        let shot = run_on_worker(runtime, run_loop, async move {
+            context.screenshot(&tab, &Area::Element(probe)).await
+        })
+        .expect("capture the probe");
+        crops.push(shot.geometry.expect("WebKit measures the crop").crop);
+    }
+    assert_eq!(crops, [[20.0, 900.0, 120.0, 30.0]; 2]);
     window.close();
     println!("full-page screenshots passed");
 }

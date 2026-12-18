@@ -242,6 +242,10 @@ enum ElementBox {
         frame: Frame,
         content: Option<[f64; 4]>,
         pointer: Option<[f64; 3]>,
+        /// The page's scroll offset, which places a viewport crop in the
+        /// document as Chromium records it.
+        #[serde(default)]
+        scroll: Option<[f64; 2]>,
     },
     Stale,
     Hidden,
@@ -264,7 +268,7 @@ const ELEMENT_BOX: &str = "(node, scroll) => {
     const c = boxOf(node, false);
     const content = transformedBy(node) || node.ownerDocument !== document
         ? null : [c.left, c.top, c.width, c.height];
-    return { status: 'ok', frame, content };
+    return { status: 'ok', frame, content, scroll: [scrollX, scrollY] };
 }";
 
 fn element_screenshot(
@@ -295,12 +299,13 @@ fn element_screenshot(
     let after = measurement(false);
     evaluate_script(view, &before, move |result| {
         let document_box = result.and_then(|json| parse(&json));
-        let (frame, content, pointer) = match document_box {
+        let (frame, content, pointer, scroll) = match document_box {
             Ok(ElementBox::Ok {
                 frame,
                 content,
                 pointer,
-            }) => (frame, content, pointer),
+                scroll,
+            }) => (frame, content, pointer, scroll),
             Ok(ElementBox::Stale) if previously_issued => {
                 return finish(Err(EngineError::StaleRef(reference)));
             }
@@ -373,6 +378,12 @@ fn element_screenshot(
                             })
                         {
                             png.geometry = None;
+                        }
+                        // Record the crop in document coordinates, so a
+                        // scroll between two captures keeps them comparable.
+                        if let (Some(geometry), Some([sx, sy])) = (&mut png.geometry, scroll) {
+                            geometry.crop[0] += sx;
+                            geometry.crop[1] += sy;
                         }
                         let content = if recording {
                             Some([0.0, 0.0, crop.size.width, crop.size.height])
