@@ -4636,13 +4636,15 @@ impl Context for ChromiumContext {
                 json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
             params["captureBeyondViewport"] = json!(true);
         }
-        let shot = self.call(&tab, "Page.captureScreenshot", params).await?;
-        if tab.revision.get() != revision {
+        let left = || tab.revision.get() != revision;
+        let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),
                 _ => EngineError::Engine("page navigated during screenshot; retry".into()),
             });
         }
+        let shot = shot.expect("the page is still the one captured")?;
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
@@ -5060,6 +5062,21 @@ impl Context for ChromiumContext {
     }
 }
 
+/// What `capture` answers, or `None` once the page has `left`: Chromium
+/// never answers a capture whose page was replaced, and the tab's other
+/// captures and presses wait for it.
+async fn unless_left<T>(left: impl Fn() -> bool, capture: impl Future<Output = T>) -> Option<T> {
+    let mut capture = std::pin::pin!(capture);
+    loop {
+        tokio::select! {
+            shot = &mut capture => return Some(shot),
+            () = tokio::time::sleep(Duration::from_millis(25)) => if left() {
+                return None;
+            }
+        }
+    }
+}
+
 /// Hands screencast frames to `sender`, the newest replacing any unread,
 /// until the receiver is dropped or the tab is gone; then stops the
 /// screencast. Each frame is acknowledged once taken: Chromium sends the
@@ -5195,8 +5212,14 @@ async fn stream_frames(
                     false => {
                         let (cdp, session) = (cdp.clone(), session.clone());
                         let (done, shot) = tokio::sync::oneshot::channel();
+                        let tab = tab.clone();
                         tokio::spawn(async move {
-                            let shot = scaled_shot(&cdp, &session, css, scale).await;
+                            let left = || {
+                                tab.upgrade()
+                                    .is_none_or(|tab| tab.revision.get() != revision)
+                            };
+                            let shot = scaled_shot(&cdp, &session, css, scale);
+                            let shot = unless_left(left, shot).await.flatten();
                             drop(capturing);
                             let _ = done.send(shot);
                         });

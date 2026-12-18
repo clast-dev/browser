@@ -2,7 +2,7 @@
 //! reach the page as one gesture, HTML5 drag and drop included, and a
 //! hover reports the cursor the page shows there.
 
-use clast_browser_engine::{Context, DriveInput, Driven, Engine, EngineError, TabId};
+use clast_browser_engine::{Area, Context, DriveInput, Driven, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -234,4 +234,33 @@ async fn back_and_forward_move_through_the_history() {
         matches!(end, Err(EngineError::NavigationFailed(_))),
         "{end:?}"
     );
+}
+
+/// #408: a capture under way when a history step replaces the page gets no
+/// answer from Chromium. It must not hold up the input after it.
+#[tokio::test]
+async fn a_history_step_during_a_capture_holds_nothing_up() {
+    use std::time::{Duration, Instant};
+    let (_chromium, context, tab) = open().await;
+    for round in 0..60 {
+        for title in ["one", "two"] {
+            let url = format!("data:text/html,<h1 style='font-size:120px'>{title}</h1>");
+            context.navigate(&tab, &url).await.unwrap();
+        }
+        let began = Instant::now();
+        let capture = async {
+            tokio::time::sleep(Duration::from_millis(round % 6)).await;
+            let _ = context.screenshot(&tab, &Area::Viewport).await;
+        };
+        let steps = async {
+            context.drive(&tab, &DriveInput::Back).await.unwrap();
+            context.drive(&tab, &DriveInput::Forward).await
+        };
+        let (_, forward) = tokio::join!(capture, steps);
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(5) && forward.is_ok(),
+            "round {round}: {took:?}, {forward:?}"
+        );
+    }
 }
