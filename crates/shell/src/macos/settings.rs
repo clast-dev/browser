@@ -241,9 +241,8 @@ impl Shell {
         if !self.show_settings(window, cx) {
             return;
         }
-        self.select_settings_section(entry.section, cx);
+        self.open_settings_section(entry.section, window, cx);
         let ui = self.settings.as_mut().unwrap();
-        show(&ui.search, "", window, cx);
         if let Target::Knob(_, name) = entry.target
             && !matches!(name, "size_px" | "glide_speed")
         {
@@ -698,6 +697,21 @@ impl Shell {
         }
     }
 
+    fn open_settings_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if section == Section::Import {
+            self.prepare_cookie_import(window, cx);
+        }
+        if let Some(ui) = &self.settings {
+            show(&ui.search, "", window, cx);
+        }
+        self.select_settings_section(section, cx);
+    }
+
     /// The sidebar's section list while the view is open.
     pub(super) fn settings_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let collapsed = self.sidebar_collapsed;
@@ -741,13 +755,7 @@ impl Shell {
                     )
                     .when(!collapsed, |row| row.child(label))
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        if section == Section::Import {
-                            shell.prepare_cookie_import(window, cx);
-                        }
-                        if let Some(ui) = &shell.settings {
-                            show(&ui.search, "", window, cx);
-                        }
-                        shell.select_settings_section(section, cx);
+                        shell.open_settings_section(section, window, cx);
                     }))
             }))
     }
