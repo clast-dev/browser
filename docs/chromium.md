@@ -36,6 +36,10 @@ Reopening Chromium restores persistent cookies and site storage from
 and session cookies can be lost when the process exits.
 
 The app renders Chromium frames and sends input directly to the engine.
+The tab's viewport is the page area in points, at the display's pixels per
+point. Both follow when you resize the window or move it to another display,
+once no mouse button is down. Frames are at most 3840 pixels on their longer
+side, so a larger page area is scaled up from that.
 The agent service has no token for these tabs. WebKit sign-ins, saved
 login tools, notes and the Web Inspector stay with WebKit. Use **Back to
 WebKit** to leave a Chromium tab running. Close it with ⌘W. Personal

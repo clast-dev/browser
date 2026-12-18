@@ -1884,7 +1884,7 @@ continue a drive: from a connection that does not drive the tab (evicted by
 another driver, handed back) they are refused and never take it; a `down`, a
 `click` or a key takes it. Chromium's screencast stays at CSS size, so at a
 scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
-2×, and a viewport over 960 CSS px at 2× is scaled down to fit 1920 px. While
+2×, and a viewport over 1920 CSS px at 2× is scaled down to fit 3840 px. While
 the button is down the stream sends the screencast's 1× frames instead,
 because a screenshot taken during an HTML5 drag left the page's pointer events
 dead after the drop; the view is blurrier during a drag and sharp again after

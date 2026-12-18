@@ -1943,6 +1943,9 @@ impl Shell {
         let frame = self.shown_frame().filter(|_| !viewing).cloned();
         let drive = self.watch_drive().cloned();
         let driving = self.driving();
+        let personal = self.watching.as_ref().is_some_and(|w| w.personal);
+        self.watch_view
+            .tell_view(window, bounds, drive.as_ref().filter(|_| personal));
         self.watch_view
             .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
         self.layout_private_webkit(window, bounds, viewing);

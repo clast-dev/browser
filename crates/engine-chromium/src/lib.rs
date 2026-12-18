@@ -520,6 +520,14 @@ const MAX_RECORDING: u64 = 256 << 20;
 const RECORDING_QUALITY: u32 = 70;
 const RECORDING_MAX_SIDE: u32 = 1920;
 
+/// Frames of a tab a person watches fit this size in device pixels: a
+/// 1920 pt wide view on a Retina display.
+const STREAM_MAX_SIDE: u32 = 3840;
+
+/// Longest a call waits for the page to take the size of its view
+/// ([`ChromiumContext::set_view`]).
+const VIEW_WAIT: Duration = Duration::from_secs(1);
+
 pub struct Chromium {
     browser: Browser,
     /// Launched with [`LaunchOptions::profile`]: contexts are its default one.
@@ -1016,6 +1024,10 @@ struct Tab {
     /// `None` is the tab's own. While there is one, the frame stream takes
     /// screenshots.
     scaled: std::sync::Mutex<Option<Scaled>>,
+    /// The CSS size a person's view gave the tab
+    /// ([`ChromiumContext::set_view`]), which its window takes back
+    /// once a density override ends.
+    view_size: std::sync::Mutex<Option<[f64; 2]>>,
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
@@ -2003,6 +2015,7 @@ impl Shared {
             button: Default::default(),
             after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
+            view_size: std::sync::Mutex::new(None),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
@@ -2398,6 +2411,34 @@ impl Shared {
         *tab.world.lock().await = None;
     }
 
+    /// Sizes the tab's window, which is its viewport without an override.
+    async fn size_window(&self, tab: &Tab, css: [f64; 2]) -> Result<()> {
+        let target = json!({ "targetId": tab.target });
+        let window = self.cdp.call(None, "Browser.getWindowForTarget", target);
+        let window = window.await.map_err(engine)?["windowId"].clone();
+        let bounds = json!({
+            "windowId": window,
+            "bounds": { "width": css[0], "height": css[1] },
+        });
+        let set = self.cdp.call(None, "Browser.setWindowBounds", bounds);
+        set.await.map_err(engine).map(drop)
+    }
+
+    /// Waits for the page to take a new size, which it does a frame or two
+    /// after the call that set it, so the next frame and the next input use
+    /// the new layout. It gives up after [`VIEW_WAIT`].
+    async fn viewport_becomes(&self, tab: &Tab, css: [f64; 2]) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + VIEW_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            let [width, height, ..] = self.viewport_sample(tab).await?;
+            if [width, height] == css {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
     /// Renders the tab at `scaled`'s density, or at its own for `None`
     /// ([`DriveInput::Scale`]). The override names the viewport's own CSS
     /// size, so only the density changes (a size of 0, which also keeps
@@ -2438,6 +2479,10 @@ impl Shared {
                 match self.call(tab, method, json!({})).await {
                     Err(EngineError::DialogOpen(_)) => self.after_dialog(tab, method, json!({})),
                     cleared => drop(cleared?),
+                }
+                let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(css) = view {
+                    self.size_window(tab, css).await?;
                 }
             }
         }
@@ -3057,6 +3102,25 @@ impl PageDiscovery {
 }
 
 impl ChromiumContext {
+    /// Lays `tab` out for the view that shows it (#397): a viewport of
+    /// `css` CSS pixels at `scale` pixels each, instead of the launch size
+    /// stretched over the view. It stays until the next call.
+    pub async fn set_view(&self, tab: &TabId, css: [f64; 2], scale: f64) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let css = css.map(|side| side.round().max(1.0));
+        *tab.view_size.lock().unwrap_or_else(|e| e.into_inner()) = Some(css);
+        // An override names the viewport's size too, and the window keeps
+        // its own under it: it takes this one when the override ends.
+        let scaled = (scale != 1.0).then_some(Scaled { scale, css });
+        let was = *tab.scaled.lock().unwrap_or_else(|e| e.into_inner());
+        match (was, scaled) {
+            (None, None) => self.size_window(&tab, css).await?,
+            _ if was == scaled => return Ok(()),
+            _ => self.set_density(&tab, scaled).await?,
+        }
+        self.viewport_becomes(&tab, css).await
+    }
+
     pub async fn discover_pages(&self) -> Result<PageDiscovery> {
         let events = self.cdp.subscribe();
         self.cdp
@@ -3194,7 +3258,13 @@ impl ChromiumContext {
                 }),
             };
             let tab = self.tab(tab).await?;
-            return self.set_density(&tab, scaled).await.map(|()| Driven::Done);
+            self.set_density(&tab, scaled).await?;
+            let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+            if let (None, Some(css)) = (scaled, view) {
+                // A dialog may be open: the density still ends after it.
+                let _ = self.viewport_becomes(&tab, css).await;
+            }
+            return Ok(Driven::Done);
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
@@ -4934,8 +5004,8 @@ impl Context for ChromiumContext {
             json!({
                 "format": "jpeg",
                 "quality": RECORDING_QUALITY,
-                "maxWidth": RECORDING_MAX_SIDE,
-                "maxHeight": RECORDING_MAX_SIDE,
+                "maxWidth": STREAM_MAX_SIDE,
+                "maxHeight": STREAM_MAX_SIDE,
             }),
         )
         .await?;
@@ -5191,12 +5261,12 @@ const SHOT_BUDGET: Duration = Duration::from_millis(300);
 const UNSCALE_WAIT: Duration = Duration::from_secs(1);
 
 /// The viewport of `css` size as a JPEG at the tab's device scale `scale`,
-/// shrunk to fit [`RECORDING_MAX_SIDE`]; `None` when the page cannot be
+/// shrunk to fit [`STREAM_MAX_SIDE`]; `None` when the page cannot be
 /// captured now (a dialog, a page between documents): the frame is skipped.
 async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Option<Vec<u8>> {
     let longest = css[0].max(css[1]) * scale;
     let mut params = json!({ "format": "jpeg", "quality": RECORDING_QUALITY });
-    if longest > f64::from(RECORDING_MAX_SIDE) {
+    if longest > f64::from(STREAM_MAX_SIDE) {
         // A clip is in document coordinates: it starts at the viewport's
         // own corner, which a scrolled page has moved.
         let metrics = cdp
@@ -5209,7 +5279,7 @@ async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Opt
         };
         let clip = json!({
             "x": at("pageX")?, "y": at("pageY")?, "width": css[0], "height": css[1],
-            "scale": f64::from(RECORDING_MAX_SIDE) / longest,
+            "scale": f64::from(STREAM_MAX_SIDE) / longest,
         });
         params["clip"] = clip;
     }

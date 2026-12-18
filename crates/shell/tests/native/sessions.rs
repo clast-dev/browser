@@ -830,6 +830,59 @@ async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answe
     .await;
 }
 
+/// #397: a personal Chromium tab has a pixel for every pixel of the view
+/// showing it, so it is as sharp as a WebKit view: when shown, after the
+/// window is resized, and on a display of another density.
+async fn fills_the_view(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    let sharp = async |cx: &mut AsyncApp, label: &str| {
+        wait_for(cx, label, |cx| {
+            let view = watch_view(native)?.bounds().size;
+            let scale = native.backingScaleFactor();
+            let want = [view.width, view.height].map(|side| side.round() * scale);
+            let frame = cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned())?;
+            let (width, height) = clast_browser_movie::jpeg_size(&frame)?;
+            ([f64::from(width), f64::from(height)] == want).then_some(want)
+        })
+        .await
+    };
+    let shown = sharp(cx, "a frame with the view's pixels").await;
+    let home = native.frame();
+    let mut smaller = home;
+    smaller.size.width -= 120.0;
+    smaller.size.height -= 80.0;
+    native.setFrame_display(smaller, true);
+    let resized = sharp(cx, "a frame with the resized view's pixels").await;
+    assert!(resized[0] < shown[0] && resized[1] < shown[1]);
+    native.setFrame_display(home, true);
+    assert_eq!(sharp(cx, "the first size again").await, shown);
+
+    let here = native.backingScaleFactor();
+    let screens = NSScreen::screens(MainThreadMarker::new().unwrap());
+    let Some(other) = screens.iter().find(|s| s.backingScaleFactor() != here) else {
+        println!("skipped: no display of another density");
+        return;
+    };
+    let origin = other.frame().origin;
+    native.setFrameOrigin(NSPoint::new(origin.x + 40.0, origin.y + 40.0));
+    wait_for(cx, "the window on the other display", |_| {
+        (native.backingScaleFactor() != here).then_some(())
+    })
+    .await;
+    let moved = sharp(cx, "a frame at the other display's density").await;
+    println!("personal Chromium pixels: {shown:?} at {here}x, {moved:?} on the other display");
+    // The frame arrives before AppKit draws it.
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, "personal-chromium-other-display");
+    native.setFrameOrigin(home.origin);
+    wait_for(cx, "the window back on its display", |_| {
+        (native.backingScaleFactor() == here).then_some(())
+    })
+    .await;
+    sharp(cx, "a frame back at the first density").await;
+}
+
 async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, state_dir: &Path) {
     use objc2_foundation::{NSNotFound, NSRange};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -938,6 +991,7 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
         .timer(Duration::from_millis(300))
         .await;
     capture(native, "personal-chromium");
+    fills_the_view(cx, env, native).await;
     other_engine(cx, env, native, "Cancel").await;
     assert!(cx.read_entity(&env.shell, |shell, cx| {
         shell.address_text(cx).ends_with("#hi")

@@ -77,7 +77,7 @@ impl FrameSlot {
 }
 
 /// What the watch view sends its stream for the person.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum DriveCommand {
     Input(DriveInput),
     /// Copies the page's selection to the Mac clipboard; `done` is set
@@ -98,6 +98,13 @@ pub(super) enum DriveCommand {
     /// renders at it from the person's next press until the hand back, so
     /// the frames are sharp (#15).
     Density(f64),
+    /// The page area showing the tab: its size in points and its display's
+    /// pixels per point. A personal tab is laid out for it (#397); an
+    /// agent's keeps the viewport its agent works in.
+    View {
+        size: [f64; 2],
+        scale: f64,
+    },
     /// The count of [`popup::dismiss`]es as the inputs after it were sent:
     /// a popup one of them answers is shown only while no later dismiss
     /// (a press elsewhere) has come.
@@ -115,6 +122,11 @@ fn coalesce(
     let mut batch = vec![first];
     while let Ok(next) = queued.try_recv() {
         let next = match (batch.last_mut(), next) {
+            // Only the newest size of a window being resized counts.
+            (Some(last @ DriveCommand::View { .. }), next @ DriveCommand::View { .. }) => {
+                *last = next;
+                continue;
+            }
             (Some(DriveCommand::Input(last)), DriveCommand::Input(next)) => {
                 match merge(last, next) {
                     Some(next) => DriveCommand::Input(next),
@@ -332,6 +344,7 @@ impl Stream {
                                     .display(scale.clamp(1.0, clast_browser_sdk::MAX_DRIVE_SCALE));
                                 None
                             }
+                            (DriveCommand::View { .. }, _) => None,
                             (DriveCommand::Input(input), None) if !takes_the_tab(&input) => None,
                             // A pick for a popup this drive no longer has open.
                             (DriveCommand::Input(input), _) if !open_popup.admits(&input) => None,
@@ -555,6 +568,9 @@ impl Watching {
 #[derive(Default)]
 pub(super) struct WatchView {
     shown: Option<Shown>,
+    /// The stream last told its page area, and what it was told
+    /// ([`DriveCommand::View`]).
+    viewed: Option<(mpsc::UnboundedSender<DriveCommand>, DriveCommand)>,
     keys: Rc<KeyState>,
 }
 
@@ -935,6 +951,34 @@ impl Drop for InputMonitor {
 }
 
 impl WatchView {
+    /// Tells a personal tab's stream the page area it shows in, when
+    /// either changed; `drive` is `None` for any other. It goes ahead of the
+    /// first frame, so the page is laid out for it.
+    pub(super) fn tell_view(
+        &mut self,
+        window: &Window,
+        slot: Bounds<Pixels>,
+        drive: Option<&mpsc::UnboundedSender<DriveCommand>>,
+    ) {
+        let Some(drive) = drive else {
+            self.viewed = None;
+            return;
+        };
+        let size = [slot.size.width, slot.size.height].map(|side| f64::from(f32::from(side)));
+        if size.iter().any(|side| *side < 1.0) {
+            return;
+        }
+        let scale = f64::from(window.scale_factor());
+        let view = DriveCommand::View { size, scale };
+        let told = self
+            .viewed
+            .as_ref()
+            .is_some_and(|(to, told)| to.same_channel(drive) && *told == view);
+        if !told && drive.send(view.clone()).is_ok() {
+            self.viewed = Some((drive.clone(), view));
+        }
+    }
+
     /// Shows `frame` over the page area's `slot`, sending the person's
     /// input there to `drive`, or removes the view. Scrolls go to the page
     /// only while the person is `driving` it.
@@ -1374,6 +1418,27 @@ mod tests {
             ]
         );
         assert!(queued.try_recv().is_err(), "the queue is drained");
+    }
+
+    #[test]
+    fn a_window_resize_folds_to_its_last_size_and_keeps_its_place() {
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        let view = |width| DriveCommand::View {
+            size: [width, 700.0],
+            scale: 2.0,
+        };
+        for command in [
+            view(910.0),
+            view(920.0),
+            input(moved(1.0, false)),
+            view(930.0),
+        ] {
+            queue.send(command).unwrap();
+        }
+        assert_eq!(
+            coalesce(view(900.0), &mut queued),
+            [view(920.0), input(moved(1.0, false)), view(930.0)]
+        );
     }
 
     #[test]

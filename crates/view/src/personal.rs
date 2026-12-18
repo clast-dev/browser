@@ -31,6 +31,12 @@ impl PersonalContext {
         self.0.frames(tab).await
     }
 
+    /// Lays the tab out for the view showing it: its size in points and
+    /// the display's pixels per point.
+    pub async fn set_view(&self, tab: &TabId, css: [f64; 2], scale: f64) -> EngineResult<()> {
+        self.0.set_view(tab, css, scale).await
+    }
+
     pub async fn tab_info(&self, tab: &TabId) -> EngineResult<TabInfo> {
         self.0.tab_info(tab).await
     }
