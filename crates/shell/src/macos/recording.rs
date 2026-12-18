@@ -196,11 +196,10 @@ impl Shell {
         )
     }
 
-    pub(super) fn record_button(&self, tab: Tab, cx: &mut Context<Self>) -> Button {
-        Button::new("record-element")
+    pub(super) fn record_button(&self, tab: Tab, cx: &mut Context<Self>) -> Stateful<Div> {
+        let button = Button::new("record-element")
             .small()
             .label("Record element")
-            .tooltip("Private MOV or animated PNG · no audio · up to 60 seconds")
             .disabled(
                 !self.can_act() || !self.recording.status.is_empty() || self.watched().is_some(),
             )
@@ -214,26 +213,33 @@ impl Shell {
                 };
                 let target = (reference.clone(), *revision);
                 shell.begin_clip(tab.clone(), None, Some(target), cx);
-            }))
+            }));
+        hinted(
+            "record-element-hint",
+            "Private MOV or animated PNG · no audio · up to 60 seconds",
+            Place::Toolbar,
+            button,
+        )
     }
 
-    pub(super) fn clip_picker(&self, watch: &Watching, cx: &mut Context<Self>) -> Button {
-        Button::new("pick-clip")
+    pub(super) fn clip_picker(&self, watch: &Watching, cx: &mut Context<Self>) -> Stateful<Div> {
+        let hint = if watch.driving {
+            "Hand back control before picking"
+        } else {
+            "Pick an element to record privately for up to 60 seconds"
+        };
+        let button = Button::new("pick-clip")
             .ghost()
             .size(px(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::SquareMousePointer)
             .accessibility_label("Pick element to record")
-            .tooltip(if watch.driving {
-                "Hand back control before picking"
-            } else {
-                "Pick an element to record privately for up to 60 seconds"
-            })
             .disabled(watch.driving || !self.recording.status.is_empty())
             .on_click(cx.listener(|shell, _, _, cx| {
                 if let Some(watch) = &shell.watching {
                     shell.begin_clip(watch.tab.clone(), Some(watch.session.clone()), None, cx);
                 }
-            }))
+            }));
+        hinted("pick-clip-hint", hint, Place::Toolbar, button)
     }
 
     fn begin_clip(

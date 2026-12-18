@@ -125,14 +125,22 @@ pub(super) fn show(
     }
 }
 
-/// Shows a menu of `titles` with its top right at `top_right` (from the
-/// top left of `view`), over the page, which hides a GPUI popover.
+/// The corner of a [`show_list`] menu that sits at its point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Corner {
+    TopLeft,
+    TopRight,
+}
+
+/// Shows a menu of `items` (title, enabled) with its `corner` at `at` (from
+/// the top left of `view`), over the page, which hides a GPUI popover.
 /// `picked` gets the index the person chose once the menu closes, and
 /// nothing when they dismissed it.
 pub(super) fn show_list(
-    titles: Vec<String>,
+    items: Vec<(String, bool)>,
     view: Retained<NSView>,
-    top_right: NSPoint,
+    at: NSPoint,
+    corner: Corner,
     picked: oneshot::Sender<usize>,
 ) {
     let menu = move || {
@@ -140,7 +148,7 @@ pub(super) fn show_list(
         let picker = Picker::new(mtm);
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        for (index, title) in titles.iter().enumerate() {
+        for (index, (title, enabled)) in items.iter().enumerate() {
             let item = menu_item(mtm, title);
             // SAFETY: `pick:` is the picker's own method, taking the item.
             unsafe {
@@ -148,13 +156,17 @@ pub(super) fn show_list(
                 item.setTarget(Some(&picker));
             }
             item.setTag(index as isize);
+            item.setEnabled(*enabled);
             menu.addItem(&item);
         }
-        let x = (top_right.x - menu.size().width).max(0.);
+        let x = match corner {
+            Corner::TopLeft => at.x,
+            Corner::TopRight => (at.x - menu.size().width).max(0.),
+        };
         let y = if view.isFlipped() {
-            top_right.y
+            at.y
         } else {
-            view.bounds().size.height - top_right.y
+            view.bounds().size.height - at.y
         };
         MENU.set(Some(menu.clone()));
         menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(&view));

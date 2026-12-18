@@ -162,7 +162,8 @@ impl Shell {
                     let right = view.bounds().size.width - BAR_INSET;
                     let at = NSPoint::new(right, f64::from(click.position().y));
                     let (picked, chosen) = oneshot::channel();
-                    popup::show_list(rest.clone(), view.retain(), at, picked);
+                    let items = rest.iter().map(|name| (name.clone(), true)).collect();
+                    popup::show_list(items, view.retain(), at, popup::Corner::TopRight, picked);
                     let rest = rest.clone();
                     cx.spawn(async move |shell, cx| {
                         let Ok(index) = chosen.await else {
