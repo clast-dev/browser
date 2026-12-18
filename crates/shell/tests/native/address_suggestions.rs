@@ -697,6 +697,9 @@ async fn check(
     } else {
         env.chrome.bounds().size.height - 22.
     };
+    // A click only finds the field once Settings has been drawn.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
     click_at(&env.chrome, env.chrome.bounds().size.width - 130., y);
     // The newly focused field installs its input handler when it draws.
     cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
