@@ -687,6 +687,160 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
         mounted_hint(&content).is_none().then_some(())
     })
     .await;
+    if surface != "empty" {
+        // The row's card gives way to the hint of the button in the row.
+        hover_until(cx, env, &content, (100., 414.), "the row's card", |hint| {
+            hint.contains("Tabs:")
+        })
+        .await;
+        hover_until(cx, env, &content, (181., 414.), "the End hint", |hint| {
+            hint == "End session"
+        })
+        .await;
+        // SAFETY: AppKit owns the superview on the main thread.
+        let chrome = unsafe { mounted_hint(&content).unwrap().superview() }.unwrap();
+        let class = objc2::runtime::AnyClass::get(c"ClastSidebarHint").unwrap();
+        let cards = chrome.subviews();
+        let cards = cards.iter().filter(|view| view.isKindOfClass(class));
+        assert_eq!(cards.count(), 1, "{surface}: the row's card stays");
+        capture_settled(cx, native, &format!("{surface}-end")).await;
+    }
+    // Buttons whose own tooltip the page would cover.
+    let width = content.bounds().size.width as f32;
+    for (name, x, y, expected) in [
+        ("back", 254., 22., "Back"),
+        ("control", width - 90., 22., "Take control"),
+        ("notes", width - 26., 22., "Show notes"),
+        ("home", 100., 58., "Home"),
+    ] {
+        let card = hover_until(cx, env, &content, (x, y), expected, |hint| hint == expected).await;
+        // SAFETY: AppKit owns the superview on the main thread.
+        let siblings = unsafe { card.superview() }.unwrap().subviews();
+        assert_eq!(
+            siblings.lastObject().as_deref(),
+            Some(&*card),
+            "{surface}-{name}: the page or another view covers the hint"
+        );
+        let frame = card.frame();
+        assert!(frame.origin.x >= 0., "{surface}-{name}: {frame:?}");
+        assert!(frame.origin.x + frame.size.width <= f64::from(width));
+        capture_settled(cx, native, &format!("{surface}-{name}")).await;
+        hover(cx, 600., 300.);
+        wait_for(cx, "the button's hint to go", |_| {
+            mounted_hint(&content).is_none().then_some(())
+        })
+        .await;
+    }
+}
+
+/// Hover `at` until a hint that `wanted` accepts shows; returns its card.
+/// The person's own pointer crossing the window ends the hover, so it is
+/// made again every second.
+async fn hover_until(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    content: &NSView,
+    at: (f32, f32),
+    label: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Retained<NSView> {
+    let mut polls = 0;
+    wait_for(cx, label, |cx| {
+        if polls % 40 == 0 {
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+            })
+            .unwrap();
+        }
+        polls += 1;
+        wanted(&hint_label(content)?)
+            .then(|| mounted_hint(content))
+            .flatten()
+    })
+    .await
+}
+
+/// [`capture`] once the hint has faded in.
+async fn capture_settled(cx: &mut AsyncApp, native: &NSWindow, name: &str) {
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        capture(native, name);
+    }
+}
+
+/// What the hint on screen says.
+fn hint_label(content: &NSView) -> Option<String> {
+    let card = mounted_hint(content).filter(|card| !card.isHidden())?;
+    let parts = card.subviews();
+    let label = parts
+        .iter()
+        .find_map(|part| part.downcast::<NSTextField>().ok())?;
+    Some(label.stringValue().to_string())
+}
+
+/// Right-click the tab row at `y` and pick `pick`, the menu's only item.
+/// A native menu is a window above every view of this one.
+async fn pick_in_tab_menu(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    native: &NSWindow,
+    y: f32,
+    key: &'static [(&'static str, u16)],
+    pick: &'static str,
+) {
+    let items = type_into_next_menu(native, key, pick);
+    cx.update_window(env.window.into(), |_, window, cx| {
+        let position = gpui::point(gpui::px(150.), gpui::px(y));
+        window.simulate_mouse_move(position, cx);
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    wait_for(cx, "the tab's menu", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(items.take(), [pick]);
+}
+
+/// Take the only tab from its row's menu and hand it back.
+async fn check_tab_menu(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    for (key, pick, taken) in [
+        (&[("t", 17)], "Take control", true),
+        (&[("h", 4)], "Hand back", false),
+    ] {
+        // The person's click elsewhere dismisses a menu before its pick.
+        let mut landed = false;
+        for attempt in 1..=3 {
+            pick_in_tab_menu(cx, env, native, 105., key, pick).await;
+            for _ in 0..120 {
+                landed = cx.read_entity(&env.shell, |shell, _| {
+                    shell.frame().tabs().iter().any(|tab| tab.held_by_you) == taken
+                });
+                if landed {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            if landed {
+                break;
+            }
+            eprintln!("{pick} did not land, attempt {attempt}");
+        }
+        assert!(landed, "{pick} from the tab's menu never landed");
+    }
+    println!("ok a_tab_rows_menu_is_native_and_its_pick_lands");
 }
 
 async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine: &str) {
@@ -1199,6 +1353,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
         check_hints(cx, &env, &native, "webkit").await;
         check_usage(cx, &env, &native, "webkit").await;
+        check_tab_menu(cx, &env, &native).await;
         env.runtime
             .spawn(async move { client.close_tab(&live).await.unwrap() })
             .await
@@ -1207,6 +1362,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     }
     if !capture_session {
         check_hints(cx, &env, &native, "empty").await;
+        check_tab_menu(cx, &env, &native).await;
         env.act(cx, |shell, cx| shell.toggle_sessions(cx));
     }
 
@@ -1239,6 +1395,17 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         native.setContentSize(objc2_foundation::NSSize::new(720., 640.));
         check_hints(cx, &env, &native, "chromium").await;
         check_usage(cx, &env, &native, "chromium").await;
+        // Taking the window's own tab ends the watch.
+        check_tab_menu(cx, &env, &native).await;
+        let banner = wait_for(cx, "the tab offered to watch again", |cx| {
+            cx.read_entity(&env.shell, |shell, cx| shell.watch_offer(&first, &tab, cx))
+        })
+        .await;
+        let again = tab.clone();
+        env.act(cx, |shell, cx| {
+            shell.watch_tab(first.clone(), again, banner, cx)
+        });
+        wait_for(cx, "a frame of the tab watched again", |cx| frame(cx)).await;
         native.setContentSize(objc2_foundation::NSSize::new(960., 640.));
     }
     let agent = {

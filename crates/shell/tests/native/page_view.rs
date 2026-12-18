@@ -3712,6 +3712,8 @@ async fn closing_window_releases_leases(
         .unwrap();
     tab_control(&chrome);
     wait_for_lease(cx, &shell, &active, true).await;
+    // The row's menu is native: typing picks its item by title.
+    let items = type_into_next_menu(&native, &[("t", 17)], "Take control");
     // A synthetic AppKit right mouse event still reports button number zero.
     window
         .update(cx, |_, window, cx| {
@@ -3737,12 +3739,8 @@ async fn closing_window_releases_leases(
             );
         })
         .unwrap();
-    cx.background_executor()
-        .timer(Duration::from_millis(100))
-        .await;
-    // The popup opens at the pointer, with its first item just below it.
-    click(&chrome, 55., tab_row(0) + 15.);
     wait_for_lease(cx, &shell, &other, true).await;
+    assert_eq!(items.take(), ["Take control"]);
 
     drop(shell);
     native.performClose(None);
