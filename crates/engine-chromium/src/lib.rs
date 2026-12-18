@@ -524,8 +524,8 @@ const RECORDING_MAX_SIDE: u32 = 1920;
 /// 1920 pt wide view on a Retina display.
 const STREAM_MAX_SIDE: u32 = 3840;
 
-/// Longest [`ChromiumContext::set_view`] waits for the page to take its
-/// size.
+/// Longest a call waits for the page to take the size of its view
+/// ([`ChromiumContext::set_view`]).
 const VIEW_WAIT: Duration = Duration::from_secs(1);
 
 pub struct Chromium {
@@ -2424,6 +2424,21 @@ impl Shared {
         set.await.map_err(engine).map(drop)
     }
 
+    /// Waits for the page to take a new size, which it does a frame or two
+    /// after the call that set it, so the next frame and the next input use
+    /// the new layout. It gives up after [`VIEW_WAIT`].
+    async fn viewport_becomes(&self, tab: &Tab, css: [f64; 2]) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + VIEW_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            let [width, height, ..] = self.viewport_sample(tab).await?;
+            if [width, height] == css {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
     /// Renders the tab at `scaled`'s density, or at its own for `None`
     /// ([`DriveInput::Scale`]). The override names the viewport's own CSS
     /// size, so only the density changes (a size of 0, which also keeps
@@ -3103,17 +3118,7 @@ impl ChromiumContext {
             _ if was == scaled => return Ok(()),
             _ => self.set_density(&tab, scaled).await?,
         }
-        // The page takes the new size a frame or two later: wait for it,
-        // so the next frame and the next input use the new layout.
-        let deadline = tokio::time::Instant::now() + VIEW_WAIT;
-        while tokio::time::Instant::now() < deadline {
-            let [width, height, ..] = self.viewport_sample(&tab).await?;
-            if [width, height] == css {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok(())
+        self.viewport_becomes(&tab, css).await
     }
 
     pub async fn discover_pages(&self) -> Result<PageDiscovery> {
@@ -3253,7 +3258,13 @@ impl ChromiumContext {
                 }),
             };
             let tab = self.tab(tab).await?;
-            return self.set_density(&tab, scaled).await.map(|()| Driven::Done);
+            self.set_density(&tab, scaled).await?;
+            let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+            if let (None, Some(css)) = (scaled, view) {
+                // A dialog may be open: the density still ends after it.
+                let _ = self.viewport_becomes(&tab, css).await;
+            }
+            return Ok(Driven::Done);
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
