@@ -354,7 +354,10 @@ impl Shell {
             Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
                 self.submit_address_url(url.clone(), &value, window, cx);
             }
-            Suggestion::Setting { entry, .. } => self.jump_to_setting(entry, window, cx),
+            Suggestion::Setting { entry, .. } => {
+                self.restore_address(window, cx);
+                self.jump_to_setting(entry, window, cx);
+            }
         }
     }
 
@@ -750,6 +753,7 @@ mod tests {
                         Target::Key(clast_browser_sdk::settings::Key::WatchFps),
                     ))
                 );
+                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
             })
             .unwrap();
     }

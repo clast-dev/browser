@@ -923,8 +923,18 @@ impl Shell {
                 Button::new(("settings-result", index))
                     .ghost()
                     .small()
-                    .justify_start()
-                    .label(format!("{} · {}", entry.title, entry.section.label()))
+                    .w_full()
+                    .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
+                    // The button centres its content, so one child fills it.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(theme::FG).child(entry.title.clone()))
+                            .child(div().text_color(theme::FG_3).child(entry.section.label())),
+                    )
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.jump_to_setting(entry, window, cx);
                     }))

@@ -2011,6 +2011,12 @@ impl Shell {
         }
     }
 
+    /// Puts the active tab's address back after text that did not go to it.
+    fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.frame.active().filter(|_| self.home.is_none()).cloned();
+        self.sync_address(active.as_ref(), true, window, cx);
+    }
+
     fn navigation_button(
         &self,
         label: &'static str,

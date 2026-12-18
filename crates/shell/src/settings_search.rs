@@ -95,8 +95,12 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     entries
 });
 
+/// Shorter words start so many titles that they say nothing about intent.
+const MIN_TITLE_WORD: usize = 3;
+
 pub struct Match {
     pub entry: &'static Entry,
+    /// A word of the title was typed, and enough of it to mean it.
     pub title_hit: bool,
 }
 
@@ -117,22 +121,21 @@ pub fn find(text: &str) -> Vec<Match> {
             let fields =
                 [&entry.title, entry.synonyms, &entry.key, entry.hint].map(str::to_lowercase);
             let mut score = [0; 4];
+            let mut title_hit = false;
             for word in &query {
                 let rank = fields
                     .iter()
                     .position(|field| words(field).any(|part| part.starts_with(word)))?;
                 score[rank] += 1;
+                title_hit |= rank == 0 && word.chars().count() >= MIN_TITLE_WORD;
             }
-            Some((score, entry))
+            Some((title_hit, score, entry))
         })
         .collect();
-    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    matches.sort_by_key(|(title_hit, score, _)| std::cmp::Reverse((*title_hit, *score)));
     matches
         .into_iter()
-        .map(|(score, entry)| Match {
-            entry,
-            title_hit: score[0] > 0,
-        })
+        .map(|(title_hit, _, entry)| Match { entry, title_hit })
         .collect()
 }
 
@@ -165,5 +168,8 @@ mod tests {
         );
         assert!(find("weather berlin").is_empty());
         assert!(find("news").is_empty());
+        assert!(!find("fr").is_empty());
+        assert!(find("fr").iter().all(|hit| !hit.title_hit));
+        assert!(find("fra")[0].title_hit);
     }
 }
