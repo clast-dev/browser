@@ -294,7 +294,8 @@ that is not a valid http(s) URL or `about:blank` shows an error and goes
 nowhere. Any other text is a query for `search.engine`, which the shell reads
 at each search, so a change in Settings → Search applies at once.
 Matching settings also appear in the address suggestions. Select one to
-jump to its row, or use its On/Off button to change it in place. The search
+jump to its row. A switch that applies at once also has an On/Off button
+there; one that needs a restart opens its row instead. The search
 field in Settings finds the same rows.
 
 ```sh

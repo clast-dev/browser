@@ -654,7 +654,7 @@ async fn check(
     );
 
     env.focus_address(cx).await;
-    env.type_address(cx, "record full urls");
+    env.type_address(cx, "show the cursor");
     let toggle = |label: &str| {
         suggestion_children(&env.chrome)
             .into_iter()
@@ -663,12 +663,21 @@ async fn check(
                 (button.title().to_string() == label).then_some(button)
             })
     };
-    let off = wait_for(cx, "the suggestion's Off button", |_| toggle("Off")).await;
-    assert!(off.isAccessibilityElement());
+    let on = wait_for(cx, "the suggestion's On button", |_| toggle("On")).await;
+    assert!(on.isAccessibilityElement());
     // SAFETY: The live button's target handles its action on the main thread.
-    unsafe { off.performClick(None) };
-    wait_for(cx, "the suggestion to show On", |_| toggle("On")).await;
+    unsafe { on.performClick(None) };
+    wait_for(cx, "the suggestion to show Off", |_| toggle("Off")).await;
     assert!(!cx.read_entity(&env.shell, |shell, _| shell.settings_are_open()));
+
+    // The service reads this one at start, so it has no button here.
+    env.focus_address(cx).await;
+    env.type_address(cx, "record full urls");
+    wait_for(cx, "the restart setting without a button", |_| {
+        (row_labels(&env.chrome).first()?.get(1)? == "Record full URLs").then_some(())
+    })
+    .await;
+    assert!(toggle("On").is_none() && toggle("Off").is_none());
 
     env.focus_address(cx).await;
     env.type_address(cx, "frames");

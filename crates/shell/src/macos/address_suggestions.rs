@@ -63,7 +63,10 @@ impl Edit {
                 let Target::Key(key) = entry.target else {
                     return None;
                 };
-                let (on, _) = settings::switch_values(key)?;
+                // A button that says Off while the service still runs with On
+                // misleads; the Settings row shows what waits for a restart.
+                let (on, _) =
+                    settings::switch_values(key).filter(|_| settings::applies_live(key))?;
                 Some((key, on, checked))
             }
             _ => None,
