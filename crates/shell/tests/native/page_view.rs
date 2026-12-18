@@ -37,6 +37,8 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+#[path = "../support/history_button.rs"]
+mod history_button;
 #[path = "menu_keys.rs"]
 mod menu_keys;
 #[path = "recording_clip.rs"]
@@ -729,6 +731,18 @@ async fn hosted_page_navigation_updates_shell_chrome(
         "Back after link click",
     )
     .await;
+    // #408: the mouse's own buttons do the same over the page. The second
+    // Back has nowhere to go.
+    history_button::press(page, history_button::FORWARD);
+    wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "forward button").await;
+    history_button::press(page, history_button::BACK);
+    wait_for_page_chrome(cx, shell, &a, "Page A", (false, true), "back button").await;
+    history_button::press(page, history_button::BACK);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    wait_for_page_chrome(cx, shell, &a, "Page A", (false, true), "no history").await;
+    println!("ok mouse_history_buttons_move_the_windows_own_tab");
     let state = fixtures.url("a?mode=detail");
     assert_eq!(
         javascript(
