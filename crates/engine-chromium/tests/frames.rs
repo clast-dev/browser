@@ -321,7 +321,9 @@ async fn a_blank_page_is_shown_at_its_view_size() {
                 .await
                 .is_err()
             {
-                missed.push((round, size));
+                let last = stream.borrow().clone();
+                let last = last.map(|f| (f.css_size, jpeg_size(&f.jpeg)));
+                missed.push(format!("{round}: {size:?}, last (css, jpeg) {last:?}"));
             }
         }
         drop(stream);
