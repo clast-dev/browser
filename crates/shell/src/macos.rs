@@ -1397,9 +1397,13 @@ impl Shell {
             .prefix
             .map(|prefix| (prefix, value.as_ref()))
             .or_else(|| address_prefix::parse(&value));
+        let chip = self.address_suggestions.prefix;
         self.reset_address_edit(cx);
         if let Some((prefix, text)) = prefixed {
-            self.submit_prefixed_address(prefix, text, window, cx);
+            if !self.submit_prefixed_address(prefix, text, window, cx) {
+                // The text stays too, so the next Enter means the same.
+                self.address_suggestions.prefix = chip;
+            }
             return;
         }
         let engine = search_engine(self.preferences.as_deref());
@@ -1415,13 +1419,14 @@ impl Shell {
         self.submit_address_url(url, &value, window, cx);
     }
 
+    /// Returns whether the text went where the prefix points.
     fn submit_prefixed_address(
         &mut self,
         prefix: Prefix,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let text = text.trim();
         if prefix == Prefix::Settings {
             if let Some(hit) = crate::settings_search::find(text).first() {
@@ -1433,8 +1438,9 @@ impl Shell {
             } else {
                 self.error = Some("No matching settings.".into());
                 cx.notify();
+                return false;
             }
-            return;
+            return true;
         }
         let url = if text.is_empty() {
             None
@@ -1444,19 +1450,21 @@ impl Shell {
                 Err(error) => {
                     self.error = Some(error.to_string());
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
         };
         if prefix == Prefix::Chromium {
-            if self.open_personal_url(url, cx) {
-                self.restore_address(window, cx);
-                self.focus.focus(window, cx);
+            if !self.open_personal_url(url, cx) {
+                return false;
             }
+            self.restore_address(window, cx);
+            self.focus.focus(window, cx);
+            true
         } else if let Some(url) = url {
-            self.open_webkit_url(url, window, cx);
+            self.open_webkit_url(url, window, cx)
         } else {
-            self.open_webkit_tab(cx);
+            self.open_webkit_tab(cx)
         }
     }
 

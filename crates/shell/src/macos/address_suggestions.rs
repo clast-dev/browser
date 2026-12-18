@@ -932,6 +932,19 @@ mod tests {
         assert_eq!(chip(cx), None);
 
         type_address(window, cx, "set");
+        keys(cx, "tab");
+        type_address(window, cx, "zzzz");
+        keys(cx, "enter");
+        assert_eq!(chip(cx), Some(Prefix::Settings), "ready to try again");
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.error.is_some() && !shell.settings_are_open());
+                assert_eq!(shell.address.read(cx).value(), "zzzz");
+            })
+            .unwrap();
+        keys(cx, "escape");
+
+        type_address(window, cx, "set");
         keys(cx, "tab enter");
         assert_eq!(chip(cx), None);
         window

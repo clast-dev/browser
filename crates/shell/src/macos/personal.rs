@@ -310,11 +310,13 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) {
-        if self.send(Action::Open, cx) {
+    pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let sent = self.send(Action::Open, cx);
+        if sent {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
         }
+        sent
     }
 
     pub(super) fn open_personal(&mut self, cx: &mut Context<Self>) {
