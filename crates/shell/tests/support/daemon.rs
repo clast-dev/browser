@@ -48,6 +48,11 @@ pub async fn start_from(daemon: std::path::PathBuf, settings: Option<&str>) -> (
 /// Starts `daemon` on `state`, which may hold what an earlier one kept.
 pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (Daemon, Endpoint) {
     let socket = state.path().join("browser.sock");
+    // The same window on every machine: without one it follows the screen.
+    let window = state.path().join("shell-window");
+    if !window.exists() {
+        std::fs::write(window, r#"{"size":[960,640]}"#).unwrap();
+    }
     let mut daemon = Daemon(
         Command::new(daemon)
             // Discovery in a test window must never offer the developer's sites.

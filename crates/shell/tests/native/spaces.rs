@@ -148,6 +148,14 @@ impl Env<'_> {
 async fn page(env: &Env<'_>, mut agent: Client, tab: &Tab) -> (Client, String, u64) {
     let tab = tab.clone();
     let read = env.runtime.spawn(async move {
+        // A page that just woke has no text until its script ran.
+        for _ in 0..400 {
+            let text = agent.snapshot(&tab).await.unwrap().content.text;
+            if text.contains(" tick ") {
+                return (agent, text);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let text = agent.snapshot(&tab).await.unwrap().content.text;
         (agent, text)
     });
