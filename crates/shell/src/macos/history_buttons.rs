@@ -2,7 +2,7 @@
 //! tab on screen through its history, whichever engine draws it and whether
 //! it is the person's or an agent's. The page does not see them.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use clast_browser_sdk::{DriveInput, Tab};
 use clast_browser_view::ViewNavigation;
@@ -53,6 +53,9 @@ impl Direction {
     }
 }
 
+/// The tab on screen: its session, `None` for the window's own, and its id.
+type OnScreen = (Option<String>, Tab);
+
 /// Navigates when a history button pressed over the page is released.
 pub(super) fn monitor(
     window: &Window,
@@ -62,7 +65,7 @@ pub(super) fn monitor(
     let number = chrome_view(window)?.window()?.windowNumber();
     let mask =
         NSEventMask::OtherMouseDown | NSEventMask::OtherMouseDragged | NSEventMask::OtherMouseUp;
-    let pressed = Cell::new(None);
+    let pressed = RefCell::new(None::<(Direction, OnScreen)>);
     InputMonitor::new(mask, move |event| {
         let Some(direction) = Direction::of(event).filter(|_| event.windowNumber() == number)
         else {
@@ -71,18 +74,24 @@ pub(super) fn monitor(
         let mut cx = cx.clone();
         match event.r#type() {
             NSEventType::OtherMouseDown => {
-                let over_page = shell
-                    .update(&mut cx, |shell, _| shell.page_under(event))
-                    .unwrap_or(false);
-                pressed.set(over_page.then_some(direction));
-                over_page
+                let tab = shell.update(&mut cx, |shell, _| {
+                    shell.on_screen().filter(|_| shell.page_under(event))
+                });
+                let mut pressed = pressed.borrow_mut();
+                *pressed = tab.ok().flatten().map(|tab| (direction, tab));
+                pressed.is_some()
             }
-            NSEventType::OtherMouseUp if pressed.get() == Some(direction) => {
-                pressed.set(None);
-                let _ = shell.update(&mut cx, |shell, cx| shell.move_in_history(direction, cx));
+            NSEventType::OtherMouseUp => {
+                let Some((_, tab)) = pressed.borrow_mut().take_if(|(held, _)| *held == direction)
+                else {
+                    return false;
+                };
+                let _ = shell.update(&mut cx, |shell, cx| {
+                    shell.move_in_history(direction, &tab, cx);
+                });
                 true
             }
-            _ => pressed.get() == Some(direction),
+            _ => matches!(&*pressed.borrow(), Some((held, _)) if *held == direction),
         }
     })
 }
@@ -124,9 +133,26 @@ impl Shell {
             .map_or([false; 2], |info| [info.can_go_back, info.can_go_forward])
     }
 
-    /// Moves the tab on screen; nothing without history that way. An
-    /// agent's tab becomes the person's first, as with any press in it.
-    fn move_in_history(&mut self, direction: Direction, cx: &mut Context<Self>) {
+    /// The tab whose page a press lands in.
+    pub(super) fn on_screen(&self) -> Option<OnScreen> {
+        let shown = self
+            .watched()
+            .map(|(s, tab)| (Some(s.to_owned()), tab.clone()));
+        shown.or_else(|| self.own_page().map(|page| (None, page.tab.clone())))
+    }
+
+    /// Moves `pressed`, unless another tab has taken its place on screen
+    /// since the press; nothing without history that way. An agent's tab
+    /// becomes the person's first, as with any press in it.
+    pub(super) fn move_in_history(
+        &mut self,
+        direction: Direction,
+        pressed: &OnScreen,
+        cx: &mut Context<Self>,
+    ) {
+        if self.on_screen().as_ref() != Some(pressed) {
+            return;
+        }
         if let Some(showing) = &self.showing {
             let leads = showing
                 .page

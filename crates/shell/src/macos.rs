@@ -3592,6 +3592,33 @@ mod tests {
             Ok(Command::Browser(Action::Reload(_)))
         ));
 
+        // #408: a history button moves the tab it was pressed over, or
+        // none if another is on screen when it comes up.
+        let back = history_buttons::Direction::Back;
+        let pressed = window
+            .update(cx, |shell, _, cx| {
+                shell.frame.opened(t2.clone());
+                shell.frame.active = Some(t2.clone());
+                shell.frame.tab_mut(&t2.0).unwrap().can_go_back = true;
+                let pressed = shell.on_screen().expect("the window's page shows");
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.move_in_history(back, &pressed, cx);
+                pressed
+            })
+            .unwrap();
+        let mut start = started(&mut commands);
+        assert!(start.drive.try_recv().is_err(), "another tab was moved");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.stop_watching(cx);
+                shell.move_in_history(back, &pressed, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Back(tab))) if tab == t2
+        ));
+
         window
             .update(cx, |shell, window, cx| {
                 shell.watch_tab("w1".into(), t2.clone(), banner.clone(), cx);
