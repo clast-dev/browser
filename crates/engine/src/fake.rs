@@ -654,6 +654,8 @@ impl FakeContext {
             DriveInput::Color { popup, value } => {
                 format!("drive_color {} {popup} {value}", tab.0)
             }
+            DriveInput::Back => format!("drive_back {}", tab.0),
+            DriveInput::Forward => format!("drive_forward {}", tab.0),
         };
         self.log(line);
         Ok(driven)

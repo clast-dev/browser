@@ -143,6 +143,15 @@ impl Shared {
         self.load(tab, navigation, wait).await
     }
 
+    /// Starts a person's move through the history. Their next input does
+    /// not wait for the page, as after a click on a link.
+    pub(super) async fn step_history(&self, tab: &Tab, offset: isize) -> Result<()> {
+        let (entry, ..) = self.history(tab).await?.entry(offset)?;
+        let go = json!({ "entryId": entry });
+        self.call(tab, "Page.navigateToHistoryEntry", go).await?;
+        Ok(())
+    }
+
     pub(super) async fn navigate_tab(&self, tab: &Tab, url: &str) -> Result<()> {
         self.navigate_registered(tab, url, tab.loading.begin())
             .await

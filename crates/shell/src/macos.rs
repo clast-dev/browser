@@ -4,6 +4,7 @@ mod annotation;
 mod engine_host;
 mod fill_offer;
 mod history;
+mod history_buttons;
 mod home;
 mod idle;
 mod import_keychain;
@@ -83,7 +84,9 @@ use self::{
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
-    watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
+    watch::{
+        FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
+    },
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, submission_url};
@@ -836,6 +839,7 @@ pub struct Shell {
     _address_value: Subscription,
     _address_keys: Subscription,
     _focus_monitor: Option<FocusMonitor>,
+    _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
@@ -903,6 +907,8 @@ impl Shell {
                 })
                 .unwrap_or(false)
         });
+        let history_buttons =
+            history_buttons::monitor(window, cx.entity().downgrade(), cx.to_async());
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
                 shell.dismiss_address_suggestions(cx);
@@ -1044,6 +1050,7 @@ impl Shell {
             _address_value: address_value,
             _address_keys: address_keys,
             _focus_monitor: focus_monitor,
+            _history_buttons: history_buttons,
             _window_activation: window_activation,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
@@ -2384,15 +2391,7 @@ impl Render for Shell {
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
         let chromium = self.personal_tab();
-        let info = self
-            .personal
-            .tabs
-            .iter()
-            .find(|p| Some(&p.tab) == chromium)
-            .and_then(|p| p.info.as_ref());
-        let back = active.is_some_and(|tab| tab.can_go_back) || info.is_some_and(|i| i.can_go_back);
-        let forward =
-            active.is_some_and(|tab| tab.can_go_forward) || info.is_some_and(|i| i.can_go_forward);
+        let [back, forward] = self.page_history();
         let (label, icon, action): (_, _, fn(Tab) -> Action) =
             if active.is_some_and(|tab| tab.loading) {
                 ("Stop", IconName::Square, Action::Stop)

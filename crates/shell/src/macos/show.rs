@@ -10,7 +10,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use clast_browser_sdk::{Client, Event, Tab};
+use clast_browser_sdk::{Client, Error, Event, LoadState, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewHost};
 use gpui::{Context, Pixels, Task, Window};
 use objc2::rc::Retained;
@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::engine_host::{self, Backstage};
+use super::history_buttons::Direction;
 use super::page_slot::{self, FILL};
 use super::watch::{InputMonitor, drive_failed};
 use super::{Shell, theme};
@@ -71,7 +72,30 @@ async fn follow(
             });
             match events.next().await? {
                 Some(Event::Lagged { .. }) => frame.replace_tabs(requests.list_tabs().await?),
-                Some(event) => frame.apply(&event),
+                Some(event) => {
+                    frame.apply(&event);
+                    // These events do not say where the history leads now.
+                    if let Event::NavigationCommitted { tab: moved, .. }
+                    | Event::UrlChanged { tab: moved, .. }
+                    | Event::LoadState {
+                        tab: moved,
+                        state: LoadState::Complete,
+                    } = &event
+                        && *moved == tab.0
+                    {
+                        match requests.tab_info(&tab).await {
+                            Ok(info) => {
+                                if let Some(shown) = frame.tab_mut(moved) {
+                                    shown.can_go_back = info.can_go_back;
+                                    shown.can_go_forward = info.can_go_forward;
+                                }
+                            }
+                            // The page left meanwhile: its next event asks again.
+                            Err(Error::Service(_)) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
                 None => return Ok(()),
             }
         }
@@ -86,6 +110,8 @@ async fn follow(
 #[derive(Clone, Copy)]
 enum Control {
     Take,
+    /// Moves the tab through its history while the person has it.
+    Navigate(Direction),
     HandBack,
 }
 
@@ -213,6 +239,18 @@ impl Showing {
             let mut rpc = JoinSet::new();
             while let Some(command) = received.recv().await {
                 let tab = target.clone();
+                if let Control::Navigate(direction) = command {
+                    if lease.is_some() {
+                        let host = host.clone();
+                        // Not waited for, so a hand back never waits for
+                        // the page.
+                        cx.spawn(async move |_| {
+                            let _ = host.host.navigate_view(&tab, direction.in_view()).await;
+                        })
+                        .detach();
+                    }
+                    continue;
+                }
                 let connection = lease.take();
                 let (socket, token) = (host.socket.clone(), host.token.clone());
                 rpc.spawn_on(
@@ -239,6 +277,7 @@ impl Showing {
                                 }
                                 Ok(None)
                             }
+                            Control::Navigate(_) => unreachable!("handled above"),
                         }
                     },
                     &host.runtime,
@@ -284,6 +323,7 @@ impl Showing {
                                 drive_failed(&error)
                             }
                             Control::HandBack => format!("Could not hand back the tab: {error}"),
+                            Control::Navigate(_) => unreachable!("handled above"),
                         };
                         let _ = shell.update(cx, |shell, cx| {
                             shell.error = Some(message);
@@ -344,6 +384,27 @@ impl Showing {
         matches!(*self.input.borrow(), Input::Held)
     }
 
+    /// Moves the tab, shown in `page`, taking it from the agents first.
+    pub(super) fn navigate(&self, page: Retained<NSView>, direction: Direction) {
+        let mut input = self.input.borrow_mut();
+        if matches!(*input, Input::Watching | Input::Draining(_)) {
+            let drain = match std::mem::replace(&mut *input, Input::Watching) {
+                Input::Draining(drain) => drain,
+                _ => Held::default(),
+            };
+            // The person's input from here on waits for the tab.
+            *input = Input::Taking(Pending {
+                page,
+                events: Vec::new(),
+                held: Held::default(),
+                drain,
+                clicked: false,
+            });
+            let _ = self.commands.send(Control::Take);
+        }
+        let _ = self.commands.send(Control::Navigate(direction));
+    }
+
     pub(super) fn hand_back(&self) {
         if self.driving() {
             self.input.replace(Input::Watching);
@@ -370,6 +431,9 @@ impl Showing {
             | NSEventMask::KeyUp
             | NSEventMask::FlagsChanged;
         self.monitor = InputMonitor::new(mask, move |event| {
+            if Direction::of(event).is_some() {
+                return false;
+            }
             let mut input = input.borrow_mut();
             if matches!(*input, Input::Held) || parent.isHiddenOrHasHiddenAncestor() {
                 return false;
@@ -527,6 +591,17 @@ impl GuestSlot {
             mounted: None,
             cursor_settings,
         }
+    }
+
+    /// The view shown tabs are in.
+    pub(super) fn view(&self) -> Option<Retained<NSView>> {
+        self.parent.clone()
+    }
+
+    /// The shown tab's page.
+    pub(super) fn page(&self) -> Option<Retained<NSView>> {
+        self.mounted.as_ref()?;
+        self.parent.as_ref()?.subviews().firstObject()
     }
 
     /// Mounts `tab` of `host` in the page area `slot`, with the agents'

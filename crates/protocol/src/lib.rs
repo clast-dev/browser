@@ -3515,6 +3515,13 @@ pub enum DriveInput {
     /// several times while the picker stays open, and, like `choose`, never
     /// takes the tab or reaches another popup.
     Color { popup: u64, value: String },
+    /// Goes to the previous history entry, as the back button of a mouse
+    /// does, without waiting for the page. Takes the tab like a click.
+    /// With no such entry it is [`ErrorCode::NavigationFailed`], and a tab
+    /// this connection does not drive stays with its agents.
+    Back,
+    /// Goes to the next history entry, as [`DriveInput::Back`].
+    Forward,
 }
 
 /// A native control the page would have opened for a person's press
@@ -3677,7 +3684,9 @@ impl DriveInput {
             | DriveInput::Paste { .. }
             | DriveInput::Copy { .. }
             | DriveInput::Choose { .. }
-            | DriveInput::Color { .. } => Ok(()),
+            | DriveInput::Color { .. }
+            | DriveInput::Back
+            | DriveInput::Forward => Ok(()),
         }
     }
 }

@@ -393,6 +393,31 @@ async fn bad_input_and_agents_are_refused_before_any_takeover() {
     assert!(env.lines("drive_").is_empty());
 }
 
+// #408: the person's history buttons.
+#[tokio::test]
+async fn a_history_button_takes_the_tab_only_when_there_is_history_that_way() {
+    let env = start().await;
+    let (mut agent, mut driver) = (env.agent().await, env.owner().await);
+    for button in [DriveInput::Back, DriveInput::Forward] {
+        let refused = driver.drive(&env.session, &env.tab, button).await;
+        assert_eq!(code(refused), Some(ErrorCode::NavigationFailed));
+    }
+    // The agent still has the tab, and now there is a page to go back to.
+    agent
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    assert!(env.lines("drive_").is_empty());
+
+    driver
+        .drive(&env.session, &env.tab, DriveInput::Back)
+        .await
+        .unwrap();
+    assert_eq!(env.lines("drive_"), [format!("drive_back {}", env.tab.0)]);
+    let refused = agent.navigate(&env.tab, "http://fixture.test/c").await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+}
+
 // #14: typing, shortcuts and the clipboard in a driven tab.
 
 #[tokio::test]

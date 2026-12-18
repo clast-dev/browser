@@ -3396,6 +3396,13 @@ impl ChromiumContext {
                 }
                 tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }
+            DriveInput::Back | DriveInput::Forward => {
+                let offset = match input {
+                    DriveInput::Back => -1,
+                    _ => 1,
+                };
+                self.step_history(&tab, offset).await?;
+            }
             DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
             DriveInput::Copy { cut } => {
                 let context = self.isolated_world(&tab).await?;

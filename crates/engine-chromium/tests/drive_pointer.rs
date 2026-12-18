@@ -2,7 +2,7 @@
 //! reach the page as one gesture, HTML5 drag and drop included, and a
 //! hover reports the cursor the page shows there.
 
-use clast_browser_engine::{Context, DriveInput, Driven, Engine, TabId};
+use clast_browser_engine::{Context, DriveInput, Driven, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -206,4 +206,32 @@ async fn a_cleanup_release_outside_the_viewport_neither_clicks_nor_drops() {
     // A later press and release work: nothing is left held.
     drag(&context, &tab, [40.0, 140.0], [100.0, 150.0]).await;
     assert_eq!(log(&context, &tab).await, "dragstart | knob 80px,130px");
+}
+
+/// #408: a mouse's history buttons move the tab and stop at either end.
+#[tokio::test]
+async fn back_and_forward_move_through_the_history() {
+    let (_chromium, context, tab) = open().await;
+    let first = context.tab_info(&tab).await.unwrap().url;
+    context.navigate(&tab, "about:blank").await.unwrap();
+    for (input, want) in [
+        (DriveInput::Back, first.as_str()),
+        (DriveInput::Forward, "about:blank"),
+    ] {
+        assert_eq!(context.drive(&tab, &input).await.unwrap(), Driven::Done);
+        // The input does not wait for the page.
+        let arrived = async {
+            while context.tab_info(&tab).await.unwrap().url != want {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived)
+            .await
+            .unwrap_or_else(|_| panic!("{input:?} never reached {want}"));
+    }
+    let end = context.drive(&tab, &DriveInput::Forward).await;
+    assert!(
+        matches!(end, Err(EngineError::NavigationFailed(_))),
+        "{end:?}"
+    );
 }
