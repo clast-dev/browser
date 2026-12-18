@@ -298,3 +298,38 @@ async fn a_view_sets_the_viewport_and_the_density() {
     until_density(&context, &tab, "1").await;
     assert_eq!(context.viewport(&tab).await.unwrap(), [1400.0, 900.0]);
 }
+
+/// #423: a blank page paints once, so a view size that discards that
+/// picture must bring its own: when it comes while the stream starts, and
+/// when it changes later.
+#[tokio::test]
+async fn a_blank_page_is_shown_at_its_view_size() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let mut missed = Vec::new();
+    for round in 0..20 {
+        let tab = context.open_tab(None).await.unwrap();
+        let mut stream = context.frames(&tab).await.unwrap();
+        for size in [[744.0, 556.0], [700.0, 500.0]] {
+            tokio::time::sleep(Duration::from_millis(round % 6)).await;
+            context.set_view(&tab, size, 1.0).await.unwrap();
+            let shown = stream.wait_for(|frame| {
+                let frame = frame.as_ref();
+                frame.is_some_and(|f| f.css_size == size && jpeg_size(&f.jpeg) == size)
+            });
+            if tokio::time::timeout(Duration::from_secs(2), shown)
+                .await
+                .is_err()
+            {
+                missed.push((round, size));
+            }
+        }
+        drop(stream);
+        context.close_tab(&tab).await.unwrap();
+    }
+    assert!(
+        missed.is_empty(),
+        "{} of 40 missed: {missed:?}",
+        missed.len()
+    );
+}
