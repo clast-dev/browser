@@ -15,6 +15,7 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::FrameTab;
+use crate::address_prefix::{self, Prefix};
 use crate::search::{Class, classify, search_url};
 use crate::settings_search::{self, Entry};
 
@@ -41,13 +42,20 @@ pub enum Suggestion {
         url: String,
     },
     /// A page from the person's history.
-    History { title: String, url: String },
+    History {
+        title: String,
+        url: String,
+    },
     /// A query the engine suggested, with its results page.
-    Search { query: String, url: String },
+    Search {
+        query: String,
+        url: String,
+    },
     Setting {
         entry: &'static Entry,
         checked: Option<bool>,
     },
+    Prefix(Prefix),
 }
 
 /// Settings with title hits lead. Other settings follow matching tabs
@@ -61,6 +69,9 @@ pub fn merge(
     engine: &str,
     now_ms: u64,
 ) -> Vec<Suggestion> {
+    if let Some((prefix, text)) = address_prefix::parse(text) {
+        return prefixed(prefix, text);
+    }
     let needle = text.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -112,6 +123,9 @@ pub fn merge(
             out.push(row);
         }
     }
+    if let Some(prefix) = address_prefix::offer(text) {
+        out.insert(0, Suggestion::Prefix(prefix));
+    }
     let mut queries: Vec<&str> = Vec::new();
     for query in remote.iter().map(|query| query.trim()) {
         if !query.is_empty()
@@ -131,6 +145,19 @@ pub fn merge(
             }),
     );
     out
+}
+
+pub(crate) fn prefixed(prefix: Prefix, text: &str) -> Vec<Suggestion> {
+    if prefix != Prefix::Settings {
+        return Vec::new();
+    }
+    settings_search::find(text)
+        .into_iter()
+        .map(|hit| Suggestion::Setting {
+            entry: hit.entry,
+            checked: None,
+        })
+        .collect()
 }
 
 /// The person's pages, best first: each visit adds a weight that halves
@@ -352,9 +379,35 @@ mod tests {
                 Suggestion::Tab { url, .. }
                 | Suggestion::History { url, .. }
                 | Suggestion::Search { url, .. } => Some(url.as_str()),
-                Suggestion::Setting { .. } => None,
+                Suggestion::Setting { .. } | Suggestion::Prefix(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_settings_prefix_limits_the_list_to_all_settings_matches() {
+        let tabs = [tab("t1", "https://cursor.example/", "cursor")];
+        let history = [visit("https://archive.example/", "cursor", NOW)];
+        let remote = ["cursor example".to_owned()];
+        let rows = merge(
+            "settings: cursor",
+            &tabs,
+            None,
+            &history,
+            &remote,
+            "google",
+            NOW,
+        );
+        assert!(rows.len() > MAX_SETTINGS);
+        assert_eq!(rows.len(), settings_search::find("cursor").len());
+        assert!(
+            rows.iter()
+                .all(|row| matches!(row, Suggestion::Setting { .. }))
+        );
+        assert_eq!(
+            merge("ch", &tabs, None, &history, &remote, "google", NOW).first(),
+            Some(&Suggestion::Prefix(Prefix::Chromium))
+        );
     }
 
     #[test]

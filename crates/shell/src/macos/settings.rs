@@ -25,6 +25,7 @@ use gpui_kit_assets::IconName;
 
 use super::login::{self, LoginItem};
 use super::{Command, Shell, sidebar, theme};
+use crate::address_prefix::{self, Prefix};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
@@ -290,7 +291,7 @@ impl Shell {
             cx.notify();
             return;
         };
-        self.dismiss_address_suggestions(cx);
+        self.reset_address_edit(cx);
         self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
@@ -900,6 +901,9 @@ impl Shell {
                             } else if section == Section::Agents {
                                 page.child(self.agent_apps_card(ui, cx))
                                     .child(self.service_controls(ui, section, cx))
+                            } else if section == Section::Search {
+                                page.child(self.service_controls(ui, section, cx))
+                                    .child(Self::address_prefixes(ui))
                             } else {
                                 page.child(self.service_controls(ui, section, cx))
                             }
@@ -907,6 +911,31 @@ impl Shell {
                     }),
             );
         page.into_any_element()
+    }
+
+    fn address_prefixes(ui: &SettingsUi) -> AnyElement {
+        card()
+            .child(
+                ui.mark_row(
+                    Target::Prefixes,
+                    div()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .text_color(theme::FG)
+                        .child(address_prefix::LIST_TITLE),
+                ),
+            )
+            .children(Prefix::ALL.into_iter().map(|prefix| {
+                let [long, short] = prefix.spellings();
+                setting_row(
+                    format!("{long} / {short}"),
+                    Some(prefix.description().into()),
+                    None,
+                    None,
+                    div().into_any_element(),
+                )
+            }))
+            .into_any_element()
     }
 
     fn settings_search_results(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
