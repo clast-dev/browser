@@ -5224,6 +5224,8 @@ async fn stream_frames(
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
                 let capturing = Arc::clone(&live.capture).lock_owned().await;
+                // The page may have changed during the wait.
+                let captured = live.revision.get();
                 // A density change that went first decides again.
                 let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
                 match live.pressed.load(Ordering::Relaxed) || current != scaled {
@@ -5238,7 +5240,7 @@ async fn stream_frames(
                         tokio::spawn(async move {
                             let left = || {
                                 tab.upgrade()
-                                    .is_none_or(|tab| tab.revision.get() != revision)
+                                    .is_none_or(|tab| tab.revision.get() != captured)
                             };
                             let shot = scaled_shot(&cdp, &session, css, scale);
                             let shot = unless_left(left, shot).await.flatten();
