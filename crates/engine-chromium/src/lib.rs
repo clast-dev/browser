@@ -5112,6 +5112,9 @@ async fn stream_frames(
     let mut painted = None;
     // A screenshot at the view's new size ([`Tab::resized`]), until taken.
     let mut owed = false;
+    // The CSS size `last` was sent with. A resize during a screenshot gives
+    // the new picture the old size: the same picture at its own size is news.
+    let mut last_css = None;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
         // A frame, a change of density or button that may bring none, or
@@ -5191,6 +5194,8 @@ async fn stream_frames(
             true => {
                 let css = *live.view_size.lock().unwrap_or_else(|e| e.into_inner());
                 known = css.or(known);
+                // A screencast frame of the size before can still arrive.
+                unscaling = css.map(|css| (css, tokio::time::Instant::now() + UNSCALE_WAIT));
                 css.map(|css| Scaled { scale: 1.0, css })
             }
             false => None,
@@ -5226,12 +5231,13 @@ async fn stream_frames(
             _ => None,
         };
         match &shot {
-            Some(shot) if *shot == last => {
+            Some(shot) if *shot == last && css == last_css => {
                 unchanged += 1;
                 settled = tokio::time::Instant::now();
             }
             Some(shot) => {
                 last.clone_from(shot);
+                last_css = css;
                 unchanged = 0;
                 settled = tokio::time::Instant::now();
             }
