@@ -87,6 +87,11 @@ jobs:
             apt-cache show "$alsa" >/dev/null 2>&1 || alsa=libasound2
             sudo apt-get install -y -qq --no-install-recommends libgtk-3-0 "$alsa" libx11-xcb1 libdbus-glib-1-2
           fi
+          # A Firefox test changes the network of its own namespace with `ip`.
+          if ! command -v ip >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends iproute2
+          fi
           # Ubuntu 24.04 blocks the unprivileged user namespaces Chromium's
           # sandbox needs; run without it only where the kernel says so.
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
