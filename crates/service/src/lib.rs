@@ -80,6 +80,7 @@ mod profile;
 mod receipts;
 mod redact;
 mod scope;
+mod screen;
 mod scripts;
 mod secrets;
 mod sessions;

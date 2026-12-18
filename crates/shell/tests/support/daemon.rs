@@ -56,6 +56,8 @@ pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (
             .arg(&socket)
             .arg("--state-dir")
             .arg(state.path())
+            // The same on every machine: unset, it follows the main screen.
+            .args(["--window-size", "800x600"])
             .spawn()
             .unwrap(),
         state,

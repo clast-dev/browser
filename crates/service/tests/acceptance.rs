@@ -40,9 +40,18 @@ impl Service {
     }
 
     async fn launch(configure: impl FnOnce(&mut Command)) -> Self {
+        // The same on every machine: unset, it follows the main screen.
+        Self::launch_sized(Some("800x600"), configure).await
+    }
+
+    /// With this `--window-size`, or the service's default for `None`.
+    async fn launch_sized(size: Option<&str>, configure: impl FnOnce(&mut Command)) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let mut cmd = daemon(&socket, &state.path().join("state"));
+        if let Some(size) = size {
+            cmd.args(["--window-size", size]);
+        }
         configure(&mut cmd);
         // Reaped if the wait below fails; handed to `Self` once listening.
         let mut reap = Reap(vec![cmd.spawn().unwrap()]);
@@ -2196,15 +2205,11 @@ async fn traversing_fragment_history_keeps_the_revision_and_refs() {
 #[tokio::test]
 async fn screenshot_has_the_viewport_size() {
     let base = fixtures().await;
-    // Chromium's default viewport and a configured one: a capture of any
-    // fixed size cannot match both.
-    for size in [None, Some((1000, 700))] {
-        let service = Service::launch(|cmd| {
-            if let Some((w, h)) = size {
-                cmd.arg("--window-size").arg(format!("{w}x{h}"));
-            }
-        })
-        .await;
+    // Two sizes and densities: a capture of any fixed size cannot match
+    // both.
+    for (size, scale) in [((800, 600), 1), ((1000, 700), 2)] {
+        let sized = format!("{}x{}@{scale}", size.0, size.1);
+        let service = Service::launch_sized(Some(&sized), |_| {}).await;
         let mut ws = service.workspace().await;
         let tab = ws
             .open_tab(Some(&format!("{base}/form.html")))
@@ -2218,9 +2223,7 @@ async fn screenshot_has_the_viewport_size() {
             .unwrap_or_else(|| panic!("no viewport line in {snap}"));
         let (w, h) = viewport.split_once('x').unwrap();
         let viewport: (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
-        if let Some(size) = size {
-            assert_eq!(viewport, size, "--window-size sets the viewport");
-        }
+        assert_eq!(viewport, size, "--window-size sets the viewport");
 
         let png = ws.screenshot(&tab).await.unwrap().png;
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
@@ -2228,8 +2231,37 @@ async fn screenshot_has_the_viewport_size() {
         // chunk header.
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
         let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
-        assert_eq!((width, height), viewport);
+        assert_eq!((width, height), (size.0 * scale, size.1 * scale));
     }
+}
+
+/// #397: a tab nobody sized has a 16:9 viewport, and its screenshot the
+/// main screen's pixels per point (1 where there is no screen).
+#[tokio::test]
+async fn a_headless_tab_without_a_size_is_16_to_9() {
+    let service = Service::launch_sized(None, |_| {}).await;
+    let mut ws = service.workspace().await;
+    let page = "data:text/html,<p id=p></p><script>p.textContent = \
+                `is ${innerWidth} ${innerHeight} ${devicePixelRatio} end`</script>";
+    let tab = ws.open_tab(Some(page)).await.unwrap();
+    let text = ws.snapshot(&tab).await.unwrap().content.text;
+    let shown = text
+        .split_once("is ")
+        .unwrap()
+        .1
+        .split_once(" end")
+        .unwrap()
+        .0;
+    let shown: Vec<f64> = shown.split(' ').map(|n| n.parse().unwrap()).collect();
+    let [width, height, scale] = shown[..] else {
+        panic!("{text}")
+    };
+    assert_eq!(width * 9.0, height * 16.0, "{shown:?}");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!((width, scale), (1280.0, 1.0));
+    let png = ws.screenshot(&tab).await.unwrap().png;
+    let pixels = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    assert_eq!(f64::from(pixels), width * scale);
 }
 
 // #615
