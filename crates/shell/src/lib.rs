@@ -19,6 +19,7 @@ mod macos;
 pub mod search;
 pub mod sessions;
 pub mod settings;
+pub mod settings_search;
 #[cfg(target_os = "macos")]
 pub use macos::{
     Authenticate, EndpointSource, LoginFillPrompt, LoginStore, Shell, ShellAssets, StatusMenu,

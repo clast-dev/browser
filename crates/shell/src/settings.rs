@@ -14,6 +14,11 @@ use clast_browser_sdk::settings::{self, Key, Setting, Source};
 
 use crate::{AGENT_CURSOR_FILE, AGENT_CURSOR_PRESETS_FILE};
 
+pub(crate) const LOGIN_LABEL: &str = "Start at login";
+pub(crate) const LOGIN_HINT: &str = "Opens Clast Browser in the menu bar when you log in";
+pub(crate) const TINT_LABEL: &str = "Tint";
+pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]

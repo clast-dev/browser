@@ -1,0 +1,169 @@
+//! Search both the settings view and the address bar by the same row labels.
+
+use std::sync::LazyLock;
+
+use clast_browser_cursor::Settings as CursorSettings;
+use clast_browser_sdk::settings::Key;
+
+use crate::settings::{self, Section};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Key(Key),
+    Login,
+    Tint,
+    Knob(&'static str, &'static str),
+    Section,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub section: Section,
+    pub target: Target,
+    pub title: String,
+    pub hint: &'static str,
+    key: String,
+    synonyms: &'static str,
+}
+
+static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let mut entries = Vec::new();
+    for section in Section::ALL {
+        entries.extend(section.keys().iter().map(|&key| Entry {
+            section,
+            target: Target::Key(key),
+            title: settings::key_label(key).into(),
+            hint: settings::key_hint(key),
+            key: key.name().into(),
+            synonyms: match key {
+                Key::WatchFps => "cursor fps framerate refresh",
+                Key::DriveFps => "fps framerate refresh",
+                Key::FreezeAfter | Key::UnloadIdleAfter => "suspend inactivity",
+                Key::SearchEngine => "provider web query",
+                Key::AutoAllowJoin => "permission approval",
+                Key::ScanPorts => "localhost discovery",
+                _ => section.label(),
+            },
+        }));
+        let (target, title, hint, key, synonyms) = match section {
+            Section::Service => (
+                Target::Login,
+                settings::LOGIN_LABEL,
+                settings::LOGIN_HINT,
+                "start-at-login",
+                "launch startup autostart",
+            ),
+            Section::AgentCursor => (
+                Target::Tint,
+                settings::TINT_LABEL,
+                settings::TINT_HINT,
+                "colour.tint",
+                "agent cursor color",
+            ),
+            Section::Profile | Section::Passwords | Section::Import | Section::Updates => (
+                Target::Section,
+                section.label(),
+                section.description(),
+                section.label(),
+                match section {
+                    Section::Profile => "account storage",
+                    Section::Passwords => "credentials logins",
+                    Section::Import => "transfer migrate",
+                    Section::Updates => "upgrade version release",
+                    _ => unreachable!(),
+                },
+            ),
+            _ => continue,
+        };
+        entries.push(Entry {
+            section,
+            target,
+            title: title.into(),
+            hint,
+            key: key.into(),
+            synonyms,
+        });
+    }
+    entries.extend(CursorSettings::knobs().map(|knob| Entry {
+        section: Section::AgentCursor,
+        target: Target::Knob(knob.group, knob.name),
+        title: settings::knob_label(knob),
+        hint: knob.doc.trim(),
+        key: format!("{}.{}", knob.group, knob.name),
+        synonyms: "agent cursor",
+    }));
+    entries
+});
+
+pub struct Match {
+    pub entry: &'static Entry,
+    pub title_hit: bool,
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
+pub fn find(text: &str) -> Vec<Match> {
+    let text = text.to_lowercase();
+    let query: Vec<_> = words(&text).collect();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<_> = INDEX
+        .iter()
+        .filter_map(|entry| {
+            let fields =
+                [&entry.title, entry.synonyms, &entry.key, entry.hint].map(str::to_lowercase);
+            let mut score = [0; 4];
+            for word in &query {
+                let rank = fields
+                    .iter()
+                    .position(|field| words(field).any(|part| part.starts_with(word)))?;
+                score[rank] += 1;
+            }
+            Some((score, entry))
+        })
+        .collect();
+    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    matches
+        .into_iter()
+        .map(|(score, entry)| Match {
+            entry,
+            title_hit: score[0] > 0,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_settings_row_can_be_found_by_its_full_title() {
+        let keys = Section::ALL.iter().map(|s| s.keys().len()).sum::<usize>();
+        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 6);
+        for entry in INDEX.iter() {
+            let results = find(&entry.title);
+            assert!(
+                results
+                    .iter()
+                    .any(|hit| hit.entry == entry && hit.title_hit),
+                "{}",
+                entry.title
+            );
+        }
+    }
+
+    #[test]
+    fn matches_whole_word_starts_and_ranks_title_before_other_fields() {
+        assert_eq!(find("FRAMES")[0].entry.target, Target::Key(Key::WatchFps));
+        assert_eq!(
+            find("cursor fps")[0].entry.target,
+            Target::Key(Key::WatchFps)
+        );
+        assert!(find("weather berlin").is_empty());
+        assert!(find("news").is_empty());
+    }
+}

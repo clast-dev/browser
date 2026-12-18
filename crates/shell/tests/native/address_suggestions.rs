@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use clast_browser_sdk::settings::Key;
 use clast_browser_sdk::{Client, Endpoint, Tab};
+use clast_browser_shell::settings::Section;
+use clast_browser_shell::settings_search::Target;
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
@@ -16,8 +19,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityListRole, NSAppearance,
     NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSScrollView,
-    NSTextField, NSTrackingAreaOptions, NSView, NSWindow, NSWindowOcclusionState,
+    NSButton, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel,
+    NSScrollView, NSTextField, NSTrackingAreaOptions, NSView, NSWindow, NSWindowOcclusionState,
 };
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSString};
 use objc2_web_kit::WKWebView;
@@ -105,13 +108,14 @@ fn type_text(window: &NSWindow, text: &str) {
 }
 
 fn click(view: &NSView) {
+    let bounds = view.bounds();
+    click_at(view, bounds.size.width / 2., bounds.size.height / 2.);
+}
+
+fn click_at(view: &NSView, x: f64, y: f64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let window = view.window().unwrap();
-    let bounds = view.bounds();
-    let at = view.convertPoint_toView(
-        NSPoint::new(bounds.size.width / 2., bounds.size.height / 2.),
-        None,
-    );
+    let at = view.convertPoint_toView(NSPoint::new(x, y), None);
     for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             kind, at, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
@@ -151,7 +155,7 @@ fn row_fill(row: &NSView) -> Retained<NSColor> {
     }
 }
 
-fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
+fn suggestion_children(chrome: &NSView) -> Vec<Retained<NSView>> {
     chrome
         .subviews()
         .iter()
@@ -159,6 +163,13 @@ fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
         .filter_map(|view| view.downcast::<NSScrollView>().ok())
         .filter(|view| !view.isHiddenOrHasHiddenAncestor())
         .flat_map(|view| view.documentView().unwrap().subviews().to_vec())
+        .collect()
+}
+
+fn visible_rows(chrome: &NSView) -> Vec<Retained<NSView>> {
+    suggestion_children(chrome)
+        .into_iter()
+        .filter(|view| view.downcast_ref::<NSButton>().is_none())
         .collect()
 }
 
@@ -641,6 +652,64 @@ async fn check(
         cx.read_entity(&env.shell, |shell, _| shell.frame().tabs().len()),
         1
     );
+
+    env.focus_address(cx).await;
+    env.type_address(cx, "record full urls");
+    let toggle = |label: &str| {
+        suggestion_children(&env.chrome)
+            .into_iter()
+            .find_map(|view| {
+                let button = view.downcast::<NSButton>().ok()?;
+                (button.title().to_string() == label).then_some(button)
+            })
+    };
+    let off = wait_for(cx, "the suggestion's Off button", |_| toggle("Off")).await;
+    assert!(off.isAccessibilityElement());
+    // SAFETY: The live button's target handles its action on the main thread.
+    unsafe { off.performClick(None) };
+    wait_for(cx, "the suggestion to show On", |_| toggle("On")).await;
+    assert!(!cx.read_entity(&env.shell, |shell, _| shell.settings_are_open()));
+
+    env.focus_address(cx).await;
+    env.type_address(cx, "frames");
+    let frames = wait_for(cx, "frames as the first suggestion", |_| {
+        let rows = visible_rows(&env.chrome);
+        let row = rows.first()?;
+        (row_labels(&env.chrome).first()?.get(1)? == "Frames a second for a watched tab")
+            .then(|| row.clone())
+    })
+    .await;
+    assert!(!frames.isAccessibilitySelected());
+    capture(cx, window, "suggestions-settings").await;
+    key(window, "\u{f701}", 125, Mods::empty());
+    enter(window);
+    wait_for(cx, "the watched-tab frame rate to be marked", |cx| {
+        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+            == Some((Section::Agents, Target::Key(Key::WatchFps))))
+        .then_some(())
+    })
+    .await;
+    capture(cx, window, "settings-highlighted-row").await;
+
+    // The Settings search field is at the right of the toolbar.
+    let y = if env.chrome.isFlipped() {
+        22.
+    } else {
+        env.chrome.bounds().size.height - 22.
+    };
+    click_at(&env.chrome, env.chrome.bounds().size.width - 130., y);
+    // The newly focused field installs its input handler when it draws.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    type_text(window, "tint");
+    capture(cx, window, "settings-search-field").await;
+    enter(window);
+    wait_for(cx, "the Settings search to jump to Tint", |cx| {
+        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+            == Some((Section::AgentCursor, Target::Tint)))
+        .then_some(())
+    })
+    .await;
     println!("ok native_address_suggestions_support_keyboard_and_mouse");
 }
 
