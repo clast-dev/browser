@@ -1031,6 +1031,10 @@ struct Tab {
     /// ([`ChromiumContext::set_view`]), which its window takes back
     /// once a density override ends.
     view_size: std::sync::Mutex<Option<[f64; 2]>>,
+    /// The view size changed at the tab's own density: the stream takes one
+    /// screenshot. Chromium drops a screencast frame the resize overtook,
+    /// and a page that does not change paints no other (#423).
+    resized: AtomicBool,
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
@@ -2019,6 +2023,7 @@ impl Shared {
             after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
             view_size: std::sync::Mutex::new(None),
+            resized: AtomicBool::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
@@ -3121,7 +3126,12 @@ impl ChromiumContext {
             _ if was == scaled => return Ok(()),
             _ => self.set_density(&tab, scaled).await?,
         }
-        self.viewport_becomes(&tab, css).await
+        self.viewport_becomes(&tab, css).await?;
+        if scaled.is_none() {
+            tab.resized.store(true, Ordering::Relaxed);
+            tab.restyled.notify_one();
+        }
+        Ok(())
     }
 
     pub async fn discover_pages(&self) -> Result<PageDiscovery> {
@@ -5100,6 +5110,8 @@ async fn stream_frames(
     };
     let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
     let mut painted = None;
+    // A screenshot at the view's new size ([`Tab::resized`]), until taken.
+    let mut owed = false;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
         // A frame, a change of density or button that may bring none, or
@@ -5110,7 +5122,7 @@ async fn stream_frames(
                 None => break,
             },
             () = restyled.notified() => Value::Null,
-            () = tokio::time::sleep_until(recheck), if !last.is_empty() => Value::Null,
+            () = tokio::time::sleep_until(recheck), if owed || !last.is_empty() => Value::Null,
             () = sender.closed() => break,
         };
         let Some(live) = tab.upgrade() else { break };
@@ -5173,8 +5185,18 @@ async fn stream_frames(
         if let Some(at) = painted_at(&frame) {
             painted = Some(painted.map_or(at, |was: f64| was.max(at)));
         }
+        // A scaled stream takes its screenshots anyway.
+        owed = (owed || live.resized.swap(false, Ordering::Relaxed)) && scaled.is_none();
+        let resized = match owed {
+            true => {
+                let css = *live.view_size.lock().unwrap_or_else(|e| e.into_inner());
+                known = css.or(known);
+                css.map(|css| Scaled { scale: 1.0, css })
+            }
+            false => None,
+        };
         let css = scaled.map(|scaled| scaled.css).or(known);
-        let shot = match scaled {
+        let shot = match scaled.or(resized) {
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
                 let capturing = Arc::clone(&live.capture).lock_owned().await;
@@ -5217,8 +5239,10 @@ async fn stream_frames(
             None => {
                 unchanged = 0;
                 last.clear();
+                settled = tokio::time::Instant::now();
             }
         }
+        owed &= shot.is_none();
         if unchanged > 0 {
             continue;
         }
