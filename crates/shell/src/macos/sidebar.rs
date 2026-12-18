@@ -1,13 +1,18 @@
-use gpui::{Context, MouseButton, SharedString, div, prelude::*, px, relative};
+use gpui::{
+    Context, Div, MouseButton, Pixels, Point, SharedString, Stateful, div, prelude::*, px, relative,
+};
 use gpui_component::{
-    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    menu::{ContextMenuExt as _, PopupMenuItem},
-    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
+use objc2::Message as _;
+use objc2_foundation::NSPoint;
+use tokio::sync::oneshot;
 
-use super::{Shell, sessions::agent_chip, theme};
+use super::page_slot::chrome_view;
+use super::sidebar_hint::{self, Place, hinted};
+use super::{Shell, popup, sessions::agent_chip, theme};
 use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
@@ -96,13 +101,13 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn sidebar_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn sidebar_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let (label, tooltip) = if self.sidebar_collapsed {
             ("Show sidebar", "Show sidebar (⌃⌘S)")
         } else {
             ("Hide sidebar", "Hide sidebar (⌃⌘S)")
         };
-        Button::new("toggle-sidebar")
+        let button = Button::new("toggle-sidebar")
             .ghost()
             .size(px(TOOLBAR_BUTTON))
             .icon(if self.sidebar_collapsed {
@@ -110,28 +115,24 @@ impl Shell {
             } else {
                 IconName::PanelLeftClose
             })
-            .tooltip(tooltip)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .on_click(cx.listener(|shell, click: &gpui::ClickEvent, window, cx| {
                 shell.restore_page_after_click(click, window, cx);
                 shell.toggle_sidebar(cx);
-            }))
+            }));
+        hinted("toggle-sidebar-hint", tooltip, Place::Toolbar, button)
     }
 
-    pub(super) fn control_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn control_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let tab = self.own_page();
         let held = tab.is_some_and(|tab| tab.held_by_you);
         let (label, action) = control_action(held);
         let tab = tab.map(|tab| tab.tab.clone());
-        Button::new("tab-control")
+        let button = Button::new("tab-control")
             .ghost()
             .size(px(TOOLBAR_BUTTON))
-            .flex_shrink_0()
             .icon(IconName::Hand)
             .selected(held)
-            .tooltip(label)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .disabled(tab.is_none() || !self.can_act())
             .on_click(
@@ -141,7 +142,8 @@ impl Shell {
                         shell.send(action(tab.clone()), cx);
                     }
                 }),
-            )
+            );
+        hinted("tab-control-hint", label, Place::Toolbar, button)
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -180,31 +182,36 @@ impl Shell {
         sidebar: gpui::Stateful<gpui::Div>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let place = Place::Sidebar(self.sidebar_width());
         sidebar
-            .child(
+            .child(hinted(
+                "home-entry-hint",
+                "Home",
+                place,
                 Button::new("home-entry")
                     .ghost()
                     .small()
+                    .w_full()
                     .icon(IconName::House)
                     .when(!self.sidebar_collapsed, |button| button.label("Home"))
                     .selected(self.home_visible())
                     .accessibility_label("Home")
-                    .tooltip("Home")
                     .disabled(!self.can_act())
                     .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
-            )
+            ))
             .child(
-                section_header("TABS", self.sidebar_collapsed).child(
+                section_header("TABS", self.sidebar_collapsed).child(hinted(
+                    "new-tab-hint",
+                    "New tab (⌘T)",
+                    place,
                     Button::new("new-tab")
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .tooltip("New tab (⌘T)")
-                        .tooltip_placement(Placement::Right)
                         .accessibility_label("New tab")
                         .disabled(!self.can_act())
                         .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
-                ),
+                )),
             )
             .child(
                 div()
@@ -274,10 +281,14 @@ impl Shell {
                                 )
                             })
                     }))
-                    .child(
+                    .child(hinted(
+                        "new-chromium-tab-hint",
+                        "New Chromium tab · Personal profile",
+                        place,
                         Button::new("new-chromium-tab")
                             .ghost()
                             .small()
+                            .w_full()
                             .icon(IconName::Plus)
                             .when(!self.sidebar_collapsed, |button| {
                                 button.label(if self.personal.opening {
@@ -286,11 +297,10 @@ impl Shell {
                                     "Chromium"
                                 })
                             })
-                            .tooltip("New Chromium tab · Personal profile")
                             .accessibility_label("New Chromium tab")
                             .disabled(!self.can_act() || self.personal.opening)
                             .on_click(cx.listener(|shell, _, _, cx| shell.open_personal(cx))),
-                    ),
+                    )),
             )
     }
 
@@ -327,9 +337,9 @@ impl Shell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.send(Action::Select(select.clone()), cx);
             }));
-        let edge = self.sidebar_width();
+        let place = Place::Sidebar(self.sidebar_width());
         let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
-            super::sidebar_hint::build(&tooltip, None, edge, window, cx)
+            sidebar_hint::build(&tooltip, None, place, window, cx)
         };
         let row = if self.sidebar_collapsed {
             row.justify_center()
@@ -379,7 +389,7 @@ impl Shell {
                         .id("close-hint")
                         .when(self.can_act(), |slot| {
                             slot.tooltip(move |window, cx| {
-                                super::sidebar_hint::build("Close tab (⌘W)", None, edge, window, cx)
+                                sidebar_hint::build("Close tab (⌘W)", None, place, window, cx)
                             })
                         })
                         .flex_shrink_0()
@@ -405,29 +415,39 @@ impl Shell {
                         ),
                 )
         };
-        let shell = cx.entity().downgrade();
-        row.context_menu(move |menu, _, cx| {
-            let Ok((held, enabled)) = shell.read_with(cx, |shell, _| {
-                let tab = shell.frame.tabs().iter().find(|tab| tab.tab == target);
-                (
-                    tab.is_some_and(|tab| tab.held_by_you),
-                    tab.is_some() && shell.can_act(),
-                )
-            }) else {
-                return menu;
-            };
-            let (label, action) = control_action(held);
-            let shell = shell.clone();
-            let target = target.clone();
-            menu.item(
-                PopupMenuItem::new(label)
-                    .disabled(!enabled)
-                    .on_click(move |_, _, cx| {
-                        let _ =
-                            shell.update(cx, |shell, cx| shell.send(action(target.clone()), cx));
-                    }),
-            )
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.show_tab_menu(target.clone(), press.position, window, cx);
+            }),
+        )
+    }
+
+    /// A tab row's menu: a native one, as a GPUI menu would draw under the
+    /// page.
+    fn show_tab_menu(
+        &self,
+        tab: Tab,
+        at: Point<Pixels>,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = chrome_view(window) else {
+            return;
+        };
+        let row = self.frame.tabs().iter().find(|row| row.tab == tab);
+        let (label, action) = control_action(row.is_some_and(|row| row.held_by_you));
+        let items = vec![(label.to_owned(), row.is_some() && self.can_act())];
+        let at = NSPoint::new(f64::from(at.x), f64::from(at.y));
+        let (picked, chosen) = oneshot::channel();
+        popup::show_list(items, view.retain(), at, popup::Corner::TopLeft, picked);
+        cx.spawn(async move |shell, cx| {
+            if chosen.await.is_ok() {
+                let _ = shell.update(cx, |shell, cx| shell.send(action(tab), cx));
+            }
         })
+        .detach();
     }
 
     fn usage_footer(&self) -> impl IntoElement {
@@ -468,7 +488,9 @@ impl Shell {
                     })
             })
             .when_some(label, |footer, label| {
-                footer.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                let place = Place::Sidebar(self.sidebar_width());
+                footer
+                    .tooltip(move |window, cx| sidebar_hint::build(&label, None, place, window, cx))
             })
     }
 

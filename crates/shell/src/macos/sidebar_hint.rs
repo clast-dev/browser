@@ -1,7 +1,10 @@
 //! GPUI owns hover timing. Its texture sits behind the native
 //! page, so paint the chosen hint in a mouse-transparent sibling of the page.
 use clast_browser_avatar::{GRID, Ink, Shape};
-use gpui::{AnyView, App, Context, Window, canvas, prelude::*, px};
+use gpui::{
+    AnyView, App, Context, Div, ElementId, SharedString, Stateful, Window, canvas, div, prelude::*,
+    px,
+};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSFont, NSLineBreakMode, NSTextField, NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -23,9 +26,37 @@ define_class!(
     }
 );
 
+/// Where a hint sits.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    /// Beside the sidebar, whose trailing edge this is.
+    Sidebar(f32),
+    /// Under the toolbar, at the pointer.
+    Toolbar,
+    /// At the pointer.
+    Pointer,
+}
+
+/// `child` with a hint on hover that stays above a native page. A
+/// [`Button`](gpui_component::button::Button)'s own tooltip is drawn under
+/// it, so a button that can sit beside a page goes in here instead.
+pub(super) fn hinted(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    place: Place,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    let text = text.into();
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .tooltip(move |window, cx| build(&text, None, place, window, cx))
+        .child(child)
+}
+
 struct Hint {
     card: Retained<Card>,
-    sidebar_edge: Option<f32>,
+    place: Place,
     _keys: gpui::Subscription,
     _bounds: gpui::Subscription,
 }
@@ -39,21 +70,7 @@ impl Drop for Hint {
 pub(super) fn build(
     text: &str,
     avatar: Option<(&[Shape], u32)>,
-    edge: f32,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyView {
-    hint(text, avatar, Some(edge), window, cx)
-}
-
-pub(super) fn toolbar(text: &str, window: &mut Window, cx: &mut App) -> AnyView {
-    hint(text, None, None, window, cx)
-}
-
-fn hint(
-    text: &str,
-    avatar: Option<(&[Shape], u32)>,
-    sidebar_edge: Option<f32>,
+    place: Place,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
@@ -74,8 +91,11 @@ fn hint(
     label.setMaximumNumberOfLines(0);
     let inset = if avatar.is_some() { 56. } else { 8. };
     let viewport = window.viewport_size();
-    let remaining =
-        f64::from(f32::from(viewport.width) - sidebar_edge.unwrap_or_default()) - inset - 26.;
+    let edge = match place {
+        Place::Sidebar(edge) => edge,
+        Place::Toolbar | Place::Pointer => 0.,
+    };
+    let remaining = f64::from(f32::from(viewport.width) - edge) - inset - 26.;
     let max_width = remaining.clamp(100., 340.);
     label.setPreferredMaxLayoutWidth(max_width);
     let size = label.sizeThatFits(NSSize::new(max_width, f64::MAX));
@@ -132,7 +152,7 @@ fn hint(
             cx.observe_window_bounds(window, |hint: &mut Hint, _, _| hint.card.setHidden(true));
         Hint {
             card,
-            sidebar_edge,
+            place,
             _keys: keys,
             _bounds: bounds,
         }
@@ -143,7 +163,7 @@ fn hint(
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let card = self.card.clone();
-        let sidebar_edge = self.sidebar_edge;
+        let place = self.place;
         let size = card.frame().size;
         canvas(
             |_, _, _| (),
@@ -152,14 +172,23 @@ impl Render for Hint {
                 window.on_mouse_event(move |_: &gpui::ScrollEvent, _, _, _| view.setHidden(true));
                 if let Some(chrome) = chrome_view(window) {
                     let last_x = window.viewport_size().width - bounds.size.width - px(4.);
-                    if let Some(edge) = sidebar_edge {
-                        bounds.origin.x = px(edge + 8.).min(last_x).max(px(0.));
-                    } else {
-                        bounds.origin.x = (last_x - px(8.)).max(px(0.));
+                    let x = match place {
+                        Place::Sidebar(edge) => px(edge + 8.).min(last_x),
+                        Place::Toolbar | Place::Pointer => bounds.origin.x.min(last_x - px(8.)),
+                    };
+                    bounds.origin.x = x.max(px(0.));
+                    if matches!(place, Place::Toolbar) {
                         bounds.origin.y = px(super::sidebar::TOOLBAR_HEIGHT + 4.);
                     }
                     card.setFrame(slot_frame(bounds, chrome.bounds(), chrome.isFlipped()));
                     if chrome.subviews().lastObject().as_deref() != Some(&*card) {
+                        // A row's hint lives on while a button in the row
+                        // shows its own: only the one painted stays.
+                        for other in chrome.subviews().iter() {
+                            if other.downcast_ref::<Card>().is_some() {
+                                other.removeFromSuperview();
+                            }
+                        }
                         chrome.addSubview_positioned_relativeTo(
                             &card,
                             NSWindowOrderingMode::Above,
