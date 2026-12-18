@@ -73,6 +73,13 @@ impl App<'_> {
     }
 }
 
+/// The main screen without the menu bar and the Dock, as it is now: the
+/// Dock can change its size while the test runs.
+fn usable() -> NSRect {
+    let screens = NSScreen::screens(MainThreadMarker::new().unwrap());
+    screens.firstObject().unwrap().visibleFrame()
+}
+
 fn inside(frame: NSRect, screen: NSRect) -> bool {
     frame.origin.x >= screen.origin.x - 1.
         && frame.origin.y >= screen.origin.y - 1.
@@ -86,10 +93,7 @@ async fn check(cx: &mut AsyncApp, app: App<'_>) {
     // A first start, with nothing saved.
     std::fs::remove_file(app.file()).unwrap();
     let (mut window, mut native) = app.open(cx, false);
-    let (first, main) = (
-        native.frame(),
-        screens.firstObject().unwrap().visibleFrame(),
-    );
+    let (first, main) = (native.frame(), usable());
     assert!(inside(first, main), "{first:?} on {main:?}");
     let wanted = (main.size.width * 0.7)
         .round()
@@ -155,7 +159,7 @@ async fn check(cx: &mut AsyncApp, app: App<'_>) {
     let gone = r#"{"screen":"gone","origin":[7000,5000],"size":[6000,4000],"fullscreen":false}"#;
     std::fs::write(app.file(), gone).unwrap();
     (window, native) = app.open(cx, false);
-    let frame = native.frame();
+    let (frame, main) = (native.frame(), usable());
     assert!(inside(frame, main), "{frame:?} on {main:?}");
     println!("ok a_window_of_a_missing_screen_is_fully_visible");
 
