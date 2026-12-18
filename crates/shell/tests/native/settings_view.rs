@@ -1,7 +1,7 @@
 //! #27: the settings gear stays at the sidebar's foot however many tabs it
 //! lists and however narrow it is, and an agent-cursor value changed in the
 //! view reaches the next cursor without a restart. #184: the update button
-//! beside the gear follows the update check.
+//! above the gear follows the update check.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -232,7 +232,7 @@ fn tab_page(n: usize) -> String {
     format!("data:text/html,%3Ctitle%3ETab%20{n}%3C%2Ftitle%3E")
 }
 
-/// Opens tabs `numbers`; tab 1 is the launch tab, which is navigated.
+/// Opens tabs `numbers` from Home.
 async fn open_tabs(
     agent: &mut Option<Client>,
     runtime: &tokio::runtime::Runtime,
@@ -242,12 +242,7 @@ async fn open_tabs(
     let client = runtime
         .spawn(async move {
             for n in numbers {
-                if n == 1 {
-                    let launch = client.list_tabs().await.unwrap().remove(0).tab;
-                    client.navigate(&launch, &tab_page(n)).await.unwrap();
-                } else {
-                    client.open_tab(Some(&tab_page(n))).await.unwrap();
-                }
+                client.open_tab(Some(&tab_page(n))).await.unwrap();
             }
             client
         })
@@ -278,10 +273,34 @@ async fn check_settings_view(
         })
     })
     .await;
-    wait_for(cx, "the launch tab", |cx| {
-        (tab_count(cx, &shell) == 1).then_some(())
+    assert_eq!(tab_count(cx, &shell), 0);
+    assert!(cx.read_entity(&shell, |shell, _| shell.home_visible()));
+    wait_for(cx, "Home to discover the fixture sites", |cx| {
+        cx.read_entity(&shell, |shell, _| {
+            matches!(shell.frame().dev_servers(), clast_browser_shell::DevServers::Available(groups)
+                if groups.len() == 2)
+            .then_some(())
+        })
     })
     .await;
+    cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    capture(cx, &native, "home-grid").await;
+    let preference = socket.parent().unwrap().join("shell-home-layout");
+    click(&chrome, WINDOW.0 - 44., 76.);
+    wait_for(cx, "List to be remembered", |_| {
+        (std::fs::read_to_string(&preference).ok()?.trim() == "list").then_some(())
+    })
+    .await;
+    capture(cx, &native, "home-list").await;
+    assert_eq!(tab_count(cx, &shell), 0);
+    assert!(
+        window
+            .update(cx, |_, window, cx| shell
+                .read(cx)
+                .address_has_focus(window, cx))
+            .unwrap()
+    );
     let agent_socket = socket.clone();
     let mut agent = Some(
         runtime
@@ -339,6 +358,10 @@ async fn check_settings_view(
         (tab_count(cx, &shell) == 0).then_some(())
     })
     .await;
+    // Closing the last tab rebuilds the window around Home. A click before
+    // that draw hit-tests the old frame and is lost on a slow runner.
+    cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
     gear_at_foot(cx, &chrome, &shell, SIDEBAR_WIDTH, "gear-0-tabs").await;
 
     agent_apps_connect_and_fix(cx, window, &chrome, &shell).await;
@@ -454,7 +477,7 @@ async fn check_as(
     .await
 }
 
-/// With a newer build on the channel, the button beside the gear turns into
+/// With a newer build on the channel, the button above the gear turns into
 /// Update; on the rail it opens the release page in a new tab, and in the
 /// sidebar of an installed app it downloads the release. The check's states
 /// and the staged download are `macos::settings::updates`' tests.
@@ -496,9 +519,10 @@ async fn update_button_follows_the_check(
     // The rail's update button sits right above the gear. The pointer
     // reaches it first, as a person's does.
     let tabs = tab_count(cx, shell);
-    mouse(chrome, NSEventType::MouseMoved, RAIL / 2., foot - 36.);
+    let rail_edge = RAIL - 10.;
+    mouse(chrome, NSEventType::MouseMoved, rail_edge, foot - 36.);
     delay(cx, Duration::from_millis(300)).await;
-    click(chrome, RAIL / 2., foot - 36.);
+    click(chrome, rail_edge, foot - 36.);
     wait_for(cx, "Update to open the release page in a new tab", |cx| {
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
@@ -524,10 +548,11 @@ async fn update_button_follows_the_check(
     cx.update_entity(shell, |shell, cx| {
         shell.install_updates_into(bundle.clone(), cache.clone(), cx);
     });
+    // The full update row above Settings works away from the icon.
     let x = NARROWEST - 18.;
-    mouse(chrome, NSEventType::MouseMoved, x, foot);
+    mouse(chrome, NSEventType::MouseMoved, x, foot - 36.);
     delay(cx, Duration::from_millis(300)).await;
-    click(chrome, x, foot);
+    click(chrome, x, foot - 36.);
     // Waits for Restart: the download writes into `installed` until then.
     wait_for(cx, "Update to download the release", |cx| {
         cx.read_entity(shell, |shell, cx| shell.update_button_state(cx))
@@ -665,15 +690,20 @@ async fn agent_cursor_follows_the_view(
 ) {
     let native = chrome.window().unwrap();
     let file = socket.parent().unwrap().join(AGENT_CURSOR_FILE);
-    let (client, tab) = runtime
-        .spawn(async move {
-            let mut client = client;
-            let tab = client.open_tab(Some(PAD)).await.unwrap();
-            client.select_tab(&tab).await.unwrap();
-            (client, tab)
-        })
-        .await
-        .unwrap();
+    let select = runtime.spawn(async move {
+        let mut client = client;
+        let tab = client.open_tab(Some(PAD)).await.unwrap();
+        client.select_tab(&tab).await.unwrap();
+        (client, tab)
+    });
+    // Selecting waits for a draw to mount the view, and the hosted Mac's
+    // window may not draw on its own before the wait ends.
+    while !select.is_finished() {
+        cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        delay(cx, Duration::from_millis(50)).await;
+    }
+    let (client, tab) = select.await.unwrap();
     wait_for(cx, "the pad tab to be active", |cx| {
         cx.read_entity(shell, |shell, _| {
             shell
@@ -683,6 +713,17 @@ async fn agent_cursor_follows_the_view(
         })
     })
     .await;
+    // A mounted WebKit view can still be covered by Home. Select the
+    // first row as the person would before checking the live overlay.
+    if cx.read_entity(shell, |shell, _| shell.home_visible()) {
+        click(chrome, 80., 105.);
+        wait_for(cx, "the pad tab to be visible", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                shell.own_page().filter(|row| row.tab == tab).map(|_| ())
+            })
+        })
+        .await;
+    }
     let client = hover(runtime, client, tab.clone(), 100.).await;
     let size = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
@@ -727,7 +768,54 @@ async fn agent_cursor_follows_the_view(
         (settings.visibility.size_px > 40.).then_some(settings.visibility.size_px)
     })
     .await;
+    let preview =
+        |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.cursor_preview_frame(cx));
+    wait_for(cx, "the preview to render the saved size", |cx| {
+        let (settings, _, elapsed) = preview(cx)?;
+        (settings.visibility.size_px == written && elapsed.is_none()).then_some(())
+    })
+    .await;
     capture(cx, &native, "settings-agent-cursor").await;
+    let before_target = preview(cx).unwrap().1;
+    click(chrome, 240., 158.);
+    wait_for(cx, "a still placed on the light surface", |cx| {
+        let (_, target, elapsed) = preview(cx)?;
+        (target != before_target && target[0] < 60. && elapsed.is_none()).then_some(())
+    })
+    .await;
+    assert!(overlay.isHidden());
+    capture(cx, &native, "cursor-preview-light").await;
+    let left = chrome.bounds().size.width - 544.;
+    click(chrome, left + 460., 212.);
+    wait_for(cx, "a still on the busy surface", |cx| {
+        (preview(cx)?.1[0] > 400.).then_some(())
+    })
+    .await;
+    // SAFETY: the same main-thread accessibility preference as the overlay.
+    let reduced: bool = unsafe {
+        let workspace: Retained<objc2::runtime::AnyObject> =
+            objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+    };
+    click(chrome, left + 22., 278.);
+    if reduced {
+        delay(cx, Duration::from_millis(100)).await;
+        assert!(preview(cx).unwrap().2.is_none());
+    } else {
+        wait_for(cx, "a moving preview", |cx| preview(cx)?.2).await;
+        click(chrome, left + 78., 278.);
+        delay(cx, Duration::from_millis(250)).await;
+        let paused = preview(cx).unwrap().2.unwrap();
+        delay(cx, Duration::from_millis(150)).await;
+        assert_eq!(preview(cx).unwrap().2, Some(paused));
+        capture(cx, &native, "cursor-preview-paused").await;
+        click(chrome, left + 78., 278.);
+        wait_for(cx, "playback to resume", |cx| {
+            (preview(cx)?.2? > paused).then_some(())
+        })
+        .await;
+    }
+    assert!(overlay.isHidden());
 
     // Back to the tabs: the next cursor draws with the new size, from the
     // same service and window.
@@ -757,6 +845,11 @@ pub(crate) fn run() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
     let socket = endpoint.socket.clone();
+    std::fs::write(
+        daemon.1.path().join("routes.json"),
+        include_bytes!("../../../../fixtures/portless-routes.json"),
+    )
+    .unwrap();
 
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
-    BrowserMode, PidCheck, Provenance, SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
+    BrowserMode, PidCheck, ProcessStats, Provenance, SESSION_COLORS, SessionInfo, SessionState,
+    Stats, TabStats,
 };
 
 /// A session with no agent call for this long shows an "idle" hint.
@@ -276,7 +277,7 @@ fn card(
 pub const HEAP_NOTE: &str = "Estimate: tabs can share a renderer, so a heap may count twice";
 
 /// The footer's tooltip after the engine's name.
-pub const TOTALS_NOTE: &str = "processes, estimated. CPU: 1 s sample, 100% = one core. \
+pub const TOTALS_NOTE: &str = "processes, estimated. CPU: about 1 s, 100% = one core. \
                                Memory: physical footprint, as in Activity Monitor.";
 
 /// Adds each session's tabs and heap from `stats` to its hover card, after
@@ -286,8 +287,9 @@ pub fn add_stats(groups: &mut Groups, stats: &Stats) {
         let Some(session) = stats.sessions.iter().find(|s| s.id == row.id) else {
             continue;
         };
-        let Some(tabs) = &session.tabs else { continue };
-        let mut lines: Vec<String> = (tabs.iter())
+        let tabs = session.tabs.as_deref().unwrap_or_default();
+        let mut lines: Vec<String> = tabs
+            .iter()
             .map(|t| format!("{}: {}", t.tab, tab_state(t)))
             .collect();
         if let Some(heap) = session.js_heap_used_bytes.filter(|_| tabs.len() > 1) {
@@ -295,6 +297,19 @@ pub fn add_stats(groups: &mut Groups, stats: &Stats) {
         }
         if tabs.iter().any(|t| t.js_heap_used_bytes.is_some()) {
             lines.push(HEAP_NOTE.to_owned());
+        }
+        if !session.process_ids.is_empty() {
+            let (cpu, memory) = ProcessStats::totals(
+                stats
+                    .measured_processes()
+                    .filter(|process| session.process_ids.contains(&process.pid)),
+            );
+            let cpu = cpu.map_or_else(|| "CPU unavailable".into(), |cpu| format!("CPU ≈{cpu:.0}%"));
+            let memory = memory.map_or_else(
+                || "Memory unavailable".into(),
+                |bytes| format!("Memory ≈{}", size(bytes)),
+            );
+            lines.push(format!("Measured workspace processes: {cpu} · {memory}"));
         }
         if let Some(at) = row.card.iter().position(|l| l.starts_with("Tabs: ")) {
             row.card.splice(at + 1..at + 1, lines);
@@ -310,12 +325,18 @@ pub fn watch_tooltip(stats: Option<&Stats>, session: &str, tab: &str) -> String 
         .and_then(|s| s.sessions.iter().find(|s| s.id == session))
         .and_then(|s| s.tabs.as_ref()?.iter().find(|t| t.tab == tab));
     match listed {
-        Some(t) => format!("{watch} · {}", tab_state(t)),
+        Some(t) => {
+            let state = tab_state(t);
+            match &t.process_cost_unavailable {
+                Some(reason) => format!("{watch} · {state} · CPU and RAM unavailable. {reason}"),
+                None => format!("{watch} · {state}"),
+            }
+        }
         None => watch,
     }
 }
 
-/// "≈12 MB JS heap", "unloaded", or "loaded" when the engine reads no heap.
+/// The tab's load and heap state.
 fn tab_state(tab: &TabStats) -> String {
     match (tab.loaded, tab.js_heap_used_bytes) {
         (false, _) => "unloaded".to_owned(),
@@ -327,18 +348,12 @@ fn tab_state(tab: &TabStats) -> String {
 /// Only sum a metric when all reported processes supply it. An empty
 /// process list is missing information, even for an idle browser.
 pub fn process_totals(stats: &Stats) -> (Option<f64>, Option<u64>) {
-    let Some(rows) = stats
+    let service = stats.service.as_ref().map(|process| process.pid);
+    let rows = stats
         .browser
-        .as_ref()
-        .and_then(|b| b.processes.as_deref())
-        .filter(|p| !p.is_empty())
-    else {
-        return (None, None);
-    };
-    (
-        rows.iter().map(|p| p.cpu_percent).sum(),
-        rows.iter().map(|p| p.memory_bytes).sum(),
-    )
+        .iter()
+        .flat_map(|browser| browser.processes.iter().flatten());
+    ProcessStats::totals(rows.filter(|process| Some(process.pid) != service))
 }
 
 /// The footer's line, CPU and memory summed over the browser's processes
@@ -349,7 +364,7 @@ pub fn totals(stats: &Stats) -> (String, String) {
         if !stats.firefox_processes.is_empty() {
             return (
                 "Firefox · partial".to_owned(),
-                "Open CPU details for measured Firefox processes. Renderer costs are unavailable."
+                "Open CPU details for measured Firefox processes. Per-tab costs are unavailable."
                     .to_owned(),
             );
         }
@@ -791,6 +806,25 @@ mod tests {
     }
 
     #[test]
+    fn workspace_hover_lists_only_processes_with_verified_ownership() {
+        let report = stats(serde_json::json!({
+            "sessions": [{"id": "w1", "process_ids": [7, 7]}],
+            "browser": {"engine": "chromium", "processes": [
+                {"pid": 7, "kind": "renderer", "cpu_percent": 20.0, "memory_bytes": 2048},
+                {"pid": 9, "kind": "browser", "cpu_percent": 60.0, "memory_bytes": 8192}
+            ]}
+        }));
+        let mut all = groups(&three(), NOW, &[]);
+        add_stats(&mut all, &report);
+        assert!(
+            all.active[0]
+                .card
+                .contains(&"Measured workspace processes: CPU ≈20% · Memory ≈2 KB".to_owned())
+        );
+        assert!(!all.active[1].card.iter().any(|line| line.contains("CPU")));
+    }
+
+    #[test]
     fn usage_process_totals_keep_known_costs_and_distinguish_absent_metrics() {
         let hosted = stats(serde_json::json!({
             "sessions": [], "firefox_processes":[{"pid":3,"kind":"host","cpu_percent":1.0}]
@@ -827,6 +861,21 @@ mod tests {
         assert_eq!(
             totals(&stats(serde_json::json!({"sessions": []}))).0,
             "No agent browser running"
+        );
+    }
+
+    #[test]
+    fn a_watch_button_distinguishes_unavailable_process_cost_from_heap() {
+        let read = stats(serde_json::json!({"sessions": [{"id": "w1", "tabs": [
+            {"tab": "t3", "loaded": true, "js_heap_used_bytes": 12_582_912u64,
+             "process_cost_unavailable": "Renderer ownership is shared"},
+        ]}]}));
+        let tooltip = watch_tooltip(Some(&read), "w1", "t3");
+        assert!(tooltip.contains("≈12 MB JS heap"), "{tooltip}");
+        assert!(tooltip.contains("CPU and RAM unavailable"), "{tooltip}");
+        assert!(
+            tooltip.contains("Renderer ownership is shared"),
+            "{tooltip}"
         );
     }
 

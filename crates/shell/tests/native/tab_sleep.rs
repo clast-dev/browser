@@ -9,6 +9,8 @@ use clast_browser_sdk::{Client, Event, Notice, Tab};
 use clast_browser_shell::{Shell, open_shell_with_idle_timeout};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -61,7 +63,7 @@ fn descendant<T: objc2::Message + objc2::DowncastTarget>(view: &NSView) -> Optio
 
 /// The vertical center of the sidebar's tab row at `index`.
 fn tab_row(index: u32) -> f64 {
-    87. + 32. * f64::from(index)
+    105. + 32. * f64::from(index)
 }
 
 fn click(view: &NSView, x: f64, y: f64) {
@@ -590,6 +592,7 @@ pub(crate) fn run() {
                         let native = app.chrome(cx).window().unwrap();
                         native.setLevel(NSFloatingWindowLevel);
                         native.orderFrontRegardless();
+                        first_tab::open_first_tab(cx, &app.shell, app.window).await;
                         let (token, first) =
                             wait_for(cx, "shell connected", Duration::from_secs(10), |cx| {
                                 cx.read_entity(&app.shell, |shell, _| {

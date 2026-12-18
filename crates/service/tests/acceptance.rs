@@ -3344,6 +3344,13 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
         .unwrap();
     let asleep = owner.stats().await.unwrap();
     assert_eq!(asleep.browser, None, "stats start no browser");
+    assert_eq!(
+        asleep
+            .measured_processes()
+            .map(|p| p.pid)
+            .collect::<Vec<_>>(),
+        [service.child.id()]
+    );
 
     let mut ws = service.workspace().await;
     let unloaded = ws.open_tab(None).await.unwrap();
@@ -3358,6 +3365,26 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
     };
     let light = owner.stats().await.unwrap();
     let processes = light.browser.as_ref().unwrap().processes.clone().unwrap();
+    let measured: std::collections::HashSet<_> =
+        light.measured_processes().map(|p| p.pid).collect();
+    assert_eq!(measured.len(), processes.len() + 1);
+    assert!(measured.contains(&service.child.id()));
+    assert!(
+        !measured.contains(&std::process::id()),
+        "the caller is outside the browser"
+    );
+    assert!(
+        heap(&light, &unloaded)
+            .process_cost_unavailable
+            .unwrap()
+            .contains("Unloaded")
+    );
+    assert!(
+        heap(&light, &tab)
+            .process_cost_unavailable
+            .unwrap()
+            .contains("share")
+    );
     assert!(
         processes.iter().any(|p| p.kind == "browser"),
         "{processes:?}"
@@ -3390,6 +3417,16 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
     let summed: u64 = summed.iter().filter_map(|t| t.js_heap_used_bytes).sum();
     assert_eq!(session.js_heap_used_bytes, Some(summed));
     assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
+    ws.close_tab(&tab).await.unwrap();
+    let closed = owner.stats().await.unwrap();
+    assert!(
+        !closed.sessions[0]
+            .tabs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|t| t.tab == tab.0)
+    );
 }
 
 #[tokio::test]

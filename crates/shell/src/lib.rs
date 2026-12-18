@@ -39,6 +39,8 @@ use clast_browser_sdk::{
     Role, Subscription, Tab, TabAgent, TabSummary, Usage,
 };
 
+#[cfg(any(test, target_os = "macos"))]
+mod cursor_preview;
 mod notes;
 pub use notes::{NotesAction, NotesFrame, PickerState};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -555,7 +557,10 @@ impl Session {
         if !matches!(self.requests.role(), Role::Host { .. }) || !self.dev_server_scan.is_empty() {
             return;
         }
-        self.frame.dev_servers = DevServers::Loading;
+        // Keep usable results on screen while the next scan runs.
+        if !matches!(self.frame.dev_servers, DevServers::Available(_)) {
+            self.frame.dev_servers = DevServers::Loading;
+        }
         let socket = self.endpoint.socket.clone();
         let token = self.token.clone();
         self.dev_server_scan.spawn(async move {
@@ -864,6 +869,9 @@ pub fn usage_label(usage: &Usage) -> String {
 /// The agent cursor's settings, in the service's state directory
 /// (`docs/agent-cursor.md`). The window re-reads it whenever it changes.
 pub const AGENT_CURSOR_FILE: &str = "agent-cursor.json";
+
+/// The cursor presets the settings view keeps beside it.
+pub const AGENT_CURSOR_PRESETS_FILE: &str = "agent-cursor-presets.json";
 
 const SIDEBAR_FILE: &str = "shell-sidebar";
 

@@ -240,7 +240,6 @@ pub(super) async fn check(
     let active = cx.read_entity(shell, |shell, _| {
         shell.frame().active().unwrap().tab.clone()
     });
-    // Record element shifts the control button while the target is selected.
     click_button(cx, window, &view, "Take control").await;
     super::wait_for_lease(cx, shell, &active, true).await;
     click_button(cx, window, &view, "Hand back").await;
@@ -258,7 +257,28 @@ pub(super) async fn check(
     }
     assert_eq!(title, "Clip clicked", "click in the mounted WebKit page");
     finish_review(cx, window, shell, &view, state, "webkit").await;
-    click_button(cx, window, &view, "Cancel pick").await;
+    // The composer is an AppKit subview outside the GPUI accessibility tree.
+    fn cancel_button(view: &NSView) -> Option<Retained<objc2_app_kit::NSButton>> {
+        for child in view.subviews().to_vec() {
+            if child.isHiddenOrHasHiddenAncestor() {
+                continue;
+            }
+            if let Some(button) = child.downcast_ref::<objc2_app_kit::NSButton>()
+                && button.title().to_string() == "Cancel"
+            {
+                return Some(Retained::from(button));
+            }
+            if let Some(button) = cancel_button(&child) {
+                return Some(button);
+            }
+        }
+        None
+    }
+    let cancel = wait_for(cx, "the native composer Cancel button", |_| {
+        cancel_button(&view)
+    })
+    .await;
+    click_center(&cancel);
     wait_for(cx, "the note composer to close", |cx| {
         picker(cx).is_none().then_some(())
     })

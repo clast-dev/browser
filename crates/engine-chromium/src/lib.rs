@@ -17,6 +17,7 @@ mod scripts;
 mod site_data;
 mod snapshot;
 mod stats;
+pub use stats::memory as process_memory;
 mod trace;
 
 use std::collections::{HashMap, HashSet};

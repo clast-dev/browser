@@ -202,6 +202,35 @@ fn at_rest(at: [f32; 2]) -> Pose {
 }
 
 #[test]
+fn a_cached_still_matches_a_fresh_draw_after_a_fast_move() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let settings = Settings::default();
+    let clip = [0., 0., SIZE as f32, SIZE as f32];
+    renderer.set_backdrop(Some(Backdrop {
+        rect: clip,
+        width: SIZE,
+        height: SIZE,
+        rgba: page(|x, _| if x < SIZE / 2 { [10; 3] } else { [245; 3] }),
+    }));
+    let scene = |x, time| Scene {
+        time,
+        pose: at_rest([x, 80.]),
+        scale: 1.,
+        clip,
+    };
+    let light = scene(165., 1.);
+    let fresh = renderer.image(SIZE, SIZE, &light, &settings);
+    renderer.image(SIZE, SIZE, &scene(45., 2.), &settings);
+    let moved = renderer.still_image(SIZE, SIZE, &scene(165., 2.001), &settings);
+    assert!(
+        fresh == moved,
+        "the cached still kept the previous band’s tone"
+    );
+}
+
+#[test]
 fn without_its_backdrop_the_glass_is_lighting_alone_at_once() {
     let Some(mut renderer) = renderer() else {
         return;

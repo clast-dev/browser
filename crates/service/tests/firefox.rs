@@ -382,36 +382,58 @@ async fn concurrent_keyed_creates_share_one_started_firefox() {
     assert_eq!(b.list_tabs().await.unwrap().len(), 2, "one workspace");
 }
 
-/// A Firefox the service started is no visible shell: a default MCP server
-/// must still fall back to its own workspace while one runs.
 #[tokio::test]
-async fn stats_measure_the_firefox_host_and_parent_without_guessing_renderer_costs() {
+async fn stats_measure_the_owned_firefox_process_tree_once() {
     let service = Service::start().await;
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
     assert!(owner.stats().await.unwrap().firefox_processes.is_empty());
-    let _workspace = service.firefox_workspace().await;
-    let stats = owner.stats().await.unwrap();
+    let mut workspace = service.firefox_workspace().await;
+    let base = fixtures().await;
+    workspace
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
     let host = service.hosts()[0];
     let parent = processes()
         .into_iter()
         .find(|p| p.ppid == host && p.comm.contains("firefox"))
         .unwrap();
-    assert_eq!(stats.firefox_processes.len(), 2);
-    for pid in [host, parent.pid] {
+    let mut owned = tree(parent.pid);
+    let stats = owner.stats().await.unwrap();
+    owned.extend(tree(parent.pid));
+    let mut seen = std::collections::HashSet::new();
+    for row in &stats.firefox_processes {
+        assert!(stats.sessions[0].process_ids.contains(&row.pid));
+        assert!(seen.insert(row.pid), "duplicate PID: {row:?}");
+        assert!(
+            row.pid == host || owned.contains(&row.pid) || !alive(row.pid),
+            "PID outside the Firefox tree: {row:?}"
+        );
+    }
+    for (pid, kind) in [(host, "host"), (parent.pid, "browser")] {
         let row = stats
             .firefox_processes
             .iter()
             .find(|p| p.pid == pid)
             .unwrap();
+        assert_eq!(row.kind, kind);
         assert!(
             row.cpu_percent.is_some() && row.memory_bytes.is_some(),
             "{row:?}"
         );
     }
+    assert!(
+        stats
+            .firefox_processes
+            .iter()
+            .any(|p| { p.kind == "descendant" && p.cpu_percent.is_some() })
+    );
 }
 
+/// A Firefox the service started is no visible shell: a default MCP server
+/// must still fall back to its own workspace while one runs.
 #[tokio::test]
 async fn a_firefox_workspace_is_not_a_connected_shell() {
     let service = Service::start().await;

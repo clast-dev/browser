@@ -94,6 +94,14 @@ macro_rules! group {
                 }
             }
 
+            fn set(&mut self, name: &str, value: f32) {
+                match name {
+                    $(stringify!($field) => self.$field = value,)*
+                    _ => return,
+                }
+                self.clamp();
+            }
+
             fn clamp(&mut self) {
                 $(self.$field = if self.$field.is_finite() {
                     self.$field.clamp($min, $max)
@@ -272,6 +280,47 @@ impl Settings {
         value.unwrap_or(knob.default)
     }
 
+    /// Applies a slider value in memory using the same limits as file loading.
+    pub fn set(&mut self, knob: &Knob, value: f32) {
+        match knob.group {
+            "glass" => self.glass.set(knob.name, value),
+            "colour" => self.colour.set(knob.name, value),
+            "light" => self.light.set(knob.name, value),
+            "visibility" => self.visibility.set(knob.name, value),
+            "motion" => self.motion.set(knob.name, value),
+            _ => {}
+        }
+    }
+
+    /// Every value as the file writes it: numbers to three decimals, the
+    /// tint as `#rrggbb`.
+    pub fn edits(&self) -> Vec<(&'static str, &'static str, serde_json::Value)> {
+        let mut edits: Vec<_> = Self::knobs()
+            .map(|knob| {
+                let value = (f64::from(self.get(knob)) * 1000.).round() / 1000.;
+                (knob.group, knob.name, value.into())
+            })
+            .collect();
+        edits.insert(
+            Glass::KNOBS.len(),
+            ("colour", "tint", self.colour.tint.to_string().into()),
+        );
+        edits
+    }
+
+    /// The settings as the file's JSON object.
+    pub fn to_value(&self) -> serde_json::Value {
+        let mut root = serde_json::Map::new();
+        for (group, name, value) in self.edits() {
+            root.entry(group)
+                .or_insert_with(|| serde_json::Map::new().into())
+                .as_object_mut()
+                .expect("a group is an object")
+                .insert(name.to_owned(), value);
+        }
+        root.into()
+    }
+
     /// The shader's `Params`: 10 vec4s, read by name in `glass.wgsl`.
     /// `opacity` scales the cursor's own.
     pub(crate) fn pack(&self, opacity: f32) -> [[f32; 4]; 10] {
@@ -308,6 +357,9 @@ impl Settings {
     }
 }
 
+/// One key of the settings file: `None` removes it.
+type Edit = (&'static str, &'static str, Option<serde_json::Value>);
+
 /// Sets `group.name` in the settings file at `path`, keeping its other keys;
 /// `None` removes the key, which brings its default back. The file is
 /// replaced in one rename. A file that is not a JSON object is left as it
@@ -317,21 +369,80 @@ impl Settings {
 /// rename, so two processes editing different keys keep both edits.
 pub fn write(
     path: &Path,
-    group: &str,
-    name: &str,
+    group: &'static str,
+    name: &'static str,
     value: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
-    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
-    lock.lock()?;
-    write_locked(path, group, name, value)
+    write_all(path, vec![(group, name, value)])
 }
 
-fn write_locked(
-    path: &Path,
-    group: &str,
-    name: &str,
-    value: Option<serde_json::Value>,
-) -> std::io::Result<()> {
+/// Writes every value of `settings` to the file, keeping the keys this
+/// version does not know.
+pub fn apply(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    write_all(
+        path,
+        settings
+            .edits()
+            .into_iter()
+            .map(|(group, name, value)| (group, name, Some(value)))
+            .collect(),
+    )
+}
+
+/// Removes every known key from the file, which brings back the defaults,
+/// and keeps the others.
+pub fn reset(path: &Path) -> std::io::Result<()> {
+    write_all(
+        path,
+        Settings::default()
+            .edits()
+            .into_iter()
+            .map(|(group, name, _)| (group, name, None))
+            .collect(),
+    )
+}
+
+/// The file's known keys as they were, for [`restore`]: a key the file did
+/// not have is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot(Vec<Edit>);
+
+/// Takes the file's known keys. Keys this version does not know are not in
+/// it, so restoring leaves them as they are then.
+pub fn snapshot(path: &Path) -> std::io::Result<Snapshot> {
+    let root = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+        Err(error) => return Err(error),
+    };
+    Ok(Snapshot(
+        Settings::default()
+            .edits()
+            .into_iter()
+            .map(|(group, name, _)| {
+                (
+                    group,
+                    name,
+                    root.get(group).and_then(|g| g.get(name)).cloned(),
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// Puts the known keys back as [`snapshot`] found them.
+pub fn restore(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
+    write_all(path, snapshot.0.clone())
+}
+
+fn write_all(path: &Path, edits: Vec<Edit>) -> std::io::Result<()> {
+    let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    write_locked(path, edits)
+}
+
+fn write_locked(path: &Path, edits: Vec<Edit>) -> std::io::Result<()> {
     use serde_json::{Map, Value};
     let bad = |reason: String| {
         std::io::Error::new(
@@ -348,26 +459,32 @@ fn write_locked(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(error) => return Err(error),
     };
-    let section = match root.get_mut(group) {
-        Some(Value::Object(section)) => section,
-        Some(_) => return Err(bad(format!("{group} is not an object"))),
-        None if value.is_none() => return Ok(()),
-        None => root
-            .entry(group)
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .expect("inserted an object"),
-    };
-    match value {
-        Some(value) => {
-            section.insert(name.to_owned(), value);
-        }
-        None => {
-            section.remove(name);
-            if section.is_empty() {
-                root.remove(group);
+    let before = root.clone();
+    for (group, name, value) in edits {
+        let section = match root.get_mut(group) {
+            Some(Value::Object(section)) => section,
+            Some(_) => return Err(bad(format!("{group} is not an object"))),
+            None if value.is_none() => continue,
+            None => root
+                .entry(group)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .expect("inserted an object"),
+        };
+        match value {
+            Some(value) => {
+                section.insert(name.to_owned(), value);
+            }
+            None => {
+                section.remove(name);
+                if section.is_empty() {
+                    root.remove(group);
+                }
             }
         }
+    }
+    if root == before {
+        return Ok(());
     }
     let text = serde_json::to_string_pretty(&root).map_err(|e| bad(e.to_string()))? + "\n";
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
@@ -596,6 +713,20 @@ mod tests {
     }
 
     #[test]
+    fn preview_values_round_trip_for_every_slider() {
+        let mut settings = Settings::default();
+        for knob in Settings::knobs() {
+            let value = if knob.default == knob.min {
+                knob.max
+            } else {
+                knob.min
+            };
+            settings.set(knob, value);
+            assert_eq!(settings.get(knob), value);
+        }
+    }
+
+    #[test]
     fn every_knob_reads_its_own_field() {
         let knobs: Vec<_> = Settings::knobs().collect();
         assert_eq!(knobs.len(), 48);
@@ -676,6 +807,79 @@ mod tests {
             let expected = f64::from(u32::try_from(i * 100 + 24).unwrap());
             assert_eq!(root["glass"][name].as_f64(), Some(expected), "{text}");
         }
+    }
+
+    #[test]
+    fn the_tint_follows_the_glass_knobs_in_the_edits() {
+        let mut settings = Settings::default();
+        settings.colour.tint = Tint([1, 2, 3]);
+        let edits = settings.edits();
+        let names: Vec<_> = edits.iter().map(|(g, n, _)| (*g, *n)).collect();
+        let knobs: Vec<_> = Settings::knobs().map(|k| (k.group, k.name)).collect();
+        let at = Glass::KNOBS.len();
+        assert_eq!(names[at], ("colour", "tint"));
+        assert_eq!(edits[at].2, "#010203");
+        let mut without = names.clone();
+        without.remove(at);
+        assert_eq!(without, knobs);
+        assert_eq!(names.len(), knobs.len() + 1);
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        reset(&path).unwrap();
+        assert!(!path.exists(), "resetting no file creates none");
+
+        let mut settings = Settings::default();
+        settings.visibility.size_px = 33.;
+        apply(&path, &settings).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        apply(&path, &settings).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+    }
+
+    #[test]
+    fn a_snapshot_restores_known_keys_and_leaves_unknown_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-cursor.json");
+        std::fs::write(&path, r#"{ "glass": { "frost": 2, "sparkle": 1 } }"#).unwrap();
+        let before = snapshot(&path).unwrap();
+        let mut settings = Settings::default();
+        settings.visibility.size_px = 40.;
+        apply(&path, &settings).unwrap();
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\"sparkle\": 1", "\"sparkle\": 5"),
+        )
+        .unwrap();
+        restore(&path, &before).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let read = Settings::from_json(&text).unwrap();
+        assert_eq!(read.glass.frost, 2.);
+        assert_eq!(
+            read.visibility.size_px,
+            Settings::default().visibility.size_px
+        );
+        assert!(!text.contains("visibility"), "{text}");
+        assert!(text.contains("\"sparkle\": 5"), "{text}");
+        assert!(snapshot(&dir.path().join("none.json")).unwrap() == snapshot_of_defaults());
+    }
+
+    fn snapshot_of_defaults() -> Snapshot {
+        Snapshot(
+            Settings::default()
+                .edits()
+                .into_iter()
+                .map(|(g, n, _)| (g, n, None))
+                .collect(),
+        )
     }
 
     #[test]

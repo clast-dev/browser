@@ -360,9 +360,40 @@ async fn check(
     let atlas = format!("{base}/atlas");
     let home = format!("{base}/guide");
     env.wait_for_address(cx).await;
+    assert!(cx.read_entity(&env.shell, |shell, _| shell.home_visible()
+        && shell.frame().tabs().is_empty()));
+    wait_for(cx, "Home to discover the fixture", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            matches!(shell.frame().dev_servers(), clast_browser_shell::DevServers::Available(groups)
+                if groups.iter().flat_map(|group| &group.servers).any(|server| server.url == base && server.up))
+                .then_some(())
+        })
+    }).await;
+    capture(cx, window, "home-first-launch").await;
+    // An empty selection can match before the first input handler is
+    // installed. Finish drawing Home before sending the first URL.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
     env.type_address(cx, &atlas);
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
+    assert!(
+        !env.address_has_focus(cx),
+        "Home kept the destination's keyboard focus"
+    );
+    wait_for(cx, "WebKit to receive focus after Return", |_| {
+        let responder = window.firstResponder()?.downcast::<NSView>().ok()?;
+        env.chrome.subviews().iter().find_map(|slot| {
+            (!slot.isHidden()
+                && slot.subviews().iter().any(|page| {
+                    page.downcast_ref::<WKWebView>().is_some()
+                        && !page.isHidden()
+                        && responder.isDescendantOf(&page)
+                }))
+            .then_some(())
+        })
+    })
+    .await;
     // Wait for the person's visit to commit before replacing the page.
     let mut committed = false;
     for _ in 0..400 {
@@ -502,9 +533,12 @@ async fn check(
         shell.frame().active().unwrap().tab.clone()
     });
     key(window, "t", 17, Mods::Command);
-    wait_for(cx, "a fresh blank tab with address focus", |cx| {
-        let blank = cx.read_entity(&env.shell, |shell, _| shell.frame().shows_new_tab());
-        (blank && env.address_has_focus(cx)).then_some(())
+    key(window, "t", 17, Mods::Command);
+    wait_for(cx, "Home with address focus and no placeholder", |cx| {
+        let visible = cx.read_entity(&env.shell, |shell, _| {
+            shell.home_visible() && shell.frame().tabs().len() == 1
+        });
+        (visible && env.address_has_focus(cx)).then_some(())
     })
     .await;
     env.wait_for_address(cx).await;
@@ -548,7 +582,7 @@ async fn check(
             shell
                 .frame()
                 .active()
-                .filter(|tab| tab.tab == before)
+                .filter(|tab| tab.tab == before && !shell.home_visible())
                 .map(|_| ())
         })
     })
@@ -566,14 +600,56 @@ async fn check(
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
     assert!(visible_rows(&env.chrome).is_empty());
     assert!(!env.address_has_focus(cx));
+    key(window, "t", 17, Mods::Command);
+    env.wait_for_address(cx).await;
+    env.type_address(cx, &home);
+    enter(window);
+    env.wait_for_page(cx, &home, "Local travel guide").await;
+    let active = cx.read_entity(&env.shell, |shell, _| {
+        assert_eq!(shell.frame().tabs().len(), 2);
+        shell.frame().active().unwrap().tab.clone()
+    });
+    for _ in 0..2 {
+        key(window, "t", 17, Mods::Command);
+        env.wait_for_address(cx).await;
+    }
+    capture(cx, window, "home-two-tabs").await;
+    key(window, "\u{1b}", 53, Mods::empty());
+    wait_for(cx, "Escape to return to the second tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            (shell.frame().tabs().len() == 2 && shell.own_page()?.tab == active).then_some(())
+        })
+    })
+    .await;
+    for remaining in [1, 0] {
+        key(window, "w", 13, Mods::Command);
+        wait_for(cx, "Close Tab to remove one tab", |cx| {
+            cx.read_entity(&env.shell, |shell, _| {
+                (shell.frame().tabs().len() == remaining).then_some(())
+            })
+        })
+        .await;
+    }
+    env.wait_for_address(cx).await;
+    assert!(cx.read_entity(&env.shell, |shell, _| shell.home_visible()));
+    env.type_address(cx, "127.0.0");
+    key(window, "\u{f701}", 125, Mods::empty());
+    enter(window);
+    env.wait_for_page(cx, &format!("{base}/"), "Local travel guide")
+        .await;
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.frame().tabs().len()),
+        1
+    );
     println!("ok native_address_suggestions_support_keyboard_and_mouse");
 }
 
 pub(crate) fn run() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(serve());
+    let (_, port) = base.rsplit_once(':').unwrap();
     let settings = format!(
-        "[search]\nsuggest = \"off\"\nengine = \"{base}/search?q=%s\"\n[newtab]\nscan_ports = \"off\"\n"
+        "[search]\nsuggest = \"off\"\nengine = \"{base}/search?q=%s\"\n[newtab]\nport_range = \"{port}-{port}\"\n"
     );
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start_with_settings(Some(&settings)));
     let socket = daemon.1.path().join("browser.sock");

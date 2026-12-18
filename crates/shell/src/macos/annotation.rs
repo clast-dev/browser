@@ -197,8 +197,9 @@ impl Composer {
                 }
             }
             if let Some(before) = editor.boundaries.borrow().last() {
-                // After WebKit takes focus during a pick, AppKit can still
-                // report an undo group that no longer edits this field.
+                // After WebKit takes focus during a pick, the field editor
+                // can still report an undo group that leaves its text intact.
+                // Restore this move's text before undoing the move itself.
                 let text = NSString::from_str(before);
                 editing.setString(&text);
                 editing.setSelectedRange(NSRange::new(text.length(), 0));

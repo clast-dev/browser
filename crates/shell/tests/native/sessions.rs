@@ -12,13 +12,15 @@ use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
 use gpui_component::Root;
 use objc2::{ClassType as _, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol as _};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImageView, NSScreen, NSTextField,
-    NSView, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSImageView,
+    NSScreen, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+#[path = "../support/first_tab.rs"]
+mod first_tab;
 #[path = "menu_keys.rs"]
 mod menu_keys;
 use menu_keys::type_into_next_menu;
@@ -606,9 +608,9 @@ fn capture(window: &NSWindow, name: &str) {
 // 200-point sidebar. Move straight from the label to its close button.
 async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surface: &str) {
     let (title, y) = if surface == "chromium" || surface == "empty" {
-        ("New tab", 86.)
+        ("New tab", 105.)
     } else {
-        ("A long tab", 118.)
+        ("A long tab", 137.)
     };
     let content = native.contentView().unwrap();
     let hover = |cx: &mut AsyncApp, x, y| {
@@ -723,6 +725,21 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
     .unwrap();
     cx.background_executor().timer(Duration::from_secs(2)).await;
     capture(native, &format!("usage-{engine}-details"));
+    for (key, name) in [
+        ("2", "memory"),
+        ("3", "both"),
+        ("h", "history"),
+        ("r", "reset"),
+    ] {
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        capture(native, &format!("usage-{engine}-{name}"));
+    }
     if engine == "webkit" {
         click_at(native, 440., 360.);
     }
@@ -836,8 +853,23 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
     file_action(cx, env, "New Tab");
     let frame =
         |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().cloned());
-    let blank = wait_for(cx, "personal Chromium frame", frame).await;
+    wait_for(cx, "Home before opening Chromium", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.home_visible().then_some(()))
+    })
+    .await;
+    assert!(frame(cx).is_none());
     assert_eq!(before.len(), env.sessions().await.len(), "no agent session");
+    // Install the input handler before sending text. An occluded window
+    // can stop receiving frame callbacks while Home is idle.
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    assert!(
+        env.window
+            .update(cx, |_, window, cx| {
+                env.shell.read(cx).address_has_focus(window, cx)
+            })
+            .unwrap()
+    );
     let responder = native.firstResponder().unwrap();
     assert!(responder.respondsToSelector(objc2::sel!(insertText:replacementRange:)));
     let text = NSString::from_str(&url);
@@ -858,10 +890,11 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
         })
     })
     .await;
-    wait_for(cx, "personal page rendered", |cx| {
-        frame(cx).filter(|image| !std::sync::Arc::ptr_eq(image, &blank))
-    })
-    .await;
+    wait_for(cx, "personal page rendered", frame).await;
+    assert_eq!(before.len(), env.sessions().await.len(), "no agent session");
+    // As with the watched page below, receiving the frame does not mount
+    // its AppKit input view until the window draws.
+    native.orderFrontRegardless();
     let view = wait_for(cx, "personal input view", |_| watch_view(native)).await;
     send_mouse_down(&view);
     send_mouse(&view, NSEventType::LeftMouseUp, 0.);
@@ -1020,12 +1053,18 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
 
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
-    // An occluded GPUI window does not draw its frames.
+    // Keep the inactive test window drawing while AppKit mounts each view.
+    native.setLevel(NSFloatingWindowLevel);
     native.orderFrontRegardless();
     let token = wait_for(cx, "the shell's workspace", |cx| {
         cx.read_entity(&env.shell, |shell, _| {
             shell.workspace_token().map(str::to_owned)
         })
+    })
+    .await;
+    first_tab::open_first_tab(cx, &env.shell, env.window).await;
+    wait_for(cx, "WebKit before opening Home", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.own_page().map(|_| ()))
     })
     .await;
     personal_chromium(cx, &env, &native, &state_dir).await;
@@ -1102,7 +1141,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         })
         .await;
         check_hints(cx, &env, &native, "home").await;
-        click_at(&native, 80., 118.);
+        click_at(&native, 80., 137.);
         wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
         check_hints(cx, &env, &native, "webkit").await;
         check_usage(cx, &env, &native, "webkit").await;
@@ -1602,7 +1641,7 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         pause(cx).await;
         capture(native, "tab-agents-rail");
         cx.update_window(env.window.into(), |_, window, cx| {
-            window.simulate_mouse_move(gpui::point(gpui::px(26.), gpui::px(86.)), cx);
+            window.simulate_mouse_move(gpui::point(gpui::px(26.), gpui::px(105.)), cx);
         })
         .unwrap();
         wait_for(cx, "collapsed tab title", |_| {
@@ -1639,7 +1678,7 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         wait_for(cx, "the claimed notes", badges((true, false))).await;
         // A join can notify without selecting its tab. The toolbar acts on
         // the selected row, so click the second agent's tab in the rail.
-        click_at(native, 26., 150.);
+        click_at(native, 26., 169.);
         wait_for(cx, "the second agent's tab to be selected", |cx| {
             cx.read_entity(&env.shell, |shell, _| {
                 (shell.own_page()?.tab == *tab).then_some(())
