@@ -235,27 +235,33 @@ impl Showing {
         let (state, host, target) = (input.clone(), backstage.clone(), tab.clone());
         let control = cx.spawn(async move |shell, cx| {
             let mut lease: Option<Client> = None;
-            // Each waits for the one before it. Dropped, one that has not
-            // started never does: the tab may be an agent's by then.
-            let mut moves: Vec<Task<()>> = Vec::new();
+            // One move through the history at a time. Each starts only in
+            // the hold it was asked for: after a hand back the tab may be
+            // an agent's. One that has started finishes.
+            let turn = Rc::new(tokio::sync::Mutex::new(()));
+            let mut hold = Rc::new(());
             // Dropping the show aborts a pending RPC and closes its connection.
             let mut rpc = JoinSet::new();
             while let Some(command) = received.recv().await {
                 let tab = target.clone();
                 if let Control::Navigate(direction) = command {
                     if lease.is_some() {
-                        let host = host.clone();
+                        let (host, turn) = (host.clone(), turn.clone());
+                        let asked = Rc::downgrade(&hold);
                         // Not waited for here, so a hand back never waits
                         // for the page.
-                        moves.retain(|running| !running.is_ready());
-                        moves.push(cx.spawn(async move |_| {
-                            let _ = host.host.navigate_view(&tab, direction.in_view()).await;
-                        }));
+                        cx.spawn(async move |_| {
+                            let _turn = turn.lock().await;
+                            if asked.strong_count() > 0 {
+                                let _ = host.host.navigate_view(&tab, direction.in_view()).await;
+                            }
+                        })
+                        .detach();
                     }
                     continue;
                 }
                 if let Control::HandBack = command {
-                    moves.clear();
+                    hold = Rc::new(());
                 }
                 let connection = lease.take();
                 let (socket, token) = (host.socket.clone(), host.token.clone());
