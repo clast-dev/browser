@@ -1567,8 +1567,14 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     click_toolbar(cx, window, &chrome, panel).await;
+    // The card exists only once the reopened panel has narrowed the page.
+    wait_for(cx, "the Notes panel narrows the page", |cx| {
+        let width = mounted(cx, window)?.frame().size.width;
+        (width < chrome.bounds().size.width - SIDEBAR_WIDTH - 2. * PAGE_INSET).then_some(())
+    })
+    .await;
     capture_note_state(cx, &native, "note-expanded").await;
-    click(&chrome, right, NOTE_CARD.1);
+    click_toolbar(cx, window, &chrome, (right, NOTE_CARD.1)).await;
     wait_for(cx, "close the note for side-by-side previews", |cx| {
         opened(cx).is_none().then_some(())
     })
