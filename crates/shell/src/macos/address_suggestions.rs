@@ -971,6 +971,11 @@ mod tests {
         submit(cx, "wk:");
         assert!(matches!(next_browser(&mut commands), Some(Action::Open)));
         submit(cx, "ch: example.com");
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
+            })
+            .unwrap();
         assert!(
             matches!(requests.try_recv(), Ok(personal::Request::OpenUrl(url)) if url == "https://example.com/")
         );

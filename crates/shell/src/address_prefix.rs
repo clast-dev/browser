@@ -53,7 +53,8 @@ pub fn parse(text: &str) -> Option<(Prefix, &str)> {
 
 pub fn offer(text: &str) -> Option<Prefix> {
     let text = text.trim_start().to_ascii_lowercase();
-    if text.is_empty() || text.ends_with(':') {
+    // One letter starts too many addresses to put a prefix above them.
+    if text.chars().count() < 2 || text.ends_with(':') {
         return None;
     }
     Prefix::ALL.into_iter().find(|prefix| {
@@ -102,6 +103,7 @@ mod tests {
         assert_eq!(offer("sett"), Some(Prefix::Settings));
         for text in [
             "",
+            "c",
             "ch:",
             "set ",
             "set the table",

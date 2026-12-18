@@ -1425,8 +1425,10 @@ impl Shell {
         let text = text.trim();
         if prefix == Prefix::Settings {
             if let Some(hit) = crate::settings_search::find(text).first() {
+                self.restore_address(window, cx);
                 self.jump_to_setting(hit.entry, window, cx);
             } else if text.is_empty() {
+                self.restore_address(window, cx);
                 self.show_settings(window, cx);
             } else {
                 self.error = Some("No matching settings.".into());
@@ -1448,6 +1450,7 @@ impl Shell {
         };
         if prefix == Prefix::Chromium {
             if self.open_personal_url(url, cx) {
+                self.restore_address(window, cx);
                 self.focus.focus(window, cx);
             }
         } else if let Some(url) = url {
