@@ -320,6 +320,7 @@ impl WebKitContext {
             png,
             revision: shot.revision,
             element: shot.element,
+            geometry: shot.geometry,
         })
     }
 
@@ -802,6 +803,7 @@ impl Context for WebKitContext {
             png: shot.png,
             revision: shot.revision,
             element: None,
+            geometry: shot.geometry,
         })
     }
 

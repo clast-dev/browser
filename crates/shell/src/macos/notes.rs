@@ -153,7 +153,9 @@ impl NotesUi {
                 .is_some_and(|current| Arc::ptr_eq(&image.png, current))
         });
         self.round_images.retain(|(id, round), image| {
-            matches!(next.notes().round_capture(id, *round), Some(RoundCapture::Ready(png)) if Arc::ptr_eq(&image.png, png))
+            next.notes()
+                .archived_capture(id, *round)
+                .is_some_and(|png| Arc::ptr_eq(&image.png, png))
         });
         let listed = |id: &String| next.notes().items().iter().any(|note| &note.note == id);
         self.capture_focus.retain(|id, _| listed(id));
@@ -1226,7 +1228,16 @@ impl Shell {
         };
         self.open_viewer(
             text.clone(),
-            images.map(|image| image.map(|i| i.image.clone())),
+            super::viewer::Captures::new(
+                images.map(|image| image.map(|i| i.image.clone())),
+                self.frame.notes().comparison(
+                    id,
+                    match target {
+                        CaptureTarget::Round(round) => Some(round),
+                        _ => None,
+                    },
+                ),
+            ),
             after,
             origin.focus.clone(),
             window,

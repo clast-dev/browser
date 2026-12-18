@@ -129,7 +129,7 @@ impl Painter {
     }
 }
 
-fn reduced() -> bool {
+pub(in crate::macos) fn reduced() -> bool {
     // SAFETY: Read the same AppKit preference as the live overlay on the UI thread.
     unsafe {
         let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];

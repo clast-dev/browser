@@ -766,6 +766,8 @@ pub enum HostResult {
         png_base64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         element: Option<HostElementShot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<CaptureGeometry>,
     },
     Console {
         messages: Vec<HostConsoleMessage>,
@@ -3859,6 +3861,33 @@ pub struct ElementShot {
     pub content: Bounds,
 }
 
+/// The framing measured by the renderer for this PNG.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct CaptureGeometry {
+    /// The viewport's width and height in CSS pixels.
+    pub viewport: [f64; 2],
+    /// The captured rectangle in CSS pixels, in the engine's capture coordinates.
+    pub crop: [f64; 4],
+    /// Image pixels per CSS pixel.
+    pub scale: f64,
+}
+
+/// What a note image actually shows. An element's identity survives new
+/// page-local refs when the service resolves the note's original anchor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteCaptureTarget {
+    Element(String),
+    Viewport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoteCapture {
+    pub target: NoteCaptureTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<CaptureGeometry>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -4043,6 +4072,9 @@ pub enum Reply {
         /// the image maps onto the element's frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         element: Option<ElementShot>,
+        /// Present on note image replies from services that record framing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note_capture: Option<NoteCapture>,
     },
     Console(ConsoleLog),
     Network(NetworkLog),
@@ -5567,6 +5599,7 @@ mod tests {
             png_base64: String::new(),
             revision: 3,
             element: None,
+            note_capture: None,
         })
         .unwrap();
         assert_eq!(shot["revision"], 3);
@@ -5574,7 +5607,14 @@ mod tests {
         // An element shot from an older service carries no `element`.
         let old: Reply =
             serde_json::from_str(r#"{"kind":"screenshot","png_base64":"","revision":3}"#).unwrap();
-        assert!(matches!(old, Reply::Screenshot { element: None, .. }));
+        assert!(matches!(
+            old,
+            Reply::Screenshot {
+                element: None,
+                note_capture: None,
+                ..
+            }
+        ));
         const { assert!(PROTOCOL_VERSION >= 3, "replies gained required fields") };
     }
 
@@ -6338,6 +6378,7 @@ mod tests {
         let reply = HostResult::Screenshot {
             png_base64: "QUJD".into(),
             element: None,
+            geometry: None,
         };
         assert_eq!(serde_json::from_str::<HostResult>(json).unwrap(), reply);
         assert_eq!(serde_json::to_string(&reply).unwrap(), json);

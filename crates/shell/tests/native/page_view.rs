@@ -12,8 +12,8 @@ use clast_browser_shell::logins::{ImportPlan, Login, Site};
 use clast_browser_shell::{LoginStore, PickerState, Shell, open_shell};
 use clast_browser_view::AgentCursorState;
 use gpui::{
-    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
-    PlatformInput, Window, WindowHandle, point, px,
+    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    OwnedMenuItem, PlatformInput, Window, WindowHandle, point, px,
 };
 use gpui_component::Root;
 #[path = "../support/first_tab.rs"]
@@ -57,6 +57,7 @@ const RELOAD: (f64, f64) = (320., TOOLBAR_Y);
 // The icon actions at the header's trailing edge, before its 12-point
 // padding: activity, control, picker, notes.
 const PICK_FROM_RIGHT: f64 = 58.;
+const NOTES_FROM_RIGHT: f64 = 26.;
 const CONTROL_FROM_RIGHT: f64 = 90.;
 const ACTIVITY_FROM_RIGHT: f64 = 122.;
 // Inside the Notes panel's first card, from the window's trailing edge and
@@ -596,6 +597,12 @@ async fn serve_fixtures() -> Fixtures {
                         "<select id='selected' aria-label='Choose here'>",
                         "<option>First</option><option>Second</option></select>",
                     ),
+                    // Keep the heading the same size with the panel open or
+                    // closed. Leave the button clear of the inline editor.
+                    Some("/counter") => concat!(
+                        include_str!("../../../../fixtures/counter.html"),
+                        "<style>h1 { max-width: 280px; margin-bottom: 140px }</style>",
+                    ),
                     _ => concat!(
                         include_str!("../../../../fixtures/counter.html"),
                         "<label>Draft <input id='draft'></label>",
@@ -1066,9 +1073,13 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     let heading = || click(&page, x.parse().unwrap(), y.parse().unwrap());
     heading();
     wait_for(cx, "heading selected again", |cx| {
-        matches!(picking(cx), Some(PickerState::Picked { .. })).then_some(())
+        (matches!(picking(cx), Some(PickerState::Picked { .. })) && !page_has_focus(&page))
+            .then_some(())
     })
     .await;
+    // A background-window click need not move focus. Require the repeat
+    // pick to return it before sending the next click to the rearmed picker.
+    assert!(native.makeFirstResponder(Some(&page)));
     heading();
     wait_for(cx, "repeat pick returns focus to the editor", |_| editing()).await;
 
@@ -1089,7 +1100,8 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         "second click moves the note without activating the button",
         |cx| {
             let next = picking(cx)?;
-            (matches!(next, PickerState::Picked { .. }) && next != first).then_some(())
+            (matches!(next, PickerState::Picked { .. }) && next != first && !page_has_focus(&page))
+                .then_some(())
         },
     )
     .await;
@@ -1102,7 +1114,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     }
     heading();
     wait_for(cx, "move back to the heading", |cx| {
-        (picking(cx).as_ref() == Some(&first)).then_some(())
+        (picking(cx).as_ref() == Some(&first) && !page_has_focus(&page)).then_some(())
     })
     .await;
     wait_for(cx, "heading pick focuses the note editor", |_| editing()).await;
@@ -1469,9 +1481,45 @@ async fn notes_follow_the_active_tab(
     )
     .await;
     capture_note_state(cx, &native, "note-answered").await;
+    wait_for_next_frame(cx, window).await;
+    click(&chrome, chrome.bounds().size.width - 130., 220.);
+    wait_for(
+        cx,
+        "viewport fallback opens both captures without a divider",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some("Side by side")
+                    && shell.note_viewer_zoom().is_some())
+                .then_some(())
+            })
+        },
+    )
+    .await;
+    key(&native, "d", 2, NSEventModifierFlags::empty());
+    wait_for_next_frame(cx, window).await;
+    assert_eq!(
+        cx.read_entity(shell, |shell, _| shell.note_viewer_label()),
+        Some("Side by side")
+    );
+    capture_note_state(cx, &native, "note-viewer-fallback").await;
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "close the viewport comparison", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            shell.note_viewer_label().is_none().then_some(())
+        })
+    })
+    .await;
 
     // Reload restores the picked heading. A new answer should pair the
     // current element with the original, even after the viewport fallback.
+    // The pin predates the Notes panel opening. Restore that viewport.
+    let panel = (chrome.bounds().size.width - NOTES_FROM_RIGHT, TOOLBAR_Y);
+    click_toolbar(cx, window, &chrome, panel).await;
+    wait_for(cx, "the page fills the window beside the sidebar", |cx| {
+        let width = mounted(cx, window)?.frame().size.width;
+        (width == chrome.bounds().size.width - SIDEBAR_WIDTH - 2. * PAGE_INSET).then_some(())
+    })
+    .await;
     let id = note.clone();
     let reload = first.clone();
     agent = runtime
@@ -1518,8 +1566,15 @@ async fn notes_follow_the_active_tab(
         })
     })
     .await;
+    click_toolbar(cx, window, &chrome, panel).await;
+    // The card exists only once the reopened panel has narrowed the page.
+    wait_for(cx, "the Notes panel narrows the page", |cx| {
+        let width = mounted(cx, window)?.frame().size.width;
+        (width < chrome.bounds().size.width - SIDEBAR_WIDTH - 2. * PAGE_INSET).then_some(())
+    })
+    .await;
     capture_note_state(cx, &native, "note-expanded").await;
-    click(&chrome, right, NOTE_CARD.1);
+    click_toolbar(cx, window, &chrome, (right, NOTE_CARD.1)).await;
     wait_for(cx, "close the note for side-by-side previews", |cx| {
         opened(cx).is_none().then_some(())
     })
@@ -1553,6 +1608,7 @@ async fn notes_follow_the_active_tab(
     let (x, y) = center.split_once(',').unwrap();
     click(&page, x.parse().unwrap(), y.parse().unwrap());
     wait_for(cx, "second note composer", |cx| {
+        field_editor(&native)?;
         cx.read_entity(shell, |shell, _| {
             let frame = shell.frame();
             matches!(
@@ -1684,6 +1740,126 @@ async fn note_captures_open_in_the_viewer(
     })
     .await;
     capture_note_state(cx, native, "note-viewer-after").await;
+    key(native, "s", 1, plain);
+    wait_for(cx, "both captures appear side by side", |cx| {
+        (label(cx) == Some("Side by side") && zoom(cx).is_some()).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-side").await;
+    let split = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_split());
+    key(native, "d", 2, plain);
+    wait_for(cx, "aligned captures open at the midpoint", |cx| {
+        (split(cx) == Some(0.5)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    let y = chrome.bounds().size.height / 2.;
+    drag(chrome, (width / 2., y), (width * 0.35, y));
+    wait_for(cx, "drag moves the divider", |cx| {
+        ((split(cx)? - 0.35).abs() < 0.01).then_some(())
+    })
+    .await;
+    capture_note_state(cx, native, "note-viewer-divider").await;
+
+    // The grip follows the pointer's height along the line, grows as the
+    // pointer approaches and grows again while pressed.
+    let line = width * 0.35;
+    let grip = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_grip());
+    let settle = async |cx: &mut AsyncApp, what: &str, y: f64, scale: f32| {
+        // The stage starts below the viewer's 52-point title bar.
+        let y = (y - 52.) as f32;
+        wait_for(cx, what, |cx| {
+            let (at, size) = grip(cx)?;
+            ((at - y).abs() < 0.5 && (size - scale).abs() < 0.01).then_some(())
+        })
+        .await;
+    };
+    let input = |cx: &mut AsyncApp, event: PlatformInput| {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .unwrap();
+    };
+    let at = |x: f64, y: f64| point(px(x as f32), px(y as f32));
+    let moved = |x: f64, y: f64, pressed_button| {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at(x, y),
+            pressed_button,
+            modifiers: Default::default(),
+        })
+    };
+    input(cx, moved(line + 200., 200., None));
+    settle(cx, "the grip follows the pointer at rest size", 200., 1.).await;
+    input(cx, moved(line + 4., 260., None));
+    settle(cx, "the grip grows under the pointer", 260., 1.15).await;
+    capture_note_state(cx, native, "note-viewer-grip-hover").await;
+    input(
+        cx,
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at(line + 4., 260.),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    settle(cx, "a pressed grip grows again", 260., 1.25).await;
+    capture_note_state(cx, native, "note-viewer-grip-pressed").await;
+    input(cx, moved(line + 4., 320., Some(MouseButton::Left)));
+    settle(cx, "a held grip follows the pointer", 320., 1.25).await;
+    input(
+        cx,
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at(line + 4., 320.),
+            modifiers: Default::default(),
+            click_count: 1,
+        }),
+    );
+    input(cx, moved(line + 4., 320., None));
+    settle(cx, "a released grip returns to its hover size", 320., 1.15).await;
+    assert!(
+        (split(cx).unwrap() - 0.35).abs() < 0.01,
+        "pressing in place keeps the split"
+    );
+
+    let fitted = zoom(cx).unwrap();
+    key(native, "+", 69, NSEventModifierFlags::NumericPad);
+    wait_for(cx, "both captures zoom around their common center", |cx| {
+        (zoom(cx)? > fitted).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    drag(chrome, (width / 2., y), (width / 2. + 38., y));
+    wait_for_next_frame(cx, window).await;
+    assert!((split(cx).unwrap() - 0.35).abs() < 0.01);
+    capture_note_state(cx, native, "note-viewer-pan").await;
+    key(native, "\u{f729}", 115, arrow);
+    wait_for(cx, "Home shows all of After", |cx| {
+        (split(cx) == Some(0.)).then_some(())
+    })
+    .await;
+    key(native, "\u{f703}", 124, arrow);
+    wait_for(cx, "Right Arrow reveals Before", |cx| {
+        (split(cx) == Some(0.05)).then_some(())
+    })
+    .await;
+    key(native, "\u{f72b}", 119, arrow);
+    wait_for(cx, "End shows all of Before", |cx| {
+        (split(cx) == Some(1.)).then_some(())
+    })
+    .await;
+    key(native, "\u{f702}", 123, arrow);
+    wait_for(cx, "Left Arrow reveals After", |cx| {
+        (split(cx) == Some(0.95)).then_some(())
+    })
+    .await;
+    key(native, "a", 0, plain);
+    wait_for(cx, "return to After", |cx| {
+        (label(cx) == Some("After")).then_some(())
+    })
+    .await;
     key(native, "\u{f702}", 123, arrow);
     wait_for(cx, "Left Arrow to switch back to Before", |cx| {
         (label(cx) == Some("Before")).then_some(())
@@ -1926,6 +2102,38 @@ async fn note_round_history(
         .await;
         capture_note_state(cx, &native, &format!("note-history-round-{round}-loaded")).await;
         click_toolbar(cx, window, &chrome, (right - 116., thumbnail_y)).await;
+        // The first answer predates the resize. The second keeps the same
+        // heading but has a different viewport, even when its PNG fits.
+        let initial = if round == 1 { "After" } else { "Side by side" };
+        wait_for(cx, "the archived pair uses its own framing", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some(initial) && shell.note_viewer_zoom().is_some())
+                    .then_some(())
+            })
+        })
+        .await;
+        key(&native, "d", 2, NSEventModifierFlags::empty());
+        wait_for_next_frame(cx, window).await;
+        let comparison = if round == 1 {
+            "Divider"
+        } else {
+            "Side by side"
+        };
+        wait_for(cx, "only the aligned archive enables Divider", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                (shell.note_viewer_label() == Some(comparison)
+                    && shell.note_viewer_zoom().is_some())
+                .then_some(())
+            })
+        })
+        .await;
+        capture_note_state(
+            cx,
+            &native,
+            &format!("note-history-round-{round}-comparison"),
+        )
+        .await;
+        key(&native, "a", 0, NSEventModifierFlags::empty());
         wait_for(cx, "the archived image opens in the viewer", |cx| {
             cx.read_entity(shell, |shell, _| {
                 (shell.note_viewer_label() == Some("After") && shell.note_viewer_zoom().is_some())

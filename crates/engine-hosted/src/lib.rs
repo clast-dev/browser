@@ -2264,6 +2264,7 @@ impl Context for HostedContext {
             wire::HostResult::Screenshot {
                 png_base64,
                 element,
+                geometry,
             } => {
                 let png = base64::engine::general_purpose::STANDARD
                     .decode(png_base64)
@@ -2285,6 +2286,11 @@ impl Context for HostedContext {
                     png,
                     revision: answer.revision,
                     element,
+                    geometry: geometry.map(|geometry| clast_browser_engine::CaptureGeometry {
+                        viewport: geometry.viewport,
+                        crop: geometry.crop,
+                        scale: geometry.scale,
+                    }),
                 })
             }
             other => Err(unexpected(&other)),

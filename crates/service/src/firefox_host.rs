@@ -436,6 +436,7 @@ impl Session {
                 HostResult::Screenshot {
                     png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
                     element: None,
+                    geometry: None,
                 }
             }
             HostOp::Console => {

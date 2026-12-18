@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteImage, NoteMarkers, NoteStatus,
-    Result, Screenshot, Tab,
+    Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteCapture, NoteImage, NoteMarkers,
+    NoteStatus, Result, Screenshot, Tab,
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -170,9 +170,9 @@ pub(super) struct MarkerUpdate {
 /// Note images fetched off the request connection. A connection error
 /// ends the batch and is shown; the next note refresh tries again.
 pub(super) struct CaptureUpdate {
-    pinned: Vec<(String, Arc<Vec<u8>>)>,
+    pinned: Vec<(String, CaptureImage)>,
     captures: Vec<(String, u64, Capture)>,
-    rounds: Vec<(String, u64, Arc<Vec<u8>>)>,
+    rounds: Vec<(String, u64, CaptureImage)>,
     error: Option<clast_browser_sdk::Error>,
 }
 
@@ -232,14 +232,29 @@ impl<'a> PickerUpdate<'a> {
 #[derive(Clone, PartialEq)]
 struct Capture {
     answer: NoteAnswer,
+    image: CaptureImage,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct CaptureImage {
     png: Arc<Vec<u8>>,
+    metadata: Option<NoteCapture>,
+}
+
+impl From<Screenshot> for CaptureImage {
+    fn from(shot: Screenshot) -> Self {
+        Self {
+            png: Arc::new(shot.png),
+            metadata: shot.note_capture,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum RoundCapture {
     Loading,
     Unavailable,
-    Ready(Arc<Vec<u8>>),
+    Ready(CaptureImage),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -316,7 +331,7 @@ pub struct NotesFrame {
     /// The note whose element is shown and outlined ([`NotesAction::Open`]).
     opened: Option<String>,
     /// The immutable original, independent of later answers.
-    pinned: HashMap<String, Arc<Vec<u8>>>,
+    pinned: HashMap<String, CaptureImage>,
     round_captures: HashMap<String, HashMap<u64, RoundCapture>>,
 }
 
@@ -390,7 +405,7 @@ impl NotesFrame {
     }
 
     pub fn capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
-        self.captures.get(id).map(|capture| &capture.png)
+        self.captures.get(id).map(|capture| &capture.image.png)
     }
 
     pub(crate) fn round_capture(&self, id: &str, round: u64) -> Option<&RoundCapture> {
@@ -399,7 +414,7 @@ impl NotesFrame {
 
     pub fn archived_capture(&self, id: &str, round: u64) -> Option<&Arc<Vec<u8>>> {
         match self.round_capture(id, round)? {
-            RoundCapture::Ready(png) => Some(png),
+            RoundCapture::Ready(image) => Some(&image.png),
             _ => None,
         }
     }
@@ -411,7 +426,65 @@ impl NotesFrame {
 
     /// The element's PNG from when the note was pinned.
     pub fn pinned_capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
-        self.pinned.get(id)
+        self.pinned.get(id).map(|image| &image.png)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn comparison(
+        &self,
+        id: &str,
+        round: Option<u64>,
+    ) -> std::result::Result<(), &'static str> {
+        use clast_browser_sdk::NoteCaptureTarget;
+
+        let before = self.pinned.get(id).ok_or("Original image unavailable")?;
+        let after = if let Some(round) = round {
+            let Some(RoundCapture::Ready(image)) = self.round_capture(id, round) else {
+                return Err("Round image unavailable");
+            };
+            image
+        } else {
+            let current = self.captures.get(id).ok_or("Returned image unavailable")?;
+            if current.answer.element_missing {
+                return Err("Viewport fallback");
+            }
+            &current.image
+        };
+        let missing = "Missing capture geometry";
+        let before = before.metadata.as_ref().ok_or(missing)?;
+        let after = after.metadata.as_ref().ok_or(missing)?;
+        if before.target == NoteCaptureTarget::Viewport
+            || after.target == NoteCaptureTarget::Viewport
+        {
+            return Err("Viewport fallback");
+        }
+        if before.target != after.target {
+            return Err("Different targets");
+        }
+        let before = before.geometry.ok_or(missing)?;
+        let after = after.geometry.ok_or(missing)?;
+        for geometry in [before, after] {
+            let [x, y, width, height] = geometry.crop;
+            let [vw, vh] = geometry.viewport;
+            if !x.is_finite()
+                || !y.is_finite()
+                || ![vw, vh, width, height, geometry.scale]
+                    .into_iter()
+                    .all(|value| value.is_finite() && value > 0.0)
+            {
+                return Err(missing);
+            }
+        }
+        if before.viewport != after.viewport {
+            return Err("Different viewports");
+        }
+        if before.crop != after.crop {
+            return Err("Different crops");
+        }
+        if before.scale != after.scale {
+            return Err("Different scales");
+        }
+        Ok(())
     }
 
     /// What the tab's markers outline: the picked element while its note
@@ -914,7 +987,7 @@ impl Session {
             };
             for id in originals {
                 match client.note_image(&id, NoteImage::Pinned).await {
-                    Ok(Screenshot { png, .. }) => update.pinned.push((id, Arc::new(png))),
+                    Ok(shot) => update.pinned.push((id, shot.into())),
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
                         update.error = Some(error);
@@ -924,12 +997,12 @@ impl Session {
             }
             for (id, answer, epoch) in wanted {
                 match client.note_image(&id, NoteImage::Answer).await {
-                    Ok(Screenshot { png, .. }) => update.captures.push((
+                    Ok(shot) => update.captures.push((
                         id,
                         epoch,
                         Capture {
                             answer,
-                            png: Arc::new(png),
+                            image: shot.into(),
                         },
                     )),
                     // One image the service cannot give does not hide the
@@ -943,7 +1016,7 @@ impl Session {
             }
             for (note, round) in rounds {
                 match client.note_round_image(&note, round).await {
-                    Ok(Screenshot { png, .. }) => update.rounds.push((note, round, Arc::new(png))),
+                    Ok(shot) => update.rounds.push((note, round, shot.into())),
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(_) => break,
                 }
@@ -963,13 +1036,13 @@ impl Session {
                 rounds,
                 error,
             }) => {
-                for (id, png) in pinned {
+                for (id, image) in pinned {
                     if notes
                         .notes
                         .iter()
                         .any(|note| note.note == id && note.screenshot)
                     {
-                        notes.pinned.insert(id, png);
+                        notes.pinned.insert(id, image);
                     }
                 }
                 for (id, epoch, capture) in captures {
@@ -1289,6 +1362,103 @@ mod tests {
     }
 
     #[test]
+    fn comparison_requires_matching_capture_metadata() {
+        use clast_browser_sdk::{CaptureGeometry, NoteCaptureTarget};
+
+        let geometry = CaptureGeometry {
+            viewport: [800., 600.],
+            crop: [10., 20., 100., 50.],
+            scale: 1.,
+        };
+        let metadata = NoteCapture {
+            target: NoteCaptureTarget::Element("t1:3:e1".into()),
+            geometry: Some(geometry),
+        };
+        let image = CaptureImage {
+            png: Arc::new(vec![1]),
+            metadata: Some(metadata.clone()),
+        };
+        let mut frame = NotesFrame::default();
+        frame.pinned.insert("n1".into(), image.clone());
+        let mut answer = Capture {
+            answer: NoteAnswer {
+                text: "Confirmed".into(),
+                url: "https://example.com/".into(),
+                revision: 4,
+                element_missing: false,
+                screenshot: true,
+                round: Some(2),
+            },
+            image,
+        };
+        frame
+            .round_captures
+            .entry("n1".into())
+            .or_default()
+            .insert(1, RoundCapture::Ready(answer.image.clone()));
+        let mut check = |answer: &Capture, expected| {
+            frame.captures.insert("n1".into(), answer.clone());
+            assert_eq!(frame.comparison("n1", None), expected);
+            assert_eq!(frame.comparison("n1", Some(1)), Ok(()));
+            assert_eq!(
+                frame.comparison("n1", Some(3)),
+                Err("Round image unavailable")
+            );
+        };
+
+        check(&answer, Ok(()));
+        answer.image.metadata = None;
+        check(&answer, Err("Missing capture geometry"));
+        answer.image.metadata = Some(NoteCapture {
+            geometry: None,
+            ..metadata.clone()
+        });
+        check(&answer, Err("Missing capture geometry"));
+        answer.answer.element_missing = true;
+        check(&answer, Err("Viewport fallback"));
+        answer.answer.element_missing = false;
+        answer.image.metadata = Some(NoteCapture {
+            target: NoteCaptureTarget::Viewport,
+            ..metadata.clone()
+        });
+        check(&answer, Err("Viewport fallback"));
+        answer.image.metadata = Some(NoteCapture {
+            target: NoteCaptureTarget::Element("t1:3:e2".into()),
+            ..metadata.clone()
+        });
+        check(&answer, Err("Different targets"));
+        for (different, reason) in [
+            (
+                CaptureGeometry {
+                    scale: 2.,
+                    ..geometry
+                },
+                "Different scales",
+            ),
+            (
+                CaptureGeometry {
+                    viewport: [900., 600.],
+                    ..geometry
+                },
+                "Different viewports",
+            ),
+            (
+                CaptureGeometry {
+                    crop: [20., 20., 100., 50.],
+                    ..geometry
+                },
+                "Different crops",
+            ),
+        ] {
+            answer.image.metadata = Some(NoteCapture {
+                geometry: Some(different),
+                ..metadata.clone()
+            });
+            check(&answer, Err(reason));
+        }
+    }
+
+    #[test]
     fn an_image_fetched_before_an_invalidation_is_not_kept() {
         let answer = NoteAnswer {
             text: "Confirmed".into(),
@@ -1325,7 +1495,10 @@ mod tests {
         };
         let capture = |byte| Capture {
             answer: answer.clone(),
-            png: Arc::new(vec![byte]),
+            image: CaptureImage {
+                png: Arc::new(vec![byte]),
+                metadata: None,
+            },
         };
         let [(_, _, old_epoch)] = frame.uncaptured()[..] else {
             panic!("one answer without an image");

@@ -242,6 +242,7 @@ impl Shared {
             Ok(Screenshot {
                 png,
                 revision,
+                geometry: None,
                 element: Some(ElementShot {
                     pointer,
                     scale: 1.0,

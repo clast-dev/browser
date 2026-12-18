@@ -2,6 +2,8 @@
 
 This file is the source of truth for Claude Code and Codex; `CLAUDE.md` imports it.
 
+Before changing UI or behavior, read [docs/acceptance.md](docs/acceptance.md).
+
 ## Public repository
 
 Keep credentials, customer data, internal hostnames, personal paths and
