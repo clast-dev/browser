@@ -203,7 +203,7 @@ async fn density_round_trips_keep_the_css_size_and_end_at_1x() {
 }
 
 /// The size in bytes of the stream's next frame that is scaled down to the
-/// 1920 cap and has a `wanted` size.
+/// 3840 cap and has a `wanted` size.
 async fn capped_frame(
     stream: &mut clast_browser_engine::FrameStream,
     viewport: [f64; 2],
@@ -214,15 +214,15 @@ async fn capped_frame(
         changed(stream, deadline).await;
         let frame = stream.borrow_and_update().clone().expect("a frame");
         let [width, height] = jpeg_size(&frame.jpeg);
-        // Scaled down to fit 1920, not cropped.
-        let capped = width.max(height) == 1920.0 && width > viewport[0] * 1.2;
+        // Scaled down to fit 3840, not cropped.
+        let capped = width.max(height) == 3840.0 && width > viewport[0] * 1.2;
         if capped && wanted(frame.jpeg.len()) {
             return frame.jpeg.len();
         }
     }
 }
 
-/// #15: a frame over the 1920 cap is still the viewport the person sees: the
+/// #15: a frame over the 3840 cap is still the viewport the person sees: the
 /// clip follows a scrolled page. The page is flat for 2000 px and then
 /// striped, so a frame of the striped part is far larger than one of the
 /// flat top.
@@ -234,7 +234,7 @@ async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
         .unwrap();
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
-        window_size: Some((1300, 800)),
+        window_size: Some((2600, 1600)),
         ..LaunchOptions::default()
     };
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
@@ -244,7 +244,7 @@ async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
                 repeating-linear-gradient(90deg,red 0 3px,blue 3px 6px)'>";
     let tab = context.open_tab(Some(page)).await.unwrap();
     let viewport = context.viewport(&tab).await.unwrap();
-    assert!(viewport[0] > 960.0, "{viewport:?} is over the cap at 2x");
+    assert!(viewport[0] > 1920.0, "{viewport:?} is over the cap at 2x");
     let mut stream = context.frames(&tab).await.unwrap();
     context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
 
@@ -255,4 +255,46 @@ async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
     let wheel = DriveInput::Wheel([100.0, 100.0], [0.0, 3000.0]);
     context.drive(&tab, &wheel).await.unwrap();
     capped_frame(&mut stream, viewport, |size| size > flat * 5, deadline).await;
+}
+
+/// #397: the view that shows a tab sets its viewport and density, for that
+/// tab only, and its frames have every pixel of a Retina view.
+#[tokio::test]
+async fn a_view_sets_the_viewport_and_the_density() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<p id=d></p><script>setInterval(() => \
+                d.textContent = 'dpr ' + devicePixelRatio, 20)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    let before = context.viewport(&other).await.unwrap();
+    for (size, scale, ratio) in [
+        ([1312.0, 734.0], 1.0, "1"),
+        ([1400.0, 900.0], 2.0, "2"),
+        // Resized at 2x, then moved to a display of 1.
+        ([900.0, 700.0], 2.0, "2"),
+        ([640.0, 480.0], 1.0, "1"),
+    ] {
+        context.set_view(&tab, size, scale).await.unwrap();
+        assert_eq!(context.viewport(&tab).await.unwrap(), size);
+        until_density(&context, &tab, ratio).await;
+    }
+    assert_eq!(context.viewport(&other).await.unwrap(), before);
+
+    context.set_view(&tab, [1400.0, 900.0], 2.0).await.unwrap();
+    let mut stream = context.frames(&tab).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        changed(&mut stream, deadline).await;
+        let frame = stream.borrow_and_update().clone().unwrap();
+        assert_eq!(frame.css_size, [1400.0, 900.0]);
+        if jpeg_size(&frame.jpeg) == [2800.0, 1800.0] {
+            break;
+        }
+    }
+
+    // The size outlasts the density.
+    context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
+    until_density(&context, &tab, "1").await;
+    assert_eq!(context.viewport(&tab).await.unwrap(), [1400.0, 900.0]);
 }

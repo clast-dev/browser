@@ -9,8 +9,8 @@ use clast_browser_view::personal::{
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::{
-    DensityPlan, DriveCommand, Frame, FrameSlot, OpenPopup, PageCursor, Stream, Update, WatchStart,
-    WatchUpdate, clipboard_text, coalesce, set_clipboard_text,
+    DriveCommand, Frame, FrameSlot, OpenPopup, PageCursor, Stream, Update, WatchStart, WatchUpdate,
+    clipboard_text, coalesce, set_clipboard_text,
 };
 
 impl Stream {
@@ -207,10 +207,16 @@ async fn notify(
         .is_ok()
 }
 
+/// How soon a page area the tab did not take (behind a dialog, say) is
+/// sent again.
+const VIEW_RETRY: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 struct PersonalDrive {
-    density: DensityPlan,
-    scaled: bool,
+    /// The page area the tab is still to be laid out for
+    /// ([`DriveCommand::View`]): never under a held button, whose gesture
+    /// belongs to the layout it started on.
+    view: Option<([f64; 2], f64)>,
     pressed: bool,
     composing: bool,
     dismissed: u64,
@@ -227,7 +233,17 @@ impl PersonalDrive {
         slot: &Arc<FrameSlot>,
         updates: &mpsc::Sender<Update>,
     ) {
-        while let Some(first) = drive.recv().await {
+        loop {
+            let first = tokio::select! {
+                first = drive.recv() => match first {
+                    Some(first) => first,
+                    None => return,
+                },
+                () = tokio::time::sleep(VIEW_RETRY), if self.view.is_some() && !self.pressed => {
+                    self.lay_out(context, tab).await;
+                    continue;
+                }
+            };
             for command in coalesce(first, drive) {
                 let clicked = matches!(
                     command,
@@ -283,11 +299,24 @@ impl PersonalDrive {
             DriveCommand::CancelComposition => {
                 self.cancel_composition(context, tab).await;
             }
-            DriveCommand::Density(scale) => self.density.display(scale.clamp(1.0, MAX_DRIVE_SCALE)),
+            DriveCommand::View { size, scale } => {
+                self.view = Some((size, scale.clamp(1.0, MAX_DRIVE_SCALE)));
+                self.lay_out(context, tab).await;
+            }
             DriveCommand::Dismissed(count) => self.dismissed = count,
-            DriveCommand::HandBack | DriveCommand::Input(_) => {}
+            // The view's own density came with [`DriveCommand::View`].
+            DriveCommand::Density(_) | DriveCommand::HandBack | DriveCommand::Input(_) => {}
         }
         Ok(None)
+    }
+
+    /// Lays the tab out for the page area last reported, if it is not yet.
+    async fn lay_out(&mut self, context: &ChromiumContext, tab: &TabId) {
+        if let Some((size, scale)) = self.view.filter(|_| !self.pressed)
+            && context.set_view(tab, size, scale).await.is_ok()
+        {
+            self.view = None;
+        }
     }
 
     async fn input(
@@ -306,7 +335,6 @@ impl PersonalDrive {
                 self.pressed = true
             }
             EngineInput::Compose { text, .. } if !text.is_empty() => self.composing = true,
-            EngineInput::Scale(scale) => self.scaled |= *scale != 1.0,
             _ => {}
         }
         let reply = match context.drive_popups(tab, &engine).await {
@@ -335,17 +363,9 @@ impl PersonalDrive {
                 self.composing = false;
             }
             EngineInput::Compose { text, .. } => self.composing = !text.is_empty(),
-            EngineInput::Scale(scale) => self.scaled = *scale != 1.0,
             _ => {}
         }
-        self.density.sent(&input);
-        if let Some(scale) = self.density.due() {
-            self.scaled |= scale != 1.0;
-            if context.drive(tab, &EngineInput::Scale(scale)).await.is_ok() {
-                self.density.applied(scale);
-                self.scaled = scale != 1.0;
-            }
-        }
+        self.lay_out(context, tab).await;
         let popup = match reply {
             Driven::Popup(popup) => {
                 let popup = shell_popup(popup);
@@ -390,9 +410,6 @@ impl PersonalDrive {
                 .drive(tab, &EngineInput::Move { at, pressed: true })
                 .await;
             let _ = context.drive(tab, &EngineInput::Up { at, count: 0 }).await;
-        }
-        if self.scaled {
-            let _ = context.drive(tab, &EngineInput::Scale(1.0)).await;
         }
     }
 }
