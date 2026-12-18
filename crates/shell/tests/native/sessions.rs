@@ -155,7 +155,8 @@ async fn navigate_once_free(
             Err(error) => panic!("the agent could not navigate: {error}"),
         }
     }
-    panic!("the tab was not handed back");
+    let retaken = cx.read_entity(&env.shell, |shell, _| shell.driving());
+    panic!("the tab was not handed back; taken again by input: {retaken}");
 }
 
 /// Waits until the toolbar's address ends with `end`.
