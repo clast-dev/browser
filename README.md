@@ -156,8 +156,10 @@ Limits:
   or a live socket exits without touching the running daemon.
 - A peer must send `hello` within 5 s, in at most 8 KiB. At most 64 peers may
   be unauthenticated at once.
-- `--window-size WxH` sets the viewport of new tabs (Chromium's default is
-  800x600).
+- `--window-size WxH` sets the viewport of new Chromium tabs, and
+  `WxH@SCALE` also its pixels per CSS pixel (`1280x720@2`). Unset, it is the
+  largest 16:9 area of the main screen at that screen's density, read when the
+  service starts, or 1280x720 without a screen.
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
   client.
