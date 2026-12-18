@@ -349,10 +349,15 @@ impl Env {
         } else {
             self.chrome.bounds().size.height - 22.
         };
+        let draw = |cx: &mut AsyncApp| {
+            cx.update_window(*self.window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        // A click only finds the field once Settings has been drawn.
+        draw(cx);
         click_at(&self.chrome, self.chrome.bounds().size.width - 130., y);
         // The newly focused field installs its input handler when it draws.
-        cx.update_window(*self.window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
+        draw(cx);
         type_text(&self.native, text);
     }
 
