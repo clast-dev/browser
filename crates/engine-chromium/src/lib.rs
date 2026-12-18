@@ -468,6 +468,8 @@ pub struct LaunchOptions {
     /// Viewport of new tabs in CSS pixels; Chromium's default (800×600)
     /// when unset.
     pub window_size: Option<(u32, u32)>,
+    /// Pixels per CSS pixel of every tab; Chromium's default (1) when unset.
+    pub scale: Option<f64>,
     /// A profile directory the caller owns and keeps across launches (#48):
     /// the browser then has one context, its default one, whose site data
     /// stays there after [`Engine::close`]. Unset, the browser gets a
@@ -482,6 +484,7 @@ impl Default for LaunchOptions {
             no_sandbox: false,
             call_timeout: CALL_TIMEOUT,
             window_size: None,
+            scale: None,
             profile: None,
         }
     }

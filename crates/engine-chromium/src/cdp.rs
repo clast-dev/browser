@@ -427,6 +427,9 @@ impl Browser {
         if let Some((w, h)) = opts.window_size {
             cmd.arg(format!("--window-size={w},{h}"));
         }
+        if let Some(scale) = opts.scale {
+            cmd.arg(format!("--force-device-scale-factor={scale}"));
+        }
         cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

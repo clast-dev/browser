@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
 //! clast-browser serve --install [--cache-dir DIR]
 //! clast-browser serve --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -27,7 +27,9 @@
 //! `--update` fetches a signed release manifest (signature at `URL.sig`) and
 //! installs its build when it is newer; see `docs/chromium.md`. Starting
 //! never fetches a manifest, and a build past its update window only warns.
-//! `--window-size` sets the viewport of new tabs (Chromium's default is 800x600).
+//! `--window-size` sets the viewport of new Chromium tabs, and with `@SCALE`
+//! its pixels per CSS pixel (default: the main screen's largest 16:9 area at
+//! its density, or 1280x720 without a screen).
 //! `--freeze-after` freezes a tab no call has used for that long (default
 //! `60s`, `off` never): its page stops running timers, animation frames
 //! and scripts but keeps its state, and its next call wakes it. A session
@@ -88,6 +90,7 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
+use crate::screen::{Viewport, headless_viewport};
 use crate::{Config, Installer, Service, SessionBrowsers};
 use clast_browser_engine::EngineError;
 use clast_browser_engine_chromium::{
@@ -142,7 +145,7 @@ pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 enum Mode {
     Install { cache_dir: PathBuf },
     Update { cache_dir: PathBuf, url: String },
-    Serve(Args),
+    Serve(Box<Args>),
 }
 
 struct Args {
@@ -150,11 +153,11 @@ struct Args {
     state_dir: PathBuf,
     chrome: Option<PathBuf>,
     cache_dir: PathBuf,
-    window_size: Option<(u32, u32)>,
+    window_size: Option<Viewport>,
     settings: Settings,
 }
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -226,13 +229,19 @@ fn resolve_settings(
     Ok(out)
 }
 
-/// `1280x720` → (1280, 720).
-fn parse_size(s: &std::ffi::OsStr) -> Result<(u32, u32), String> {
+/// `1280x720`, or `1280x720@2` for 2 pixels per CSS pixel.
+fn parse_size(s: &std::ffi::OsStr) -> Result<Viewport, String> {
     let text = s.to_string_lossy();
-    text.split_once('x')
-        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .ok_or_else(|| format!("--window-size wants WxH, got {text}"))
+    let (size, scale) = text.split_once('@').unwrap_or((&text, "1"));
+    size.split_once('x')
+        .and_then(|(w, h)| {
+            Some(Viewport {
+                size: (w.parse().ok()?, h.parse().ok()?),
+                scale: scale.parse().ok()?,
+            })
+        })
+        .filter(|v| v.size.0 > 0 && v.size.1 > 0 && (1.0..=4.0).contains(&v.scale))
+        .ok_or_else(|| format!("--window-size wants WxH or WxH@SCALE (1 to 4), got {text}"))
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> {
@@ -295,14 +304,14 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     let state_dir = state_dir.ok_or(USAGE)?;
     let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
     let settings = resolve_settings(&state_dir, flags)?;
-    Ok(Mode::Serve(Args {
+    Ok(Mode::Serve(Box::new(Args {
         socket,
         state_dir,
         chrome,
         cache_dir,
         window_size,
         settings,
-    }))
+    })))
 }
 
 /// Runs the service with `args`, the arguments after `clast-browser serve`.
@@ -310,7 +319,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
 /// # Safety
 ///
 /// Call it before the process starts any thread: it removes systemd's
-/// socket variables from the environment (`activation.rs`).
+/// socket variables from the environment (`activation.rs`), and reads the
+/// main screen ([`headless_viewport`]).
 pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // SAFETY: no thread runs yet, as this function's contract requires.
     let inherited = match unsafe { crate::activation::take() } {
@@ -320,6 +330,10 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut mode = parse_args(args);
+    if let Ok(Mode::Serve(args)) = &mut mode {
+        args.window_size.get_or_insert_with(headless_viewport);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -330,7 +344,7 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(start(args, inherited));
+    let code = runtime.block_on(start(mode, inherited));
     // A browser download still running on a blocking thread must not keep
     // a stopped daemon alive; Chromium itself was stopped before this.
     runtime.shutdown_background();
@@ -338,10 +352,10 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 async fn start(
-    args: impl IntoIterator<Item = OsString>,
+    mode: Result<Mode, String>,
     inherited: Option<std::os::unix::net::UnixListener>,
 ) -> ExitCode {
-    let result = match parse_args(args) {
+    let result = match mode {
         Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
             println!("{}", held.exe.display());
         }),
@@ -358,7 +372,7 @@ async fn start(
                 }
             })
         }
-        Ok(Mode::Serve(args)) => run(args, inherited).await,
+        Ok(Mode::Serve(args)) => run(*args, inherited).await,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
@@ -471,7 +485,8 @@ async fn run(
             .ok()
             .and_then(|ms| ms.parse().ok())
             .map_or(CALL_TIMEOUT, Duration::from_millis),
-        window_size: args.window_size,
+        window_size: args.window_size.map(|viewport| viewport.size),
+        scale: args.window_size.map(|viewport| viewport.scale),
         profile: None,
     };
     // Each session's Chromium keeps its site data in a profile of its own
@@ -646,6 +661,17 @@ fn remove_profiles(dir: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_size_takes_an_optional_scale() {
+        let parsed = |text: &str| parse_size(text.as_ref()).ok();
+        let at = |size, scale| Some(Viewport { size, scale });
+        assert_eq!(parsed("1280x720"), at((1280, 720), 1.0));
+        assert_eq!(parsed("1280x720@2"), at((1280, 720), 2.0));
+        for bad in ["1280", "0x720", "1280x720@", "1280x720@0", "1280x720@NaN"] {
+            assert_eq!(parsed(bad), None, "{bad}");
+        }
+    }
 
     /// No file keeps the behavior from before the file existed.
     #[test]
