@@ -32,6 +32,7 @@ mod passwords;
 mod preview;
 mod updates;
 pub(super) use import::ImportProgress;
+pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
 
 /// How often an open view looks for hand edits to the files.

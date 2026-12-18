@@ -1,6 +1,7 @@
 //! Note captures live above the native page. Decode each requested PNG
 //! once per viewer, independently of GPUI's thumbnail asset cache.
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     Context, FocusHandle, Image, MouseButton, Pixels, Point, RenderImage, Task, Window, div, img,
@@ -15,6 +16,53 @@ use super::{Shell, focus_chrome, theme};
 
 const BAR: f32 = 52.;
 const OPTIONS: f32 = 44.;
+/// The dark edge that keeps the divider visible over light captures.
+const EDGE: theme::Oklch = theme::translucent(theme::BG, 0.6);
+/// The divider's grip at rest, before it grows toward the pointer.
+const GRIP: [f32; 2] = [8., 44.];
+/// How far either side of the line a press grabs the divider.
+const GRIP_REACH: f32 = 16.;
+/// Within this distance of the line the grip starts to grow.
+const GRIP_NEAR: f32 = 120.;
+
+/// The divider's grip, easing toward the pointer's height and growing as
+/// the pointer approaches, hovers and presses.
+#[derive(Default)]
+struct Grip {
+    /// The pointer over the stage, in window coordinates.
+    pointer: Option<Point<Pixels>>,
+    /// The drawn center height within the stage, once drawn.
+    y: Option<f32>,
+    scale: f32,
+    last: Option<Instant>,
+}
+
+impl Grip {
+    /// Moves the drawn grip toward `target`. Returns whether it still moves.
+    fn step(&mut self, [y, scale]: [f32; 2], now: Instant, instant: bool) -> bool {
+        let Some(drawn) = self.y.filter(|_| !instant) else {
+            // The first frame, or Reduce Motion: no easing.
+            (self.y, self.scale, self.last) = (Some(y), scale, None);
+            return false;
+        };
+        // A grip at rest starts moving one display frame from now.
+        let dt = self
+            .last
+            .map_or(1. / 60., |last| now.duration_since(last).as_secs_f32())
+            .min(0.05);
+        let ease = |rate: f32| 1. - (-rate * dt).exp();
+        self.y = Some(drawn + (y - drawn) * ease(18.));
+        self.scale += (scale - self.scale) * ease(22.);
+        if (y - self.y.unwrap()).abs() < 0.25 && (scale - self.scale).abs() < 0.002 {
+            self.y = Some(y);
+            self.scale = scale;
+            self.last = None;
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -134,6 +182,8 @@ pub(super) struct Viewer {
     alignment: Result<(), &'static str>,
     split: f32,
     divider_offset: Option<Pixels>,
+    grip: Grip,
+    reduce_motion: bool,
 }
 
 impl Viewer {
@@ -207,6 +257,13 @@ impl Shell {
         (viewer.mode == Mode::Divider).then_some(viewer.split)
     }
 
+    /// The divider grip as drawn: its center height in the stage and its
+    /// scale, which grows from 1 as the pointer approaches and presses.
+    pub fn note_viewer_grip(&self) -> Option<(f32, f32)> {
+        let viewer = self.viewer.as_ref()?;
+        (viewer.mode == Mode::Divider).then_some((viewer.grip.y?, viewer.grip.scale))
+    }
+
     pub fn note_viewer_zoom(&self) -> Option<f32> {
         let viewer = self.viewer.as_ref()?;
         if viewer.mode != Mode::Single && viewer.textures.iter().any(Option::is_none) {
@@ -254,6 +311,8 @@ impl Shell {
             alignment,
             split: 0.5,
             divider_offset: None,
+            grip: Grip::default(),
+            reduce_motion: super::settings::reduce_motion(),
         };
         viewer.display(mode, current, cx);
         self.viewer = Some(viewer);
@@ -353,7 +412,38 @@ impl Shell {
             scale: window.scale_factor(),
         };
         let split = (viewport.width * viewer.split).round();
-        let handle = (split - px(16.)).clamp(px(0.), (viewport.width - px(32.)).max(px(0.)));
+        let pressed = viewer.divider_offset.is_some();
+        let grip = divider.then(|| {
+            let pointer = viewer.grip.pointer;
+            let distance = pointer.map_or(f32::INFINITY, |p| f32::from((p.x - split).abs()));
+            let near = ((GRIP_NEAR - distance) / (GRIP_NEAR - GRIP_REACH)).clamp(0., 1.);
+            let scale = if pressed {
+                1.35
+            } else if distance <= GRIP_REACH {
+                1.2
+            } else {
+                1. + 0.1 * near * near
+            };
+            // Follow the pointer's height; stay put once it leaves the stage.
+            let height = f32::from(viewport.height) - BAR - OPTIONS;
+            let reach = GRIP[1] * 1.35 / 2. + 8.;
+            let y = pointer
+                .map(|p| f32::from(p.y) - BAR)
+                .or(viewer.grip.y)
+                .unwrap_or(height / 2.);
+            let y = if height > 2. * reach {
+                y.clamp(reach, height - reach)
+            } else {
+                height / 2.
+            };
+            if viewer
+                .grip
+                .step([y, scale], Instant::now(), viewer.reduce_motion)
+            {
+                window.request_animation_frame();
+            }
+            (viewer.grip.y.unwrap_or(y), viewer.grip.scale)
+        });
         let anchor = move |position: Point<Pixels>| {
             let mut relative = position - center;
             if side {
@@ -398,7 +488,7 @@ impl Shell {
                             return;
                         };
                         let t = &mut viewer.transform;
-                        if divider && (handle..=handle + px(32.)).contains(&event.position.x) {
+                        if divider && (event.position.x - split).abs() <= px(GRIP_REACH) {
                             viewer.divider_offset =
                                 Some(event.position.x - viewport.width * viewer.split);
                             t.drag = None;
@@ -423,6 +513,10 @@ impl Shell {
                         let Some(viewer) = &mut shell.viewer else {
                             return;
                         };
+                        if divider {
+                            viewer.grip.pointer = Some(event.position);
+                            cx.notify();
+                        }
                         let t = &mut viewer.transform;
                         if event.pressed_button == Some(MouseButton::Left) {
                             if let Some(offset) = viewer.divider_offset {
@@ -532,40 +626,63 @@ impl Shell {
                         .child(text),
                 );
             }
+            // Center the line on the split, with a dark edge either side so
+            // it reads over light and dark captures alike.
+            let width = if divider { 4. } else { 1. };
             stage = stage.child(
                 div()
                     .absolute()
                     .top_0()
                     .h_full()
-                    .w(px(if divider { 2. } else { 1. }))
-                    .when(divider, |line| line.border_r_1().border_color(theme::BG))
-                    .left(if side { half.x } else { split })
-                    .bg(if side { theme::LINE_STRONG } else { theme::FG }),
+                    .w(px(width))
+                    .left((if side { half.x } else { split }) - px(width / 2.))
+                    .when(divider, |line| {
+                        line.border_x_1().border_color(EDGE).bg(theme::FG)
+                    })
+                    .when(side, |line| line.bg(theme::LINE_STRONG)),
             );
         }
-        if divider {
-            stage = stage.child(
-                div()
-                    .absolute()
-                    .left(handle)
-                    .top_0()
-                    .h_full()
-                    .w(px(32.))
-                    .flex()
-                    .items_center()
-                    .cursor_col_resize()
-                    .child(
+        if let Some((y, scale)) = grip {
+            let [w, h] = GRIP.map(|side| side * scale);
+            // The grip stays whole at either edge of the stage.
+            let x = f32::from(split).clamp(w / 2. + 6., f32::from(viewport.width) - w / 2. - 6.);
+            let halo = if pressed { 7. } else { 0. };
+            stage = stage
+                .child(
+                    div()
+                        .absolute()
+                        .left(split - px(GRIP_REACH))
+                        .top_0()
+                        .h_full()
+                        .w(px(2. * GRIP_REACH))
+                        .cursor_col_resize(),
+                )
+                .when(pressed, |stage| {
+                    stage.child(
                         div()
+                            .absolute()
+                            .left(px(x - w / 2. - halo))
+                            .top(px(y - h / 2. - halo))
+                            .w(px(w + 2. * halo))
+                            .h(px(h + 2. * halo))
                             .rounded_full()
-                            .border_1()
-                            .border_color(theme::LINE_STRONG)
-                            .w_full()
-                            .text_center()
-                            .bg(theme::FG)
-                            .text_color(theme::BG)
-                            .child("‹ ›"),
-                    ),
-            );
+                            .bg(theme::translucent(theme::FG, 0.18)),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x - w / 2.))
+                        .top(px(y - h / 2.))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(EDGE)
+                        .bg(theme::FG)
+                        .shadow_md()
+                        .cursor_col_resize(),
+                );
         }
         let button = |id: &'static str, text: &'static str, key: &'static str| {
             Button::new(id).small().ghost().label(text).on_click(
@@ -686,6 +803,33 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grip_eases_toward_the_pointer_and_settles() {
+        let start = Instant::now();
+        let frame = |n: u32| start + std::time::Duration::from_millis(16 * u64::from(n));
+        let mut grip = Grip::default();
+        assert!(!grip.step([100., 1.], frame(0), false), "first frame snaps");
+        assert_eq!((grip.y, grip.scale), (Some(100.), 1.));
+
+        assert!(grip.step([300., 1.35], frame(1), false));
+        let y = grip.y.unwrap();
+        assert!(100. < y && y < 300., "one frame moves part way: {y}");
+        assert!(1. < grip.scale && grip.scale < 1.35);
+
+        let settled = (2..120).find(|&n| !grip.step([300., 1.35], frame(n), false));
+        assert!(
+            settled.is_some_and(|n| n < 40),
+            "settles within about half a second"
+        );
+        assert_eq!((grip.y, grip.scale), (Some(300.), 1.35));
+
+        assert!(
+            !grip.step([50., 1.], frame(200), true),
+            "Reduce Motion jumps"
+        );
+        assert_eq!((grip.y, grip.scale), (Some(50.), 1.));
+    }
 
     #[gpui::test]
     fn legacy_pair_stays_side_by_side_even_with_identical_pixels(cx: &mut gpui::TestAppContext) {

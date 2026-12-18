@@ -12,8 +12,8 @@ use clast_browser_shell::logins::{ImportPlan, Login, Site};
 use clast_browser_shell::{LoginStore, PickerState, Shell, open_shell};
 use clast_browser_view::AgentCursorState;
 use gpui::{
-    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseUpEvent, OwnedMenuItem,
-    PlatformInput, Window, WindowHandle, point, px,
+    AppContext as _, AsyncApp, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    OwnedMenuItem, PlatformInput, Window, WindowHandle, point, px,
 };
 use gpui_component::Root;
 #[path = "../support/first_tab.rs"]
@@ -1760,6 +1760,70 @@ async fn note_captures_open_in_the_viewer(
     })
     .await;
     capture_note_state(cx, native, "note-viewer-divider").await;
+
+    // The grip follows the pointer's height along the line, grows as the
+    // pointer approaches and grows again while pressed.
+    let line = width * 0.35;
+    let grip = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_grip());
+    let settle = async |cx: &mut AsyncApp, what: &str, y: f64, scale: f32| {
+        // The stage starts below the viewer's 52-point title bar.
+        let y = (y - 52.) as f32;
+        wait_for(cx, what, |cx| {
+            let (at, size) = grip(cx)?;
+            ((at - y).abs() < 0.5 && (size - scale).abs() < 0.01).then_some(())
+        })
+        .await;
+    };
+    let input = |cx: &mut AsyncApp, event: PlatformInput| {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .unwrap();
+    };
+    let at = |x: f64, y: f64| point(px(x as f32), px(y as f32));
+    let moved = |x: f64, y: f64, pressed_button| {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at(x, y),
+            pressed_button,
+            modifiers: Default::default(),
+        })
+    };
+    input(cx, moved(line + 200., 200., None));
+    settle(cx, "the grip follows the pointer at rest size", 200., 1.).await;
+    input(cx, moved(line + 4., 260., None));
+    settle(cx, "the grip grows under the pointer", 260., 1.2).await;
+    capture_note_state(cx, native, "note-viewer-grip-hover").await;
+    input(
+        cx,
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at(line + 4., 260.),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    settle(cx, "a pressed grip grows again", 260., 1.35).await;
+    capture_note_state(cx, native, "note-viewer-grip-pressed").await;
+    input(cx, moved(line + 4., 320., Some(MouseButton::Left)));
+    settle(cx, "a held grip follows the pointer", 320., 1.35).await;
+    input(
+        cx,
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at(line + 4., 320.),
+            modifiers: Default::default(),
+            click_count: 1,
+        }),
+    );
+    input(cx, moved(line + 4., 320., None));
+    settle(cx, "a released grip returns to its hover size", 320., 1.2).await;
+    assert!(
+        (split(cx).unwrap() - 0.35).abs() < 0.01,
+        "pressing in place keeps the split"
+    );
+
     let fitted = zoom(cx).unwrap();
     key(native, "+", 69, NSEventModifierFlags::NumericPad);
     wait_for(cx, "both captures zoom around their common center", |cx| {

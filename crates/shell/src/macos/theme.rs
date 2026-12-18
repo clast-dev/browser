@@ -44,7 +44,7 @@ const fn oklch(lightness_percent: f32, chroma: f32, hue: f32) -> Oklch {
     }
 }
 
-const fn translucent(color: Oklch, alpha: f32) -> Oklch {
+pub(super) const fn translucent(color: Oklch, alpha: f32) -> Oklch {
     Oklch { alpha, ..color }
 }
 
