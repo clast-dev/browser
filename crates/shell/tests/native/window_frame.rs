@@ -120,7 +120,11 @@ async fn check(cx: &mut AsyncApp, app: App<'_>) {
         let visible = screen.visibleFrame();
         let frame = NSRect::new(
             NSPoint::new(visible.origin.x + 60., visible.origin.y + 40.),
-            NSSize::new(1013., 671.),
+            // Inside any screen, and no size a window opens with by itself.
+            NSSize::new(
+                (visible.size.width * 0.6).round() + 1.,
+                (visible.size.height * 0.6).round() + 1.,
+            ),
         );
         native.setFrame_display(frame, true);
         wait_for(cx, "the window to move", || native.frame() == frame).await;
