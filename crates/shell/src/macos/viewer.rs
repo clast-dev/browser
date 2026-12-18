@@ -19,7 +19,12 @@ const OPTIONS: f32 = 44.;
 /// The dark edge that keeps the divider visible over light captures.
 const EDGE: theme::Oklch = theme::translucent(theme::BG, 0.6);
 /// The divider's grip at rest, before it grows toward the pointer.
-const GRIP: [f32; 2] = [8., 44.];
+const GRIP: [f32; 2] = [12., 56.];
+/// The grip's scale under the pointer, and while pressed or dragged.
+const GRIP_HOVER: f32 = 1.15;
+const GRIP_PRESSED: f32 = 1.25;
+/// The pressed grip's ring: the focus color reads over light and dark captures.
+const GRIP_RING: theme::Oklch = theme::translucent(theme::INFO, 0.35);
 /// How far either side of the line a press grabs the divider.
 const GRIP_REACH: f32 = 16.;
 /// Within this distance of the line the grip starts to grow.
@@ -418,15 +423,15 @@ impl Shell {
             let distance = pointer.map_or(f32::INFINITY, |p| f32::from((p.x - split).abs()));
             let near = ((GRIP_NEAR - distance) / (GRIP_NEAR - GRIP_REACH)).clamp(0., 1.);
             let scale = if pressed {
-                1.35
+                GRIP_PRESSED
             } else if distance <= GRIP_REACH {
-                1.2
+                GRIP_HOVER
             } else {
-                1. + 0.1 * near * near
+                1. + 0.06 * near * near
             };
             // Follow the pointer's height; stay put once it leaves the stage.
             let height = f32::from(viewport.height) - BAR - OPTIONS;
-            let reach = GRIP[1] * 1.35 / 2. + 8.;
+            let reach = GRIP[1] * GRIP_PRESSED / 2. + 8.;
             let y = pointer
                 .map(|p| f32::from(p.y) - BAR)
                 .or(viewer.grip.y)
@@ -646,7 +651,7 @@ impl Shell {
             let [w, h] = GRIP.map(|side| side * scale);
             // The grip stays whole at either edge of the stage.
             let x = f32::from(split).clamp(w / 2. + 6., f32::from(viewport.width) - w / 2. - 6.);
-            let halo = if pressed { 7. } else { 0. };
+            let halo = if pressed { 5. } else { 0. };
             stage = stage
                 .child(
                     div()
@@ -666,7 +671,7 @@ impl Shell {
                             .w(px(w + 2. * halo))
                             .h(px(h + 2. * halo))
                             .rounded_full()
-                            .bg(theme::translucent(theme::FG, 0.18)),
+                            .bg(GRIP_RING),
                     )
                 })
                 .child(
@@ -678,7 +683,7 @@ impl Shell {
                         .h(px(h))
                         .rounded_full()
                         .border_1()
-                        .border_color(EDGE)
+                        .border_color(if pressed { theme::INFO } else { EDGE })
                         .bg(theme::FG)
                         .shadow_md()
                         .cursor_col_resize(),

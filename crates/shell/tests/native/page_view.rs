@@ -1792,7 +1792,7 @@ async fn note_captures_open_in_the_viewer(
     input(cx, moved(line + 200., 200., None));
     settle(cx, "the grip follows the pointer at rest size", 200., 1.).await;
     input(cx, moved(line + 4., 260., None));
-    settle(cx, "the grip grows under the pointer", 260., 1.2).await;
+    settle(cx, "the grip grows under the pointer", 260., 1.15).await;
     capture_note_state(cx, native, "note-viewer-grip-hover").await;
     input(
         cx,
@@ -1804,10 +1804,10 @@ async fn note_captures_open_in_the_viewer(
             first_mouse: false,
         }),
     );
-    settle(cx, "a pressed grip grows again", 260., 1.35).await;
+    settle(cx, "a pressed grip grows again", 260., 1.25).await;
     capture_note_state(cx, native, "note-viewer-grip-pressed").await;
     input(cx, moved(line + 4., 320., Some(MouseButton::Left)));
-    settle(cx, "a held grip follows the pointer", 320., 1.35).await;
+    settle(cx, "a held grip follows the pointer", 320., 1.25).await;
     input(
         cx,
         PlatformInput::MouseUp(MouseUpEvent {
@@ -1818,7 +1818,7 @@ async fn note_captures_open_in_the_viewer(
         }),
     );
     input(cx, moved(line + 4., 320., None));
-    settle(cx, "a released grip returns to its hover size", 320., 1.2).await;
+    settle(cx, "a released grip returns to its hover size", 320., 1.15).await;
     assert!(
         (split(cx).unwrap() - 0.35).abs() < 0.01,
         "pressing in place keeps the split"
