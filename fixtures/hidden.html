@@ -2,7 +2,8 @@
 <title>Hidden</title>
 <h1 id="out">timers 0 frames 0</h1>
 <p id="fetched">fetched none</p>
-<input id="field" aria-label="Field" />
+<input id="field" aria-label="Field" onfocus="focused.textContent = 'field focused'" />
+<p id="focused"></p>
 <button onclick="add()">Add</button>
 <script>
 	let timers = 0;

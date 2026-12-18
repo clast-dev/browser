@@ -284,11 +284,13 @@ impl Since {
 /// Parks a view that is in no window in the backstage, when the context
 /// asks for one: WebKit throttles a page in no window. Runs on AppKit right
 /// before the input, and again after each page script it waited for, so a
-/// tab the person switched away from mid-call still gets the rest.
+/// tab the person switched away from mid-call still gets the rest. A parked
+/// view gets its window's focus.
 fn ensure_window(windowed: bool, view: &WKWebView) {
     if windowed && view.window().is_none() {
         backstage::park_for_input(view);
     }
+    backstage::focus_for_input(view);
 }
 
 impl WebKitContext {
