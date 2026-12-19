@@ -4,6 +4,7 @@
 //! `NSColorPanel`, and sends the person's pick back as drive input.
 
 use std::cell::{Cell, RefCell};
+use std::thread::LocalKey;
 
 use clast_browser_sdk::{DriveInput, Popup};
 use dispatch2::DispatchQueue;
@@ -20,11 +21,15 @@ use tokio::sync::{mpsc, oneshot};
 use super::watch::DriveCommand;
 use crate::drive::{MenuRow, color_components, color_value, menu_rows, view_rect};
 
+type Due = RefCell<Option<Box<dyn FnOnce()>>>;
+
 thread_local! {
-    /// The menu to show from AppKit's own run loop, outside GPUI's update:
-    /// a menu tracks the mouse in a loop of its own until it closes.
-    static DUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    /// The menu tracking the mouse now.
+    /// A page's menu to show next ([`show_soon`]).
+    static DUE: Due = const { RefCell::new(None) };
+    /// The shell's own menu to show next. [`dismiss`] leaves it: a page that
+    /// goes away takes only its own popups along.
+    static DUE_LIST: Due = const { RefCell::new(None) };
+    /// The page's menu tracking the mouse now.
     static MENU: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
     /// The color panel's target while it picks for a page: the panel
     /// holds it weakly.
@@ -114,12 +119,7 @@ pub(super) fn show(
                     let _ = drive.send(DriveCommand::Input(choose));
                 }
             };
-            DUE.set(Some(Box::new(menu)));
-            DispatchQueue::main().exec_async(|| {
-                if let Some(menu) = DUE.take() {
-                    menu();
-                }
-            });
+            show_soon(&DUE, menu);
         }
         Popup::Color { id, value, .. } => show_colors(id, &value, drive),
     }
@@ -168,16 +168,20 @@ pub(super) fn show_list(
         } else {
             view.bounds().size.height - at.y
         };
-        MENU.set(Some(menu.clone()));
         menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(&view));
-        MENU.set(None);
         if let Some(index) = picker.ivars().chosen.get() {
             let _ = picked.send(index as usize);
         }
     };
-    DUE.set(Some(Box::new(menu)));
+    show_soon(&DUE_LIST, menu);
+}
+
+/// Runs `menu` from AppKit's own run loop, outside GPUI's update: a menu
+/// tracks the mouse in a loop of its own until it closes.
+fn show_soon(due: &'static LocalKey<Due>, menu: impl FnOnce() + 'static) {
+    due.set(Some(Box::new(menu)));
     DispatchQueue::main().exec_async(|| {
-        if let Some(menu) = DUE.take() {
+        if let Some(menu) = due.take() {
             menu();
         }
     });
