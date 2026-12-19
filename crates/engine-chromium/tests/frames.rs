@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Context, DriveInput, Engine, EngineError};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn launch() -> Chromium {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
@@ -61,6 +62,53 @@ async fn a_frame_stream_start_dropped_midway_leaves_the_tab_free() {
             }
         }
     }
+}
+
+/// #435: a page that moves to another site gets a new renderer, and Chromium
+/// refuses some calls while it swaps them. A stream that starts then must
+/// wait for the new page instead of failing.
+#[tokio::test]
+async fn a_frame_stream_starts_while_the_page_leaves_for_another_site() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                             content-length: 4\r\nconnection: close\r\n\r\npage";
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let mut failed = Vec::new();
+    for i in 0..100 {
+        let site = ["127.0.0.1", "localhost"][i % 2];
+        let url = format!("http://{site}:{port}/");
+        let mut load = std::pin::pin!(context.navigate(&tab, &url));
+        let mut loaded = false;
+        while !loaded {
+            let start = async {
+                match context.frames(&tab).await {
+                    Ok(_) | Err(EngineError::Busy(_)) => {}
+                    Err(e) => failed.push((i, e.to_string())),
+                }
+            };
+            let mut start = std::pin::pin!(start);
+            tokio::select! {
+                done = &mut load => {
+                    done.unwrap();
+                    loaded = true;
+                    start.await;
+                }
+                () = &mut start => {}
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:?}", failed.len());
 }
 
 /// The pixel size of a JPEG, read from its start-of-frame marker.

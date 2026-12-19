@@ -1897,6 +1897,27 @@ impl Shared {
             .map_err(engine)
     }
 
+    async fn start_screencast(&self, tab: &Tab, max_side: u32) -> Result<()> {
+        let params = json!({
+            "format": "jpeg",
+            "quality": RECORDING_QUALITY,
+            "maxWidth": max_side,
+            "maxHeight": max_side,
+        });
+        let mut tries = 0;
+        loop {
+            let start = self.call(tab, "Page.startScreencast", params.clone());
+            match start.await {
+                // The page is swapping its renderer, as in `history`.
+                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                reply => return reply.map(drop),
+            }
+        }
+    }
+
     /// A call on the element behind ref `r`; CDP errors become element errors.
     async fn on_element(&self, tab: &Tab, r: &str, method: &str, params: Value) -> Result<Value> {
         let sent = self.cdp.call(Some(&tab.session), method, params);
@@ -4992,17 +5013,7 @@ impl Context for ChromiumContext {
         // Routed before the screencast starts, so the first frame is kept.
         let frames = self.cdp.route(&tab.session, "Page.screencastFrame");
         let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
-        self.call(
-            &tab,
-            "Page.startScreencast",
-            json!({
-                "format": "jpeg",
-                "quality": RECORDING_QUALITY,
-                "maxWidth": RECORDING_MAX_SIDE,
-                "maxHeight": RECORDING_MAX_SIDE,
-            }),
-        )
-        .await?;
+        self.start_screencast(&tab, RECORDING_MAX_SIDE).await?;
         // Taken here, not when the task first runs: a busy runtime can poll
         // it after this call has replied, and the recording would then
         // count from after its start.
@@ -5044,17 +5055,7 @@ impl Context for ChromiumContext {
         let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
         // Routed before the screencast starts, so the first frame is kept.
         let routed = self.cdp.route(&tab.session, "Page.screencastFrame");
-        self.call(
-            &tab,
-            "Page.startScreencast",
-            json!({
-                "format": "jpeg",
-                "quality": RECORDING_QUALITY,
-                "maxWidth": STREAM_MAX_SIDE,
-                "maxHeight": STREAM_MAX_SIDE,
-            }),
-        )
-        .await?;
+        self.start_screencast(&tab, STREAM_MAX_SIDE).await?;
         drop(recording);
         stop.disarm();
         // The task clears the mark when the stream ends.
