@@ -88,6 +88,20 @@ done
 if [[ ${2-} == --npm-pack ]]; then
   # A numeric commit starting with zero isn't a valid SemVer identifier.
   npm_version=${version%.*}.g${version##*.}
+  # npm resets mtimes on extraction. Restore the release time before the
+  # service compares builds, including when install scripts are disabled.
+  cat > run.sh <<EOF
+#!/bin/sh
+set -eu
+launcher=\$(readlink -f "\$0")
+binary=\${launcher%/*}/clast-browser
+built=$(stat -c %Y clast-browser)
+if [ "\$(stat -c %Y "\$binary")" != "\$built" ]; then
+  touch -cm -d "@\$built" "\$binary"
+fi
+exec "\$binary" "\$@"
+EOF
+  chmod +x run.sh
   cat > package.json <<EOF
 {
   "name": "clast-browser",
@@ -96,8 +110,8 @@ if [[ ${2-} == --npm-pack ]]; then
   "license": "Apache-2.0",
   "os": ["linux"],
   "cpu": ["x64"],
-  "bin": {"clast-browser": "clast-browser"},
-  "files": ["clast-browser", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
+  "bin": {"clast-browser": "run.sh"},
+  "files": ["run.sh", "clast-browser", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 }
 EOF
   npm pack --ignore-scripts --pack-destination "$out"

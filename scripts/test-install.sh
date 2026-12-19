@@ -18,7 +18,14 @@ make_release() {
   version=0.1.0-nightly.20261219.$1
   name=clast-browser-$version-linux-x86_64
   mkdir "$name"
-  printf '#!/bin/sh\necho "%s"\n' "$version" > "$name/clast-browser"
+  cat > "$name/clast-browser" <<EOF
+#!/bin/sh
+case \$1 in
+  --version) echo "$version" ;;
+  --mtime) stat -Lc %Y "\$0" ;;
+  *) exit 1 ;;
+esac
+EOF
   chmod +x "$name/clast-browser"
   touch -d @1700000000 "$name/clast-browser"
   for file in LICENSE NOTICE THIRD-PARTY-NOTICES.md; do echo "$file" > "$name/$file"; done
@@ -66,5 +73,8 @@ grep -Fq "$(printf '%064d' 1)" cask.rb
 bash "$installer" "v$version" --npm-pack
 npm install --offline --ignore-scripts --no-audit --no-fund --prefix project ./*.tgz
 [[ $(project/node_modules/.bin/clast-browser --version) == "$version" ]]
+[[ $(project/node_modules/.bin/clast-browser --mtime) == 1700000000 ]]
+package=("$PWD"/*.tgz)
+[[ $(npx --offline --yes --ignore-scripts --package="${package[0]}" clast-browser --mtime) == 1700000000 ]]
 test -s project/node_modules/clast-browser/THIRD-PARTY-NOTICES.md
 echo "Installer checks passed"

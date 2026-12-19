@@ -66,7 +66,10 @@ version directories you installed. Browser data lives separately.
 
 For a local npm package, use the same `tag` in the repository root.
 The package contains the verified executable and notices. No npm registry
-account or install hook is needed. Use a fresh directory for each build.
+account or install hook is needed. Use a fresh directory for each build
+and an npm prefix you own. npm resets file times on extraction, so the
+launcher restores the binary's build time on first use. This lets the
+service tell which build is newer.
 
 ```sh
 installer="$PWD/scripts/install.sh"
