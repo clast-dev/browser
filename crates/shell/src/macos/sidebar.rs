@@ -23,6 +23,8 @@ use clast_browser_sdk::Tab;
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
 const MAX_WIDTH: f32 = 420.;
+/// The least width the sidebar leaves for the toolbar and the page.
+const CONTENT_WIDTH: f32 = 320.;
 /// The band at the sidebar's edge that resizes it.
 const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
@@ -37,12 +39,15 @@ const ENGINE_CHEVRON: f32 = 16.;
 
 impl Shell {
     /// The sidebar's width on screen. The field and the saved width are for
-    /// an interface size of 100%.
+    /// an interface size of 100% and a window with room for them.
     pub(super) fn sidebar_width(&self) -> f32 {
         let width = if self.sidebar_collapsed {
             RAIL_WIDTH
         } else {
-            self.sidebar_width
+            let limit = self.viewport.map_or(f32::INFINITY, |viewport| {
+                f32::from(viewport.width) / theme::scale() - CONTENT_WIDTH
+            });
+            self.sidebar_width.min(limit).max(RAIL_WIDTH)
         };
         width * theme::scale()
     }
@@ -83,7 +88,7 @@ impl Shell {
             .absolute()
             .top_0()
             .bottom_0()
-            .right(px(-RESIZE_HANDLE / 2.))
+            .right(-theme::ui(RESIZE_HANDLE / 2.))
             .w(theme::ui(RESIZE_HANDLE))
             .cursor_col_resize()
             .when(self.sidebar_resize.is_some(), |handle| {
@@ -94,7 +99,8 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(|shell, event: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    shell.sidebar_resize = Some((event.position.x, shell.sidebar_width));
+                    shell.sidebar_resize =
+                        Some((event.position.x, shell.sidebar_width() / theme::scale()));
                 }),
             )
     }

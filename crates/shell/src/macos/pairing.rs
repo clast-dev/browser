@@ -801,6 +801,8 @@ fn prompt_bar(
 ) -> Div {
     div()
         .flex()
+        // The buttons go under the question before they squeeze it.
+        .flex_wrap()
         .flex_shrink_0()
         .items_center()
         .gap_2()
@@ -812,7 +814,7 @@ fn prompt_bar(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(theme::ui(240.))
                 .child(div().line_clamp(2).child(title))
                 .when_some(project, |text, project| {
                     text.child(

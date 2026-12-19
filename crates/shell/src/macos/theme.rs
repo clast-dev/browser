@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use gpui::{App, Fill, Hsla, Pixels, Rgba, px};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{Size, Theme, ThemeMode};
 use objc2::{msg_send, rc::Retained};
 use objc2_app_kit::{NSColor, NSView};
 
@@ -94,6 +94,15 @@ pub(super) fn scale() -> f32 {
 /// A length of the shell's own UI, given for an interface size of 100%.
 pub(super) fn ui(points: f32) -> Pixels {
     px(points * scale())
+}
+
+/// gpui-component's switches come in fixed sizes only.
+pub(super) fn switch_size() -> Size {
+    match interface_size() {
+        ..=80 => Size::Small,
+        125.. => Size::Large,
+        _ => Size::Medium,
+    }
 }
 
 /// Resizes every window's UI. gpui-component takes the size of its controls

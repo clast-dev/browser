@@ -202,7 +202,7 @@ const TINT: &str = "colour.tint";
 const PRESETS: &str = "presets";
 /// The Start at login setting's id and error key.
 const LOGIN: &str = "start-at-login";
-/// The Interface size setting's id and error key.
+/// The Interface size buttons' id.
 const SIZE: &str = "interface-size";
 
 /// Sets a field's text; `set_value` emits no `Change`, so this does not
@@ -729,20 +729,8 @@ impl Shell {
         let Some(dir) = &self.preferences else {
             return;
         };
-        let saved = save_interface_size(dir, percent)
-            .map_err(|error| format!("Could not save the interface size: {error}"));
-        match (&mut self.settings, saved) {
-            (Some(ui), Ok(())) => {
-                ui.errors.remove(SIZE);
-            }
-            (Some(ui), Err(error)) => {
-                ui.errors.insert(SIZE.to_owned(), error);
-            }
-            (None, saved) => {
-                if let Err(error) = saved {
-                    self.error = Some(error);
-                }
-            }
+        if let Err(error) = save_interface_size(dir, percent) {
+            self.error = Some(format!("Could not save the interface size: {error}"));
         }
         cx.notify();
     }
@@ -1221,6 +1209,7 @@ impl Shell {
                         } else if let Some((on, off)) = model::switch_values(key) {
                             let shell = cx.entity().downgrade();
                             Switch::new(SharedString::from(key.name()))
+                                .with_size(theme::switch_size())
                                 .checked(row.value == on)
                                 .accessibility_label(model::key_label(key))
                                 .on_click(move |checked, window, cx| {
@@ -1362,7 +1351,7 @@ impl Shell {
                 model::SIZE_LABEL,
                 Some(model::SIZE_HINT.to_owned()),
                 None,
-                ui.errors.get(SIZE).cloned(),
+                None,
                 div().flex().gap_1().children(sizes).into_any_element(),
             ),
         )
@@ -2077,7 +2066,7 @@ fn setting_row(
                 .children(pending.map(|pending| note(pending, theme::INFO)))
                 .children(error.map(|error| note(error, theme::NEGATIVE))),
         )
-        .child(div().flex_shrink_0().child(control))
+        .child(div().flex_shrink_0().max_w_full().child(control))
         .into_any_element()
 }
 

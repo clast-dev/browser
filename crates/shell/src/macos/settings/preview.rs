@@ -482,6 +482,8 @@ fn tile(ui: &SettingsUi, index: usize, settings: Settings, cx: &mut Context<Shel
         .relative()
         .flex_1()
         .min_w_0()
+        // The pages are pictures of this size.
+        .max_w(px(PAGE[0] as f32))
         .h(px(PAGE[1] as f32))
         .rounded(theme::RADIUS_SM)
         .overflow_hidden()

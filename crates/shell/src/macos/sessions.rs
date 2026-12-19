@@ -528,7 +528,7 @@ impl Shell {
                     .child(
                         div()
                             .id("sessions-list")
-                            .max_h(theme::ui(LIST_HEIGHT))
+                            .max_h(self.sessions_list_height())
                             .flex()
                             .flex_col()
                             .gap(theme::ui(2.))
@@ -793,6 +793,15 @@ impl Shell {
                         shell.end_session(end_id.clone(), cx);
                     })),
             ))
+    }
+}
+
+impl Shell {
+    /// The list leaves room for tabs in a low window.
+    fn sessions_list_height(&self) -> gpui::Pixels {
+        let height = theme::ui(LIST_HEIGHT);
+        self.viewport
+            .map_or(height, |viewport| height.min(viewport.height * 0.35))
     }
 }
 

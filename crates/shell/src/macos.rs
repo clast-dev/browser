@@ -844,6 +844,10 @@ pub struct Shell {
     workspace: Option<String>,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
+    /// The window's content size at the last draw.
+    viewport: Option<gpui::Size<gpui::Pixels>>,
+    /// The interface size the traffic lights were last placed for.
+    lights_size: u32,
     /// The pointer's x and the width when a sidebar resize started.
     sidebar_resize: Option<(gpui::Pixels, f32)>,
     drag_window: bool,
@@ -870,6 +874,7 @@ impl Shell {
         mut updates: mpsc::Receiver<Update>,
         preferences: Option<PathBuf>,
     ) -> Self {
+        theme::set_interface_size(preferences.as_deref().map_or(100, interface_size), cx);
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL"));
         let address_events =
             cx.subscribe_in(
@@ -1038,6 +1043,8 @@ impl Shell {
                     .and_then(sidebar_width)
                     .unwrap_or(sidebar::SIDEBAR_WIDTH),
             ),
+            viewport: None,
+            lights_size: 100,
             sidebar_resize: None,
             sessions: SessionsUi {
                 open: preferences
@@ -2504,6 +2511,8 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("Smaller Interface", SmallerInterface),
             MenuItem::action("Default Interface Size", DefaultInterface),
             MenuItem::separator(),
+            MenuItem::action("Resource Usage", ToggleUsage),
+            MenuItem::separator(),
             MenuItem::action("Developer Tools", InspectPage),
             MenuItem::action("Allow Safari Inspection", ToggleInspection).checked(inspectable),
         ]),
@@ -2532,6 +2541,12 @@ fn connect_undo_menu() {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport = Some(window.viewport_size());
+        if self.lights_size != theme::interface_size() {
+            self.lights_size = theme::interface_size();
+            let center = theme::ui(sidebar::TOOLBAR_HEIGHT / 2.);
+            window.set_traffic_light_position(point(px(14.), center - px(7.)));
+        }
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
         let chromium = self.personal_tab();
@@ -2738,8 +2753,9 @@ impl Render for Shell {
                                 // Left of the others, which stay at their place from the right.
                                 // With little room, the address needs it more.
                                 .when(
-                                    window.viewport_size().width - px(self.sidebar_width())
-                                        >= theme::ui(600.),
+                                    self.usage.open
+                                        || window.viewport_size().width - px(self.sidebar_width())
+                                            >= theme::ui(480.),
                                     |bar| bar.child(self.usage_button(cx)),
                                 )
                                 .when(chromium.is_none(), |bar| {
@@ -3107,9 +3123,6 @@ fn open_window(
         install(cx);
         cx.set_global(Installed(app_runtime));
     }
-    if let Some(dir) = &preferences {
-        theme::set_interface_size(interface_size(dir), cx);
-    }
     let (window_bounds, display_id) = window::opening(cx, preferences.as_deref(), focus && show);
     cx.open_window(
         WindowOptions {
@@ -3216,6 +3229,7 @@ fn start_test_service_with<E: clast_browser_engine::Engine>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save_interface_size;
     use clast_browser_sdk::JoinScope;
 
     #[test]
@@ -3939,6 +3953,7 @@ mod tests {
         cx.update(bind_keys);
         let dir = tempfile::tempdir().unwrap();
         let preferences = Some(dir.path().to_owned());
+        let reopened = preferences.clone();
         let (shell, window) = cx.add_window_view(move |window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
@@ -3969,6 +3984,14 @@ mod tests {
         assert_eq!(width(window), 360.);
         window.simulate_mouse_up(edge, gpui::MouseButton::Left, gpui::Modifiers::none());
 
+        // The smallest default window keeps its toolbar.
+        window.simulate_resize(gpui::size(px(700.), px(640.)));
+        window.run_until_parked();
+        assert_eq!(width(window).round(), 220., "leaves 320 points of 150%");
+        window.simulate_resize(gpui::size(px(1920.), px(1080.)));
+        window.run_until_parked();
+        assert_eq!(width(window), 360., "the chosen width comes back");
+
         for _ in 0..9 {
             window.simulate_keystrokes("ctrl-cmd--");
         }
@@ -3978,6 +4001,15 @@ mod tests {
         assert_eq!(interface_size(dir.path()), 100);
         assert_eq!(width(window), 240.);
         window.read(|cx| assert!(shell.read(cx).error.is_none()));
+
+        save_interface_size(dir.path(), 125).unwrap();
+        let (relaunched, window) = cx.add_window_view(move |window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, reopened)
+        });
+        assert_eq!(window.read(|cx| relaunched.read(cx).sidebar_width()), 300.);
+        window.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     #[gpui::test]
@@ -4296,6 +4328,43 @@ mod tests {
     /// #161: a site sign-in request shows its workspace, site and project;
     /// the answer goes to the profile host, and the prompt goes when the
     /// request does.
+    /// The question must stay readable when its buttons need the whole row.
+    #[gpui::test]
+    fn signin_prompt_keeps_its_question_at_the_largest_size(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::install);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+        cx.update(|window, cx| {
+            theme::set_interface_size(150, cx);
+            window.set_rem_size(cx.theme().font_size);
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                let request = site_signin::SigninRequest {
+                    request: 4,
+                    workspace: "w1".into(),
+                    site: "example.com".into(),
+                    project: Some("/work/app".to_owned()),
+                    fill: None,
+                };
+                shell.update(
+                    Update::Pairing(PairingUpdate::SigninRequests(vec![request])),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let question = cx.debug_bounds("signin-project").expect("the prompt shows");
+        assert!(question.size.width >= px(360.), "{question:?}");
+        assert!(question.right() <= px(960.), "{question:?}");
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
     #[gpui::test]
     #[cfg(debug_assertions)]
     fn signin_prompt_answers_the_request_it_shows(cx: &mut gpui::TestAppContext) {

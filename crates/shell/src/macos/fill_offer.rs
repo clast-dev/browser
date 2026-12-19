@@ -181,6 +181,7 @@ impl Shell {
             div()
                 .id("fill-login")
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -195,7 +196,7 @@ impl Shell {
                     div()
                         .flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(theme::ui(240.))
                         .gap_1()
                         .child(
                             div()
@@ -209,6 +210,8 @@ impl Shell {
                     div()
                         .flex()
                         .flex_shrink_0()
+                        .flex_wrap()
+                        .max_w_full()
                         .gap_1()
                         .child(
                             Button::new(SharedString::from(format!("{id}-not-now")))

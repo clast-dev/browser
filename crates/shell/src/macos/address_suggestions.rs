@@ -477,13 +477,17 @@ impl Shell {
         let height = row_height() * edit.rows.len() as f64 + 2. * INSET;
         let available = chrome.bounds().size.height - f64::from(f32::from(bounds.bottom())) - 12.;
         let height = height.min(available);
-        if height < row_height() || f32::from(bounds.size.width) < 100. {
+        if height < row_height() {
             self.dismiss_address_suggestions(cx);
             return;
         }
         let mut slot = bounds;
         slot.origin.y = bounds.bottom() + gpui::px(4.);
         slot.size.height = gpui::px(height as f32);
+        // A short address field still gets a readable list.
+        let room = gpui::px(chrome.bounds().size.width as f32 - 16.);
+        slot.size.width = bounds.size.width.max(theme::ui(320.)).min(room);
+        slot.origin.x = bounds.origin.x.min(room + gpui::px(8.) - slot.size.width);
         let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
         let overlay = self.address_suggestions.overlay.get_or_insert_with(|| {
             let shell = cx.weak_entity();
@@ -771,6 +775,7 @@ impl Overlay {
                         mtm,
                     )
                 };
+                button.setFont(Some(&NSFont::systemFontOfSize(13. * scale)));
                 button.setRefusesFirstResponder(true);
                 button.setAccessibilityElement(true);
                 button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
