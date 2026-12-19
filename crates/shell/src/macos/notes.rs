@@ -5,7 +5,7 @@ use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
     AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, Image, ImageFormat,
     ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div, img,
-    prelude::*, px,
+    prelude::*,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -220,7 +220,7 @@ impl Shell {
         };
         let button = Button::new("pick-element")
             .ghost()
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::SquareMousePointer)
             .selected(picking)
             .accessibility_label(picker_label)
@@ -260,7 +260,7 @@ impl Shell {
         };
         let button = Button::new("toggle-notes")
             .ghost()
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::StickyNote)
             .selected(self.notes.visible)
             .accessibility_label(label)
@@ -292,7 +292,7 @@ impl Shell {
         let theme = cx.theme().clone();
         div()
             .id("notes-panel")
-            .w(px(320.))
+            .w(theme::ui(320.))
             .max_w(gpui::relative(0.42))
             .flex_shrink_0()
             .flex()
@@ -510,7 +510,7 @@ impl Shell {
                     .accessibility_id("note-reply-text")
                     .aria_label("Reply text")
                     .readonly(edit.pending)
-                    .h(px(76.))
+                    .h(theme::ui(76.))
                     .w_full(),
             )
             .when_some(
@@ -605,7 +605,7 @@ impl Shell {
                     .accessibility_id("note-edit-text")
                     .aria_label("Edited note text")
                     .readonly(edit.pending)
-                    .h(px(76.))
+                    .h(theme::ui(76.))
                     .w_full(),
             )
             .when_some(edit.error.clone(), |editor, error| {
@@ -1185,7 +1185,7 @@ fn thumbnail(
         )
         .w_full()
         .aspect_ratio(ratio)
-        .max_h(px(height)),
+        .max_h(theme::ui(height)),
     )
     .into_any_element()
 }

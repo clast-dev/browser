@@ -16,6 +16,8 @@ use crate::{AGENT_CURSOR_FILE, AGENT_CURSOR_PRESETS_FILE};
 
 pub(crate) const LOGIN_LABEL: &str = "Start at login";
 pub(crate) const LOGIN_HINT: &str = "Choose what starts when you log in";
+pub(crate) const SIZE_LABEL: &str = "Interface size";
+pub(crate) const SIZE_HINT: &str = "⌃⌘+ larger · ⌃⌘− smaller · ⌃⌘0 reset";
 pub(crate) const TINT_LABEL: &str = "Tint";
 pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
 
@@ -23,6 +25,7 @@ pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
 pub enum Section {
     #[default]
     Tabs,
+    Appearance,
     Sessions,
     Agents,
     Journal,
@@ -37,8 +40,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Section::Tabs,
+        Section::Appearance,
         Section::Sessions,
         Section::Agents,
         Section::Journal,
@@ -55,6 +59,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Tabs => "Tabs",
+            Section::Appearance => "Appearance",
             Section::Sessions => "Sessions",
             Section::Agents => "Agents",
             Section::Journal => "Journal",
@@ -72,6 +77,7 @@ impl Section {
     pub fn description(self) -> &'static str {
         match self {
             Section::Tabs => "Choose engines for new tabs and workspaces, and manage idle tabs.",
+            Section::Appearance => "How the browser's own controls look. Pages keep their size.",
             Section::Sessions => "How long an agent session lives once no agent is connected.",
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
@@ -121,7 +127,8 @@ impl Section {
             Section::NewTab => &[Key::ScanPorts, Key::PortRange],
             Section::Search => &[Key::SearchEngine],
             Section::Service => &[Key::ServiceExitIdleAfter],
-            Section::AgentCursor
+            Section::Appearance
+            | Section::AgentCursor
             | Section::Profile
             | Section::Passwords
             | Section::Import

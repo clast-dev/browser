@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{AgentMark, Endpoint, SessionInfo, Stats, Tab};
-use gpui::{Context, SharedString, div, prelude::*, px};
+use gpui::{Context, SharedString, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -428,11 +428,11 @@ impl Shell {
             div()
                 .id("sessions-stats")
                 .flex_shrink_0()
-                .px(px(10.))
-                .py(px(4.))
+                .px(theme::ui(10.))
+                .py(theme::ui(4.))
                 .border_t_1()
                 .border_color(theme::LINE)
-                .text_size(theme::TEXT_XS)
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_3)
                 .truncate()
                 .tooltip(move |window, cx| sidebar_hint::build(&note, None, place, window, cx))
@@ -450,16 +450,16 @@ impl Shell {
         };
         let header = div()
             .id("sessions-header")
-            .h(px(28.))
+            .h(theme::ui(28.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap_1()
-            .pl(px(10.))
-            .pr(px(9.))
+            .pl(theme::ui(10.))
+            .pr(theme::ui(9.))
             .border_t_1()
             .border_color(theme::LINE)
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_3)
             .whitespace_nowrap()
             .overflow_hidden()
@@ -471,7 +471,7 @@ impl Shell {
                 } else {
                     IconName::ChevronRight
                 })
-                .size(px(12.)),
+                .size(theme::ui(12.)),
             )
             .child(div().child("BROWSER SESSIONS"))
             .child(
@@ -490,13 +490,13 @@ impl Shell {
             };
             div()
                 .id("sessions-undo")
-                .h(px(28.))
+                .h(theme::ui(28.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(10.))
-                .text_size(theme::TEXT_XS)
+                .px(theme::ui(10.))
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_2)
                 .child(ended)
                 .child(
@@ -528,21 +528,21 @@ impl Shell {
                     .child(
                         div()
                             .id("sessions-list")
-                            .max_h(px(LIST_HEIGHT))
+                            .max_h(theme::ui(LIST_HEIGHT))
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .px(px(6.))
-                            .pb(px(4.))
+                            .gap(theme::ui(2.))
+                            .px(theme::ui(6.))
+                            .pb(theme::ui(4.))
                             .overflow_y_scroll()
                             .when(
                                 groups.active.is_empty() && groups.settled.is_empty(),
                                 |list| {
                                     list.child(
                                         div()
-                                            .px(px(4.))
-                                            .py(px(4.))
-                                            .text_size(theme::TEXT_XS)
+                                            .px(theme::ui(4.))
+                                            .py(theme::ui(4.))
+                                            .text_size(theme::ui(theme::TEXT_XS))
                                             .text_color(theme::FG_3)
                                             .child("No sessions"),
                                     )
@@ -565,13 +565,13 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(theme::ui(2.))
             .when(!rows.is_empty(), |group| {
                 group.child(
                     div()
-                        .px(px(4.))
-                        .pt(px(4.))
-                        .text_size(theme::TEXT_XS)
+                        .px(theme::ui(4.))
+                        .pt(theme::ui(4.))
+                        .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::FG_3)
                         .child(format!("{title} · {}", rows.len())),
                 )
@@ -601,12 +601,12 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .mx(px(10.))
-            .my(px(2.))
-            .p(px(8.))
+            .mx(theme::ui(10.))
+            .my(theme::ui(2.))
+            .p(theme::ui(8.))
             .rounded(theme::RADIUS_SM)
             .bg(theme::SURFACE_3)
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG)
             .child(sessions::delete_warning(row, working))
             .child(
@@ -649,8 +649,8 @@ impl Shell {
             .flex()
             .flex_wrap()
             .gap_1()
-            .pl(px(30.))
-            .pb(px(2.))
+            .pl(theme::ui(30.))
+            .pb(theme::ui(2.))
             .children(row.watchable.iter().enumerate().map(|(i, tab)| {
                 let (session, tab) = (row.id.clone(), Tab(tab.clone()));
                 let banner = sessions::watch_banner(row);
@@ -701,8 +701,8 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
-            .px(px(4.))
-            .py(px(3.))
+            .px(theme::ui(4.))
+            .py(theme::ui(3.))
             .rounded(theme::RADIUS_SM)
             .hover(|row| row.bg(theme::SURFACE))
             .when(settled, |row| row.opacity(0.7))
@@ -717,7 +717,7 @@ impl Shell {
             })
             .child(match &row.avatar {
                 Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
-                None => glyph_chip(row.color, &row.glyph).size(px(18.)),
+                None => glyph_chip(row.color, &row.glyph).size(theme::ui(18.)),
             })
             .child(
                 div()
@@ -733,12 +733,16 @@ impl Shell {
                             // Beside an avatar the glyph moves next to the
                             // label, where it stays legible.
                             .when(row.avatar.is_some(), |line| {
-                                line.child(glyph_chip(row.color, &row.glyph).h(px(14.)).px(px(3.)))
+                                line.child(
+                                    glyph_chip(row.color, &row.glyph)
+                                        .h(theme::ui(14.))
+                                        .px(theme::ui(3.)),
+                                )
                             })
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(theme::TEXT_SM)
+                                    .text_size(theme::ui(theme::TEXT_SM))
                                     .text_color(theme::FG)
                                     .child(row.label.clone()),
                             ),
@@ -746,7 +750,7 @@ impl Shell {
                     .child(
                         div()
                             .truncate()
-                            .text_size(theme::TEXT_XS)
+                            .text_size(theme::ui(theme::TEXT_XS))
                             .text_color(theme::FG_3)
                             .child(row.detail()),
                     ),
@@ -755,10 +759,10 @@ impl Shell {
                 line.child(
                     div()
                         .flex_shrink_0()
-                        .px(px(5.))
+                        .px(theme::ui(5.))
                         .rounded(theme::RADIUS_XS)
                         .bg(theme::SURFACE_3)
-                        .text_size(theme::TEXT_XS)
+                        .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::INFO)
                         .child("needs you"),
                 )
@@ -799,14 +803,14 @@ pub(super) const AGENT_CHIP: f32 = 20.;
 /// approved agents show it.
 pub(super) fn agent_chip(mark: &AgentMark) -> gpui::Div {
     glyph_chip(sessions::chip_color(mark.color), &mark.glyph)
-        .w(px(AGENT_CHIP))
-        .h(px(14.))
+        .w(theme::ui(AGENT_CHIP))
+        .h(theme::ui(14.))
 }
 
 /// The session's color with its glyph, sized by the caller.
 fn glyph_chip(color: u32, glyph: &str) -> gpui::Div {
     div()
-        .text_size(px(9.))
+        .text_size(theme::ui(9.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -821,12 +825,13 @@ fn glyph_chip(color: u32, glyph: &str) -> gpui::Div {
 /// Paints an avatar's shapes in a `size`-pixel square (#20); `color` is
 /// the session's.
 fn avatar_view(shapes: &[Shape], size: f32, color: u32) -> gpui::Div {
+    let size = theme::ui(size);
     let unit = size / f32::from(GRID);
-    let at = |v: u8| px(f32::from(v) * unit);
+    let at = |v: u8| unit * f32::from(v);
     div()
         .relative()
         .flex_shrink_0()
-        .size(px(size))
+        .size(size)
         .children(shapes.iter().map(|shape| {
             let fill: gpui::Fill = match shape.ink {
                 Ink::Session => gpui::rgb(color).into(),

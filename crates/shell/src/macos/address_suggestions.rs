@@ -474,10 +474,10 @@ impl Shell {
         if edit.rows.is_empty() {
             return;
         }
-        let height = ROW_HEIGHT * edit.rows.len() as f64 + 2. * INSET;
+        let height = row_height() * edit.rows.len() as f64 + 2. * INSET;
         let available = chrome.bounds().size.height - f64::from(f32::from(bounds.bottom())) - 12.;
         let height = height.min(available);
-        if height < ROW_HEIGHT || f32::from(bounds.size.width) < 100. {
+        if height < row_height() || f32::from(bounds.size.width) < 100. {
             self.dismiss_address_suggestions(cx);
             return;
         }
@@ -504,8 +504,11 @@ impl Shell {
     }
 }
 
-const ROW_HEIGHT: f64 = 40.;
 const INSET: f64 = 4.;
+
+fn row_height() -> f64 {
+    40. * f64::from(theme::scale())
+}
 
 type Pick = Rc<dyn Fn(&Suggestion, bool)>;
 
@@ -645,7 +648,7 @@ impl Overlay {
             self.view.setFrame(frame);
             self.scroll.setFrame(self.view.bounds());
         }
-        let height = (ROW_HEIGHT * rows.len() as f64 + 2. * INSET).max(frame.size.height);
+        let height = (row_height() * rows.len() as f64 + 2. * INSET).max(frame.size.height);
         let width = self.scroll.contentSize().width;
         let rebuild = self.document.frame().size != NSSize::new(width, height)
             || !self.rows.iter().map(|row| &row.ivars().suggestion).eq(rows);
@@ -712,11 +715,12 @@ impl Overlay {
         }
         self.rows.clear();
         let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
+        let scale = f64::from(theme::scale());
         for (index, suggestion) in rows.iter().enumerate() {
-            let y = height - INSET - ROW_HEIGHT * (index + 1) as f64;
+            let y = height - INSET - row_height() * (index + 1) as f64;
             let frame = NSRect::new(
                 NSPoint::new(INSET, y),
-                NSSize::new(width - 2. * INSET, ROW_HEIGHT),
+                NSSize::new(width - 2. * INSET, row_height()),
             );
             let row = Row::alloc(mtm).set_ivars(RowIvars {
                 suggestion: suggestion.clone(),
@@ -752,7 +756,7 @@ impl Overlay {
             ))));
             row.track_hover();
             label(&row, kind, [9., 12., 49.], 11., theme::FG_2, mtm);
-            let body = frame.size.width - 70. - if checked.is_some() { 54. } else { 0. };
+            let body = frame.size.width / scale - 70. - if checked.is_some() { 54. } else { 0. };
             label(&row, title, [60., 20., body], 13., theme::FG, mtm);
             label(&row, detail, [60., 4., body], 11., theme::FG_2, mtm);
             self.document.addSubview(&row);
@@ -773,8 +777,8 @@ impl Overlay {
                     "{title}, {state}, toggle"
                 ))));
                 button.setFrame(NSRect::new(
-                    NSPoint::new(width - INSET - 52., y + 6.),
-                    NSSize::new(48., 28.),
+                    NSPoint::new(width - INSET - 52. * scale, y + 6. * scale),
+                    NSSize::new(48. * scale, 28. * scale),
                 ));
                 self.document.addSubview(&button);
             }
@@ -789,6 +793,7 @@ impl Drop for Overlay {
     }
 }
 
+/// `x`, `y`, `width` and `size` are for an interface size of 100%.
 fn label(
     view: &NSView,
     text: &str,
@@ -799,11 +804,15 @@ fn label(
 ) {
     let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     label.setAccessibilityElement(false);
-    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    let scale = f64::from(theme::scale());
+    label.setFont(Some(&NSFont::systemFontOfSize(size * scale)));
     label.setTextColor(Some(&native_color(color)));
     label.setMaximumNumberOfLines(1);
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    label.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, 16.)));
+    label.setFrame(NSRect::new(
+        NSPoint::new(x * scale, y * scale),
+        NSSize::new(width * scale, 16. * scale),
+    ));
     view.addSubview(&label);
 }
 

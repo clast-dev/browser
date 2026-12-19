@@ -422,7 +422,7 @@ pub(super) fn hint(ui: &SettingsUi, cx: &Context<Shell>) -> AnyElement {
     div()
         .min_w_0()
         .truncate()
-        .text_size(theme::TEXT_XS)
+        .text_size(theme::ui(theme::TEXT_XS))
         .text_color(theme::FG_2)
         .child(text)
         .into_any_element()
@@ -513,7 +513,7 @@ fn tile(ui: &SettingsUi, index: usize, settings: Settings, cx: &mut Context<Shel
                 .px(px(5.))
                 .rounded(theme::RADIUS_XS)
                 .bg(theme::BG)
-                .text_size(theme::TEXT_XS)
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_2)
                 .child(PAGES[index].caption),
         )

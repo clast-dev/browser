@@ -189,14 +189,14 @@ impl Shell {
             return div().into_any_element();
         };
         self.window_drag_area("history-toolbar", cx)
-            .h(px(sidebar::TOOLBAR_HEIGHT))
+            .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(theme::ui(8.))
             .pl(px(10.
                 + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
                     .max(0.)))
-            .pr(px(12.))
+            .pr(theme::ui(12.))
             .border_b_1()
             .border_color(theme::LINE)
             .child(self.sidebar_button(cx))
@@ -239,8 +239,8 @@ impl Shell {
         };
         let note = |text: &str| {
             div()
-                .px(px(28.))
-                .py(px(24.))
+                .px(theme::ui(28.))
+                .py(theme::ui(24.))
                 .text_color(theme::FG_2)
                 .child(text.to_owned())
         };
@@ -272,9 +272,9 @@ impl Shell {
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .px(px(20.))
-            .py(px(6.))
+            .gap(theme::ui(10.))
+            .px(theme::ui(20.))
+            .py(theme::ui(6.))
             .border_b_1()
             .border_color(theme::LINE)
             .child(
@@ -292,7 +292,7 @@ impl Shell {
                     .child(
                         div()
                             .truncate()
-                            .text_size(theme::TEXT_XS)
+                            .text_size(theme::ui(theme::TEXT_XS))
                             .text_color(theme::FG_3)
                             .child(row.url.clone()),
                     ),
@@ -302,19 +302,19 @@ impl Shell {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .px(px(6.))
+                    .gap(theme::ui(4.))
+                    .px(theme::ui(6.))
                     .rounded(theme::RADIUS_XS)
                     .bg(theme::SURFACE_3)
-                    .text_size(theme::TEXT_XS)
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::INFO)
-                    .child(Icon::new(IconName::Bot).size(px(12.)))
+                    .child(Icon::new(IconName::Bot).size(theme::ui(12.)))
                     .child(agent)
             }))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(theme::TEXT_XS)
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(row.when.clone()),
             )

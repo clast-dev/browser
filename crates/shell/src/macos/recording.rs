@@ -230,7 +230,7 @@ impl Shell {
         };
         let button = Button::new("pick-clip")
             .ghost()
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::SquareMousePointer)
             .accessibility_label("Pick element to record")
             .disabled(watch.driving || !self.recording.status.is_empty())
@@ -369,8 +369,8 @@ impl Shell {
         if let Some(preview) = &ui.preview {
             bar = bar.child(
                 img(preview.clone())
-                    .w(px(88.))
-                    .h(px(24.))
+                    .w(theme::ui(88.))
+                    .h(theme::ui(24.))
                     .object_fit(gpui::ObjectFit::Contain),
             );
         }
@@ -392,8 +392,8 @@ impl Shell {
         if let Some(texture) = &ui.texture {
             bar = bar.child(
                 img(texture.clone())
-                    .w(px(224.))
-                    .h(px(128.))
+                    .w(theme::ui(224.))
+                    .h(theme::ui(128.))
                     .object_fit(gpui::ObjectFit::Contain),
             );
         }

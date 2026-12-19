@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clast_browser_sdk::Tab;
 use clast_browser_view::LoginForm;
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -16,6 +16,7 @@ use objc2_foundation::NSPoint;
 use tokio::sync::oneshot;
 
 use super::page_slot::chrome_view;
+use super::theme;
 use super::{Shell, popup};
 use crate::logins::FillOffer;
 
@@ -141,7 +142,7 @@ impl Shell {
             Button::new((id.clone(), index))
                 .primary()
                 .xsmall()
-                .max_w(px(PICK_MAX_WIDTH))
+                .max_w(theme::ui(PICK_MAX_WIDTH))
                 .label(label)
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.answer_fill_offer(serial, Some(&username), cx);

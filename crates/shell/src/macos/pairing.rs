@@ -4,12 +4,13 @@ use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, LoginField, Result, SigninEntry,
     SigninKind, SigninScope,
 };
-use gpui::{AnyElement, App, Context, Div, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, SharedString, Window, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
+use super::theme;
 use super::{
     Shell, menu_bar,
     page_slot::chrome_view,
@@ -420,7 +421,7 @@ impl Shell {
                 .toggled(picked)
                 .disabled(joining.answering)
                 // As wide with the check as without, so neither moves.
-                .min_w(px(108.))
+                .min_w(theme::ui(108.))
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.pick_space(request, own_space, cx);
                 }));
@@ -753,7 +754,7 @@ impl Shell {
                 .child(
                     div()
                         .id("approved-agent-list")
-                        .max_h(px(144.))
+                        .max_h(theme::ui(144.))
                         .overflow_y_scroll()
                         .children(rows.map(|(id, mark, title, lasts, revoke)| {
                             div()
@@ -763,7 +764,7 @@ impl Shell {
                                 .py_1()
                                 // Every row keeps the chip's place, so names align.
                                 .when(marked, |row| {
-                                    let place = || div().w(px(AGENT_CHIP)).flex_shrink_0();
+                                    let place = || div().w(theme::ui(AGENT_CHIP)).flex_shrink_0();
                                     row.child(mark.map_or_else(place, agent_chip))
                                 })
                                 .child(

@@ -97,7 +97,7 @@ use crate::search_engines::Engines;
 use crate::sleep::IdleTabs;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
-    PickerState, Session, SessionEvent, sidebar_collapsed, sidebar_width,
+    PickerState, Session, SessionEvent, interface_size, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -116,6 +116,9 @@ actions!(
         InspectPage,
         ToggleInspection,
         ToggleSidebar,
+        LargerInterface,
+        SmallerInterface,
+        DefaultInterface,
         ToggleUsage,
         OpenSettings,
         ToggleHistory,
@@ -127,6 +130,7 @@ actions!(
 gpui_kit_assets::icon_assets!(
     HeaderIcons,
     [
+        ALargeSmall,
         Activity,
         Bot,
         CircleArrowDown,
@@ -2150,7 +2154,7 @@ impl Shell {
         let button = Button::new(label)
             .ghost()
             .icon(icon)
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .accessibility_label(label)
             .disabled(!available || !self.can_act())
             .on_click(
@@ -2205,10 +2209,10 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_1()
-                .text_size(theme::TEXT_XS)
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(color)
                 .whitespace_nowrap()
-                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(div().size(theme::ui(6.)).rounded_full().bg(color))
                 .child(state)
         });
         if self.personal_tab().is_some() {
@@ -2225,10 +2229,10 @@ impl Shell {
             return div()
                 .id("watched-address")
                 .h_8()
-                .px(px(10.))
+                .px(theme::ui(10.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(theme::ui(6.))
                 .border_1()
                 .border_color(theme::LINE)
                 .rounded(theme::RADIUS_SM)
@@ -2251,8 +2255,8 @@ impl Shell {
                 div()
                     .rounded(theme::RADIUS_XS)
                     .bg(theme::SURFACE_3)
-                    .px(px(5.))
-                    .text_size(theme::TEXT_XS)
+                    .px(theme::ui(5.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG)
                     .child(prefix.chip().to_owned())
                     .into_any_element()
@@ -2496,6 +2500,10 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("Focus Page", FocusPage),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::separator(),
+            MenuItem::action("Larger Interface", LargerInterface),
+            MenuItem::action("Smaller Interface", SmallerInterface),
+            MenuItem::action("Default Interface Size", DefaultInterface),
+            MenuItem::separator(),
             MenuItem::action("Developer Tools", InspectPage),
             MenuItem::action("Allow Safari Inspection", ToggleInspection).checked(inspectable),
         ]),
@@ -2548,7 +2556,7 @@ impl Render for Shell {
             .flex()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .text_size(theme::TEXT_SM)
+            .text_size(theme::ui(theme::TEXT_SM))
             .track_focus(&self.focus)
             // Modal input must not dispatch shell shortcuts or reset focus
             // to the page when a viewer control receives a mouse press.
@@ -2627,6 +2635,15 @@ impl Render for Shell {
                     .on_action(
                         cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)),
                     )
+                    .on_action(cx.listener(|shell, _: &LargerInterface, _, cx| {
+                        shell.step_interface_size(true, cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &SmallerInterface, _, cx| {
+                        shell.step_interface_size(false, cx);
+                    }))
+                    .on_action(cx.listener(|shell, _: &DefaultInterface, _, cx| {
+                        shell.set_interface_size(100, cx);
+                    }))
                     .on_action(cx.listener(|shell, _: &ToggleUsage, window, cx| {
                         shell.toggle_usage(window, cx)
                     }))
@@ -2670,14 +2687,14 @@ impl Render for Shell {
                         }
                         column.child(
                             self.window_drag_area("toolbar", cx)
-                                .h(px(sidebar::TOOLBAR_HEIGHT))
+                                .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
                                 .flex()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(theme::ui(4.))
                                 .pl(px(10.
                                     + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
                                         .max(0.)))
-                                .pr(px(12.))
+                                .pr(theme::ui(12.))
                                 .border_b_1()
                                 .border_color(theme::LINE)
                                 .child(self.sidebar_button(cx))
@@ -2719,7 +2736,12 @@ impl Render for Shell {
                                         }),
                                 )
                                 // Left of the others, which stay at their place from the right.
-                                .child(self.usage_button(cx))
+                                // With little room, the address needs it more.
+                                .when(
+                                    window.viewport_size().width - px(self.sidebar_width())
+                                        >= theme::ui(600.),
+                                    |bar| bar.child(self.usage_button(cx)),
+                                )
                                 .when(chromium.is_none(), |bar| {
                                     bar.child(self.activity_button(cx))
                                         .child(self.control_button(cx))
@@ -2881,8 +2903,8 @@ impl Render for Shell {
                             .flex()
                             .flex_1()
                             .min_h_0()
-                            .p(px(PAGE_INSET))
-                            .gap(px(PAGE_INSET))
+                            .p(theme::ui(PAGE_INSET))
+                            .gap(theme::ui(PAGE_INSET))
                             .child(
                                 div()
                                     .id("page-area")
@@ -3085,6 +3107,9 @@ fn open_window(
         install(cx);
         cx.set_global(Installed(app_runtime));
     }
+    if let Some(dir) = &preferences {
+        theme::set_interface_size(interface_size(dir), cx);
+    }
     let (window_bounds, display_id) = window::opening(cx, preferences.as_deref(), focus && show);
     cx.open_window(
         WindowOptions {
@@ -3139,6 +3164,11 @@ fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("cmd-w", CloseTab, Some("BrowserShell")),
         // macOS's standard Show Sidebar shortcut; ⌘S stays free for saving.
         KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("BrowserShell")),
+        // ⌘+, ⌘− and ⌘0 stay free for the page's own zoom.
+        KeyBinding::new("ctrl-cmd-=", LargerInterface, Some("BrowserShell")),
+        KeyBinding::new("ctrl-cmd-+", LargerInterface, Some("BrowserShell")),
+        KeyBinding::new("ctrl-cmd--", SmallerInterface, Some("BrowserShell")),
+        KeyBinding::new("ctrl-cmd-0", DefaultInterface, Some("BrowserShell")),
         KeyBinding::new("cmd-alt-u", ToggleUsage, Some("BrowserShell")),
         // gpui-component binds ⌥⌘I to its own element inspector.
         KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
@@ -3900,6 +3930,54 @@ mod tests {
                 "{icon:?} is not embedded"
             );
         }
+    }
+
+    #[gpui::test]
+    fn interface_size_scales_the_chrome_and_survives_a_relaunch(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::install);
+        cx.update(bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (shell, window) = cx.add_window_view(move |window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        window.update(|window, cx| {
+            let focus = shell.read(cx).focus.clone();
+            focus.focus(window, cx);
+        });
+        window.run_until_parked();
+        let width =
+            |window: &mut gpui::VisualTestContext| window.read(|cx| shell.read(cx).sidebar_width());
+        assert_eq!(width(window), 200.);
+
+        for _ in 0..9 {
+            window.simulate_keystrokes("ctrl-cmd-=");
+        }
+        assert_eq!(width(window), 300., "stops at the largest size");
+        assert_eq!(interface_size(dir.path()), 150);
+        let font = window.read(|cx| cx.theme().font_size);
+        assert_eq!(font, px(19.5), "the component library's controls follow");
+
+        // A drag keeps the edge under the pointer at any size.
+        let edge = point(px(300.), px(300.));
+        let left = Some(gpui::MouseButton::Left);
+        window.simulate_mouse_down(edge, gpui::MouseButton::Left, gpui::Modifiers::none());
+        window.simulate_mouse_move(edge + point(px(60.), px(0.)), left, gpui::Modifiers::none());
+        assert_eq!(width(window), 360.);
+        window.simulate_mouse_up(edge, gpui::MouseButton::Left, gpui::Modifiers::none());
+
+        for _ in 0..9 {
+            window.simulate_keystrokes("ctrl-cmd--");
+        }
+        assert_eq!(interface_size(dir.path()), 80, "stops at the smallest size");
+        assert_eq!(width(window), 192.);
+        window.simulate_keystrokes("ctrl-cmd-0");
+        assert_eq!(interface_size(dir.path()), 100);
+        assert_eq!(width(window), 240.);
+        window.read(|cx| assert!(shell.read(cx).error.is_none()));
     }
 
     #[gpui::test]

@@ -916,6 +916,25 @@ pub fn save_sidebar_width(state_dir: &Path, width: f32) -> std::io::Result<()> {
     )
 }
 
+const INTERFACE_SIZE_FILE: &str = "shell-interface-size";
+
+/// The sizes the shell's own UI can take, in percent.
+pub const INTERFACE_SIZES: [u32; 6] = [80, 90, 100, 110, 125, 150];
+
+/// The size the person chose for the shell's own UI; 100 when there is no
+/// choice or the saved one is not in [`INTERFACE_SIZES`].
+pub fn interface_size(state_dir: &Path) -> u32 {
+    std::fs::read_to_string(state_dir.join(INTERFACE_SIZE_FILE))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|percent| INTERFACE_SIZES.contains(percent))
+        .unwrap_or(100)
+}
+
+pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()> {
+    std::fs::write(state_dir.join(INTERFACE_SIZE_FILE), format!("{percent}\n"))
+}
+
 pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
     let address = address.trim();
     let full = if has_scheme(address) || address == "about:blank" {
@@ -944,9 +963,9 @@ fn has_scheme(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, HashMap, JoinSet, LoadState, Tab, TabAgent, Usage, finish_load,
-        navigation_url, save_sidebar_collapsed, save_sidebar_width, sidebar_collapsed,
-        sidebar_width, usage_label,
+        Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, Tab, TabAgent, Usage,
+        finish_load, interface_size, navigation_url, save_interface_size, save_sidebar_collapsed,
+        save_sidebar_width, sidebar_collapsed, sidebar_width, usage_label,
     };
 
     #[test]
@@ -1214,6 +1233,18 @@ mod tests {
         assert!(sidebar_collapsed(dir.path()));
         save_sidebar_collapsed(dir.path(), false).unwrap();
         assert!(!sidebar_collapsed(dir.path()));
+    }
+
+    #[test]
+    fn interface_size_survives_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(interface_size(dir.path()), 100, "never changed");
+        for percent in INTERFACE_SIZES {
+            save_interface_size(dir.path(), percent).unwrap();
+            assert_eq!(interface_size(dir.path()), percent);
+        }
+        std::fs::write(dir.path().join("shell-interface-size"), "900\n").unwrap();
+        assert_eq!(interface_size(dir.path()), 100, "not an offered size");
     }
 
     #[test]

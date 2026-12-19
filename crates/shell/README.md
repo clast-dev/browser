@@ -148,6 +148,11 @@ are kept as `shell-window` and restored too. On a first start the window takes
 If its screen is gone or smaller, it is moved and shrunk to be fully visible.
 Only a window that opens in front returns to full screen. The sidebar's footer shows how many of the workspace's tabs are
 loaded. The header's actions are icons; hover one for its name and shortcut.
+Settings → Appearance sets the size of the browser's own controls, from 80%
+to 150%. **⌃⌘+** and **⌃⌘−** step through the sizes and **⌃⌘0** goes back to
+100%; the View menu has the same commands. Pages and macOS's own menus keep
+their size. The shell saves the choice as `shell-interface-size` in the state
+directory.
 Type an HTTP or HTTPS URL and press Return.
 A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
