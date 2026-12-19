@@ -1423,7 +1423,10 @@ impl Shell {
         let prefixed = chip
             .clone()
             .map(|prefix| (prefix, value.as_ref()))
-            .or_else(|| address_prefix::parse(&value, &engines.active));
+            .or_else(|| {
+                let offered = self.address_suggestions.engines(&value);
+                address_prefix::parse(&value, offered.unwrap_or(&engines.active))
+            });
         self.reset_address_edit(cx);
         if let Some((prefix, text)) = prefixed {
             if !self.submit_prefixed_address(prefix, text, window, cx) {

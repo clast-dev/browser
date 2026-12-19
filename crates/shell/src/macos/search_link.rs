@@ -5,13 +5,21 @@
 //! visits, or must leave no trace.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use clast_browser_view::personal::SearchLink;
-use gpui::Context;
+use gpui::{AsyncApp, Context};
+use tokio::sync::{mpsc, oneshot};
 
+use super::history::{HistoryCommand, HistoryReply};
 use super::sessions::unix_ms;
-use super::{Installed, Shell, Tab};
+use super::{Command, Installed, Shell, Tab};
 use crate::search_engines;
+
+/// How often the history is asked for the visit: the service stores one
+/// only after the call that opened its tab is answered.
+const VISIT_TRIES: usize = 5;
+const VISIT_RETRY: Duration = Duration::from_secs(1);
 
 /// The address each settled tab, by id, was last asked at.
 #[derive(Default)]
@@ -42,13 +50,15 @@ impl Shell {
             };
             cx.spawn(async move |shell, cx| {
                 if let Some(link) = link.await {
-                    let _ = shell.update(cx, |shell, cx| shell.add_search_of(&link, cx));
+                    let _ = shell.update(cx, |shell, cx| shell.add_search_of(&link, None, cx));
                 }
             })
             .detach();
         }
     }
 
+    /// A personal Chromium page is always the person's, and not in the
+    /// service's history.
     pub(super) fn personal_search_link(
         &self,
         tab: &Tab,
@@ -57,26 +67,63 @@ impl Shell {
     ) {
         let mut pages = self.personal.tabs.iter();
         if pages.any(|page| page.tab == *tab && !page.isolated) {
-            self.add_search_of(link, cx);
+            self.add_search_of(link, Some(unix_ms()), cx);
         }
     }
 
-    fn add_search_of(&self, link: &SearchLink, cx: &mut Context<Self>) {
+    /// Without `visited_at` the site counts only once the history has a
+    /// visit of the person's to it: an agent's tab is marked as such only
+    /// after its page loaded.
+    fn add_search_of(&self, link: &SearchLink, visited_at: Option<u64>, cx: &mut Context<Self>) {
         let Some(dir) = self.preferences.clone() else {
             return;
         };
-        let Some(runtime) = cx.try_global::<Installed>() else {
+        let Some(runtime) = cx
+            .try_global::<Installed>()
+            .map(|runtime| runtime.0.clone())
+        else {
             return;
         };
         let Ok(engines) = search_engines::load(&dir) else {
             return;
         };
-        if let Some(url) = search_engines::description_url(&engines, &link.page, &link.href) {
+        let Some(url) = search_engines::description_url(&engines, &link.page, &link.href) else {
+            return;
+        };
+        let actions = self.actions.clone();
+        cx.spawn(async move |_, cx| {
+            let visited_at = match visited_at {
+                Some(at) => at,
+                None => match person_visit(&actions, &url.origin(), cx).await {
+                    Some(at) => at,
+                    None => return,
+                },
+            };
             // A site without a usable description is simply not listed. An
             // open Settings view notices the changed file.
-            runtime
-                .0
-                .spawn_blocking(move || search_engines::discover(&dir, &url, unix_ms()));
-        }
+            runtime.spawn_blocking(move || search_engines::discover(&dir, &url, visited_at));
+        })
+        .detach();
     }
+}
+
+async fn person_visit(
+    actions: &mpsc::Sender<Command>,
+    origin: &url::Origin,
+    cx: &mut AsyncApp,
+) -> Option<u64> {
+    for _ in 0..VISIT_TRIES {
+        let (reply, entries) = oneshot::channel();
+        let ask = Command::History {
+            op: HistoryCommand::List,
+            text: Some(origin.ascii_serialization()),
+            reply: HistoryReply::Suggestions(reply),
+        };
+        actions.send(ask).await.ok()?;
+        if let Some(at) = search_engines::last_visit(&entries.await.ok()?, origin) {
+            return Some(at);
+        }
+        cx.background_executor().timer(VISIT_RETRY).await;
+    }
+    None
 }

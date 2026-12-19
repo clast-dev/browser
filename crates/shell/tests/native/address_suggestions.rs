@@ -844,7 +844,6 @@ async fn check(
     })
     .await;
     capture(cx, window, "settings-search-engines").await;
-    search_engines::enable(state, &guide).unwrap();
     let fields = search_engines::Fields {
         name: "Trail guide".into(),
         url: guide.clone(),

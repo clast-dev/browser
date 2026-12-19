@@ -256,19 +256,17 @@ impl Shell {
             .filter(|engine| matches!(engine.state, State::Found(_)))
             .map(|engine| {
                 let fields = engine.fields.clone();
-                let url = fields.url.clone();
                 let buttons = div()
-                    .child(small_button(&url.clone(), "Enable", &fields.name).on_click(
-                        cx.listener({
+                    .child(
+                        small_button(&fields.url, "Enable", &fields.name).on_click(cx.listener({
                             let fields = fields.clone();
+                            // Saving the form, which asks for a keyword,
+                            // enables it.
                             move |shell, _, window, cx| {
-                                // The form asks for the keyword next.
-                                if shell.edit_engines(window, cx, |dir| model::enable(dir, &url)) {
-                                    shell.open_engine_form(Some(fields.clone()), window, cx);
-                                }
+                                shell.open_engine_form(Some(fields.clone()), window, cx);
                             }
-                        }),
-                    ))
+                        })),
+                    )
                     .child(Self::remove_engine_button(&fields, cx));
                 engine_row(fields.name, Vec::new(), &fields.url, buttons)
             })

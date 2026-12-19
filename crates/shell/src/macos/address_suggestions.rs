@@ -21,7 +21,7 @@ use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame}
 use super::theme::{native_color, set_layer_color};
 use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
 use crate::address_prefix::{self, Prefix};
-use crate::search_engines::Engines;
+use crate::search_engines::{Engine, Engines};
 use crate::settings;
 use crate::settings_search::Target;
 use crate::suggest::{self, Remote, Suggestion};
@@ -109,6 +109,13 @@ impl Edit {
 impl AddressSuggestions {
     pub(super) fn has_different_text(&self, value: &str) -> bool {
         self.edit.as_ref().is_some_and(|edit| edit.text != value)
+    }
+
+    /// The engines the open edit of `text` offered: what it searches must
+    /// not change under it, as when another window removes a keyword.
+    pub(super) fn engines(&self, text: &str) -> Option<&[Engine]> {
+        let edit = self.edit.as_ref().filter(|edit| edit.text == text)?;
+        Some(&edit.engines.active)
     }
 
     pub(super) fn clear(&mut self) -> bool {
@@ -1067,6 +1074,15 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "enter");
         cx.run_until_parked();
         assert_eq!(submitted(&mut commands), found);
+
+        // Another window removes the engine before Return: the text must
+        // not go to the default instead.
+        type_address(window, cx, "yt big cats");
+        crate::search_engines::remove(dir.path(), &videos.url, 1).unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(submitted(&mut commands), found);
+        crate::search_engines::save(dir.path(), None, &videos).unwrap();
 
         type_address(window, cx, "yt");
         cx.simulate_keystrokes(window.into(), "tab");
