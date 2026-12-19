@@ -456,6 +456,8 @@ fn engine_input(input: &DriveInput) -> Result<EngineInput, String> {
             popup: *popup,
             value: value.to_ascii_lowercase(),
         },
+        DriveInput::Back => EngineInput::Back,
+        DriveInput::Forward => EngineInput::Forward,
     })
 }
 

@@ -29,7 +29,7 @@ use gpui::{
 use objc2::{MainThreadMarker, Message as _, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
-    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSResponder,
+    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSResponder, NSView,
     NSWindowOrderingMode,
 };
 use objc2_foundation::{NSData, NSString};
@@ -397,6 +397,8 @@ impl Stream {
                                     matches!(input, DriveInput::Down { .. }),
                                     matches!(input, DriveInput::Up { .. }),
                                 );
+                                let history =
+                                    matches!(input, DriveInput::Back | DriveInput::Forward);
                                 let sent = async {
                                     if driver.is_none() {
                                         driver = Some(endpoint.driver().await?);
@@ -440,6 +442,18 @@ impl Stream {
                                     // dialog: the person keeps the tab.
                                     Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
                                         Some(WatchUpdate::Dialog(first, dialog_notice(dialog.kind)))
+                                    }
+                                    // No history that way: the tab stays
+                                    // with whoever has it.
+                                    Err(error)
+                                        if history
+                                            && error.code()
+                                                == Some(ErrorCode::NavigationFailed) =>
+                                    {
+                                        if first {
+                                            driver = None;
+                                        }
+                                        None
                                     }
                                     Err(error) => {
                                         driver = None;
@@ -1063,6 +1077,14 @@ impl WatchView {
             image: frame.image.clone(),
             ..shown
         });
+    }
+
+    /// The view that draws the frames, while one shows.
+    pub(super) fn view(&self) -> Option<Retained<NSView>> {
+        let shown = self.shown.as_ref()?;
+        Some(Retained::into_super(Retained::into_super(
+            shown.target.borrow().view.clone(),
+        )))
     }
 
     /// What the event monitor and [`PageKeys`] share.

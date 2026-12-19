@@ -143,6 +143,24 @@ impl Shared {
         self.load(tab, navigation, wait).await
     }
 
+    /// Starts a person's move through the history. Their next input does
+    /// not wait for the page, as after a click on a link.
+    pub(super) async fn step_history(&self, tab: &Tab, offset: isize) -> Result<()> {
+        let mut tries = 0;
+        loop {
+            let (entry, ..) = self.history(tab).await?.entry(offset)?;
+            let go = json!({ "entryId": entry });
+            match self.call(tab, "Page.navigateToHistoryEntry", go).await {
+                // The step before is still swapping the page, as in `history`.
+                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                gone => return gone.map(drop),
+            }
+        }
+    }
+
     pub(super) async fn navigate_tab(&self, tab: &Tab, url: &str) -> Result<()> {
         self.navigate_registered(tab, url, tab.loading.begin())
             .await

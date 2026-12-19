@@ -54,6 +54,11 @@ impl PageSlot {
         self.host = Some(host);
     }
 
+    /// The view the window's own pages are in.
+    pub(super) fn view(&self) -> Option<Retained<NSView>> {
+        self.parent.clone()
+    }
+
     pub(super) fn is_mounted(&self) -> bool {
         self.mounted.is_some()
     }

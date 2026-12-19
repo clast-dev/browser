@@ -55,6 +55,13 @@ impl Shell {
             .is_some_and(|window| window.makeFirstResponder(Some(&native.view)))
     }
 
+    /// The view of the personal WebKit page on screen, if one is.
+    pub(super) fn private_webkit_view(&self) -> Option<Retained<NSView>> {
+        let shown = self.personal_tab()?;
+        let page = self.personal.tabs.iter().find(|p| &p.tab == shown)?;
+        Some(page.webkit.as_ref()?.view.clone())
+    }
+
     fn source_page(&self) -> Option<Source> {
         if self.personal.opening || !self.can_act() || self.settings_open() || self.history_open() {
             return None;
