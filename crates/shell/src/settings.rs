@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use clast_browser_cursor::presets::{self, Library};
 use clast_browser_cursor::{
-    apply_settings, reset_settings, restore_settings, snapshot_settings, write_settings, Knob,
-    Settings as CursorSettings, Snapshot, Tint,
+    Knob, Settings as CursorSettings, Snapshot, Tint, apply_settings, reset_settings,
+    restore_settings, snapshot_settings, write_settings,
 };
 use clast_browser_sdk::settings::{self, Key, Setting, Source};
 
