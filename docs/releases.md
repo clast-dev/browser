@@ -14,6 +14,15 @@ repository root, set the tag and pick one install method below. Each uses curl.
 read -rp 'Nightly tag: ' tag
 ```
 
+**If you ran `clast-browser install-service`**, the OS records the path to
+that build. Before upgrading, rolling back or removing it, finish your
+sessions and run `clast-browser uninstall-service` with the original state
+directory and socket settings. If it reports `service_busy`, wait for the
+listed sessions to end before continuing. After switching builds, run
+`clast-browser install-service` from the new installation with those same
+settings, then restart your MCP client. Skip these steps if you use the
+default on-demand startup.
+
 ### Homebrew on Apple silicon
 
 On macOS 13 or later, generate a cask in a local tap. Skip the first command
@@ -21,9 +30,12 @@ if you already created the tap. Start with no other copy in Applications.
 
 ```sh
 brew tap-new --no-git local/clast
-tap=$(brew --repository local/clast)
-bash scripts/install.sh "$tag" --brew-cask > "$tap/Casks/clast-browser.rb"
-brew install --cask local/clast/clast-browser
+tap=$(brew --repository local/clast) &&
+  mkdir -p "$tap/Casks" &&
+  recipe=$(mktemp "$tap/Casks/.clast-browser.XXXXXX") &&
+  bash scripts/install.sh "$tag" --brew-cask > "$recipe" &&
+  mv "$recipe" "$tap/Casks/clast-browser.rb" &&
+  brew install --cask local/clast/clast-browser
 ```
 
 The cask installs the app and links its CLI. Gatekeeper still applies.
@@ -75,17 +87,24 @@ Homebrew downloads and verifies the archive at install time.
 
 ```sh
 brew tap-new --no-git local/clast
-tap=$(brew --repository local/clast)
-bash scripts/install.sh "$tag" --brew-formula > "$tap/Formula/clast-browser.rb"
-brew install local/clast/clast-browser
-brew test local/clast/clast-browser
+tap=$(brew --repository local/clast) &&
+  recipe=$(mktemp "$tap/Formula/.clast-browser.XXXXXX") &&
+  bash scripts/install.sh "$tag" --brew-formula > "$recipe" &&
+  mv "$recipe" "$tap/Formula/clast-browser.rb" &&
+  brew install local/clast/clast-browser &&
+  brew test local/clast/clast-browser
 ```
 
-To upgrade, regenerate the formula with a newer tag and run
-`brew upgrade local/clast/clast-browser`. Remove it with
+To switch builds, set the new tag and repeat the block from `tap=` with
+`brew reinstall` in place of `brew install`. This also works for a rollback
+or two nightlies from the same day. Remove the formula's installation with
 `brew uninstall local/clast/clast-browser`. Nightly downloads expire, so
 an old formula can stop working. These npm and Homebrew packages are local
-to you. For the Mac app, use the zip below.
+to you.
+
+Maintainers can run `bash scripts/test-install.sh` on x86_64 Linux with npm
+to check the installer and package generation offline. The test uses a
+temporary home and fixture archives.
 
 ## What a release contains
 
