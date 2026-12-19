@@ -56,6 +56,40 @@ pub fn exe_build(exe: &std::path::Path) -> Option<String> {
     ))
 }
 
+/// An [`exe_build`]'s [`BUILD_ID`] and the modification time behind it;
+/// `None` for a bare [`BUILD_ID`], which names no file.
+fn exe_build_parts(build: &str) -> Option<(&str, u128)> {
+    let (id, file) = build.rsplit_once('+')?;
+    let (size, modified) = file.split_once('.')?;
+    u64::from_str_radix(size, 16).ok()?;
+    Some((id, u128::from_str_radix(modified, 16).ok()?))
+}
+
+/// The two [`BUILD_ID`]s when `ours` is an older build than `theirs`, both
+/// from [`exe_build`]. Local builds and builds of different channels have no
+/// order by name, so the files' times decide: installers keep the time a
+/// binary was built. Builds that share an id are not told apart.
+pub fn older_build<'a>(ours: &'a str, theirs: &'a str) -> Option<(&'a str, &'a str)> {
+    let (our_id, our_time) = exe_build_parts(ours)?;
+    let (their_id, their_time) = exe_build_parts(theirs)?;
+    (our_id != their_id && our_time < their_time).then_some((our_id, their_id))
+}
+
+#[cfg(test)]
+#[test]
+fn older_builds_are_told_by_their_files_times() {
+    let (old, new) = ("0.1.0-alpha.1+633078a+a1.10", "0.1.0-alpha.2+1a4e7b2+9.20");
+    assert_eq!(
+        older_build(old, new),
+        Some(("0.1.0-alpha.1+633078a", "0.1.0-alpha.2+1a4e7b2"))
+    );
+    assert_eq!(older_build(new, old), None);
+    // One build copied twice, and services that name no file.
+    assert_eq!(older_build("0.1.0+a1.10", "0.1.0+a1.20"), None);
+    assert_eq!(older_build("0.1.0+a1.10", "0.2.0+1a4e7b2"), None);
+    assert_eq!(older_build("0.1.0+a1.10", "0.2.0"), None);
+}
+
 /// A page's identity for notes: its URL without the fragment or tracking
 /// parameters, which change no page content.
 fn page(url: &str) -> String {

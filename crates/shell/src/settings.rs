@@ -100,6 +100,7 @@ impl Section {
             ],
             Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
             Section::Agents => &[
+                Key::UpdateAgents,
                 Key::AutoAllowJoin,
                 Key::AgentOpen,
                 Key::CursorRefActions,
@@ -225,6 +226,7 @@ pub fn key_label(key: Key) -> &'static str {
         Key::SettleAfter => "Settle unattended sessions after",
         Key::KeepSettled => "End settled sessions after",
         Key::AutoAllowJoin => "Let agents join without asking",
+        Key::UpdateAgents => "Update connected agents with the app",
         Key::AgentOpen => "When an agent opens a visible tab",
         Key::PersonalEngine => "Personal tab engine",
         Key::AgentEngine => "New agent workspace engine",
@@ -262,6 +264,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::AgentOpen => "show_inactive, notify or none",
         Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
         Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
+        Key::UpdateAgents => "Checked each time the app starts",
         Key::AutoAllowJoin
         | Key::CursorRefActions
         | Key::JournalFullUrls
@@ -278,6 +281,7 @@ pub fn key_hint(key: Key) -> &'static str {
 pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
     match key {
         Key::AutoAllowJoin
+        | Key::UpdateAgents
         | Key::CursorRefActions
         | Key::JournalFullUrls
         | Key::ScanPorts
@@ -292,7 +296,8 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 /// The service reads `settings.toml` at start; the hosted view reads
 /// `view.cursor_ref_actions` for each ref action, the service
 /// `view.watch_fps` and `view.drive_fps` for each watch, and the shell
-/// `search.engine` for each search and `view.agent_open` for each agent.
+/// `search.engine` for each search, `view.agent_open` for each agent and
+/// `sessions.update_agents` at each start.
 pub fn applies_live(key: Key) -> bool {
     matches!(
         key,
@@ -300,6 +305,7 @@ pub fn applies_live(key: Key) -> bool {
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
+            | Key::UpdateAgents
             | Key::SearchEngine
             | Key::PersonalEngine
             | Key::AgentEngine
@@ -655,6 +661,7 @@ mod tests {
                 Key::CursorRefActions,
                 Key::WatchFps,
                 Key::DriveFps,
+                Key::UpdateAgents,
                 Key::SearchEngine
             ]
         );

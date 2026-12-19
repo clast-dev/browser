@@ -136,6 +136,30 @@ impl Endpoint {
         }
     }
 
+    /// The build of the service that answers on the socket
+    /// ([`crate::exe_build`], or a bare [`crate::BUILD_ID`] when it runs
+    /// inside another program). `None` when none answers, or one from
+    /// before builds were reported. Connecting starts the service where the
+    /// operating system holds the socket ([`Endpoint::os_holds_socket`]).
+    pub async fn service_build(&self) -> Option<String> {
+        match start::probe(&self.socket).await {
+            Ok(start::Probe::Running(status)) => Some(status.build),
+            _ => None,
+        }
+    }
+
+    /// Whether units from [`Endpoint::install_service`] hold the socket, so
+    /// that any connection starts the service.
+    pub fn os_holds_socket(&self) -> bool {
+        // Units name absolute paths.
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        self.state_dir
+            .as_deref()
+            .and_then(absolute)
+            .zip(absolute(&self.socket))
+            .is_some_and(|(dir, socket)| crate::unit::installed_daemon(&socket, &dir).is_some())
+    }
+
     /// Stops the running service and waits until it is gone, so that
     /// [`Endpoint::ensure_service`] starts a fresh one: how an app restarts
     /// the service to apply startup settings. The workspace of this

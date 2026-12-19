@@ -816,6 +816,8 @@ pub struct Shell {
     logins: LoginStore,
     /// The agents' environment in place of the process's, for tests.
     agents_env: Option<crate::agents::Env>,
+    /// Updating the connected agents with the app.
+    agent_updates: Entity<settings::AgentUpdates>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// Where the window is, for the next one.
@@ -843,6 +845,7 @@ pub struct Shell {
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
     _updates_changed: Subscription,
+    _agents_updated: Subscription,
 }
 
 impl Shell {
@@ -965,6 +968,8 @@ impl Shell {
         .detach();
         let updates = settings::app_updates(cx);
         let updates_changed = cx.observe(&updates, |_, _, cx| cx.notify());
+        let agent_updates = settings::agent_updates(cx);
+        let agents_updated = cx.observe(&agent_updates, |shell, _, cx| shell.agents_updated(cx));
         let cursor_settings = preferences
             .as_deref()
             .map(|dir| dir.join(AGENT_CURSOR_FILE));
@@ -1034,6 +1039,7 @@ impl Shell {
             // person's CLIs.
             #[cfg(test)]
             agents_env: Some(crate::agents::Env::isolated()),
+            agent_updates,
             guest,
             watch_view,
             page_keys,
@@ -1054,6 +1060,7 @@ impl Shell {
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
             _updates_changed: updates_changed,
+            _agents_updated: agents_updated,
         }
     }
 
@@ -2982,6 +2989,7 @@ fn open_window(
             let shell = cx.new(|cx| {
                 let mut shell = Shell::new(window, cx, actions, changes, preferences);
                 shell.personal.connect(personal, cx);
+                shell.update_agents_at_start(cx);
                 shell
             });
             cx.new(|cx| Root::new(shell, window, cx))
