@@ -591,6 +591,13 @@ impl Shell {
             })
     }
 
+    /// Whether the toolbar has room for more than the address and its buttons.
+    pub(super) fn toolbar_has_room(&self) -> bool {
+        self.viewport.is_none_or(|viewport| {
+            f32::from(viewport.width) - self.sidebar_width() >= 480. * theme::scale()
+        })
+    }
+
     pub(super) fn usage_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let reading = self.usage.reading();
         let age_text = reading.map_or_else(|| "Waiting for a sample".into(), |r| age(r.at));
@@ -643,6 +650,21 @@ impl Shell {
             .border_color(theme::LINE)
             .text_size(theme::ui(theme::TEXT_SM))
             .text_color(theme::FG)
+            .when(!self.toolbar_has_room(), |panel| {
+                panel.child(
+                    div().flex().justify_end().child(
+                        div().debug_selector(|| "close-usage".to_owned()).child(
+                            Button::new("close-usage")
+                                .small()
+                                .label("Close")
+                                .accessibility_label("Close resource usage")
+                                .on_click(cx.listener(|shell, _, window, cx| {
+                                    shell.toggle_usage(window, cx);
+                                })),
+                        ),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()

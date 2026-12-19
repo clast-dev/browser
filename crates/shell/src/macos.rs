@@ -2220,7 +2220,8 @@ impl Shell {
                 .text_color(color)
                 .whitespace_nowrap()
                 .child(div().size(theme::ui(6.)).rounded_full().bg(color))
-                .child(state)
+                // The dot alone, where the word would leave the field.
+                .when(self.toolbar_has_room(), |label| label.child(state))
         });
         if self.personal_tab().is_some() {
             return Input::new(&self.personal.address)
@@ -2751,13 +2752,9 @@ impl Render for Shell {
                                         }),
                                 )
                                 // Left of the others, which stay at their place from the right.
-                                // With little room, the address needs it more.
-                                .when(
-                                    self.usage.open
-                                        || window.viewport_size().width - px(self.sidebar_width())
-                                            >= theme::ui(480.),
-                                    |bar| bar.child(self.usage_button(cx)),
-                                )
+                                .when(self.toolbar_has_room(), |bar| {
+                                    bar.child(self.usage_button(cx))
+                                })
                                 .when(chromium.is_none(), |bar| {
                                     bar.child(self.activity_button(cx))
                                         .child(self.control_button(cx))
@@ -4360,6 +4357,19 @@ mod tests {
             let button = cx.debug_bounds(selector).expect(selector);
             assert!(button.right() <= px(700.), "{selector}: {button:?}");
         }
+
+        // The gauge has no room here, so its panel closes itself.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.toggle_settings(window, cx);
+                shell.toggle_usage(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-gauge").is_none());
+        let close = cx.debug_bounds("close-usage").expect("a way to close");
+        cx.simulate_click(close.center(), gpui::Modifiers::none());
+        assert!(cx.debug_bounds("usage-details").is_none());
         cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
