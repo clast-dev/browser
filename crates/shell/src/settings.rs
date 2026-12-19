@@ -15,7 +15,7 @@ use clast_browser_sdk::settings::{self, Key, Setting, Source};
 use crate::{AGENT_CURSOR_FILE, AGENT_CURSOR_PRESETS_FILE};
 
 pub(crate) const LOGIN_LABEL: &str = "Start at login";
-pub(crate) const LOGIN_HINT: &str = "Opens Clast Browser in the menu bar when you log in";
+pub(crate) const LOGIN_HINT: &str = "Choose what starts when you log in";
 pub(crate) const TINT_LABEL: &str = "Tint";
 pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
 
@@ -78,7 +78,7 @@ impl Section {
             Section::NewTab => "The local dev servers a new tab lists.",
             Section::Search => "Where the address bar sends text that is not an address.",
             Section::Service => {
-                "Whether the browser starts when you log in, and when its service stops on its own."
+                "What starts when you log in, and when the service stops on its own."
             }
             Section::AgentCursor => {
                 "The glass cursor shown while an agent points. Changes apply to the next cursor."

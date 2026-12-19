@@ -66,30 +66,41 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # clast-browserd stays for one release (#928) for anything that names its
 # path, such as CLAST_BROWSERD.
 cp "$bin/clast-browser-shell" "$bin/clast-browser" "$bin/clast-browserd" "$app/Contents/MacOS/"
-# Start at login (Settings → Service) registers this agent with
-# SMAppService; at login launchd runs login-clast-browser, which starts the
-# shell in the menu bar and exits. The shell is not the agent's process, so
-# turning the setting off (unregister ends a running agent) never quits it.
-# The plist name is AGENT_PLIST in crates/shell/src/login.rs.
+# Start at login (Settings → Service) registers one of these agents with
+# SMAppService; at login launchd runs login-clast-browser with the agent's
+# choice, which starts the service or the shell and exits. Neither is the
+# agent's process, so changing the setting (unregister ends a running agent)
+# never quits them. The plist names are AtLogin::agent in
+# crates/shell/src/login.rs.
 cat >"$app/Contents/MacOS/login-clast-browser" <<'EOF'
 #!/bin/sh
-"${0%/*}/clast-browser-shell" --background </dev/null >/dev/null 2>&1 &
+dir=${0%/*}
+case "$1" in
+  # Any command that needs the service starts it and leaves it running.
+  service) exec "$dir/clast-browser" stats </dev/null >/dev/null 2>&1 ;;
+  window) set -- ;;
+  *) set -- --background ;;
+esac
+"$dir/clast-browser-shell" "$@" </dev/null >/dev/null 2>&1 &
 EOF
 chmod +x "$app/Contents/MacOS/login-clast-browser"
 mkdir -p "$app/Contents/Library/LaunchAgents"
-agent="$app/Contents/Library/LaunchAgents/dev.clast.browser.login.plist"
-cat >"$agent" <<'EOF'
+# login_agent LABEL CHOICE
+login_agent() {
+  local agent="$app/Contents/Library/LaunchAgents/$1.plist"
+  cat >"$agent" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.clast.browser.login</string>
+  <string>$1</string>
   <key>BundleProgram</key>
   <string>Contents/MacOS/login-clast-browser</string>
   <key>ProgramArguments</key>
   <array>
     <string>login-clast-browser</string>
+    <string>$2</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -107,7 +118,11 @@ cat >"$agent" <<'EOF'
 </dict>
 </plist>
 EOF
-plutil -lint "$agent" >/dev/null
+  plutil -lint "$agent" >/dev/null
+}
+login_agent dev.clast.browser.login-service service
+login_agent dev.clast.browser.login menu-bar
+login_agent dev.clast.browser.login-window window
 cp LICENSE NOTICE target/THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

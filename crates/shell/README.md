@@ -157,12 +157,22 @@ terminal with **Ctrl+C**; stop one the shell started with
 
 **Settings…** (**⌘,**, the app menu, the menu-bar item or the sidebar's gear) edits
 `settings.toml` and `agent-cursor.json`. Under Service, **Start at login**
-registers the app's launch agent with macOS, which then starts the shell
-with `--background` when you log in; macOS keeps that setting, and may ask
-you to allow it under System Settings → General → Login Items. The agent
-only starts the shell, so turning the setting off leaves a running shell
-open. It works in `Clast Browser.app` only, since a build run from `target`
-has no agent. Service settings the running service
+chooses what macOS starts when you log in:
+
+- **Off**: nothing.
+- **Service only**: the browser service, so agents can connect. There is no
+  window or menu bar item until something opens the app, such as an agent
+  that needs a WebKit tab. The service still stops when unused for the time
+  set below, and an agent's next call starts it again.
+- **Menu bar**: the shell with `--background`, which also starts the service.
+- **Open window**: the shell with a window in front.
+
+Each choice is a launch agent in the app, and the setting registers one of
+them with macOS. macOS keeps which one, and may ask you to allow it under
+System Settings → General → Login Items. The agent only starts the shell or
+the service, so changing the setting leaves a running one open. The setting
+works in `Clast Browser.app` only, since a build run from `target` has no
+agents. Service settings the running service
 only reads at start say so. While one waits, **Restart browser** stops the
 service and starts it again, then reopens the window's tabs at their
 addresses and shows the tab that was shown; each page loads afresh, so
@@ -322,8 +332,8 @@ The script runs on Apple silicon Macs and builds an arm64 app for macOS 13 or
 later, the minimum for the daemon's pinned Chromium. Raise `min_macos` in the
 script when a Chromium update raises it. It always builds `aarch64-apple-darwin` into `target`, whatever
 `CARGO_TARGET_DIR` or a Cargo `build.target` says. The app allows plain-HTTP pages in its web views
-(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet. Its launch agent for Start at login is
-`Contents/Library/LaunchAgents/dev.clast.browser.login.plist`.
+(`NSAllowsArbitraryLoadsInWebContent`). It has no icon yet. Its launch agents for Start at login are in
+`Contents/Library/LaunchAgents`.
 
 Ad-hoc signing is for local use: Gatekeeper blocks the app on other Macs. With
 `CLAST_BROWSER_SIGN_IDENTITY` set to a Developer ID Application identity, the
