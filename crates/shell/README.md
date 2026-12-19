@@ -245,7 +245,7 @@ window's own tab, are off. ⌘L stops watching and edits your own tab's address.
 When an agent that names its project asks to use the browser, the prompt lets
 you choose **Your window** or **Its own space** (macOS 14 or later): separate
 tabs and logins, kept for that project
-([A project's own space](../../README.md#a-projects-own-space)). What the
+([A project's own space](../../docs/reference.md#a-projects-own-space)). What the
 agent asked for is selected. A space stays in the Browser sessions section,
 named after the project's directory, until you delete it. Its **Tab N** buttons
 are there even when no agent uses it; click one to open the space in this app

@@ -1,0 +1,139 @@
+# Clast Browser guide
+
+Follow the [quickstart](../README.md) to connect an agent. The examples below
+use a local page so you can try the browser without signing in to a site.
+
+## Pin a note and review a fix
+
+On the Mac app, open a page your coding agent can edit. For a first run, make
+a disposable copy of the counter fixture. Run this from the repository root
+and leave the server running.
+
+```sh
+demo_dir=$(mktemp -d)
+cp fixtures/counter.html "$demo_dir/counter.html"
+printf 'Editable demo: %s/counter.html\n' "$demo_dir"
+python3 -m http.server 8766 --bind 127.0.0.1 --directory "$demo_dir"
+```
+
+1. In a fresh session with your connected agent, ask it to open
+   `http://127.0.0.1:8766/counter.html` in a new Clast Browser tab and watch it
+   for notes. Give the agent the printed file path so it knows which copy it
+   can edit. With the installed skill, use
+   `/clast-browser http://127.0.0.1:8766/counter.html` in Claude Code or
+   `$clast-browser http://127.0.0.1:8766/counter.html` in Codex.
+2. In that tab, click **Pick element** and select the **Count: 0** heading.
+   Write “Make this heading blue,” click **Queue note**, then click **Send**
+   in the Notes panel. Drafts are private until sent.
+3. The agent picks up the note, edits the file, reloads the tab, and answers.
+   Open either thumbnail to see the before and after. Use **Divider** when
+   the framing matches, or **Side by side** to inspect captures with
+   different framing. If the element disappears, the answer can show a
+   viewport capture.
+4. Choose **Resolve** when the change looks right. Use **Reopen** to send the
+   same request back for another pass.
+
+Stop the server with Ctrl+C when you're done. See the [notes reference](reference.md#notes)
+for note rounds, missing elements, and what the agent sees.
+
+## Watch a tab and take control
+
+In the Mac app, choose **Take control** on a shared tab to pause new agent
+actions while you work on the page. Agents can still read it. Choose
+**Hand back** to resume, and ask the agent to take a fresh snapshot before
+its next action.
+
+For a headless Chromium tab on the same service, open **Browser sessions**
+in the sidebar and select the session's tab button to watch it live.
+Click inside the watched page to take control, then choose **Hand back**
+on the watch banner when you're done. An agent can also call `request_human`
+to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-tab) and
+[Takeover](reference.md#takeover).
+
+## Find your way around the Mac app
+
+| What you want to do | Where to start |
+| --- | --- |
+| Switch browser engines | Use **File → New WebKit Tab** or **File → New Chromium Tab** for a personal tab. Set defaults for personal tabs and new agent workspaces in **Settings → Tabs**. |
+| Open a local dev server | The WebKit New Tab shows discovered loopback ports and Portless routes when available. You can also paste a local URL into the address bar. |
+| Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and query into the address bar. |
+| Inspect your WebKit page | Choose **View → Developer Tools** or press **⌥⌘I** for Web Inspector. |
+| Show where an agent is clicking | Open **Settings → Agent cursor** to preview and tune the cursor. |
+| Record a change on the page | On WebKit, pick an element and choose **Record element**. The recorder can also capture an element in watched Chromium. Save a QuickTime movie or an animated PNG. |
+
+See the [Mac app reference](../crates/shell/README.md),
+[cursor settings](agent-cursor.md), and [element recording instructions](reference.md#record-an-element-on-mac).
+
+## Give an agent a browser task
+
+The agent can open pages, read an accessibility snapshot, inspect an element,
+click or fill controls, and return screenshots. Snapshots give the agent
+element references for the current tab. After a navigation or hand-back, it
+should take a fresh snapshot.
+
+With the [quickstart's fixture server](../README.md#try-it-headless) running,
+try this task after the counter.
+
+> Open http://127.0.0.1:8765/workflow.html in Clast Browser. Type Ada into
+> **Name**, click **Save**, wait for **Saved Ada**, and show me a screenshot.
+
+The [workflow reference](reference.md#workflows) shows the equivalent steps
+as JSON. A workflow runs in one request, stops at the first required failure,
+and returns evidence handles for its final snapshot and screenshot when
+available. For a check you run regularly, the owner can save a sequence of
+recorded actions and replay it from the CLI without an agent.
+See [Saved workflows](reference.md#saved-workflows) and [Action receipts](reference.md#action-receipts).
+
+## Diagnose what's happening on a page
+
+| Question | What the agent can look at |
+| --- | --- |
+| What did the UI show? | Snapshot the tab and capture the viewport, full page, or an element where supported. |
+| Did that action trigger an error? | Read the [console](reference.md#console) and [requests since the action](reference.md#requests-since-an-action). |
+| What did the page send or receive? | Inspect [requests](reference.md#requests), response bodies, or [socket and event stream messages](reference.md#websocket-and-event-stream-messages), depending on the engine. |
+| What API traffic and selectors did the browser observe for this site? | Ask for a [site brief](reference.md#site-brief). It summarizes retained evidence and reports gaps. |
+| Is a Chromium page slow or visually broken? | Capture a [performance trace](reference.md#performance-traces) or a short [tab recording](reference.md#recordings). |
+
+To try the console, ask the agent to open
+`http://127.0.0.1:8765/evidence.html` with the fixture server running and
+report the page's error and title. Expect `boom from evidence` in the
+console and **Evidence done** in the tab.
+
+## Choose what an agent can access
+
+- **Headless workspace** keeps a separate browser session and starts signed
+  out. Selecting `--engine chromium` in the MCP command gives a fresh agent
+  session its own Chromium workspace. An existing token or resumed session
+  takes precedence. [Engine selection](reference.md#use-it-from-an-agent)
+- **Your window** lets the agent use the tabs in that shared Mac workspace.
+  Joins are allowed automatically by default. Turn off auto-allow to review
+  join requests and use **File → Manage Approved Agents** to revoke grants.
+  The local OS account can access the service's owner token, so the join
+  prompt governs sharing with agents and isn't an OS security boundary.
+  [Joining by approval](reference.md#joining-by-approval)
+- **Its own space** gives a project separate WebKit tabs and site storage on
+  macOS 14 or later. Pick it in the join prompt when you want a project to
+  keep its own tabs and logins across sessions.
+  [Project spaces](reference.md#a-projects-own-space)
+- **Site sign-in** lets a supported headless workspace request cookies for
+  one site from the Mac app. A joined agent can also ask to fill a saved
+  login in a profile window. Review the site and approval scope before
+  allowing either request. [Site sign-in](reference.md#site-sign-in-for-a-headless-workspace) ·
+  [Saved login fill](reference.md#saved-login-fill-for-a-joined-agent)
+
+Page captures and recordings can contain whatever is visible on the page.
+Keep tokens private and review screenshots, replies, and logs before sharing
+them. The service keeps [an owner-readable audit journal](reference.md#agent-audit-log)
+of agent actions by default. See [how credentials are handled in replies](reference.md#credentials-in-replies)
+for redaction limits.
+
+## Preview limits
+
+- The bundled Mac app is for Apple silicon and macOS 13 or later. Persistent
+  project spaces and shared Mac profile storage require macOS 14 or later.
+- Firefox runs headless [on Linux](firefox.md) and supports core navigation,
+  forms, screenshots, console, and network. Features such as takeover and
+  recording depend on the engine.
+- Headless Chromium tabs can unload while idle. They reload on the next
+  call that needs the page, which can lose transient state. Take a fresh
+  snapshot when the service reports a reload. [Service behavior](reference.md#starting-the-service)
