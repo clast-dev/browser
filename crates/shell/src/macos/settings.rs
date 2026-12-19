@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
@@ -23,6 +23,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::login::{self, LoginItem};
+use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
@@ -665,7 +666,6 @@ impl Shell {
             .w_full()
             .h(px(32.))
             .rounded(theme::RADIUS_SM)
-            .tooltip_placement(Placement::Right)
             .accessibility_label(label)
             .when(!self.sidebar_collapsed, |button| {
                 button.justify_start().label(label)
@@ -682,12 +682,14 @@ impl Shell {
             } else {
                 IconName::Settings
             })
-            .tooltip(if open {
-                "Back to tabs (⌘,)"
-            } else {
-                "Settings (⌘,)"
-            })
             .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
+        let hint = if open {
+            "Back to tabs (⌘,)"
+        } else {
+            "Settings (⌘,)"
+        };
+        let place = Place::Sidebar(self.sidebar_width());
+        let button = hinted("settings-hint", hint, place, button);
         div()
             .flex_shrink_0()
             .flex()

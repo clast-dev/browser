@@ -3,16 +3,18 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable as _, Image, ImageFormat, ObjectFit,
-    SharedString, StyledImage as _, Subscription, Window, div, img, prelude::*, px,
+    AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, Image, ImageFormat,
+    ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div, img,
+    prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
 };
 use gpui_kit_assets::IconName;
 
+use super::sidebar_hint::{Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
 use crate::notes::RoundCapture;
 use crate::{Action, Frame, NotesAction, PickerState};
@@ -202,7 +204,7 @@ impl NotesUi {
 }
 
 impl Shell {
-    pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         if let Some(watch) = &self.watching {
             return self.clip_picker(watch, cx);
         }
@@ -216,15 +218,12 @@ impl Shell {
         } else {
             ("Annotate", "Annotate")
         };
-        Button::new("pick-element")
+        let button = Button::new("pick-element")
             .ghost()
             .size(px(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::SquareMousePointer)
             .selected(picking)
-            .tooltip(tooltip)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(picker_label)
-            .flex_shrink_0()
             .disabled(
                 !self.can_act()
                     || self.recording.recording_local()
@@ -249,28 +248,27 @@ impl Shell {
                     }
                     _ => {}
                 }
-            }))
+            }));
+        hinted("pick-element-hint", tooltip, Place::Toolbar, button)
     }
 
-    pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = if self.notes.visible {
             "Hide notes"
         } else {
             "Show notes"
         };
-        Button::new("toggle-notes")
+        let button = Button::new("toggle-notes")
             .ghost()
             .size(px(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::StickyNote)
             .selected(self.notes.visible)
-            .tooltip(label)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
-            .flex_shrink_0()
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.notes.visible = !shell.notes.visible;
                 cx.notify();
-            }))
+            }));
+        hinted("toggle-notes-hint", label, Place::Toolbar, button)
     }
 
     pub(super) fn notes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -540,18 +538,20 @@ impl Shell {
                                 })),
                         )
                     })
-                    .child(
+                    .child(hinted(
+                        "note-reply-new-hint",
+                        "Save the reply as a linked private draft",
+                        Place::Pointer,
                         Button::new("note-reply-new")
                             .accessibility_id("note-reply-new")
                             .small()
                             .outline()
                             .label("New note")
-                            .tooltip("Save the reply as a linked private draft")
                             .disabled(disabled)
                             .on_click(cx.listener(|shell, _, _, cx| {
                                 shell.submit_note_edit(true, cx);
                             })),
-                    )
+                    ))
                     .child(
                         Button::new("note-reply-cancel")
                             .accessibility_id("note-reply-cancel")

@@ -47,16 +47,15 @@ use clast_browser_view::{
     ViewEvent,
 };
 use gpui::{
-    ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler,
+    ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, Div, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction,
-    Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowOptions,
-    actions, canvas, div, point, prelude::*, px,
+    Render, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowOptions, actions, canvas, div, point, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
-    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 use objc2::{MainThreadMarker, MainThreadOnly as _, runtime::ProtocolObject, sel};
@@ -72,6 +71,7 @@ use crate::alerts::{AgentOpen, AgentTabs, Alert, FirstTab, WindowVisibility};
 pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, StatusMenu, open_browser, open_settings, run_app};
 pub use self::passwords::{Authenticate, LoginStore};
+use self::sidebar_hint::{Place, hinted};
 #[doc(hidden)]
 pub use self::site_signin::export as export_site_cookies;
 use self::{
@@ -2024,15 +2024,13 @@ impl Shell {
         available: bool,
         action: fn(Tab) -> Action,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> Stateful<Div> {
         let personal = self.personal_tab().cloned();
         let tab = self.frame.active().map(|tab| tab.tab.clone());
-        Button::new(label)
+        let button = Button::new(label)
             .ghost()
             .icon(icon)
             .size(px(sidebar::TOOLBAR_BUTTON))
-            .tooltip(label)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .disabled(!available || !self.can_act())
             .on_click(
@@ -2049,7 +2047,13 @@ impl Shell {
                         shell.send(action(tab.clone()), cx);
                     }
                 }),
-            )
+            );
+        hinted(
+            SharedString::from(format!("{label}-hint")),
+            label,
+            Place::Toolbar,
+            button,
+        )
     }
 
     /// The address with a lock for HTTPS pages and the tab's load state. A
@@ -2113,7 +2117,9 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(address.clone()))
                 .children(state)
                 .when(!address.is_empty(), |field| {
-                    field.tooltip(move |window, cx| Tooltip::new(address.clone()).build(window, cx))
+                    field.tooltip(move |window, cx| {
+                        sidebar_hint::build(&address, None, Place::Toolbar, window, cx)
+                    })
                 })
                 .into_any_element();
         }
