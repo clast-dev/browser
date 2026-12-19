@@ -19,7 +19,7 @@ use objc2::{AnyThread, MainThreadOnly, Message as _};
 
 use crate::navigation::NavigationDelegate;
 use crate::sign_in;
-use crate::{dialog, full_page};
+use crate::{backstage, dialog, full_page};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
@@ -493,8 +493,24 @@ pub(crate) fn first_input(
     action: Action,
     reply: impl FnOnce(Result<()>) + 'static,
 ) {
+    // Before the wait, so a dialog that opens meanwhile refuses the call.
     let asking = begin.on_page(view);
-    input_asking(view, Some(asking), reference, action, reply);
+    if !backstage::awaits_focus(view) {
+        input_asking(view, Some(asking), reference, action, reply);
+        return;
+    }
+    // A field focused before the page itself is never gets its focus event.
+    let wait = format!(
+        "await new Promise((done) => {{
+            addEventListener('focus', done, {{ once: true }});
+            setTimeout(done, {});
+        }}); return '';",
+        backstage::FOCUS_WITHIN.as_millis()
+    );
+    let retained = view.retain();
+    evaluate_async_script(view, &wait, move |_| {
+        input_asking(&retained, Some(asking), reference, action, reply);
+    });
 }
 
 fn input_asking(

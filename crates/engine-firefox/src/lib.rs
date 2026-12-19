@@ -272,12 +272,18 @@ fn running(pid: libc::pid_t) -> bool {
 
 /// No first-run pages, update checks or telemetry. Firefox's remote agent
 /// applies its recommended automation preferences on top.
+///
+/// When the machine's network changes (a VPN or a container starts), Firefox
+/// aborts every request without traffic for `network-changed.timeout`, by
+/// default 5 seconds. A slow page would then fail instead of getting the
+/// call's whole deadline, so this limit (in seconds) is longer than `LOAD`.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
+user_pref("network.http.network-changed.timeout", 600);
 "#;
 
 const EVENTS: &[&str] = &[

@@ -157,16 +157,22 @@ pub(super) fn run() {
     println!("hidden WebKit host passed");
 }
 
-/// Clicks a button that fetches, types into a field, and captures the page.
+/// Types into a field, clicks a button that fetches, and captures the page.
+/// Typing goes first: after a click the page has focus already.
 async fn acts_unseen(context: &WebKitContext, tab: &TabId) {
     let first = context.snapshot(tab).await.expect("snapshot").text;
-    let add = line(&first, "button \"Add\"");
-    context.click(tab, ref_of(add)).await.expect("click unseen");
     let field = line(&first, "textbox \"Field\"");
     context
         .type_text(tab, ref_of(field), "Ada")
         .await
         .expect("type unseen");
+    let typed = context.snapshot(tab).await.expect("snapshot").text;
+    assert!(
+        typed.contains("field focused"),
+        "the field's focus handler did not run: {typed}"
+    );
+    let add = line(&first, "button \"Add\"");
+    context.click(tab, ref_of(add)).await.expect("click unseen");
     let deadline = Instant::now() + Duration::from_secs(5);
     let after = loop {
         let text = context.snapshot(tab).await.expect("snapshot").text;

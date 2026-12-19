@@ -12,7 +12,9 @@
 //! changing or something covers this one; `unthrottle` switches that off.
 //! `docs/view-hosting.md` ("Hidden WebKit tabs") has the measurements.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ptr;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -27,7 +29,15 @@ thread_local! {
     /// any backstage the app parks views in itself, so a view the app put
     /// somewhere is never taken for one it does not show.
     static INPUT: OnceCell<Backstage> = const { OnceCell::new() };
+    /// The open windows of every [`Backstage`], the app's own included.
+    static WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
+    /// The view that became first responder last, until its page was told.
+    static UNFOCUSED: Cell<Option<(*const NSView, Instant)>> = const { Cell::new(None) };
 }
+
+/// The longest a call waits for a parked page's focus. It arrives
+/// within about 10 ms, unless the page is busy.
+pub(crate) const FOCUS_WITHIN: Duration = Duration::from_millis(200);
 
 /// Parks a detached view at its current size, so input reaches a page that
 /// runs. Mounting it, or removing it from its superview, takes it out.
@@ -37,6 +47,36 @@ pub(crate) fn park_for_input(view: &NSView) {
             .get_or_init(|| Backstage::new(view.mtm()))
             .park(view, view.frame().size);
     });
+}
+
+/// Makes a parked view its window's first responder, as a click does: WebKit
+/// sends a page that is not focused no focus events. It tells the page a
+/// moment later; see [`awaits_focus`]. A view in a window of the app's is
+/// left alone: what has focus there is the person's choice.
+pub(crate) fn focus_for_input(view: &NSView) {
+    let Some(window) = view.window() else { return };
+    if !WINDOWS.with_borrow(|windows| windows.contains(&window)) {
+        return;
+    }
+    let responder = window.firstResponder();
+    if responder.is_some_and(|responder| ptr::addr_eq(&raw const *responder, view)) {
+        return;
+    }
+    if window.makeFirstResponder(Some(view)) {
+        UNFOCUSED.set(Some((view, Instant::now())));
+    }
+}
+
+/// Whether [`focus_for_input`] focused `view` just now, so its page may not
+/// know yet. True once each time.
+pub(crate) fn awaits_focus(view: &NSView) -> bool {
+    match UNFOCUSED.get() {
+        Some((parked, at)) if ptr::eq(parked, view) => {
+            UNFOCUSED.set(None);
+            at.elapsed() < FOCUS_WITHIN
+        }
+        _ => false,
+    }
 }
 
 /// Whether the app does not have `view` in a window: it is in none, or only
@@ -96,7 +136,16 @@ impl Backstage {
         // Ordering in without making the window key leaves the frontmost
         // app as it is.
         window.orderFrontRegardless();
+        WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
         window
+    }
+
+    fn close(window: &NSWindow) {
+        // A thread that ends may have dropped the list before this backstage.
+        let _ = WINDOWS.try_with(|windows| {
+            windows.borrow_mut().retain(|known| **known != *window);
+        });
+        window.close();
     }
 
     /// Moves `view` here, sized `size` so the page lays out as it would in
@@ -113,7 +162,7 @@ impl Backstage {
                 .contentView()
                 .is_some_and(|c| !c.subviews().is_empty());
             if !used && free.is_some() {
-                window.close();
+                Self::close(window);
                 return false;
             }
             if !used {
@@ -141,7 +190,7 @@ impl Backstage {
 impl Drop for Backstage {
     fn drop(&mut self) {
         for window in self.windows.get_mut() {
-            window.close();
+            Self::close(window);
         }
     }
 }

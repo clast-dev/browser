@@ -2835,13 +2835,18 @@ async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
     let shop = shop::Shop::start().await;
     let (mut sdk, _) = brief_clients(&browser).await;
     let tab = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
-    tokio::time::timeout(FIXTURE_WAIT, async {
-        while sdk.tab_info(&tab).await.unwrap().title.text != "Budget ready" {
+    let mut title = String::new();
+    let ready = tokio::time::timeout(FIXTURE_WAIT, async {
+        while title != "Budget ready" {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            title = sdk.tab_info(&tab).await.unwrap().title.text;
         }
     })
-    .await
-    .expect("fixture did not finish its requests");
+    .await;
+    assert!(
+        ready.is_ok(),
+        "fixture did not finish its requests: {title:?}"
+    );
     let brief = sdk.site_brief(&tab).await.unwrap();
     let json = serde_json::to_value(&brief).unwrap();
     assert!(

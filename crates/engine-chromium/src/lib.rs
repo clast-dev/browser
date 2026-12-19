@@ -5685,6 +5685,53 @@ mod tests {
             .await;
         let hover = take().await.unwrap().element.unwrap();
         assert_eq!(hover.pointer, Some([40.0, 45.0, 0.0]));
+
+        // A clipped screenshot shrinks the viewport for a moment, and
+        // Chromium may then report that the resting pointer left the page.
+        eval("globalThis.left = new Promise(r => addEventListener('pointerout', r, {once: true})); 0")
+            .await;
+        context
+            .call(
+                &page,
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 1, "height": 1, "deviceScaleFactor": 1, "mobile": false }),
+            )
+            .await
+            .unwrap();
+        let left = context
+            .call(
+                &page,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "left.then(e => [e.isTrusted, e.relatedTarget, e.clientX, e.clientY, innerWidth])",
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(left["result"]["value"], json!([true, null, 140, 145, 1]));
+        context
+            .call(&page, "Emulation.clearDeviceMetricsOverride", json!({}))
+            .await
+            .unwrap();
+        // The call returns before the page has its size back.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while eval("innerWidth").await == json!(1) {
+            assert!(std::time::Instant::now() < deadline, "size never restored");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            take().await.unwrap().element.unwrap().pointer,
+            Some([40.0, 45.0, 0.0])
+        );
+        let outside = DriveInput::Move {
+            at: [-5.0, 145.0],
+            pressed: false,
+        };
+        context.drive(&tab, &outside).await.unwrap();
+        assert_eq!(take().await.unwrap().element.unwrap().pointer, None);
+
         context
             .pointer(
                 &tab,
