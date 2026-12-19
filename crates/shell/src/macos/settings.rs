@@ -802,7 +802,7 @@ impl Shell {
         }
     }
 
-    fn open_settings_section(
+    pub(super) fn open_settings_section(
         &mut self,
         section: Section,
         window: &mut Window,
@@ -1151,7 +1151,7 @@ impl Shell {
 
     fn engine_choices(row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
         let key = row.key;
-        let mut choices = div().flex().gap_1();
+        let mut choices = div().flex().flex_wrap().gap_1();
         for (value, label) in [
             ("automatic", "Automatic"),
             ("webkit", "WebKit"),
@@ -1335,7 +1335,7 @@ impl Shell {
     fn size_row(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
         let sizes = INTERFACE_SIZES.into_iter().map(|percent| {
             let chosen = theme::interface_size() == percent;
-            Button::new((SIZE, percent as usize))
+            let button = Button::new((SIZE, percent as usize))
                 .small()
                 .label(format!("{percent}%"))
                 .accessibility_label(format!("{}: {percent}%", model::SIZE_LABEL))
@@ -1343,7 +1343,10 @@ impl Shell {
                 .toggled(chosen)
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.set_interface_size(percent, cx);
-                }))
+                }));
+            div()
+                .debug_selector(move || format!("{SIZE}-{percent}"))
+                .child(button)
         });
         ui.mark_row(
             Target::InterfaceSize,
@@ -1352,7 +1355,12 @@ impl Shell {
                 Some(model::SIZE_HINT.to_owned()),
                 None,
                 None,
-                div().flex().gap_1().children(sizes).into_any_element(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(sizes)
+                    .into_any_element(),
             ),
         )
     }
@@ -1375,7 +1383,7 @@ impl Shell {
                 .disabled(chosen.is_none())
                 .on_click(cx.listener(move |shell, _, _, cx| shell.set_login(choice, cx)))
         });
-        let control = div().flex().gap_1().children(choices);
+        let control = div().flex().flex_wrap().gap_1().children(choices);
         let hint = chosen.map_or("Available when you run Clast Browser.app", AtLogin::hint);
         let pending = needs_approval
             .then(|| "Allow Clast Browser in System Settings → General → Login Items".to_owned());

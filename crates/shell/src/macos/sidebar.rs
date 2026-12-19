@@ -23,8 +23,10 @@ use clast_browser_sdk::Tab;
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
 const MAX_WIDTH: f32 = 420.;
-/// The least width the sidebar leaves for the toolbar and the page.
-const CONTENT_WIDTH: f32 = 320.;
+/// The width a wide sidebar leaves for the toolbar and the page.
+const CONTENT_WIDTH: f32 = 400.;
+/// The least it leaves them, even when that makes the sidebar narrow.
+const LEAST_CONTENT_WIDTH: f32 = 320.;
 /// The band at the sidebar's edge that resizes it.
 const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
@@ -45,7 +47,8 @@ impl Shell {
             RAIL_WIDTH
         } else {
             let limit = self.viewport.map_or(f32::INFINITY, |viewport| {
-                f32::from(viewport.width) / theme::scale() - CONTENT_WIDTH
+                let room = f32::from(viewport.width) / theme::scale();
+                (room - CONTENT_WIDTH).max(MIN_WIDTH.min(room - LEAST_CONTENT_WIDTH))
             });
             self.sidebar_width.min(limit).max(RAIL_WIDTH)
         };

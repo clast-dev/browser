@@ -4328,6 +4328,41 @@ mod tests {
     /// #161: a site sign-in request shows its workspace, site and project;
     /// the answer goes to the profile host, and the prompt goes when the
     /// request does.
+    #[gpui::test]
+    fn every_interface_size_stays_in_a_narrow_window(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::install);
+        let dir = tempfile::tempdir().unwrap();
+        save_interface_size(dir.path(), 150).unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (shell, cx) = cx.add_window_view(move |window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        cx.simulate_resize(gpui::size(px(700.), px(640.)));
+        cx.update(|window, cx| {
+            window.set_rem_size(cx.theme().font_size);
+            shell.update(cx, |shell, cx| {
+                assert!(shell.show_settings(window, cx));
+                shell.open_settings_section(crate::settings::Section::Appearance, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        for selector in [
+            "interface-size-80",
+            "interface-size-90",
+            "interface-size-100",
+            "interface-size-110",
+            "interface-size-125",
+            "interface-size-150",
+        ] {
+            let button = cx.debug_bounds(selector).expect(selector);
+            assert!(button.right() <= px(700.), "{selector}: {button:?}");
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
     /// The question must stay readable when its buttons need the whole row.
     #[gpui::test]
     fn signin_prompt_keeps_its_question_at_the_largest_size(cx: &mut gpui::TestAppContext) {
