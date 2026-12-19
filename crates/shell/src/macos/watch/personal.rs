@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Bounds, DriveInput, MAX_DRIVE_SCALE, Popup, PopupOption};
 use clast_browser_view::personal::{
-    DriveInput as EngineInput, Driven, EngineError, FrameStream,
+    DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
     PersonalContext as ChromiumContext, TabEvent, TabEventKind, TabId,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -146,10 +146,20 @@ async fn stream_page(
     slot: &Arc<FrameSlot>,
     updates: &mpsc::Sender<Update>,
 ) -> Result<(), String> {
+    // The page may have finished loading before this stream showed it.
+    let mut loaded = true;
     loop {
         dismiss_dialog(context, tab, slot, updates)
             .await
             .map_err(ended_message)?;
+        if std::mem::take(&mut loaded)
+            && let Ok(Some(link)) = context.search_link(tab).await
+        {
+            let tab = clast_browser_sdk::Tab(tab.0.clone());
+            if updates.send(Update::SearchLink(tab, link)).await.is_err() {
+                return Ok(());
+            }
+        }
         match context.tab_info(tab).await {
             Ok(info) => {
                 if updates
@@ -171,6 +181,10 @@ async fn stream_page(
             match events.recv().await {
                 Ok(event) if event.tab == *tab => match event.kind {
                     TabEventKind::Closed => return Ok(()),
+                    TabEventKind::Load(LoadState::Complete) => {
+                        loaded = true;
+                        break;
+                    }
                     TabEventKind::NavigationCommitted { .. }
                     | TabEventKind::NavigationFailed { .. }
                     | TabEventKind::UrlChanged { .. }

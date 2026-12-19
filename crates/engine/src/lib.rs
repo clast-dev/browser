@@ -1033,6 +1033,23 @@ pub struct TabInfo {
     pub can_go_forward: bool,
 }
 
+/// The OpenSearch description a page links to, both addresses as the page
+/// gives them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SearchLink {
+    pub page: String,
+    pub href: String,
+}
+
+impl SearchLink {
+    /// A page script whose string result [`SearchLink::parse`] reads.
+    pub const SCRIPT: &str = include_str!("search_link.js");
+
+    pub fn parse(result: &str) -> Option<Self> {
+        serde_json::from_str(result).ok()
+    }
+}
+
 /// Console severity, coarsest first. Engines map their own kinds onto it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {

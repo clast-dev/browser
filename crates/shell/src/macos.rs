@@ -22,6 +22,7 @@ mod popup;
 mod profile;
 mod recording;
 mod save_offer;
+mod search_link;
 mod sessions;
 mod settings;
 mod show;
@@ -91,7 +92,8 @@ use self::{
     },
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
-use crate::search::{search_engine, submission_url};
+use crate::search::{search_engine, search_url, submission_url};
+use crate::search_engines::Engines;
 use crate::sleep::IdleTabs;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
@@ -229,6 +231,8 @@ enum Update {
     Watch(Arc<FrameSlot>, WatchUpdate),
     Personal(personal::Reply),
     PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
+    /// The description a personal Chromium tab's page links to.
+    SearchLink(Tab, clast_browser_view::personal::SearchLink),
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -771,6 +775,7 @@ pub struct Shell {
     home: Option<home::Home>,
     home_layout: home::Layout,
     address_suggestions: AddressSuggestions,
+    search_links: search_link::Asked,
     focus: FocusHandle,
     tab_scroll: ScrollHandle,
     /// The settings view, while it is open.
@@ -992,6 +997,7 @@ impl Shell {
             home: None,
             home_layout: home::Layout::load(preferences.as_deref()),
             address_suggestions: AddressSuggestions::default(),
+            search_links: search_link::Asked::default(),
             focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             settings: None,
@@ -1412,12 +1418,12 @@ impl Shell {
             self.pick_address_suggestion(&suggestion, window, cx);
             return;
         }
-        let prefixed = self
-            .address_suggestions
-            .prefix
+        let engines = Engines::read(self.preferences.as_deref());
+        let chip = self.address_suggestions.prefix.clone();
+        let prefixed = chip
+            .clone()
             .map(|prefix| (prefix, value.as_ref()))
-            .or_else(|| address_prefix::parse(&value));
-        let chip = self.address_suggestions.prefix;
+            .or_else(|| address_prefix::parse(&value, &engines.active));
         self.reset_address_edit(cx);
         if let Some((prefix, text)) = prefixed {
             if !self.submit_prefixed_address(prefix, text, window, cx) {
@@ -1426,8 +1432,7 @@ impl Shell {
             }
             return;
         }
-        let engine = search_engine(self.preferences.as_deref());
-        let url = match submission_url(&value, &engine) {
+        let url = match submission_url(&value, &engines.default) {
             Ok(url) => url,
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -1448,6 +1453,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let text = text.trim();
+        if let Prefix::Search(engine) = &prefix {
+            if text.is_empty() {
+                return false;
+            }
+            let url = search_url(&engine.url, text);
+            if let Some(tab) = self.personal_tab().cloned() {
+                return self.navigate_personal(tab, url, window, cx);
+            }
+            self.submit_address_url(url, text, window, cx);
+            return true;
+        }
         if prefix == Prefix::Settings {
             if let Some(hit) = crate::settings_search::find(text).first() {
                 self.restore_address(window, cx);
@@ -1700,6 +1716,7 @@ impl Shell {
         let frame = match update {
             Update::Personal(reply) => return self.personal_reply(reply, window, cx),
             Update::PersonalPage(slot, info) => return self.personal_page(&slot, info, window, cx),
+            Update::SearchLink(tab, link) => return self.personal_search_link(&tab, &link, cx),
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
                 self.report_focus(window, cx);
@@ -1942,6 +1959,7 @@ impl Shell {
             .map(|tab| tab.tab.clone())
             .collect();
         self.frame = frame;
+        self.look_for_search_links(cx);
         if (ready || selected)
             && !personal
             && !keep_home
@@ -2226,14 +2244,14 @@ impl Shell {
             .bg(theme::SURFACE)
             .border_color(theme::LINE)
             .rounded(theme::RADIUS_SM)
-            .prefix(if let Some(prefix) = self.address_suggestions.prefix {
+            .prefix(if let Some(prefix) = &self.address_suggestions.prefix {
                 div()
                     .rounded(theme::RADIUS_XS)
                     .bg(theme::SURFACE_3)
                     .px(px(5.))
                     .text_size(theme::TEXT_XS)
                     .text_color(theme::FG)
-                    .child(prefix.label())
+                    .child(prefix.chip().to_owned())
                     .into_any_element()
             } else {
                 icon.into_any_element()

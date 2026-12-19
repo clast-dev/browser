@@ -15,6 +15,7 @@ pub enum Target {
     Tint,
     Knob(&'static str, &'static str),
     Prefixes,
+    Engines,
     Section,
 }
 
@@ -27,6 +28,10 @@ pub struct Entry {
     key: String,
     synonyms: &'static str,
 }
+
+pub(crate) const ENGINES_TITLE: &str = "Search engines";
+pub(crate) const ENGINES_HINT: &str =
+    "Type a keyword, a space and a query to search with that engine.";
 
 static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     let mut entries = Vec::new();
@@ -93,6 +98,14 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             synonyms,
         });
     }
+    entries.push(Entry {
+        section: Section::Search,
+        target: Target::Engines,
+        title: ENGINES_TITLE.into(),
+        hint: ENGINES_HINT,
+        key: "search.engines".into(),
+        synonyms: "custom add keyword shortcut opensearch searxng site",
+    });
     entries.extend(CursorSettings::knobs().map(|knob| Entry {
         section: Section::AgentCursor,
         target: Target::Knob(knob.group, knob.name),
@@ -155,7 +168,7 @@ mod tests {
     #[test]
     fn every_settings_row_can_be_found_by_its_full_title() {
         let keys = Section::ALL.iter().map(|s| s.keys().len()).sum::<usize>();
-        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 7);
+        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 8);
         for entry in INDEX.iter() {
             let results = find(&entry.title);
             assert!(

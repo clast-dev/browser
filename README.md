@@ -295,6 +295,20 @@ path), then `about:blank`, then anything with a scheme is an address;
 that is not a valid http(s) URL or `about:blank` shows an error and goes
 nowhere. Any other text is a query for `search.engine`, which the shell reads
 at each search, so a change in Settings → Search applies at once.
+
+**Settings → Search** lists the search engines. Add one with a name, a URL
+with `%s` for the query, and if you like a keyword and a suggestions URL.
+`<keyword> <query>` in the address bar searches that engine, and the offered
+keyword works like the prefixes below. Any engine in the list can be the
+default, which is stored in `search.engine`. Your engines are in
+`search-engines.json` beside `settings.toml`.
+
+When a page you open links to an OpenSearch description, its search is added
+to the same list, and is not used until you enable it. The app reads the
+description from the page's own origin, without cookies, and accepts only a
+search on that origin. Agents' tabs and isolated sessions add none. Clearing
+the history removes the engines found in that time that you did not enable.
+
 Matching settings also appear in the address suggestions. Select one to
 jump to its row. A switch that applies at once also has an On/Off button
 there; one that needs a restart opens its row instead. The search

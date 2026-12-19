@@ -32,6 +32,7 @@ use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
 
 mod agent_updates;
+mod engines;
 mod import;
 mod passwords;
 mod preview;
@@ -65,6 +66,7 @@ pub(super) struct SettingsUi {
     preview: Entity<preview::Preview>,
     advanced: bool,
     inputs: HashMap<&'static str, Entity<InputState>>,
+    engines: engines::EnginesUi,
     sliders: Vec<(&'static Knob, Entity<SliderState>)>,
     tint: Entity<InputState>,
     /// The last refused value's message, by key (`tabs.max_loaded`,
@@ -76,7 +78,7 @@ pub(super) struct SettingsUi {
     /// the file has since moved past.
     typed: HashSet<String>,
     /// The files' modification times when last read.
-    read: [Option<SystemTime>; 3],
+    read: [Option<SystemTime>; 4],
     pub(super) restart: Restart,
     /// Start at login, as the system last reported it.
     login: LoginItem,
@@ -128,11 +130,12 @@ impl SettingsUi {
         }
     }
 
-    fn stamps(&self) -> [Option<SystemTime>; 3] {
+    fn stamps(&self) -> [Option<SystemTime>; 4] {
         [
             modified(&service::path(&self.state_dir)),
             modified(&model::cursor_path(&self.state_dir)),
             modified(&model::presets_path(&self.state_dir)),
+            modified(&crate::search_engines::path(&self.state_dir)),
         ]
     }
 
@@ -146,6 +149,7 @@ impl SettingsUi {
         self.read = self.stamps();
         self.rows = model::service_rows(&self.state_dir, self.running.as_deref());
         self.cursor = model::cursor_settings(&self.state_dir);
+        self.engines.list = crate::search_engines::load(&self.state_dir);
         let (presets, notice) = model::cursor_presets(&self.state_dir);
         self.presets = presets;
         self.preset_notice = notice.or(self.preset_notice.take());
@@ -443,7 +447,10 @@ impl Shell {
         let mut inputs = HashMap::new();
         for key in Key::ALL.into_iter().filter(|&key| {
             model::switch_values(key).is_none()
-                && !matches!(key, Key::PersonalEngine | Key::AgentEngine)
+                && !matches!(
+                    key,
+                    Key::PersonalEngine | Key::AgentEngine | Key::SearchEngine
+                )
         }) {
             let placeholder = if key == Key::PortRange {
                 "Add a port or range"
@@ -552,6 +559,8 @@ impl Shell {
                 }
             }
         });
+        let mut engines = engines::EnginesUi::new(window, cx);
+        subscriptions.append(&mut engines.subscriptions);
         let preview = cx.new(|cx| preview::Preview::new(window, cx));
         subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
         let mut ui = SettingsUi {
@@ -569,11 +578,12 @@ impl Shell {
             undo: None,
             preset_name,
             inputs,
+            engines,
             sliders,
             tint,
             errors: HashMap::new(),
             typed: HashSet::new(),
-            read: [None; 3],
+            read: [None; 4],
             restart: Restart::Idle,
             login: login::status(),
             agents: AgentApps::default(),
@@ -944,6 +954,7 @@ impl Shell {
                                     .child(self.service_controls(ui, section, cx))
                             } else if section == Section::Search {
                                 page.child(self.service_controls(ui, section, cx))
+                                    .child(self.engines_card(ui, cx))
                                     .child(Self::address_prefixes(ui))
                             } else {
                                 page.child(self.service_controls(ui, section, cx))
@@ -967,10 +978,9 @@ impl Shell {
                 ),
             )
             .children(Prefix::ALL.into_iter().map(|prefix| {
-                let [long, short] = prefix.spellings();
                 setting_row(
-                    format!("{long} / {short}"),
-                    Some(prefix.description().into()),
+                    prefix.spellings().join(" / "),
+                    Some(prefix.description()),
                     None,
                     None,
                     div().into_any_element(),
@@ -1061,6 +1071,13 @@ impl Shell {
                         let key = row.key;
                         let control = if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
                             Self::engine_choices(row, cx)
+                        } else if key == Key::SearchEngine {
+                            div()
+                                .max_w(px(2. * CONTROL_WIDTH))
+                                .truncate()
+                                .text_color(theme::FG_2)
+                                .child(Self::default_engine_label(ui, &row.value))
+                                .into_any_element()
                         } else if let Some((on, off)) = model::switch_values(key) {
                             let shell = cx.entity().downgrade();
                             Switch::new(SharedString::from(key.name()))

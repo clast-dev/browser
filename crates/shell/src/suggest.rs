@@ -3,7 +3,8 @@
 //!
 //! Only text that classifies as a query reaches the engine, after
 //! [`DEBOUNCE`], and a newer request cancels the older one. A custom
-//! template and `search.suggest = "off"` keep everything local.
+//! template without a suggestions address of its own and
+//! `search.suggest = "off"` keep everything local.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,6 +18,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::FrameTab;
 use crate::address_prefix::{self, Prefix};
 use crate::search::{Class, classify, search_url};
+use crate::search_engines::Engines;
 use crate::settings_search::{self, Entry};
 
 /// How long typing must pause before the engine is asked.
@@ -66,11 +68,11 @@ pub fn merge(
     active: Option<&Tab>,
     history: &[HistoryEntry],
     remote: &[String],
-    engine: &str,
+    engines: &Engines,
     now_ms: u64,
 ) -> Vec<Suggestion> {
-    if let Some((prefix, text)) = address_prefix::parse(text) {
-        return prefixed(prefix, text);
+    if let Some((prefix, text)) = address_prefix::parse(text, &engines.active) {
+        return prefixed(&prefix, text, remote);
     }
     let needle = text.trim().to_lowercase();
     if needle.is_empty() {
@@ -123,9 +125,15 @@ pub fn merge(
             out.push(row);
         }
     }
-    if let Some(prefix) = address_prefix::offer(text) {
+    if let Some(prefix) = address_prefix::offer(text, &engines.active) {
         out.insert(0, Suggestion::Prefix(prefix));
     }
+    out.extend(searches(text, remote, &engines.default));
+    out
+}
+
+/// The queries an engine suggested for `text`, without repeats.
+fn searches(text: &str, remote: &[String], engine: &str) -> impl Iterator<Item = Suggestion> {
     let mut queries: Vec<&str> = Vec::new();
     for query in remote.iter().map(|query| query.trim()) {
         if !query.is_empty()
@@ -135,29 +143,27 @@ pub fn merge(
             queries.push(query);
         }
     }
-    out.extend(
-        queries
-            .into_iter()
-            .take(MAX_SEARCHES)
-            .map(|query| Suggestion::Search {
-                query: query.to_owned(),
-                url: search_url(engine, query),
-            }),
-    );
-    out
+    queries
+        .into_iter()
+        .take(MAX_SEARCHES)
+        .map(move |query| Suggestion::Search {
+            query: query.to_owned(),
+            url: search_url(engine, query),
+        })
 }
 
-pub(crate) fn prefixed(prefix: Prefix, text: &str) -> Vec<Suggestion> {
-    if prefix != Prefix::Settings {
-        return Vec::new();
+pub(crate) fn prefixed(prefix: &Prefix, text: &str, remote: &[String]) -> Vec<Suggestion> {
+    match prefix {
+        Prefix::Chromium | Prefix::WebKit => Vec::new(),
+        Prefix::Settings => settings_search::find(text)
+            .into_iter()
+            .map(|hit| Suggestion::Setting {
+                entry: hit.entry,
+                checked: None,
+            })
+            .collect(),
+        Prefix::Search(engine) => searches(text, remote, &engine.url).collect(),
     }
-    settings_search::find(text)
-        .into_iter()
-        .map(|hit| Suggestion::Setting {
-            entry: hit.entry,
-            checked: None,
-        })
-        .collect()
 }
 
 /// The person's pages, best first: each visit adds a weight that halves
@@ -200,7 +206,24 @@ fn rank_history(entries: &[HistoryEntry], now_ms: u64) -> Vec<(String, String)> 
         .collect()
 }
 
-/// The engine's OpenSearch suggestions endpoint, with `%s` for the query;
+/// Where the engine that answers `prefix`, or the default without one, gives
+/// suggestions. Text with a prefix never reaches the default engine.
+pub fn suggestions_template(
+    engines: &Engines,
+    prefix: Option<&Prefix>,
+    suggest: bool,
+) -> Option<String> {
+    let own = |template: &str| (suggest && !template.is_empty()).then(|| template.to_owned());
+    match prefix {
+        Some(Prefix::Search(engine)) => own(&engine.suggest),
+        Some(_) => None,
+        None => endpoint(&engines.default, suggest)
+            .map(str::to_owned)
+            .or_else(|| own(&engines.active_default()?.suggest)),
+    }
+}
+
+/// A preset's OpenSearch suggestions endpoint, with `%s` for the query;
 /// `None` for a custom template or with suggestions off.
 pub fn endpoint(engine: &str, suggest: bool) -> Option<&'static str> {
     if !suggest {
@@ -342,6 +365,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::search_engines::{Engine, Fields, State};
+
+    fn google() -> Engines {
+        Engines {
+            default: "google".into(),
+            active: Vec::new(),
+        }
+    }
 
     const DAY: u64 = 24 * 60 * 60 * 1000;
     const NOW: u64 = 1_000 * DAY;
@@ -395,7 +426,7 @@ mod tests {
             None,
             &history,
             &remote,
-            "google",
+            &google(),
             NOW,
         );
         assert!(rows.len() > MAX_SETTINGS);
@@ -405,7 +436,7 @@ mod tests {
                 .all(|row| matches!(row, Suggestion::Setting { .. }))
         );
         assert_eq!(
-            merge("ch", &tabs, None, &history, &remote, "google", NOW).first(),
+            merge("ch", &tabs, None, &history, &remote, &google(), NOW).first(),
             Some(&Suggestion::Prefix(Prefix::Chromium))
         );
     }
@@ -421,7 +452,7 @@ mod tests {
                 None,
                 &history,
                 &["headlines".into()],
-                "google",
+                &google(),
                 NOW,
             )
         };
@@ -467,7 +498,7 @@ mod tests {
             visit("https://often.example/", "Rust often", NOW - DAY),
             visit("https://often.example/", "Rust often", NOW - 2 * DAY),
         ];
-        let got = merge("rust", &[], None, &history, &[], "google", NOW);
+        let got = merge("rust", &[], None, &history, &[], &google(), NOW);
         assert_eq!(
             urls(&got),
             [
@@ -488,7 +519,7 @@ mod tests {
             visit("https://docs.rs/", "Docs for Rust", NOW),
             visit("https://elsewhere.example/", "Python", NOW),
         ];
-        let got = merge("RUST", &[], None, &history, &[], "google", NOW);
+        let got = merge("RUST", &[], None, &history, &[], &google(), NOW);
         assert_eq!(
             got,
             [Suggestion::History {
@@ -521,7 +552,10 @@ mod tests {
             Some(&Tab("t2".into())),
             &history,
             &remote,
-            "duckduckgo",
+            &Engines {
+                default: "duckduckgo".into(),
+                active: Vec::new(),
+            },
             NOW,
         );
         assert_eq!(
@@ -557,7 +591,7 @@ mod tests {
         let active = Tab("t0".into());
         let tabs = [tabs, vec![tab("t4", "https://t4.example/", "rust")]].concat();
         let history = [history, vec![visit("https://t4.example/", "rust", NOW)]].concat();
-        let got = merge("rust", &tabs, Some(&active), &history, &[], "google", NOW);
+        let got = merge("rust", &tabs, Some(&active), &history, &[], &google(), NOW);
         assert_eq!(
             urls(&got),
             [
@@ -576,7 +610,7 @@ mod tests {
             visit("https://docs.rs/", "", NOW),
             visit("https://docs.rs/", "Docs", NOW - DAY),
         ];
-        let got = merge("docs", &[], None, &history, &[], "google", NOW);
+        let got = merge("docs", &[], None, &history, &[], &google(), NOW);
         assert_eq!(
             got,
             [Suggestion::History {
@@ -592,10 +626,10 @@ mod tests {
             .map(|n| visit(&format!("https://p{n}.example/"), "page", NOW))
             .collect();
         let remote: Vec<_> = (0..20).map(|n| format!("page {n}")).collect();
-        let got = merge("page", &[], None, &history, &remote, "google", NOW);
+        let got = merge("page", &[], None, &history, &remote, &google(), NOW);
         assert_eq!(urls(&got).len(), MAX_HISTORY + MAX_SEARCHES);
         assert_eq!(got.len(), MAX_HISTORY + MAX_SEARCHES + MAX_SETTINGS);
-        assert!(merge("  ", &[], None, &history, &remote, "google", NOW).is_empty());
+        assert!(merge("  ", &[], None, &history, &remote, &google(), NOW).is_empty());
     }
 
     #[test]
@@ -714,5 +748,59 @@ mod tests {
         drop(listener);
         let mut remote = Remote::new(Some(template), Handle::current());
         assert!(remote.request("rust").unwrap().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_keyword_search_stays_with_its_engine() {
+        let engine = |name: &str, keyword: &str, suggest: &str| Engine {
+            fields: Fields {
+                name: name.into(),
+                url: format!("https://{name}.example/?q=%s"),
+                keyword: keyword.into(),
+                suggest: suggest.into(),
+            },
+            state: State::Active,
+        };
+        let ask = "https://videos.example/suggest?q=%s";
+        let mut engines = Engines {
+            default: "google".into(),
+            active: vec![engine("videos", "yt", ask), engine("wiki", "w", "")],
+        };
+        let template = |engines: &Engines, text: &str, on| {
+            let prefix = address_prefix::parse(text, &engines.active);
+            suggestions_template(engines, prefix.as_ref().map(|(prefix, _)| prefix), on)
+        };
+        assert_eq!(template(&engines, "yt cats", true).as_deref(), Some(ask));
+        assert_eq!(template(&engines, "yt cats", false), None);
+        assert_eq!(template(&engines, "w cats", true), None);
+        assert_eq!(template(&engines, "ch: cats", true), None);
+        assert_eq!(
+            template(&engines, "cats", true).as_deref(),
+            endpoint("google", true)
+        );
+        let history = [visit("https://archive.example/", "yt cats", NOW)];
+        let remote = ["cats".to_owned(), "cats and dogs".to_owned()];
+        assert_eq!(
+            urls(&merge(
+                "yt cats",
+                &[],
+                None,
+                &history,
+                &remote,
+                &engines,
+                NOW
+            )),
+            ["https://videos.example/?q=cats%20and%20dogs"]
+        );
+        assert!(matches!(
+            merge("yt", &[], None, &[], &[], &engines, NOW).first(),
+            Some(Suggestion::Prefix(Prefix::Search(_)))
+        ));
+
+        // A custom default asks its own suggestions address.
+        engines.default = "https://videos.example/?q=%s".into();
+        assert_eq!(template(&engines, "cats", true).as_deref(), Some(ask));
+        engines.default = "https://wiki.example/?q=%s".into();
+        assert_eq!(template(&engines, "cats", true), None);
     }
 }

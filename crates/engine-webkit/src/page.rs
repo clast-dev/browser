@@ -11,7 +11,7 @@ use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
     ALT, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions, InspectTarget,
-    Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SelectedOption,
+    Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink, SelectedOption,
     describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
@@ -704,6 +704,13 @@ pub(super) fn evaluate(
     finish: impl FnOnce(Result<String>) + 'static,
 ) {
     evaluate_script(view, &dom_call(operation, &argument), finish);
+}
+
+/// The OpenSearch description `view`'s page links to.
+pub fn search_link(view: &WKWebView, finish: impl FnOnce(Option<SearchLink>) + 'static) {
+    evaluate_script(view, SearchLink::SCRIPT, move |result| {
+        finish(result.ok().and_then(|result| SearchLink::parse(&result)));
+    });
 }
 
 /// The DOM script's call of `operation` with `argument`, a JSON value.

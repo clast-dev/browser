@@ -129,7 +129,13 @@ impl Shell {
     }
 
     pub fn clear_history(&mut self, range: Range, cx: &mut Context<Self>) {
-        self.history_command(HistoryCommand::Clear(range.since(unix_ms())), cx);
+        let since = range.since(unix_ms());
+        if let Some(dir) = &self.preferences
+            && let Err(error) = crate::search_engines::forget_found(dir, since)
+        {
+            self.error = Some(error);
+        }
+        self.history_command(HistoryCommand::Clear(since), cx);
     }
 
     /// Reads the list again for the current search; nothing while closed.

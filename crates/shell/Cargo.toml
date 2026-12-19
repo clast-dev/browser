@@ -14,6 +14,7 @@ clast-browser-import.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-movie.workspace = true
 png.workspace = true
+roxmltree = "=0.21.3"
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::settings::Key;
 use clast_browser_sdk::{Client, Endpoint, Tab};
+use clast_browser_shell::search_engines;
 use clast_browser_shell::settings::Section;
 use clast_browser_shell::settings_search::Target;
 use clast_browser_shell::{Shell, open_shell};
@@ -31,19 +32,29 @@ use tokio::net::TcpListener;
 async fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let origin = base.clone();
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
+            let origin = origin.clone();
             tokio::spawn(async move {
                 let mut request = BufReader::new(&mut client);
                 let mut line = String::new();
                 request.read_line(&mut line).await.unwrap();
-                let title = match line.split_whitespace().nth(1) {
+                let path = line.split_whitespace().nth(1);
+                let title = match path {
                     Some("/atlas") => "Atlas field notes",
+                    Some("/find?q=quiet%20trails") => "Guide results",
                     _ => "Local travel guide",
                 };
-                let body = format!(
-                    "<!doctype html><title>{title}</title><main style='font:20px system-ui;padding:72px 28px;color:#23334c'><h1>{title}</h1><p>A page from the local guide.</p></main>"
-                );
+                let body = if path == Some("/opensearch.xml") {
+                    format!(
+                        "<OpenSearchDescription xmlns='http://a9.com/-/spec/opensearch/1.1/'><ShortName>Trail guide</ShortName><Url type='text/html' template='{origin}/find?q={{searchTerms}}'/></OpenSearchDescription>"
+                    )
+                } else {
+                    format!(
+                        "<!doctype html><title>{title}</title><link rel='search' type='application/opensearchdescription+xml' href='/opensearch.xml'><main style='font:20px system-ui;padding:72px 28px;color:#23334c'><h1>{title}</h1><p>A page from the local guide.</p></main>"
+                    )
+                };
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -811,6 +822,59 @@ async fn check(
         },
     )
     .await;
+
+    // The pages above link to a description of the site's search.
+    let state = socket.parent().unwrap();
+    let guide = format!("{base}/find?q=%s");
+    wait_for(cx, "the site's search to be listed, not enabled", |_| {
+        let engines = search_engines::load(state).unwrap();
+        let found = engines.iter().find(|e| e.fields.url == guide)?;
+        assert_eq!(found.fields.name, "Trail guide");
+        assert!(matches!(found.state, search_engines::State::Found(_)));
+        assert_eq!(engines.len(), 1, "one site is listed once");
+        Some(())
+    })
+    .await;
+    env.type_settings(cx, "search engines");
+    enter(window);
+    wait_for(cx, "the engine list to be marked", |cx| {
+        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+            == Some((Section::Search, Target::Engines)))
+        .then_some(())
+    })
+    .await;
+    capture(cx, window, "settings-search-engines").await;
+    search_engines::enable(state, &guide).unwrap();
+    let fields = search_engines::Fields {
+        name: "Trail guide".into(),
+        url: guide.clone(),
+        keyword: "guide".into(),
+        suggest: String::new(),
+    };
+    search_engines::save(state, Some(&guide), &fields).unwrap();
+    click_at(&env.chrome, 100., foot);
+    wait_for(cx, "Back to tabs after the engine list", |cx| {
+        (!cx.read_entity(&env.shell, |shell, _| shell.settings_are_open())).then_some(())
+    })
+    .await;
+    env.focus_address(cx).await;
+    env.type_address(cx, "gui");
+    wait_for(cx, "the keyword as the first suggestion", |_| {
+        (row_labels(&env.chrome).first()?.get(1)? == "guide").then_some(())
+    })
+    .await;
+    capture(cx, window, "search-keyword-offer").await;
+    key(window, "\t", 48, Mods::empty());
+    wait_for(cx, "Tab to accept the keyword", |cx| {
+        cx.read_entity(&env.shell, |shell, cx| shell.address_text(cx).is_empty())
+            .then_some(())
+    })
+    .await;
+    env.type_address(cx, "quiet trails");
+    capture(cx, window, "search-keyword-chip").await;
+    enter(window);
+    let results = format!("{base}/find?q=quiet%20trails");
+    env.wait_for_page(cx, &results, "Guide results").await;
     println!("ok native_address_suggestions_support_keyboard_and_mouse");
 }
 

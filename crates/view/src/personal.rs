@@ -9,8 +9,8 @@ use std::sync::Arc;
 pub mod webkit;
 
 pub use clast_browser_engine::{
-    Bounds, DriveInput, Driven, EngineError, FrameStream, Popup, TabEvent, TabEventKind, TabId,
-    TabInfo,
+    Bounds, DriveInput, Driven, EngineError, FrameStream, LoadState, Popup, SearchLink, TabEvent,
+    TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine::{Context, Engine, Result as EngineResult};
 use clast_browser_engine_chromium::{
@@ -39,6 +39,10 @@ impl PersonalContext {
 
     pub async fn tab_info(&self, tab: &TabId) -> EngineResult<TabInfo> {
         self.0.tab_info(tab).await
+    }
+
+    pub async fn search_link(&self, tab: &TabId) -> EngineResult<Option<SearchLink>> {
+        self.0.search_link(tab).await
     }
 
     /// The streamed view has no native dialog sheet. Never approve a prompt

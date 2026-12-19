@@ -21,7 +21,7 @@ use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame}
 use super::theme::{native_color, set_layer_color};
 use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
 use crate::address_prefix::{self, Prefix};
-use crate::search::search_engine;
+use crate::search_engines::Engines;
 use crate::settings;
 use crate::settings_search::Target;
 use crate::suggest::{self, Remote, Suggestion};
@@ -36,7 +36,7 @@ pub(super) struct AddressSuggestions {
 
 struct Edit {
     text: String,
-    engine: String,
+    engines: Engines,
     history: Vec<HistoryEntry>,
     queries: Vec<String>,
     rows: Vec<Suggestion>,
@@ -54,11 +54,11 @@ impl Edit {
         frame: &Frame,
         home: bool,
         preferences: Option<&std::path::Path>,
-        prefix: Option<Prefix>,
+        prefix: Option<&Prefix>,
     ) {
         let selected = self.selected.map(|index| &self.rows[index]);
         let mut rows = if let Some(prefix) = prefix {
-            suggest::prefixed(prefix, &self.text)
+            suggest::prefixed(prefix, &self.text, &self.queries)
         } else {
             suggest::merge(
                 &self.text,
@@ -66,7 +66,7 @@ impl Edit {
                 frame.active().filter(|_| !home).map(|tab| &tab.tab),
                 &self.history,
                 &self.queries,
-                &self.engine,
+                &self.engines,
                 unix_ms(),
             )
         };
@@ -207,21 +207,25 @@ impl Shell {
         };
 
         let preferences = self.preferences.as_deref();
-        let engine = search_engine(preferences);
-        let prefix = self.address_suggestions.prefix;
-        // A prefixed edit has its own destination and does not ask history or the search engine.
-        let mixed = prefix.is_none() && address_prefix::parse(&text).is_none();
-        let endpoint = if mixed {
-            suggest::endpoint(&engine, suggest::suggestions_on(preferences))
-        } else {
-            None
+        let engines = Engines::read(preferences);
+        let chip = self.address_suggestions.prefix.clone();
+        // A prefixed edit has its own destination and does not ask history or the default engine.
+        let (prefix, query) = match &chip {
+            Some(prefix) => (Some(prefix.clone()), text.as_ref()),
+            None => address_prefix::parse(&text, &engines.active)
+                .map_or((None, text.as_ref()), |(prefix, rest)| (Some(prefix), rest)),
         };
+        let endpoint = suggest::suggestions_template(
+            &engines,
+            prefix.as_ref(),
+            suggest::suggestions_on(preferences),
+        );
         let mut remote = endpoint
             .zip(cx.try_global::<Installed>())
-            .map(|(url, runtime)| Remote::new(Some(url.into()), runtime.0.clone()));
+            .map(|(url, runtime)| Remote::new(Some(url), runtime.0.clone()));
         let remote_task = remote
             .as_mut()
-            .and_then(|remote| remote.request(&text))
+            .and_then(|remote| remote.request(query))
             .map(|task| {
                 cx.spawn_in(window, async move |shell, cx| {
                     if let Ok(queries) = task.await {
@@ -234,7 +238,7 @@ impl Shell {
                 })
             });
 
-        let history_task = mixed.then(|| {
+        let history_task = prefix.is_none().then(|| {
             let actions = self.actions.clone();
             let query = text.trim().to_owned();
             cx.spawn_in(window, async move |shell, cx| {
@@ -260,7 +264,7 @@ impl Shell {
         });
         let mut edit = Edit {
             text: text.to_string(),
-            engine,
+            engines,
             history: Vec::new(),
             queries: Vec::new(),
             rows: Vec::new(),
@@ -269,7 +273,7 @@ impl Shell {
             _remote_task: remote_task,
             _remote: remote,
         };
-        edit.merge(&self.frame, self.home.is_some(), preferences, prefix);
+        edit.merge(&self.frame, self.home.is_some(), preferences, chip.as_ref());
         self.address_suggestions.edit = Some(edit);
         cx.notify();
     }
@@ -301,7 +305,7 @@ impl Shell {
                 &self.frame,
                 self.home.is_some(),
                 self.preferences.as_deref(),
-                self.address_suggestions.prefix,
+                self.address_suggestions.prefix.as_ref(),
             );
             if edit.rows.is_empty()
                 && let Some(overlay) = &self.address_suggestions.overlay
@@ -331,7 +335,7 @@ impl Shell {
                 edit.rows.get(index)
             });
             if let Some(Suggestion::Prefix(prefix)) = row {
-                self.accept_address_prefix(*prefix, window, cx);
+                self.accept_address_prefix(prefix.clone(), window, cx);
                 return true;
             }
             return false;
@@ -344,7 +348,12 @@ impl Shell {
         if key == "backspace" {
             return false;
         }
-        if !chip && address_prefix::parse(&value).is_none() && self.home_key(key, window, cx) {
+        let prefixed = chip || {
+            let edit = self.address_suggestions.edit.as_ref();
+            let engines = edit.map_or(&[][..], |edit| &edit.engines.active);
+            address_prefix::parse(&value, engines).is_some()
+        };
+        if !prefixed && self.home_key(key, window, cx) {
             return true;
         }
         let Some(edit) = &mut self.address_suggestions.edit else {
@@ -428,13 +437,14 @@ impl Shell {
                 }
             }
             Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
+                self.address_suggestions.prefix = None;
                 self.submit_address_url(url.clone(), &value, window, cx);
             }
             Suggestion::Setting { entry, .. } => {
                 self.restore_address(window, cx);
                 self.jump_to_setting(entry, window, cx);
             }
-            Suggestion::Prefix(prefix) => self.accept_address_prefix(*prefix, window, cx),
+            Suggestion::Prefix(prefix) => self.accept_address_prefix(prefix.clone(), window, cx),
         }
     }
 
@@ -709,6 +719,10 @@ impl Overlay {
             // SAFETY: NSView's designated initializer with a valid frame.
             let row: Retained<Row> = unsafe { msg_send![super(row), initWithFrame: frame] };
             round_corners(&row, f64::from(f32::from(theme::RADIUS_XS)));
+            let description = match suggestion {
+                Suggestion::Prefix(prefix) => prefix.description(),
+                _ => String::new(),
+            };
             let (kind, title, detail, checked) = match suggestion {
                 Suggestion::Tab { title, url, .. } => ("Tab", title.as_str(), url.as_str(), None),
                 Suggestion::History { title, url } => {
@@ -719,7 +733,7 @@ impl Overlay {
                     ("Settings", entry.title.as_str(), entry.hint, *checked)
                 }
                 Suggestion::Prefix(prefix) => {
-                    ("Prefix", prefix.label(), prefix.description(), None)
+                    ("Prefix", prefix.label(), description.as_str(), None)
                 }
             };
             let title = if title.is_empty() { detail } else { title };
@@ -873,7 +887,7 @@ mod tests {
         cx.run_until_parked();
         let chip = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| shell.address_suggestions.prefix)
+                .update(cx, |shell, _, _| shell.address_suggestions.prefix.clone())
                 .unwrap()
         };
         let keys = |cx: &mut TestAppContext, keys: &str| {
@@ -1013,6 +1027,75 @@ mod tests {
         submit(cx, "wk: two words");
         assert!(
             matches!(next_browser(&mut commands), Some(Action::OpenUrl(url)) if url == "https://www.google.com/search?q=two%20words")
+        );
+    }
+
+    #[gpui::test]
+    fn a_keyword_searches_its_engine_in_the_tab_shown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let videos = crate::search_engines::Fields {
+            name: "Videos".into(),
+            url: "https://videos.example/find?q=%s".into(),
+            keyword: "yt".into(),
+            suggest: String::new(),
+        };
+        crate::search_engines::save(dir.path(), None, &videos).unwrap();
+        let (window, mut commands) = address_window(cx, dir.path());
+        let (tx, mut requests) = mpsc::channel(8);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.personal.connect((tx, runtime.spawn(async {})), cx);
+            })
+            .unwrap();
+        let submitted = |commands: &mut mpsc::Receiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+                Command::Browser(Action::Submit(_, url)) => Some(url),
+                _ => None,
+            })
+        };
+        let chip = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let prefix = shell.address_suggestions.prefix.as_ref()?;
+                    Some(prefix.chip().to_owned())
+                })
+                .unwrap()
+        };
+        let found = Some("https://videos.example/find?q=big%20cats".to_owned());
+        type_address(window, cx, "YT big cats");
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(submitted(&mut commands), found);
+
+        type_address(window, cx, "yt");
+        cx.simulate_keystrokes(window.into(), "tab");
+        cx.run_until_parked();
+        assert_eq!(chip(cx).as_deref(), Some("Videos"));
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(submitted(&mut commands), None, "no query yet");
+        assert_eq!(chip(cx).as_deref(), Some("Videos"));
+        type_address(window, cx, "big cats");
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(submitted(&mut commands), found);
+        assert_eq!(chip(cx), None);
+
+        window
+            .update(cx, |shell, window, cx| {
+                shell.personal_reply(personal::Reply::Opened(Tab("personal".into())), window, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(personal::Request::Show(_))
+        ));
+        type_address(window, cx, "yt big cats");
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        assert!(
+            matches!(requests.try_recv(), Ok(personal::Request::Navigate(Action::Submit(_, url))) if Some(&url) == found.as_ref())
         );
     }
 
