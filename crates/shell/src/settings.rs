@@ -3,6 +3,7 @@
 //! The files stay the source of truth: every read goes to them, and every
 //! write goes through the same checks as `clast-browser config set`.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use clast_browser_cursor::presets::{self, Library};
@@ -272,7 +273,7 @@ pub fn key_hint(key: Key) -> &'static str {
         | Key::SearchSuggest
         | Key::HistoryRecordAgents => "on or off",
         Key::JournalRecord => "all or off",
-        Key::PortRange => "Like 3000-9999",
+        Key::PortRange => "Ports and ranges, like 8080 or 3000-3999",
         Key::SearchEngine => "google, duckduckgo, bing, brave, kagi, ecosia or a URL with %s",
     }
 }
@@ -370,6 +371,50 @@ pub fn service_rows(
 /// it was.
 pub fn set_service(state_dir: &Path, key: Key, text: &str) -> Result<(), String> {
     settings::set(state_dir, key.name(), text.trim()).map_err(|e| e.to_string())
+}
+
+/// The ports and ranges `newtab.port_range` lists, as they were written.
+pub fn port_items(value: &str) -> Vec<&str> {
+    value.split(',').map(str::trim).collect()
+}
+
+fn ports(state_dir: &Path) -> Result<String, String> {
+    let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
+    let value = file.get(Key::PortRange);
+    Ok(value.unwrap_or(Key::PortRange.default_text()).to_owned())
+}
+
+/// Adds a port or a range, or several, to the list.
+pub fn add_ports(state_dir: &Path, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    let added = settings::parse_ports(text)
+        .map_err(|_| "Enter a port from 1 to 65535 or a range, like 8080 or 3000-3999")?;
+    let value = ports(state_dir)?;
+    let listed = settings::parse_ports(&value)?;
+    let has = |range: &RangeInclusive<u16>| {
+        listed
+            .iter()
+            .any(|l| l.contains(range.start()) && l.contains(range.end()))
+    };
+    if added.iter().all(has) {
+        return Err(format!("{text} is already in the list"));
+    }
+    let items = [port_items(&value), port_items(text)].concat();
+    set_service(state_dir, Key::PortRange, &items.join(", "))
+}
+
+/// Takes one item, as [`port_items`] gives it, off the list. The last one
+/// stays: the list is never empty, and the scan has its own switch.
+pub fn remove_ports(state_dir: &Path, item: &str) -> Result<(), String> {
+    let value = ports(state_dir)?;
+    let mut items = port_items(&value);
+    if let Some(at) = items.iter().position(|listed| *listed == item)
+        && items.len() > 1
+    {
+        items.remove(at);
+        set_service(state_dir, Key::PortRange, &items.join(", "))?;
+    }
+    Ok(())
 }
 
 pub fn cursor_path(state_dir: &Path) -> PathBuf {
@@ -638,6 +683,38 @@ mod tests {
         let mut all: Vec<_> = Key::ALL.iter().collect();
         all.sort_by_key(|k| k.name());
         assert_eq!(shown, all);
+    }
+
+    #[test]
+    fn ports_are_added_to_and_removed_from_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let listed = || {
+            let file = settings::File::read(state).unwrap();
+            file.get(Key::PortRange).map(str::to_owned)
+        };
+        // The first change keeps the default it adds to.
+        add_ports(state, " 80 ").unwrap();
+        assert_eq!(listed().as_deref(), Some("3000-9999, 80"));
+        add_ports(state, "9000-10000,443").unwrap();
+        assert_eq!(listed().as_deref(), Some("3000-9999, 80, 9000-10000, 443"));
+
+        for (text, why) in [
+            ("5173", "already in the list"),
+            ("3000-3999, 80", "already in the list"),
+            ("9999-10000", "already in the list"),
+            ("70000", "Enter a port"),
+            ("web", "Enter a port"),
+        ] {
+            let error = add_ports(state, text).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+        }
+        for item in ["3000-9999", "9000-10000", "5173", "80"] {
+            remove_ports(state, item).unwrap();
+        }
+        assert_eq!(listed().as_deref(), Some("443"));
+        remove_ports(state, "443").unwrap();
+        assert_eq!(listed().as_deref(), Some("443"), "never empty");
     }
 
     #[test]
