@@ -26,7 +26,7 @@ const MAX_WIDTH: f32 = 420.;
 /// The width a wide sidebar leaves for the toolbar and the page.
 const CONTENT_WIDTH: f32 = 400.;
 /// The least it leaves them, even when that makes the sidebar narrow.
-const LEAST_CONTENT_WIDTH: f32 = 320.;
+const LEAST_CONTENT_WIDTH: f32 = 360.;
 /// The band at the sidebar's edge that resizes it.
 const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;

@@ -146,7 +146,8 @@ gpui_kit_assets::icon_assets!(
         Server,
         SquareMousePointer,
         StickyNote,
-        Users
+        Users,
+        Video
     ]
 );
 
@@ -3984,7 +3985,7 @@ mod tests {
         // The smallest default window keeps its toolbar.
         window.simulate_resize(gpui::size(px(700.), px(640.)));
         window.run_until_parked();
-        assert_eq!(width(window).round(), 220., "leaves 320 points of 150%");
+        assert_eq!(width(window).round(), 160., "leaves 360 points of 150%");
         window.simulate_resize(gpui::size(px(1920.), px(1080.)));
         window.run_until_parked();
         assert_eq!(width(window), 360., "the chosen width comes back");

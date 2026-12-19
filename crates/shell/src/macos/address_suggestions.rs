@@ -816,7 +816,8 @@ fn label(
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     label.setFrame(NSRect::new(
         NSPoint::new(x * scale, y * scale),
-        NSSize::new(width * scale, 16. * scale),
+        // The field's 4 points of inset do not scale with its text.
+        NSSize::new((width * scale + 4. * (1. - scale)).ceil(), 16. * scale),
     ));
     view.addSubview(&label);
 }

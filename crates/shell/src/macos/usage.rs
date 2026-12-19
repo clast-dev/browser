@@ -591,11 +591,21 @@ impl Shell {
             })
     }
 
+    /// Whether the toolbar is at least this wide at an interface size of 100%.
+    fn toolbar_spans(&self, points: f32) -> bool {
+        self.viewport.is_none_or(|viewport| {
+            f32::from(viewport.width) - self.sidebar_width() >= points * theme::scale()
+        })
+    }
+
     /// Whether the toolbar has room for more than the address and its buttons.
     pub(super) fn toolbar_has_room(&self) -> bool {
-        self.viewport.is_none_or(|viewport| {
-            f32::from(viewport.width) - self.sidebar_width() >= 480. * theme::scale()
-        })
+        self.toolbar_spans(480.)
+    }
+
+    /// Whether the toolbar also has room for a button with a text.
+    pub(super) fn toolbar_fits_text(&self) -> bool {
+        self.toolbar_spans(540.)
     }
 
     pub(super) fn usage_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

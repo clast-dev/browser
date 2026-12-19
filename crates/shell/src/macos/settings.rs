@@ -229,6 +229,11 @@ fn saves(ui: &mut SettingsUi, id: &str, event: &InputEvent) -> bool {
     }
 }
 
+/// Never narrower than at 100%, which the cursor's sample pages need.
+fn page_width() -> gpui::Pixels {
+    theme::ui(640.).max(px(640.))
+}
+
 fn section_icon(section: Section) -> IconName {
     match section {
         Section::Tabs => IconName::PanelsTopLeft,
@@ -957,7 +962,7 @@ impl Shell {
         let pinned = preview.map(|cursor| {
             div()
                 .flex_shrink_0()
-                .max_w(theme::ui(640.))
+                .max_w(page_width())
                 .flex()
                 .flex_col()
                 .gap(theme::ui(10.))
@@ -981,7 +986,7 @@ impl Shell {
             .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clear_settings_mark(cx)))
             .child(
                 div()
-                    .max_w(theme::ui(640.))
+                    .max_w(page_width())
                     .flex()
                     .flex_col()
                     .gap_4()

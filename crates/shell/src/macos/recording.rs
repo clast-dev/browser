@@ -197,9 +197,19 @@ impl Shell {
     }
 
     pub(super) fn record_button(&self, tab: Tab, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = self.toolbar_fits_text();
         let button = Button::new("record-element")
-            .small()
-            .label("Record element")
+            .map(|button| {
+                if text {
+                    button.small().label("Record element")
+                } else {
+                    button
+                        .ghost()
+                        .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+                        .icon(IconName::Video)
+                        .accessibility_label("Record element")
+                }
+            })
             .disabled(
                 !self.can_act() || !self.recording.status.is_empty() || self.watched().is_some(),
             )
@@ -216,7 +226,11 @@ impl Shell {
             }));
         hinted(
             "record-element-hint",
-            "Private MOV or animated PNG · no audio · up to 60 seconds",
+            if text {
+                "Private MOV or animated PNG · no audio · up to 60 seconds"
+            } else {
+                "Record element: private MOV or animated PNG · no audio · up to 60 seconds"
+            },
             Place::Toolbar,
             button,
         )
