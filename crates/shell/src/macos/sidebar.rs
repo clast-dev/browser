@@ -359,7 +359,9 @@ impl Shell {
             ),
         ];
         self.show_menu(items, at, window, cx, |shell, index, cx| match index {
-            0 => shell.open_webkit_tab(cx),
+            0 => {
+                shell.open_webkit_tab(cx);
+            }
             _ => shell.open_personal(cx),
         });
     }
