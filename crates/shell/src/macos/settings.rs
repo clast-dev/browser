@@ -46,6 +46,8 @@ pub(super) use updates::app_updates;
 const POLL: Duration = Duration::from_secs(1);
 const ROW_HEIGHT: f32 = 30.;
 const CONTROL_WIDTH: f32 = 180.;
+/// The least window height at which the cursor preview stays in view.
+const PINNED_PREVIEW: f32 = 600.;
 
 pub(super) struct SettingsUi {
     state_dir: PathBuf,
@@ -520,7 +522,15 @@ impl Shell {
                             });
                         }
                         // The value label follows the thumb.
-                        SliderEvent::Change(_) => cx.notify(),
+                        SliderEvent::Change(_) => {
+                            if let Some(ui) = &shell.settings {
+                                let saved = ui.cursor.clone().unwrap_or_default();
+                                let settings = preview::shown(ui, saved, cx);
+                                ui.preview
+                                    .update(cx, |preview, _| preview.show(knob.name, &settings));
+                            }
+                            cx.notify();
+                        }
                     },
                 ));
                 (knob, slider)
@@ -542,7 +552,9 @@ impl Shell {
                         }
                     }
                     if ui.section == Section::AgentCursor
-                        && ui.preview.update(cx, |preview, _| preview.refresh_motion())
+                        && ui.preview.update(cx, |preview, _| {
+                            preview.refresh_motion() || (window.is_visible() && preview.stalled())
+                        })
                     {
                         cx.notify();
                     }
@@ -682,13 +694,15 @@ impl Shell {
         true
     }
 
-    /// Settings, target and playback time of the last rendered preview frame.
+    /// What sample page `index` of the cursor preview last drew: the
+    /// settings, the cursor's place and, while it plays, its round's time.
     #[doc(hidden)]
     pub fn cursor_preview_frame(
         &self,
+        index: usize,
         cx: &gpui::App,
-    ) -> Option<(CursorSettings, [f32; 2], Option<f64>)> {
-        self.settings.as_ref()?.preview.read(cx).drawn()
+    ) -> Option<(CursorSettings, Option<[f32; 2]>, Option<f64>)> {
+        self.settings.as_ref()?.preview.read(cx).drawn(index)
     }
 
     fn set_login(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -730,9 +744,6 @@ impl Shell {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
             ui.mark = None;
-            if section != Section::AgentCursor {
-                ui.preview.update(cx, |preview, _| preview.stop());
-            }
             if section != Section::Passwords {
                 // Shown passwords stay only while their section is open.
                 ui.passwords = None;
@@ -887,12 +898,33 @@ impl Shell {
     }
 
     /// The selected section's controls, over the hidden page.
-    pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn settings_page(&self, height: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let Some(ui) = &self.settings else {
             return div().into_any_element();
         };
         let section = ui.section;
         let query = ui.search.read(cx).value();
+        // The cursor preview stays in view above its settings when that
+        // leaves them enough room.
+        let preview = (section == Section::AgentCursor
+            && query.trim().is_empty()
+            && height >= px(PINNED_PREVIEW))
+        .then(|| ui.cursor.as_ref().ok())
+        .flatten();
+        let pinned = preview.map(|cursor| {
+            div()
+                .flex_shrink_0()
+                .max_w(px(640.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .px(px(28.))
+                .pt(px(16.))
+                .pb(px(4.))
+                .child(Self::cursor_heading(ui, cx))
+                .child(preview::panel(ui, *cursor, cx))
+        });
+        let is_pinned = pinned.is_some();
         let page = div()
             .id("settings-page")
             .absolute()
@@ -915,6 +947,9 @@ impl Shell {
                     .map(|page| {
                         if !query.trim().is_empty() {
                             return page.child(self.settings_search_results(&query, cx));
+                        }
+                        if is_pinned {
+                            return page.pt_3().child(self.cursor_controls(ui, cx));
                         }
                         page.child(
                             ui.mark_row(
@@ -948,7 +983,15 @@ impl Shell {
                             } else if section == Section::Passwords {
                                 page.child(self.passwords_controls(ui, cx))
                             } else if section == Section::AgentCursor {
-                                page.child(self.cursor_controls(ui, cx))
+                                page.children(ui.cursor.as_ref().ok().map(|cursor| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.))
+                                        .child(div().flex().child(preview::play_button(ui, cx)))
+                                        .child(preview::panel(ui, *cursor, cx))
+                                }))
+                                .child(self.cursor_controls(ui, cx))
                             } else if section == Section::Agents {
                                 page.child(self.agent_apps_card(ui, cx))
                                     .child(self.service_controls(ui, section, cx))
@@ -962,7 +1005,38 @@ impl Shell {
                         })
                     }),
             );
-        page.into_any_element()
+        let Some(pinned) = pinned else {
+            return page.into_any_element();
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .rounded(theme::RADIUS_MD)
+            .bg(theme::SURFACE)
+            .child(pinned)
+            .child(div().relative().flex_1().min_h_0().child(page))
+            .into_any_element()
+    }
+
+    /// The section's title with the preview's button, in one row.
+    fn cursor_heading(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
+        ui.mark_row(
+            Target::Section,
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(28.))
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(theme::FG)
+                        .child(Section::AgentCursor.label()),
+                )
+                .child(preview::play_button(ui, cx)),
+        )
     }
 
     fn address_prefixes(ui: &SettingsUi) -> AnyElement {
@@ -1425,7 +1499,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_4()
-            .child(preview::panel(ui, *cursor, cx))
             .child(self.preset_card(ui, cursor, cx))
             .child(card().child(size).child(tint).child(motion))
             .child(

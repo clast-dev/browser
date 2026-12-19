@@ -768,53 +768,112 @@ async fn agent_cursor_follows_the_view(
         (settings.visibility.size_px > 40.).then_some(settings.visibility.size_px)
     })
     .await;
-    let preview =
-        |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.cursor_preview_frame(cx));
-    wait_for(cx, "the preview to render the saved size", |cx| {
-        let (settings, _, elapsed) = preview(cx)?;
-        (settings.visibility.size_px == written && elapsed.is_none()).then_some(())
-    })
-    .await;
-    capture(cx, &native, "settings-agent-cursor").await;
-    let before_target = preview(cx).unwrap().1;
-    click(chrome, 240., 158.);
-    wait_for(cx, "a still placed on the light surface", |cx| {
-        let (_, target, elapsed) = preview(cx)?;
-        (target != before_target && target[0] < 60. && elapsed.is_none()).then_some(())
-    })
-    .await;
-    assert!(overlay.isHidden());
-    capture(cx, &native, "cursor-preview-light").await;
-    let left = chrome.bounds().size.width - 544.;
-    click(chrome, left + 460., 212.);
-    wait_for(cx, "a still on the busy surface", |cx| {
-        (preview(cx)?.1[0] > 400.).then_some(())
-    })
-    .await;
+    let preview = |cx: &mut AsyncApp, page: usize| {
+        cx.read_entity(shell, |shell, cx| shell.cursor_preview_frame(page, cx))
+    };
     // SAFETY: the same main-thread accessibility preference as the overlay.
     let reduced: bool = unsafe {
         let workspace: Retained<objc2::runtime::AnyObject> =
             objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
         objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
     };
-    click(chrome, left + 22., 278.);
-    if reduced {
-        delay(cx, Duration::from_millis(100)).await;
-        assert!(preview(cx).unwrap().2.is_none());
-    } else {
-        wait_for(cx, "a moving preview", |cx| preview(cx)?.2).await;
-        click(chrome, left + 78., 278.);
-        delay(cx, Duration::from_millis(250)).await;
-        let paused = preview(cx).unwrap().2.unwrap();
-        delay(cx, Duration::from_millis(150)).await;
-        assert_eq!(preview(cx).unwrap().2, Some(paused));
-        capture(cx, &native, "cursor-preview-paused").await;
-        click(chrome, left + 78., 278.);
-        wait_for(cx, "playback to resume", |cx| {
-            (preview(cx)?.2? > paused).then_some(())
+    for page in 0..4 {
+        wait_for(cx, "each sample page to render the saved size", |cx| {
+            let (settings, _, playing) = preview(cx, page)?;
+            (settings.visibility.size_px == written && playing.is_some() != reduced).then_some(())
         })
         .await;
     }
+    capture(cx, &native, "settings-agent-cursor").await;
+    // In this low window the preview scrolls with its settings: the button,
+    // then two columns of pages 112 points high.
+    let (column, row) = (196., 164.);
+    click(chrome, column + 40., row + 30.);
+    wait_for(cx, "a cursor parked where the page was clicked", |cx| {
+        let (_, at, playing) = preview(cx, 0)?;
+        let [x, y] = at?;
+        (playing.is_none() && (x - 40.).abs() < 3. && (y - 30.).abs() < 3.).then_some(())
+    })
+    .await;
+    capture(cx, &native, "cursor-preview-parked").await;
+    if !reduced {
+        let before = preview(cx, 1).unwrap().2.unwrap();
+        wait_for(cx, "the other pages to go on", |cx| {
+            preview(cx, 1)?.2.filter(|time| *time != before).map(|_| ())
+        })
+        .await;
+        let play = (column + 22., 144.);
+        click(chrome, play.0, play.1);
+        wait_for(cx, "Play to let the parked cursor go on", |cx| {
+            preview(cx, 0)?.2.map(|_| ())
+        })
+        .await;
+        click(chrome, play.0, play.1);
+        // A frame under way may still arrive.
+        delay(cx, Duration::from_millis(400)).await;
+        let held = |cx: &mut AsyncApp| [0, 1, 2, 3].map(|page| preview(cx, page).unwrap().2);
+        let paused = held(cx);
+        delay(cx, Duration::from_millis(400)).await;
+        assert_eq!(held(cx), paused, "Pause holds every cursor");
+        click(chrome, play.0, play.1);
+        // A motion slider takes the pages to where they show it.
+        window
+            .update(cx, |_, window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.step_cursor_slider("motion.ripple_time", 60., window, cx)
+                })
+            })
+            .unwrap();
+        capture(cx, &native, "cursor-preview-ripple").await;
+    }
+    // The largest cursor still fits the pages of the narrowest window.
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.step_cursor_slider("visibility.size_px", 200., window, cx)
+            })
+        })
+        .unwrap();
+    let largest = clast_browser_cursor::Settings::knobs()
+        .find(|knob| knob.name == "size_px")
+        .unwrap()
+        .max;
+    wait_for(cx, "every page to render the largest cursor", |cx| {
+        (0..4)
+            .all(|page| {
+                preview(cx, page).is_some_and(|drawn| drawn.0.visibility.size_px == largest)
+            })
+            .then_some(())
+    })
+    .await;
+    capture(cx, &native, "cursor-preview-largest").await;
+    // A taller window keeps the preview above the settings as they scroll.
+    let low = native.contentView().unwrap().frame().size;
+    native.setContentSize(NSSize::new(960., 720.));
+    wait_for(cx, "the pages to take the wider window's size", |cx| {
+        // The low window's pages are 250 points wide.
+        click(chrome, column + 270., 140.);
+        let (_, at, _) = preview(cx, 0)?;
+        at.filter(|[x, _]| *x > 260.).map(|_| ())
+    })
+    .await;
+    capture(cx, &native, "cursor-preview-pinned").await;
+    native.setContentSize(low);
+    delay(cx, Duration::from_millis(200)).await;
+    window
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.step_cursor_slider("visibility.size_px", -200., window, cx);
+                shell.step_cursor_slider("visibility.size_px", 18., window, cx)
+            })
+        })
+        .unwrap();
+    let written = wait_for(cx, "the view to write the last size", |_| {
+        let json = std::fs::read_to_string(&file).ok()?;
+        let settings = clast_browser_cursor::Settings::from_json(&json).ok()?;
+        (settings.visibility.size_px < largest).then_some(settings.visibility.size_px)
+    })
+    .await;
     assert!(overlay.isHidden());
 
     // Back to the tabs: the next cursor draws with the new size, from the

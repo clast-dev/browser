@@ -1,92 +1,119 @@
+//! The live preview over the cursor's settings (#411): four sample pages,
+//! each with one cursor that repeats a scripted action, drawn by the
+//! renderer the real cursor uses. No page, screenshot permission or
+//! connection to a browser workspace is involved.
+
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clast_browser_cursor::{Backdrop, Renderer, Scene, Settings};
 use gpui::{Bounds, MouseButton, Pixels, RenderImage, canvas};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 
 use super::*;
-use crate::cursor_preview::sample;
+use crate::cursor_preview::{Moment, PAGE, PAGES, Page, parked};
+
+/// A longer gap between two frames is time the preview was not shown.
+const MAX_STEP: f64 = 0.1;
+/// How long a round shows the setting being changed before it may start
+/// over at that point.
+const PHASE: f64 = 1.2;
+/// Into the phase a still picture is taken from.
+const STILL_AT: f64 = 0.15;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Frame {
     settings: Settings,
     size: [u32; 2],
     scale: f32,
-    target: [f32; 2],
-    elapsed: Option<f64>,
-}
-
-// Each band is rendered into the very pixels the glass samples. No page,
-// screenshot permission or connection to a browser workspace is involved.
-fn surface(x: u32, y: u32, width: u32, scale: f32) -> [u8; 4] {
-    let band = x * 5 / width;
-    let x = (x as f32 / scale) as u32;
-    let y = (y as f32 / scale) as u32;
-    match band {
-        0 => [242, 243, 246, 255],
-        1 => [29, 33, 44, 255],
-        2 => [85, 49, 237, 255],
-        3 => {
-            // A repeating "Aa" type specimen.
-            const TYPE: [u16; 7] = [
-                0b01110000000,
-                0b10001000000,
-                0b10001001110,
-                0b11111000001,
-                0b10001001111,
-                0b10001010001,
-                0b10001001111,
-            ];
-            let ink = TYPE
-                .get((y / 2 % 10) as usize)
-                .is_some_and(|row| row & (1 << (13 - x / 2 % 14)) != 0);
-            if ink {
-                [44, 45, 54, 255]
-            } else {
-                [247, 241, 220, 255]
-            }
-        }
-        _ => [
-            [23, 45, 77, 255],
-            [39, 183, 162, 255],
-            [247, 137, 95, 255],
-            [252, 216, 115, 255],
-        ][((x / 10 + y / 12 + (x + y) / 18) % 4) as usize],
-    }
+    round: usize,
+    moment: Moment,
+    /// Seconds played so far, the idle breath's phase.
+    time: f64,
+    moving: bool,
 }
 
 struct Painter {
     renderer: Renderer,
+    /// Each round's page before and after its action, as RGBA.
+    pictures: Vec<[Vec<u8>; 2]>,
     background: Vec<u8>,
-    dimensions: Option<([u32; 2], f32)>,
-    start: Instant,
+    shown: Option<([u32; 2], f32, usize, f32, [f32; 2])>,
+}
+
+fn picture(png: &[u8]) -> Result<Vec<u8>, String> {
+    let broken = |error: png::DecodingError| error.to_string();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .map_err(broken)?;
+    let mut rgb = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .ok_or("a sample page is too large")?
+    ];
+    let info = reader.next_frame(&mut rgb).map_err(broken)?;
+    if (info.width, info.height, info.color_type) != (PAGE[0] * 2, PAGE[1] * 2, png::ColorType::Rgb)
+    {
+        return Err("a sample page has the wrong size".into());
+    }
+    Ok(rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|[r, g, b]| [*r, *g, *b, 255])
+        .collect())
 }
 
 impl Painter {
-    fn new() -> Result<Self, String> {
+    fn new(page: &Page) -> Result<Self, String> {
         Ok(Self {
             renderer: Renderer::new()?,
+            pictures: page
+                .rounds
+                .iter()
+                .map(|round| Ok([picture(round.before)?, picture(round.after)?]))
+                .collect::<Result<_, String>>()?,
             background: vec![],
-            dimensions: None,
-            start: Instant::now(),
+            shown: None,
         })
     }
 
-    fn draw(&mut self, frame: Frame) -> RenderImage {
+    /// The page at this moment, in the target's pixels.
+    fn compose(&self, page: &Page, frame: &Frame) -> Vec<u8> {
+        let [w, h] = frame.size;
+        let round = &page.rounds[frame.round];
+        let pictures = &self.pictures[frame.round];
+        let pixel = |side: usize, [x, y]: [f32; 2]| -> [u8; 4] {
+            let x = ((x * 2.) as u32).min(PAGE[0] * 2 - 1);
+            let y = ((y * 2.) as u32).min(PAGE[1] * 2 - 1);
+            let at = ((y * PAGE[0] * 2 + x) * 4) as usize;
+            pictures[side][at..at + 4].try_into().expect("four bytes")
+        };
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| [x, y]))
+            .flat_map(|at| {
+                let at = at.map(|v| (v as f32 + 0.5) / frame.scale);
+                let (side, from) = round.source(&frame.moment, at);
+                pixel(side, from)
+            })
+            .collect()
+    }
+
+    fn draw(&mut self, page: &Page, frame: Frame) -> RenderImage {
         let Frame {
             settings,
             size: [w, h],
             scale,
-            target,
-            elapsed,
+            round,
+            moment,
+            ..
         } = frame;
         let clip = [0., 0., w as f32, h as f32];
-        if self.dimensions != Some((frame.size, scale)) {
-            self.dimensions = Some((frame.size, scale));
-            self.background = (0..h)
-                .flat_map(|y| (0..w).flat_map(move |x| surface(x, y, w, scale)))
-                .collect();
+        let shown = (frame.size, scale, round, moment.done, moment.moved);
+        if self.shown != Some(shown) {
+            self.shown = Some(shown);
+            self.background = self.compose(page, &frame);
             self.renderer.set_backdrop(Some(Backdrop {
                 rect: clip,
                 width: w,
@@ -94,21 +121,25 @@ impl Painter {
                 rgba: self.background.clone(),
             }));
         }
-        let mut pose = sample(&settings, target, elapsed, false);
-        pose.at = pose.at.map(|v| v * scale);
-        pose.outline = pose
-            .outline
-            .map(|(rect, opacity)| (rect.map(|v| v * scale), opacity));
-        let scene = Scene {
-            time: self.start.elapsed().as_secs_f64(),
-            pose,
-            scale,
-            clip,
-        };
-        let mut pixels = if elapsed.is_none() {
-            self.renderer.still_image(w, h, &scene, &settings)
-        } else {
-            self.renderer.image(w, h, &scene, &settings)
+        let mut pixels = match moment.pose {
+            None => vec![0; self.background.len()],
+            Some(mut pose) => {
+                pose.at = pose.at.map(|v| v * scale);
+                pose.outline = pose
+                    .outline
+                    .map(|(rect, opacity)| (rect.map(|v| v * scale), opacity));
+                let scene = Scene {
+                    time: frame.time,
+                    pose,
+                    scale,
+                    clip,
+                };
+                if frame.moving {
+                    self.renderer.image(w, h, &scene, &settings)
+                } else {
+                    self.renderer.still_image(w, h, &scene, &settings)
+                }
+            }
         };
         for (pixel, bg) in pixels
             .as_chunks_mut::<4>()
@@ -138,30 +169,48 @@ pub(in crate::macos) fn reduced() -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Preview {
+struct Tile {
     painter: Option<Painter>,
     image: Option<Arc<RenderImage>>,
     last: Option<Frame>,
     busy: bool,
-    error: Option<String>,
     bounds: Option<Bounds<Pixels>>,
-    target: Option<[f32; 2]>,
-    started: Option<Instant>,
-    paused: Option<f64>,
-    dragging: bool,
+    round: usize,
+    /// Seconds into the round.
+    clock: f64,
+    played: f64,
+    ticked: Option<Instant>,
+    /// Where the person put the cursor, in the page's points.
+    parked: Option<[f32; 2]>,
+    /// Without motion, whether the clock names the picture to show.
+    probed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Preview {
+    tiles: [Tile; PAGES.len()],
+    error: Option<String>,
+    paused: bool,
+    dragging: Option<usize>,
     reduce_motion: bool,
 }
 
 impl Preview {
-    pub(super) fn drawn(&self) -> Option<(Settings, [f32; 2], Option<f64>)> {
-        self.last
-            .map(|frame| (frame.settings, frame.target, frame.elapsed))
+    /// What tile `index` last drew: the settings, the cursor's place and,
+    /// while it plays, the time in its round.
+    pub(super) fn drawn(&self, index: usize) -> Option<(Settings, Option<[f32; 2]>, Option<f64>)> {
+        let tile = self.tiles.get(index)?;
+        let frame = tile.last?;
+        let at = frame.moment.pose.map(|pose| pose.at);
+        Some((frame.settings, at, frame.moving.then_some(tile.clock)))
     }
 
     pub(super) fn new(window: &Window, cx: &mut Context<Self>) -> Self {
         cx.on_release_in(window, |preview, window, cx| {
-            if let Some(texture) = preview.image.take() {
-                cx.drop_image(texture, Some(window));
+            for tile in &mut preview.tiles {
+                if let Some(texture) = tile.image.take() {
+                    cx.drop_image(texture, Some(window));
+                }
             }
         })
         .detach();
@@ -178,42 +227,140 @@ impl Preview {
         changed
     }
 
-    pub(super) fn stop(&mut self) {
-        self.started = None;
-        self.paused = None;
+    /// Whether a tile should be moving but has not been drawn lately, as
+    /// after the window was covered.
+    pub(super) fn stalled(&self) -> bool {
+        !self.paused
+            && !self.reduce_motion
+            && self.tiles.iter().any(|tile| {
+                tile.parked.is_none()
+                    && !tile.busy
+                    && tile
+                        .ticked
+                        .is_some_and(|at| at.elapsed().as_secs_f64() > MAX_STEP)
+            })
     }
 
-    fn place(&mut self, point: gpui::Point<Pixels>) {
-        if let Some(bounds) = self.bounds {
-            let delta = point - bounds.origin;
-            self.target = Some([
-                (delta.x / bounds.size.width).clamp(0., 1.),
-                (delta.y / bounds.size.height).clamp(0., 1.),
-            ]);
-            self.stop();
+    fn idle(&self) -> bool {
+        self.paused || self.tiles.iter().any(|tile| tile.parked.is_some())
+    }
+
+    fn toggle(&mut self) {
+        if self.idle() {
+            self.paused = false;
+            for tile in &mut self.tiles {
+                tile.parked = None;
+            }
+        } else {
+            self.paused = true;
         }
     }
 
-    fn request(&mut self, frame: Frame, window: &Window, cx: &mut Context<Self>) {
-        if self.busy || self.error.is_some() || self.last == Some(frame) {
+    fn park(&mut self, index: usize, point: gpui::Point<Pixels>) {
+        let tile = &mut self.tiles[index];
+        if let Some(bounds) = tile.bounds {
+            let delta = point - bounds.origin;
+            tile.parked = Some([
+                f32::from(delta.x).clamp(0., f32::from(bounds.size.width)),
+                f32::from(delta.y).clamp(0., f32::from(bounds.size.height)),
+            ]);
+        }
+    }
+
+    /// Takes each page to where its round shows the motion setting `name`,
+    /// unless it is there already.
+    pub(super) fn show(&mut self, name: &str, settings: &Settings) {
+        for (tile, page) in self.tiles.iter_mut().zip(&PAGES) {
+            let Some((round, time)) = page.phase(name, settings) else {
+                continue;
+            };
+            let time = if self.paused || self.reduce_motion {
+                time + STILL_AT
+            } else {
+                time
+            };
+            let there = tile.round == round && (time..time + PHASE).contains(&tile.clock);
+            if tile.parked.is_none() && !there {
+                (tile.round, tile.clock, tile.probed) = (round, time, true);
+            }
+        }
+    }
+
+    /// Moves tile `index`'s clock to now and returns what it shows.
+    fn step(&mut self, index: usize, settings: &Settings) -> (Moment, bool) {
+        let (paused, still) = (self.paused, self.reduce_motion);
+        let (tile, page) = (&mut self.tiles[index], &PAGES[index]);
+        let now = Instant::now();
+        let gap = tile
+            .ticked
+            .replace(now)
+            .map_or(0., |before| (now - before).as_secs_f64());
+        let script = &page.rounds[tile.round].script;
+        if let Some(at) = tile.parked {
+            return (parked(at, settings), false);
+        }
+        if still && !tile.probed {
+            return (script.still(settings), false);
+        }
+        if !paused && !still {
+            tile.clock += gap.min(MAX_STEP);
+            tile.played += gap.min(MAX_STEP);
+        }
+        if let Some(moment) = script.at(settings, tile.clock) {
+            return (moment, !still);
+        }
+        tile.clock = 0.;
+        tile.round = (tile.round + 1) % page.rounds.len();
+        let script = &page.rounds[tile.round].script;
+        let start = script.at(settings, 0.);
+        (start.unwrap_or_else(|| script.still(settings)), !still)
+    }
+
+    fn request(
+        &mut self,
+        index: usize,
+        settings: Settings,
+        (size, scale): ([u32; 2], f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tiles[index].busy || self.error.is_some() {
             return;
         }
-        self.busy = true;
-        let painter = self.painter.take();
+        let (moment, moving) = self.step(index, &settings);
+        let tile = &mut self.tiles[index];
+        let frame = Frame {
+            settings,
+            size,
+            scale,
+            round: tile.round,
+            moment,
+            time: tile.played,
+            moving,
+        };
+        // A playing cursor that holds still has nothing new to draw, and
+        // its clock must still go on.
+        if tile.last == Some(frame) {
+            return;
+        }
+        tile.busy = true;
+        let painter = tile.painter.take();
         let job = cx.background_spawn(async move {
-            let mut painter = painter.map_or_else(Painter::new, Ok)?;
-            let image = painter.draw(frame);
+            let page = &PAGES[index];
+            let mut painter = painter.map_or_else(|| Painter::new(page), Ok)?;
+            let image = painter.draw(page, frame);
             Ok::<_, String>((painter, image))
         });
         cx.spawn_in(window, async move |preview, cx| {
             let result = job.await;
             let _ = preview.update_in(cx, |preview, window, cx| {
-                preview.busy = false;
+                let tile = &mut preview.tiles[index];
+                tile.busy = false;
                 match result {
                     Ok((painter, image)) => {
-                        preview.painter = Some(painter);
-                        preview.last = Some(frame);
-                        if let Some(old) = preview.image.replace(Arc::new(image)) {
+                        tile.painter = Some(painter);
+                        tile.last = Some(frame);
+                        if let Some(old) = tile.image.replace(Arc::new(image)) {
                             cx.drop_image(old, Some(window));
                         }
                     }
@@ -226,11 +373,8 @@ impl Preview {
     }
 }
 
-pub(super) fn panel(
-    ui: &SettingsUi,
-    mut settings: Settings,
-    cx: &mut Context<Shell>,
-) -> AnyElement {
+/// The settings the controls show, saved or not yet.
+pub(super) fn shown(ui: &SettingsUi, mut settings: Settings, cx: &gpui::App) -> Settings {
     for (knob, slider) in &ui.sliders {
         settings.set(knob, slider.read(cx).value().start());
     }
@@ -240,164 +384,134 @@ pub(super) fn panel(
     } else if let Ok(tint) = text.trim().parse() {
         settings.colour.tint = tint;
     }
+    settings
+}
+
+/// Stops all motion, or lets every cursor go on with its script.
+pub(super) fn play_button(ui: &SettingsUi, cx: &mut Context<Shell>) -> Button {
     let preview = ui.preview.clone();
     let state = preview.read(cx);
-    if let Some(error) = &state.error {
+    Button::new("cursor-play")
+        .small()
+        .label(if state.idle() { "Play" } else { "Pause" })
+        .disabled(state.reduce_motion && !state.idle())
+        .on_click(move |_, _, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.toggle();
+                cx.notify();
+            });
+        })
+}
+
+pub(super) fn panel(ui: &SettingsUi, settings: Settings, cx: &mut Context<Shell>) -> AnyElement {
+    if let Some(error) = &ui.preview.read(cx).error {
         return problem(format!("Preview unavailable: {error}"));
     }
-    let still = state.reduce_motion;
-    let playing = state.started.is_some() && !still;
-    let image = state.image.clone();
+    let settings = shown(ui, settings, cx);
+    let mut rows = div().flex().flex_col().gap_2();
+    for row in 0..PAGES.len() / 2 {
+        rows = rows.child(
+            div()
+                .flex()
+                .gap_2()
+                .children([0, 1].map(|column| tile(ui, row * 2 + column, settings, cx))),
+        );
+    }
+    rows.into_any_element()
+}
+
+fn tile(ui: &SettingsUi, index: usize, settings: Settings, cx: &mut Context<Shell>) -> AnyElement {
+    let preview = ui.preview.clone();
+    let image = preview.read(cx).tiles[index].image.clone();
     let loading = image.is_none();
-    let paused = state.paused.is_some();
     let handle = preview.clone();
     let area = canvas(
         move |bounds, window, cx| {
             let visible = window.is_visible() && window.content_mask().bounds.intersects(&bounds);
             let scale = window.scale_factor();
-            let handle = handle.clone();
             window.defer(cx, move |window, cx| {
                 handle.update(cx, |preview, cx| {
-                    preview.bounds = Some(bounds);
-                    if !visible || still {
-                        if preview.started.is_some() || preview.paused.is_some() {
-                            cx.notify();
-                        }
-                        preview.stop();
-                        if !visible {
-                            return;
-                        }
-                    }
+                    preview.tiles[index].bounds = Some(bounds);
                     let [w, h] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-                    if w <= 0. || h <= 0. {
+                    if !visible || w <= 0. || h <= 0. {
                         return;
                     }
-                    let [x, y] = preview.target.unwrap_or([0.46, 0.38]);
-                    let elapsed = preview
-                        .started
-                        .map(|start| start.elapsed().as_secs_f64())
-                        .or(preview.paused);
-                    if elapsed.is_some_and(|time| time >= 4.) {
-                        preview.stop();
-                    }
-                    preview.request(
-                        Frame {
-                            settings,
-                            size: [
-                                (w * scale).round().max(1.) as u32,
-                                (h * scale).round().max(1.) as u32,
-                            ],
-                            target: [x * w, y * h],
-                            scale,
-                            elapsed: elapsed.filter(|time| *time < 4.),
-                        },
-                        window,
-                        cx,
-                    );
+                    let size = [w, h].map(|side| (side * scale).round().max(1.) as u32);
+                    preview.request(index, settings, (size, scale), window, cx);
                 });
             });
         },
         move |bounds, _, window, _| {
             if let Some(image) = image {
-                let _ = window.paint_image(
-                    bounds,
-                    bounds,
-                    gpui::Corners::all(theme::RADIUS_SM),
-                    image,
-                    0,
-                    false,
-                );
+                let corners = gpui::Corners::all(theme::RADIUS_SM);
+                let _ = window.paint_image(bounds, bounds, corners, image, 0, false);
             }
         },
     )
     .size_full();
-    let move_to = preview.clone();
-    let drag = preview.clone();
-    let release = preview.clone();
-    let outside = preview.clone();
-    let replay = preview.clone();
+    let [down, drag, up, out] = [(); 4].map(|()| preview.clone());
     div()
-        .flex()
-        .flex_col()
-        .gap_2()
+        .id(("cursor-page", index))
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(PAGE[1] as f32))
+        .rounded(theme::RADIUS_SM)
+        .overflow_hidden()
+        .when(loading, |tile| {
+            tile.bg(theme::BG).child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .left_2()
+                    .text_color(theme::FG_2)
+                    .child("Preparing preview…"),
+            )
+        })
+        .child(area)
+        // Above the picture, so the dark page keeps an edge.
         .child(
             div()
-                .h(px(128.))
-                .w_full()
-                .relative()
-                .when(loading, |panel| {
-                    panel.child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .left_2()
-                            .text_color(theme::FG_2)
-                            .child("Preparing preview…"),
-                    )
-                })
-                .child(area)
-                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                    move_to.update(cx, |p, cx| {
-                        p.dragging = true;
-                        p.place(event.position);
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    release.update(cx, |p, _| p.dragging = false);
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                    outside.update(cx, |p, _| p.dragging = false);
-                })
-                .on_mouse_move(move |event, _, cx| {
-                    if event.pressed_button == Some(MouseButton::Left) && drag.read(cx).dragging {
-                        drag.update(cx, |p, cx| {
-                            p.place(event.position);
-                            cx.notify();
-                        });
-                    }
-                }),
+                .absolute()
+                .inset_0()
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .border_color(theme::LINE_STRONG),
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("cursor-replay")
-                        .small()
-                        .label("Replay")
-                        .disabled(still)
-                        .on_click(move |_, _, cx| {
-                            replay.update(cx, |p, cx| {
-                                p.paused = None;
-                                p.started = Some(Instant::now());
-                                cx.notify();
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("cursor-pause")
-                        .small()
-                        .label(if paused { "Resume" } else { "Pause" })
-                        .disabled(still || (!playing && !paused))
-                        .on_click(move |_, _, cx| {
-                            preview.update(cx, |p, cx| {
-                                if let Some(start) = p.started.take() {
-                                    p.paused = Some(start.elapsed().as_secs_f64());
-                                } else if let Some(time) = p.paused.take() {
-                                    p.started =
-                                        Some(Instant::now() - Duration::from_secs_f64(time));
-                                }
-                                cx.notify();
-                            })
-                        }),
-                )
-                .child(div().text_color(theme::FG_2).child(if still {
-                    "Reduce Motion is on. Click to place the cursor."
-                } else {
-                    "Drag to place the cursor. Replay moves and clicks here."
-                })),
+                .absolute()
+                .right(px(5.))
+                .bottom(px(5.))
+                .px(px(5.))
+                .rounded(theme::RADIUS_XS)
+                .bg(theme::BG)
+                .text_size(theme::TEXT_XS)
+                .text_color(theme::FG_2)
+                .child(PAGES[index].caption),
         )
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            down.update(cx, |preview, cx| {
+                preview.dragging = Some(index);
+                preview.park(index, event.position);
+                cx.notify();
+            });
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            up.update(cx, |preview, _| preview.dragging = None);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            out.update(cx, |preview, _| preview.dragging = None);
+        })
+        .on_mouse_move(move |event, _, cx| {
+            if event.pressed_button == Some(MouseButton::Left)
+                && drag.read(cx).dragging == Some(index)
+            {
+                drag.update(cx, |preview, cx| {
+                    preview.park(index, event.position);
+                    cx.notify();
+                });
+            }
+        })
         .into_any_element()
 }
