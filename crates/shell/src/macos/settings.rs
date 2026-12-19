@@ -28,10 +28,12 @@ use super::{Command, Shell, sidebar, theme};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 
+mod agent_updates;
 mod import;
 mod passwords;
 mod preview;
 mod updates;
+pub(super) use agent_updates::{AgentUpdates, agent_updates};
 pub(super) use import::ImportProgress;
 pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
@@ -243,7 +245,8 @@ impl Shell {
         let Some(ui) = &mut self.settings else {
             return;
         };
-        if ui.agents.busy {
+        // Once an update finishes, the window reads the agents again.
+        if ui.agents.busy || self.agent_updates.read(cx).running() {
             return;
         }
         ui.agents.busy = true;
@@ -265,6 +268,9 @@ impl Shell {
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
+                if let (Some((agent, _)), None) = (change, &error) {
+                    shell.agent_updates.update(cx, |u, _| u.forget(agent));
+                }
                 if let Some(ui) = &mut shell.settings {
                     ui.agents = AgentApps {
                         reports: Some(reports),
@@ -276,6 +282,14 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Shows what an update of the agents changed.
+    pub(super) fn agents_updated(&mut self, cx: &mut Context<Self>) {
+        if !self.agent_updates.read(cx).running() {
+            self.agent_apps(None, cx);
+        }
+        cx.notify();
     }
 
     /// Restart browser: stops the service, sparing only this window's own
@@ -918,18 +932,35 @@ impl Shell {
     /// One row for each coding agent: its state, and the changes it allows.
     fn agent_apps_card(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
         let apps = &ui.agents;
+        let updates = self.agent_updates.read(cx);
+        let busy = apps.busy || updates.running();
         let rows = match &apps.reports {
             Some(reports) => reports
                 .iter()
                 .map(|report| {
-                    let (hint, problems) = agent_text(report);
-                    let buttons = report.actions().into_iter().map(|action| {
-                        let agent = report.agent;
+                    let agent = report.agent;
+                    let outcome = updates.outcome(agent);
+                    let failed = matches!(outcome, Some(Err(_)));
+                    let (hint, problems) = agent_text(report, outcome);
+                    let retry = failed.then(|| {
+                        Button::new(SharedString::from(format!("agent-{agent:?}-Retry")))
+                            .small()
+                            .primary()
+                            .label("Retry")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_agents(Some(agent), cx);
+                            }))
+                    });
+                    // Retry does what Connect and Fix would.
+                    let actions = report.actions().into_iter();
+                    let actions = actions.filter(|&a| !failed || a == Action::Remove);
+                    let buttons = actions.map(|action| {
                         let button =
                             Button::new(SharedString::from(format!("agent-{agent:?}-{action:?}")))
                                 .small()
                                 .label(action.label())
-                                .disabled(apps.busy)
+                                .disabled(busy)
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.agent_apps(Some((agent, action)), cx);
                                 }));
@@ -944,7 +975,12 @@ impl Shell {
                         Some(hint),
                         None,
                         problems,
-                        div().flex().gap_2().children(buttons).into_any_element(),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .children(retry)
+                            .children(buttons)
+                            .into_any_element(),
                     )
                 })
                 .collect(),
@@ -1465,7 +1501,11 @@ impl Shell {
 }
 
 /// An agent row's status line, with the bundled build, and what is wrong.
-fn agent_text(report: &Report) -> (String, Option<String>) {
+/// `outcome` is what the app's last update of it came to.
+fn agent_text(
+    report: &Report,
+    outcome: Option<&Result<String, String>>,
+) -> (String, Option<String>) {
     let (status, problems) = match &report.status {
         Status::NotDetected => (
             format!("Not detected: {} is not on PATH", report.agent.label()),
@@ -1475,21 +1515,23 @@ fn agent_text(report: &Report) -> (String, Option<String>) {
         Status::Current => ("Connected".to_owned(), None),
         Status::NeedsFix(problems) => (
             "Registered, but wrong".to_owned(),
-            Some(
-                problems
-                    .iter()
-                    .map(agents::Problem::describe)
-                    .collect::<Vec<_>>()
-                    .join(". "),
-            ),
+            Some(agents::describe(problems)),
         ),
         Status::Unknown(why) => (format!("Could not read its entry: {why}"), None),
     };
     let detected = report.status != Status::NotDetected;
     let mut hint = status;
-    if detected && let Some(build) = &report.build {
-        hint.push_str(&format!(" · bundled build {build}"));
+    match (outcome, &report.build) {
+        (Some(Ok(build)), _) if report.status == Status::Current => {
+            hint.push_str(&format!(" · Updated to {build}"));
+        }
+        (_, Some(build)) if detected => hint.push_str(&format!(" · bundled build {build}")),
+        _ => {}
     }
+    let problems = match outcome {
+        Some(Err(why)) => Some(format!("Could not update it: {why}")),
+        _ => problems,
+    };
     if detected && !report.link_ready {
         hint.push_str(&format!(
             " · {} is missing; install the app with scripts/mac-app.sh --install",
@@ -1659,5 +1701,91 @@ esac
         let stored = std::fs::read_to_string(&store).unwrap();
         assert!(stored.contains(link.to_str().unwrap()), "{stored}");
         assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
+    }
+
+    /// #403: a start updates an agent an older build connected, unless the
+    /// setting is off; a failure shows why until Retry, or a change by the
+    /// person, replaces it.
+    #[gpui::test]
+    fn a_start_updates_connected_agents_and_a_failure_can_be_retried(cx: &mut TestAppContext) {
+        const NEW: &str = "0.1.0-nightly.20261202.bbbbbbb";
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let store = path("claude.store");
+        let claude = STUB_CLAUDE.replace("STORE", store.to_str().unwrap());
+        executable(&path("bin/claude"), &claude);
+        let old = path("old/clast-browser");
+        executable(&old, "#!/bin/sh\necho 0.1.0-nightly.20261201.aaaaaaa\n");
+        let bundled = path("app/clast-browser");
+        executable(&bundled, &format!("#!/bin/sh\necho {NEW}\n"));
+        std::fs::write(
+            &store,
+            format!("  Command: {}\n  Args: mcp\n", old.display()),
+        )
+        .unwrap();
+        for made in ["state", "home"] {
+            std::fs::create_dir_all(path(made)).unwrap();
+        }
+        service::set(&path("state"), "sessions.update_agents", "off").unwrap();
+        let env = agents::Env {
+            path: std::env::join_paths([path("bin"), "/usr/bin".into(), "/bin".into()]).unwrap(),
+            home: path("home"),
+            link: path("link/clast-browser"),
+            bundled: Some(bundled),
+        };
+        let preferences = Some(path("state"));
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, preferences);
+            shell.agents_env = Some(env);
+            shell
+        });
+        // Claude's row: its text, then what is wrong.
+        let row = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, cx| {
+                    let reports = shell.agent_reports().expect("the agents were read");
+                    let report = reports.iter().find(|r| r.agent == Agent::Claude).unwrap();
+                    agent_text(report, shell.agent_updates.read(cx).outcome(Agent::Claude))
+                })
+                .unwrap()
+        };
+        let update = |cx: &mut TestAppContext, f: fn(&mut Shell, &mut Context<Shell>)| {
+            window.update(cx, |shell, _, cx| f(shell, cx)).unwrap();
+        };
+
+        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        window
+            .update(cx, |shell, window, cx| shell.show_settings(window, cx))
+            .unwrap();
+        let (text, wrong) = row(cx);
+        assert!(text.starts_with("Registered, but wrong"), "off: {text}");
+        assert!(wrong.unwrap().contains("not the app's link"));
+
+        // The next start, with the setting on; `add` fails.
+        service::set(&path("state"), "sessions.update_agents", "on").unwrap();
+        let failing = claude.replace("add) ", "add) echo 'disk full' >&2; exit 1; ");
+        executable(&path("bin/claude"), &failing);
+        cx.update(|cx| {
+            let updates = agent_updates(cx);
+            updates.update(cx, |updates, _| *updates = AgentUpdates::default());
+        });
+        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        let (_, wrong) = row(cx);
+        assert_eq!(wrong.as_deref(), Some("Could not update it: disk full"));
+
+        executable(&path("bin/claude"), &claude);
+        update(cx, |shell, cx| shell.update_agents(Some(Agent::Claude), cx));
+        assert_eq!(row(cx), (format!("Connected · Updated to {NEW}"), None));
+
+        update(cx, |shell, cx| {
+            shell.change_agent(Agent::Claude, Action::Remove, cx)
+        });
+        let (text, wrong) = row(cx);
+        assert!(text.starts_with("Not registered"), "{text}");
+        assert_eq!(wrong, None);
     }
 }

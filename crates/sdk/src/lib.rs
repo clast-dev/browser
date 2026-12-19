@@ -76,6 +76,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
+pub use clast_browser_protocol::{exe_build, older_build};
 
 pub use clast_browser_protocol::{
     AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,

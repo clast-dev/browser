@@ -16,6 +16,7 @@
 //! engine = "automatic"        # new workspaces only: chromium, webkit or firefox
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
+//! update_agents = "on"        # or "off": the Mac app updates connected agents
 //!
 //! [journal]
 //! record = "all"             # or "off"
@@ -89,6 +90,7 @@ pub enum Key {
     JournalMaxSize,
     JournalFullUrls,
     AutoAllowJoin,
+    UpdateAgents,
     SearchEngine,
     SearchSuggest,
     HistoryRecordAgents,
@@ -96,7 +98,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 24] = [
+    pub const ALL: [Key; 25] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -117,6 +119,7 @@ impl Key {
         Key::JournalMaxSize,
         Key::JournalFullUrls,
         Key::AutoAllowJoin,
+        Key::UpdateAgents,
         Key::SearchEngine,
         Key::SearchSuggest,
         Key::HistoryRecordAgents,
@@ -146,6 +149,7 @@ impl Key {
             Key::JournalMaxSize => "journal.max_size",
             Key::JournalFullUrls => "journal.full_urls",
             Key::AutoAllowJoin => "sessions.auto_allow_join",
+            Key::UpdateAgents => "sessions.update_agents",
             Key::SearchEngine => "search.engine",
             Key::SearchSuggest => "search.suggest",
             Key::HistoryRecordAgents => "history.record_agents",
@@ -165,7 +169,8 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions
+            Key::UpdateAgents
+            | Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
@@ -195,7 +200,8 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions
+            Key::UpdateAgents
+            | Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
@@ -221,9 +227,11 @@ impl Key {
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
-            Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin | Key::SearchSuggest => {
-                "on"
-            }
+            Key::ScanPorts
+            | Key::CursorRefActions
+            | Key::AutoAllowJoin
+            | Key::UpdateAgents
+            | Key::SearchSuggest => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
             Key::WatchFps => "5",
@@ -265,6 +273,7 @@ impl Key {
             | Key::CursorRefActions
             | Key::JournalFullUrls
             | Key::AutoAllowJoin
+            | Key::UpdateAgents
             | Key::SearchSuggest
             | Key::HistoryRecordAgents => match text {
                 "on" => Ok(Parsed::Switch(true)),

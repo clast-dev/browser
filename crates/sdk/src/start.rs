@@ -15,8 +15,9 @@
 //!   `setsid`.
 //!
 //! A running service of another build is replaced only while it holds no
-//! session; with sessions the client uses it when their protocols overlap,
-//! and otherwise fails with [`ErrorCode::ServiceOutdated`] naming them.
+//! session and is not newer than the client's; with sessions the client uses
+//! it when their protocols overlap, and otherwise fails with
+//! [`ErrorCode::ServiceOutdated`] naming them.
 //!
 //! `CLAST_BROWSERD` names the daemon; by default it is the running
 //! executable when that is `clast-browser`, so client and service are one
@@ -39,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_protocol::{
     BUILD_ID, ClientMessage, ErrorBody, ErrorCode, PROTOCOL_VERSION, ServerMessage, exe_build,
+    older_build,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -99,13 +101,15 @@ impl Status {
 
     /// `daemon` is the [`exe_build`] of the daemon this client would start;
     /// `None` when there is none, so nothing can replace the service.
-    /// "Another build" stands in for "newer": a service that speaks a newer
-    /// protocol than this client is never replaced by it, and no service
-    /// with sessions is.
+    /// A service of a newer build ([`older_build`]) or protocol than this
+    /// client is never replaced by it, or an agent's outdated MCP server
+    /// would take the browser back to its build (#403); nor is one with
+    /// sessions.
     pub(crate) fn plan(&self, daemon: Option<&str>) -> Plan {
         let ours = self.speaks_ours();
-        let same = self.build == BUILD_ID || daemon.is_none_or(|d| d == self.build);
-        if ours && same {
+        let keep = self.build == BUILD_ID
+            || daemon.is_none_or(|d| d == self.build || older_build(d, &self.build).is_some());
+        if ours && keep {
             return Plan::Use;
         }
         if self.sessions.is_empty() && self.protocol_max <= PROTOCOL_VERSION {
@@ -719,6 +723,10 @@ mod tests {
             status(v + 1, v + 1, "new", &["w1"]).plan(Some("ours")),
             Plan::Outdated(_)
         ));
+        // By its build, where the protocol is the same.
+        let (old, new) = ("0.1.0-alpha.1+aaa+9.10", "0.1.0-alpha.2+bbb+9.20");
+        assert_eq!(status(v, v, new, &[]).plan(Some(old)), Plan::Use);
+        assert_eq!(status(v, v, old, &[]).plan(Some(new)), Plan::Restart);
     }
 
     /// Daemons of one crate version tell their builds apart by executable.

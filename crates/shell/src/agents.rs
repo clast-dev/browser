@@ -16,12 +16,16 @@
 //! (`skills/clast-browser/SKILL.md`, built in) into the agent's own skills
 //! directory, and Remove deletes it. A missing or older copy needs Fix.
 //!
+//! [`update`] does that at each start for what an older build left behind.
+//!
 //! The functions block on child processes; run them off the UI thread.
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use crate::update::Build;
 
 /// The name the entry is registered under.
 pub const SERVER: &str = "clast-browser";
@@ -211,6 +215,12 @@ impl Env {
         if self.link.exists() {
             return Ok(());
         }
+        self.point_link()
+    }
+
+    /// Points the link at the bundled copy, whatever link was there. A
+    /// regular file is never replaced.
+    fn point_link(&self) -> Result<(), String> {
         let Some(bundled) = &self.bundled else {
             return Err(format!(
                 "{} does not exist; install the app with scripts/mac-app.sh --install",
@@ -228,7 +238,13 @@ impl Env {
         if let Some(dir) = self.link.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
-        if self.link.symlink_metadata().is_ok() {
+        if let Ok(meta) = self.link.symlink_metadata() {
+            if !meta.is_symlink() {
+                return Err(format!(
+                    "{} is not a link; move it away and try again",
+                    self.link.display()
+                ));
+            }
             std::fs::remove_file(&self.link).map_err(fail)?;
         }
         std::os::unix::fs::symlink(bundled, &self.link).map_err(fail)
@@ -269,11 +285,27 @@ impl Env {
         Ok(())
     }
 
-    /// What the link reports for `--version`: the build it runs.
-    fn build(&self) -> Option<String> {
-        let out = self.run(&self.link, &["--version"]).ok()?;
+    /// The build `program`, a `clast-browser`, reports for `--version`.
+    fn build(&self, program: &Path) -> Option<String> {
+        let out = self.run(program, &["--version"]).ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
+    }
+
+    /// Whether `program` is an older build of `build`'s channel.
+    fn older(&self, program: &Path, build: &Build) -> bool {
+        self.build(program)
+            .and_then(|id| Build::installed(&id))
+            .is_some_and(|other| build.newer_than(&other))
+    }
+
+    /// Whether the link runs the bundled copy itself.
+    fn links_bundled(&self) -> bool {
+        let real = |path: &Path| path.canonicalize().ok();
+        self.bundled
+            .as_deref()
+            .and_then(real)
+            .is_some_and(|bundled| real(&self.link) == Some(bundled))
     }
 }
 
@@ -286,6 +318,14 @@ pub struct Entry {
     pub env: Vec<String>,
     /// Turned off in the agent's config (Codex's `enabled = false`).
     pub disabled: bool,
+}
+
+impl Entry {
+    /// Whether it has options or variables Connect never wrote, which
+    /// registering it again would drop.
+    fn customized(&self) -> bool {
+        !(self.args.is_empty() || self.args == ["mcp"]) || self.env.iter().any(|n| n != TOKEN_ENV)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,52 +422,146 @@ pub fn report(agent: Agent, env: &Env) -> Report {
         status: with_skill(status(agent, env), agent, env),
         link: env.link.clone(),
         link_ready: env.link_ready(),
-        build: env.build(),
+        build: env.build(&env.link),
     }
 }
 
+/// Puts right what an older build left at each connected agent, as Connect
+/// does, and returns the agents it changed: the build each now runs, or
+/// why it could not. `retry` names an agent whose last update failed; it is
+/// registered again even if that failure left it without an entry.
+///
+/// It does nothing for a local build, which has no order, nor while the
+/// link runs another copy that is not an older build of this channel: that
+/// copy's app keeps the agents. Entries the person turned off or gave
+/// options of their own stay as they are, for Fix.
+pub fn update(env: &Env, retry: Option<Agent>) -> Vec<(Agent, Result<String, String>)> {
+    let Some(id) = env.bundled.as_deref().and_then(|path| env.build(path)) else {
+        return Vec::new();
+    };
+    let Some(build) = Build::installed(&id) else {
+        return Vec::new();
+    };
+    let old_link = env.link.exists() && !env.links_bundled();
+    if old_link && !env.older(&env.link, &build) {
+        return Vec::new();
+    }
+    let stale = Agent::ALL.into_iter().filter_map(|agent| {
+        let (action, problems) = match entry(agent, env) {
+            Ok(entry) => {
+                let status = with_skill(with_link(judge(&entry, &env.link), env), agent, env);
+                let problems = match status {
+                    Status::NeedsFix(problems) => problems,
+                    _ => Vec::new(),
+                };
+                let left_behind = problems.iter().all(|problem| match problem {
+                    Problem::MissingLink | Problem::Skill => true,
+                    Problem::Command(command) => {
+                        let command = Path::new(command);
+                        let ours = command
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with(SERVER));
+                        ours && !entry.customized() && env.older(command, &build)
+                    }
+                    // An older build pinned it; alone, it says nothing
+                    // about the build the entry runs.
+                    Problem::PinnedToken => {
+                        problems.iter().any(|p| matches!(p, Problem::Command(_)))
+                    }
+                    Problem::Args(_) | Problem::Disabled => false,
+                });
+                if !left_behind {
+                    return None;
+                }
+                (Action::Fix, problems)
+            }
+            Err(Status::NotRegistered) if retry == Some(agent) => (Action::Connect, Vec::new()),
+            Err(_) => return None,
+        };
+        (old_link || action == Action::Connect || !problems.is_empty()).then_some((agent, action))
+    });
+    // Decided for every agent before the first change moves the link.
+    let stale: Vec<_> = stale.collect();
+    stale
+        .into_iter()
+        .map(|(agent, action)| (agent, update_one(agent, action, env).map(|()| id.clone())))
+        .collect()
+}
+
+fn update_one(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
+    if !env.links_bundled() {
+        env.point_link()?;
+    }
+    act(agent, action, env)?;
+    match report(agent, env).status {
+        Status::Current => Ok(()),
+        Status::NeedsFix(problems) => Err(describe(&problems)),
+        _ => Err("its entry could not be read back".into()),
+    }
+}
+
+/// What is wrong with an entry, as one line.
+pub fn describe(problems: &[Problem]) -> String {
+    let problems: Vec<_> = problems.iter().map(Problem::describe).collect();
+    problems.join(". ")
+}
+
 fn status(agent: Agent, env: &Env) -> Status {
+    match entry(agent, env) {
+        Ok(entry) => with_link(judge(&entry, &env.link), env),
+        Err(status) => status,
+    }
+}
+
+/// The agent's entry, or the status of an agent without a readable one.
+fn entry(agent: Agent, env: &Env) -> Result<Entry, Status> {
     let Some(program) = env.find(agent.program()) else {
-        return Status::NotDetected;
+        return Err(Status::NotDetected);
     };
     let Some(get_args) = agent.get_args() else {
-        return antigravity_status(env);
+        return antigravity_entry(env);
     };
-    let out = match env.run(&program, get_args) {
-        Ok(out) => out,
-        Err(error) => return Status::Unknown(error),
-    };
+    let out = env.run(&program, get_args).map_err(Status::Unknown)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        return if stdout.contains("No MCP server named") || stderr.contains("No MCP server named") {
-            Status::NotRegistered
-        } else {
-            Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
-        };
+        return Err(
+            if stdout.contains("No MCP server named") || stderr.contains("No MCP server named") {
+                Status::NotRegistered
+            } else {
+                Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
+            },
+        );
     }
-    match agent.parse(&stdout) {
-        Some(entry) => with_link(judge(&entry, &env.link), env),
-        None => Status::Unknown(format!(
+    agent.parse(&stdout).ok_or_else(|| {
+        Status::Unknown(format!(
             "could not read `{} mcp get` output",
             agent.program()
-        )),
-    }
+        ))
+    })
 }
 
 /// Antigravity's entry, from the file `agy mcp` keeps. A missing or empty
 /// file has no servers.
-fn antigravity_status(env: &Env) -> Status {
+fn antigravity_entry(env: &Env) -> Result<Entry, Status> {
     let path = env.home.join(ANTIGRAVITY_CONFIG);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Status::NotRegistered,
-        Err(e) => return Status::Unknown(format!("could not read {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Status::NotRegistered),
+        Err(e) => {
+            return Err(Status::Unknown(format!(
+                "could not read {}: {e}",
+                path.display()
+            )));
+        }
     };
     match parse_antigravity(&text) {
-        Ok(Some(entry)) => with_link(judge(&entry, &env.link), env),
-        Ok(None) => Status::NotRegistered,
-        Err(()) => Status::Unknown(format!("could not read {}", path.display())),
+        Ok(Some(entry)) => Ok(entry),
+        Ok(None) => Err(Status::NotRegistered),
+        Err(()) => Err(Status::Unknown(format!(
+            "could not read {}",
+            path.display()
+        ))),
     }
 }
 
@@ -1181,5 +1315,145 @@ esac
         let error = act(Agent::Claude, Action::Connect, &fx.env).unwrap_err();
         assert!(error.contains("Applications"), "{error}");
         assert!(fs::symlink_metadata(&fx.env.link).is_err());
+    }
+
+    const OLD: &str = "0.1.0-nightly.20261201.aaaaaaa";
+    const NEW: &str = "0.1.0-nightly.20261202.bbbbbbb";
+
+    fn reports_build(path: &Path, build: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        script(path, &format!("#!/bin/sh\necho {build}\n"));
+    }
+
+    /// `agent` connected by an app of build `linked`, then started from
+    /// another copy of build `bundled`.
+    fn updated(agent: Agent, linked: &str, bundled: &str) -> Fixture {
+        let mut fx = fixture(&[agent], false);
+        let app = |name: &str| fx._dir.path().join(name).join(SERVER);
+        let (before, now) = (app("before"), app("now"));
+        reports_build(&before, linked);
+        reports_build(&now, bundled);
+        fx.env.bundled = Some(before);
+        act(agent, Action::Connect, &fx.env).unwrap();
+        fx.env.bundled = Some(now);
+        fx
+    }
+
+    fn done(agent: Agent) -> Vec<(Agent, Result<String, String>)> {
+        vec![(agent, Ok(NEW.to_owned()))]
+    }
+
+    #[test]
+    fn update_moves_every_agent_to_the_new_build() {
+        for agent in Agent::ALL {
+            // The link still runs the older app.
+            let fx = updated(agent, OLD, NEW);
+            fs::write(fx.env.skill_file(agent), "an older build's skill").unwrap();
+            assert_eq!(update(&fx.env, None), done(agent), "{agent:?}");
+            let after = state(&fx, agent);
+            assert_eq!(after.status, Status::Current, "{agent:?}");
+            assert_eq!(after.build.as_deref(), Some(NEW));
+            assert_eq!(update(&fx.env, None), [], "{agent:?}: nothing left");
+
+            // Updated in place: only the skill is from the older build.
+            fs::write(fx.env.skill_file(agent), "an older build's skill").unwrap();
+            assert_eq!(update(&fx.env, None), done(agent), "{agent:?}");
+            assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
+
+            // Registered with an older copy of its own, as by hand.
+            let copy = fx._dir.path().join("copy/clast-browser-mcp");
+            reports_build(&copy, OLD);
+            let cli = fx.bin.join(agent.program());
+            fx.env.run(&cli, agent.remove_args()).unwrap();
+            seed(&fx, agent, copy.to_str().unwrap(), true);
+            assert_eq!(update(&fx.env, None), done(agent), "{agent:?}");
+            assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn update_leaves_what_no_older_build_left() {
+        let claude = Agent::Claude;
+        // A newer app, another channel's, a local build: each keeps its link.
+        for linked in [
+            "0.1.0-nightly.20261203.ccccccc",
+            "0.1.0-alpha.1+aaaaaaa",
+            "ccccccc",
+        ] {
+            let fx = updated(claude, linked, NEW);
+            fs::write(fx.env.skill_file(claude), "that build's skill").unwrap();
+            assert_eq!(update(&fx.env, None), [], "{linked}");
+            assert_eq!(state(&fx, claude).build.as_deref(), Some(linked));
+        }
+        // A local build updates nothing.
+        let fx = updated(claude, OLD, "ccccccc");
+        assert_eq!(update(&fx.env, None), []);
+
+        // An agent nobody connected, and entries the person changed.
+        let fx = updated(claude, NEW, NEW);
+        act(claude, Action::Remove, &fx.env).unwrap();
+        assert_eq!(update(&fx.env, None), []);
+        let copy = fx._dir.path().join("copy/clast-browser");
+        reports_build(&copy, OLD);
+        let entry = format!(
+            "  Type: stdio\n  Command: {}\n  Args: mcp --engine firefox\n",
+            copy.display()
+        );
+        fs::write(store(&fx.env, claude), &entry).unwrap();
+        assert_eq!(update(&fx.env, None), []);
+        assert_eq!(
+            fs::read_to_string(store(&fx.env, claude)).unwrap(),
+            entry,
+            "its options would be lost"
+        );
+
+        let fx = updated(Agent::Codex, OLD, NEW);
+        let store = store(&fx.env, Agent::Codex);
+        let entry = fs::read_to_string(&store).unwrap();
+        fs::write(
+            &store,
+            entry.replace("\"enabled\":true", "\"enabled\":false"),
+        )
+        .unwrap();
+        assert_eq!(update(&fx.env, None), []);
+    }
+
+    #[test]
+    fn a_failed_update_says_why_and_can_be_retried() {
+        let claude = Agent::Claude;
+        let mut fx = fixture(&[claude], false);
+        let (now, copy) = (
+            fx._dir.path().join("now/clast-browser"),
+            fx._dir.path().join("copy/clast-browser"),
+        );
+        reports_build(&now, NEW);
+        reports_build(&copy, OLD);
+        fx.env.bundled = Some(now);
+        seed(&fx, claude, copy.to_str().unwrap(), false);
+        // `add` fails after `remove` took the old entry away.
+        let cli = fx.bin.join(claude.program());
+        script(
+            &cli,
+            &CLAUDE.replace("add) ", "add) echo 'disk full' >&2; exit 1;"),
+        );
+        assert_eq!(
+            update(&fx.env, None),
+            [(claude, Err("disk full".to_owned()))]
+        );
+        assert_eq!(state(&fx, claude).status, Status::NotRegistered);
+
+        script(&cli, CLAUDE);
+        assert_eq!(update(&fx.env, Some(claude)), done(claude));
+        assert_eq!(state(&fx, claude).status, Status::Current);
+
+        // The person's own file at the link's path is never replaced.
+        fs::remove_file(&fx.env.link).unwrap();
+        reports_build(&fx.env.link, OLD);
+        let failed = update(&fx.env, None);
+        assert!(
+            matches!(&failed[..], [(_, Err(why))] if why.contains("is not a link")),
+            "{failed:?}"
+        );
+        assert!(!fx.env.link.is_symlink());
     }
 }

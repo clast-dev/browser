@@ -53,6 +53,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          journal.max_size\t512MiB\tdefault\n\
          journal.full_urls\toff\tdefault\n\
          sessions.auto_allow_join\ton\tdefault\n\
+         sessions.update_agents\ton\tdefault\n\
          search.engine\tgoogle\tdefault\n\
          search.suggest\ton\tdefault\n\
          history.record_agents\toff\tdefault\n\
@@ -259,6 +260,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\
+         sessions.update_agents\ton\tdefault\n\
          search.engine\tgoogle\tdefault\n\
          search.suggest\ton\tdefault\n\
          history.record_agents\toff\tdefault\n\
