@@ -3,7 +3,6 @@
 //! The files stay the source of truth: every read goes to them, and every
 //! write goes through the same checks as `clast-browser config set`.
 
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use clast_browser_cursor::presets::{self, Library};
@@ -384,22 +383,26 @@ fn ports(state_dir: &Path) -> Result<String, String> {
     Ok(value.unwrap_or(Key::PortRange.default_text()).to_owned())
 }
 
-/// Adds a port or a range, or several, to the list.
+/// Adds a port or a range, or several, to the list, without those it has.
+/// One inside a listed range is added: removing that range then narrows
+/// the scan to it.
 pub fn add_ports(state_dir: &Path, text: &str) -> Result<(), String> {
     let text = text.trim();
-    let added = settings::parse_ports(text)
+    settings::parse_ports(text)
         .map_err(|_| "Enter a port from 1 to 65535 or a range, like 8080 or 3000-3999")?;
     let value = ports(state_dir)?;
-    let listed = settings::parse_ports(&value)?;
-    let has = |range: &RangeInclusive<u16>| {
-        listed
-            .iter()
-            .any(|l| l.contains(range.start()) && l.contains(range.end()))
-    };
-    if added.iter().all(has) {
+    let mut items = port_items(&value);
+    let before = items.len();
+    for item in port_items(text) {
+        // `80` and `80-80` are one entry.
+        let same = |listed: &&str| settings::parse_ports(listed) == settings::parse_ports(item);
+        if !items.iter().any(same) {
+            items.push(item);
+        }
+    }
+    if items.len() == before {
         return Err(format!("{text} is already in the list"));
     }
-    let items = [port_items(&value), port_items(text)].concat();
     set_service(state_dir, Key::PortRange, &items.join(", "))
 }
 
@@ -700,9 +703,8 @@ mod tests {
         assert_eq!(listed().as_deref(), Some("3000-9999, 80, 9000-10000, 443"));
 
         for (text, why) in [
-            ("5173", "already in the list"),
-            ("3000-3999, 80", "already in the list"),
-            ("9999-10000", "already in the list"),
+            ("80", "already in the list"),
+            ("80-80, 3000-9999", "already in the list"),
             ("70000", "Enter a port"),
             ("web", "Enter a port"),
         ] {
@@ -715,6 +717,17 @@ mod tests {
         assert_eq!(listed().as_deref(), Some("443"));
         remove_ports(state, "443").unwrap();
         assert_eq!(listed().as_deref(), Some("443"), "never empty");
+    }
+
+    /// The default's only entry cannot be removed, so narrowing it starts
+    /// with the narrower one.
+    #[test]
+    fn the_default_ports_can_be_narrowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        add_ports(state, "3000-3999, 5173, 3000-3999").unwrap();
+        remove_ports(state, "3000-9999").unwrap();
+        assert_eq!(ports(state).unwrap(), "3000-3999, 5173");
     }
 
     #[test]
