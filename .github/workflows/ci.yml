@@ -1,7 +1,7 @@
 name: CI
 
-# Jobs run on the self-hosted forge runners, except pull requests from forks:
-# fork code must never reach a self-hosted runner, so those go to GitHub-hosted.
+# Jobs run on GitHub-hosted runners only: the repository is public, and a pull
+# request can edit `runs-on`, so no self-hosted runner may serve it.
 on:
   pull_request:
     branches: [main]
@@ -23,7 +23,7 @@ jobs:
   test:
     name: test
     if: github.event_name != 'schedule'
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
@@ -115,7 +115,7 @@ jobs:
   # deny.toml and about.toml.
   licenses:
     name: licenses
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'forge-ubuntu' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
