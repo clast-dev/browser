@@ -365,8 +365,8 @@ async fn a_popup_a_page_opens_is_a_tab_of_its_context_only() {
 async fn a_network_change_does_not_end_a_slow_load() {
     const INSIDE: &str = "CLAST_TEST_OWN_NETWORK";
     if std::env::var_os(INSIDE).is_none() {
-        // Ubuntu 24.04 can deny unprivileged namespaces (forks' CI runner),
-        // and a minimal system has no `ip`.
+        // Ubuntu 24.04 denies unprivileged namespaces by default, and a
+        // minimal system has no `ip`.
         let possible = std::process::Command::new("unshare")
             .args(["--map-root-user", "--net", "ip", "link", "set", "lo", "up"])
             .status()
