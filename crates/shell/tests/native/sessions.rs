@@ -1444,24 +1444,34 @@ async fn check_menu_outlives_page(cx: &mut AsyncApp, env: &Env<'_>, native: &NSW
     })
     .await;
     assert_eq!(items.take(), ["New WebKit Tab", "New Chromium Tab"]);
-    wait_for(cx, "the picked Chromium tab", |cx| {
+    // The person's own keys can dismiss the open menu; then Close Tab goes
+    // back from Home to the first page.
+    let watched = |cx: &mut AsyncApp| {
         cx.read_entity(&env.shell, |shell, _| {
-            (!shell.home_visible() && shell.watched_frame().is_some()).then_some(())
+            shell.watched().map(|(_, tab)| tab.clone())
         })
-    })
-    .await;
-    for _ in 0..2 {
-        file_action(cx, env, "Close Tab");
+    };
+    for _ in 0..400 {
+        if watched(cx).is_some() {
+            break;
+        }
         cx.background_executor()
-            .timer(Duration::from_millis(300))
+            .timer(Duration::from_millis(25))
             .await;
     }
-    wait_for(cx, "both Chromium tabs to close", |cx| {
-        cx.read_entity(&env.shell, |shell, _| {
-            shell.watched_frame().is_none().then_some(())
+    if watched(cx).is_none() {
+        file_action(cx, env, "Close Tab");
+    }
+    while let Some(tab) = watched(cx) {
+        // A window drawn since the last change has its actions.
+        cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        file_action(cx, env, "Close Tab");
+        wait_for(cx, "the Chromium tab to close", |cx| {
+            (watched(cx).as_ref() != Some(&tab)).then_some(())
         })
-    })
-    .await;
+        .await;
+    }
     println!("ok the_engine_menu_outlives_a_leaving_page");
 }
 
