@@ -1421,7 +1421,12 @@ async fn check_engine_menu(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) 
 /// by a Chromium page leaving the window, which closes that page's popups.
 async fn check_menu_outlives_page(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
     file_action(cx, env, "New Chromium Tab");
-    wait_for(cx, "the Chromium page", |_| watch_view(native)).await;
+    // The last page's view can outlast it, so wait for this page's frame too.
+    wait_for(cx, "the Chromium page", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.watched_frame().map(|_| ()))?;
+        watch_view(native)
+    })
+    .await;
     let items = type_into_next_menu(
         native,
         &[("\u{f701}", 125), ("\u{f701}", 125)],
