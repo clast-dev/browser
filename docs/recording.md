@@ -52,7 +52,7 @@ without relying on page cooperation. The probe steps the animation between
 reads. It cannot establish synchronization during
 continuous motion, sustained frame rate or native window occlusion behavior.
 
-The [Mac recorder](../README.md#record-an-element-on-mac) samples a page
+The [Mac recorder](reference.md#record-an-element-on-mac) samples a page
 rectangle in WebKit and Chromium independently of viewport repaints. It
 checks the pinned element before and after each read. A frame can still
 include content that covers the element during capture. Use an unrotated

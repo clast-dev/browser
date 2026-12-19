@@ -64,12 +64,11 @@ newest alpha, a release the newest release that is not a prerelease or draft.
 A local build names no channel and does not check. Set
 `CLAST_BROWSER_UPDATE_FEED` to a URL serving the same JSON to test it.
 
-While the repository is private, its release list answers 404 to the
-signed-out check. The app then asks again with a GitHub token, `GH_TOKEN` or
-`GITHUB_TOKEN`, else the GitHub CLI's login (`gh auth token`), and downloads
-the assets through the API with it. It sends the token only to
-`api.github.com`. Without one, the check fails as before. An update the app
-downloads itself is not quarantined, so Gatekeeper does not ask again.
+If GitHub returns 404 to the unauthenticated release check, the app retries
+with `GH_TOKEN`, `GITHUB_TOKEN`, or the GitHub CLI login (`gh auth token`),
+in that order. It sends the token only to `api.github.com` and uses the API
+to download assets from that check. Without a token, the check reports the
+original error. An update the app downloads itself carries no quarantine flag.
 
 **Update** installs it when the app runs from `Clast Browser.app` and the
 release has the Mac zip and `SHA256SUMS` (`crates/shell/src/install.rs`): it
