@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use clast_browser_cursor::presets::{self, Library};
 use clast_browser_cursor::{
-    Knob, Settings as CursorSettings, Snapshot, Tint, apply_settings, reset_settings,
-    restore_settings, snapshot_settings, write_settings,
+    apply_settings, reset_settings, restore_settings, snapshot_settings, write_settings, Knob,
+    Settings as CursorSettings, Snapshot, Tint,
 };
 use clast_browser_sdk::settings::{self, Key, Setting, Source};
 
@@ -264,7 +264,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::AgentOpen => "show_inactive, notify or none",
         Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
         Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
-        Key::UpdateAgents => "Each start replaces what an older build registered.",
+        Key::UpdateAgents => "Checked each time the app starts",
         Key::AutoAllowJoin
         | Key::CursorRefActions
         | Key::JournalFullUrls
