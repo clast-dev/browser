@@ -31,6 +31,8 @@ mod sleep;
 pub mod status;
 pub mod suggest;
 pub mod update;
+#[cfg(any(target_os = "macos", test))]
+mod window_frame;
 
 use std::collections::HashMap;
 use std::path::Path;

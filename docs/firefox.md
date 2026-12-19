@@ -52,7 +52,8 @@ We may download and run the official build. Checked on 2026-11-28:
   installs Firefox the same way, from `archive.mozilla.org`.
 - **Unmodified.** The build runs as Mozilla ships it. Only a fresh profile's
   `user.js` changes preferences (no first-run pages, update checks or
-  telemetry), which is ordinary configuration.
+  telemetry, and a slow page keeps loading when the machine's network
+  changes), which is ordinary configuration.
 - **Trademarks.** The
   [Mozilla trademark policy](https://www.mozilla.org/foundation/trademarks/policy/)
   allows naming the unmodified product. It does not allow Mozilla's marks in

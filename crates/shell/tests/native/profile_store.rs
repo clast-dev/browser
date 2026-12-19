@@ -436,7 +436,6 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     let socket = endpoint.socket.clone();
     let read = format!("{base}/read");
     let _hidden = crate::hidden_app::EngineHost::new(endpoint.socket.with_extension("shell.sock"));
-    let before = crate::hidden_app::stores();
     let (first, text) = on_runtime(runtime, async move {
         let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, owner.trim()).await.unwrap();
@@ -444,14 +443,11 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
         let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
         let tab = agent.open_tab(Some(&read)).await.unwrap();
         let agents = agent.snapshot(&tab).await.unwrap().content.text;
-        let ours: Vec<_> = crate::hidden_app::stores()
-            .difference(&before)
-            .cloned()
-            .collect();
-        assert_eq!(ours.len(), 1, "one new store: {ours:?}");
+        let ours = crate::hidden_app::stores(&state_dir);
+        assert_eq!(ours.len(), 1, "one store: {ours:?}");
         owner.end_session(&grant.workspace).await.unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
-            while crate::hidden_app::stores().contains(&ours[0]) {
+            while crate::hidden_app::store_exists(&ours[0]) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         })

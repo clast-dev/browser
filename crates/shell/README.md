@@ -142,7 +142,11 @@ button to collapse the sidebar to a rail of tab initials. The shell saves that
 choice as `shell-sidebar` in the state directory and restores it on the next
 launch. Drag the expanded sidebar's right edge to resize it, between 160 and
 420 points; the shell saves the width as `shell-sidebar-width` and restores
-it on the next launch. The sidebar's footer shows how many of the workspace's tabs are
+it on the next launch. The window's size, position, screen and full screen state
+are kept as `shell-window` and restored too. On a first start the window takes
+70% of the screen's visible width and height, and at least 960 × 640 points.
+If its screen is gone or smaller, it is moved and shrunk to be fully visible.
+Only a window that opens in front returns to full screen. The sidebar's footer shows how many of the workspace's tabs are
 loaded. The header's actions are icons; hover one for its name and shortcut.
 Type an HTTP or HTTPS URL and press Return.
 A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to

@@ -455,8 +455,10 @@ impl Shell {
                         .upgrade()
                         .and_then(|shell| shell.read(cx).usage.reading().map(Reading::summary))
                         .unwrap_or_else(|| "Clast CPU and RAM unavailable".into());
-                    sidebar_hint::toolbar(
+                    sidebar_hint::build(
                         &format!("{summary}\nClick or press ⌥⌘U for details"),
+                        None,
+                        sidebar_hint::Place::Toolbar,
                         window,
                         cx,
                     )

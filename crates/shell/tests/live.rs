@@ -112,7 +112,8 @@ async fn prepare_workspace((daemon, mut endpoint): (Daemon, Endpoint)) -> (Daemo
 async fn clicking_a_dev_server_navigates_the_new_tab() {
     let url = fixtures(Arc::new(SlowPage::default())).await;
     let (_, port) = url.rsplit_once(':').unwrap();
-    let settings = format!("[newtab]\nport_range = \"{port}-{port}\"\n");
+    // Found through the list's second range.
+    let settings = format!("[newtab]\nport_range = \"1-2, {port}-{port}\"\n");
     let (_daemon, endpoint) =
         prepare_workspace(daemon::start_with_settings(Some(&settings)).await).await;
     let mut session = Session::connect(&endpoint).await.unwrap();

@@ -103,8 +103,7 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 ## What a run checks
 
 1. It runs from `main` only, one release at a time, and only on fresh
-   ephemeral Blacksmith runners: never on the self-hosted runners that run
-   pull requests.
+   ephemeral Blacksmith runners, never on a self-hosted runner.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
    instead of moving the release to another commit. A nightly replaces a

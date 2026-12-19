@@ -29,7 +29,7 @@ use clast_browser_sdk::{
     MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NoteStatus, Notice,
     Origin, ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit,
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
-    describe_receipt, parse_workspace_engine, session_key,
+    describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
@@ -209,7 +209,9 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
         }),
         task: tokio::sync::Mutex::default(),
     });
-    let mut idle = Some(Session::new(&endpoint, &token, &minted, &claimed, choice));
+    let build = Arc::new(OwnBuild::at_start());
+    let session = || Session::new(&endpoint, &token, &minted, &claimed, &build, choice);
+    let mut idle = Some(session());
     let mut requester = "MCP agent".to_owned();
     let mut running: Option<(Value, Running)> = None;
     let mut queued: VecDeque<(Value, String, Value)> = VecDeque::new();
@@ -246,8 +248,14 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
                 };
                 match incoming {
                     Incoming::Reply(reply) => Some(reply),
-                    Incoming::Initialize(reply, name) => {
+                    Incoming::Initialize(mut reply, name) => {
                         requester = name;
+                        if let Some(notice) = build.notice_at_start(&endpoint).await
+                            && let Value::String(text) = &mut reply["result"]["instructions"]
+                        {
+                            text.push(' ');
+                            text.push_str(&notice);
+                        }
                         Some(reply)
                     }
                     Incoming::Call(id, ..) if queued.len() >= MAX_QUEUED => Some(rpc_error(
@@ -262,7 +270,7 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
                     Incoming::Cancel(id) => {
                         if running.as_ref().is_some_and(|(r, _)| *r == id) {
                             running = None;
-                            idle = Some(Session::new(&endpoint, &token, &minted, &claimed, choice));
+                            idle = Some(session());
                         }
                         queued.retain(|(q, _, _)| *q != id);
                         None
@@ -1048,6 +1056,74 @@ async fn run_claims(
     }
 }
 
+/// How long `initialize` waits for the service's build.
+const START_PROBE: Duration = Duration::from_millis(500);
+
+/// The build this process runs, against the service's. The app updates the
+/// file under a running server, and an agent can be registered with an
+/// older copy; either way the server keeps offering old tools.
+struct OwnBuild {
+    exe: Option<std::path::PathBuf>,
+    /// The executable's build when this process started.
+    started: Option<String>,
+    /// The service build a tool result last reported as newer.
+    told: std::sync::Mutex<Option<String>>,
+}
+
+impl OwnBuild {
+    fn at_start() -> Self {
+        let exe = std::env::current_exe().ok();
+        Self {
+            started: exe.as_deref().and_then(exe_build),
+            exe,
+            told: std::sync::Mutex::default(),
+        }
+    }
+
+    /// What to tell the agent when `service` is a newer build than this.
+    fn notice(&self, service: &str) -> Option<String> {
+        let started = self.started.as_deref()?;
+        let (ours, theirs) = older_build(started, service)?;
+        // The file may be the newer build by now; then a restart is enough.
+        let replaced = self
+            .exe
+            .as_deref()
+            .and_then(exe_build)
+            .is_some_and(|now| now != started && older_build(&now, service).is_none());
+        let fix = if replaced {
+            "Ask the person to restart this MCP server, or start a new agent session: its program is already updated."
+        } else {
+            "Ask the person to open Clast Browser, choose Connect, Fix or Retry for this agent under Settings > Agents (or register the newer clast-browser with it), and then restart this MCP server."
+        };
+        Some(format!(
+            "This clast-browser MCP server is out of date: it is build {ours}, and the browser service is the newer build {theirs}. Tools may be missing or behave differently. {fix}"
+        ))
+    }
+
+    /// [`Self::notice`] for the server instructions. It never starts the
+    /// service and gives up quickly, since the agent waits for the reply.
+    async fn notice_at_start(&self, endpoint: &Endpoint) -> Option<String> {
+        if endpoint.os_holds_socket() {
+            return None;
+        }
+        let service = tokio::time::timeout(START_PROBE, endpoint.service_build());
+        self.notice(&service.await.ok()??)
+    }
+
+    /// The service build to report in the next tool result, unless one did.
+    async fn untold(&self, endpoint: &Endpoint) -> Option<String> {
+        let service = endpoint.service_build().await?;
+        let told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        (told.as_ref() != Some(&service)).then_some(service)
+    }
+
+    fn tell(&self, service: String) -> Option<String> {
+        let notice = self.notice(&service);
+        *self.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
+        notice
+    }
+}
+
 struct Session {
     endpoint: Endpoint,
     token: Token,
@@ -1057,6 +1133,10 @@ struct Session {
     /// The harness session this process serves, hashed ([`session_key`]).
     session_key: Option<Arc<str>>,
     minted: Minted,
+    build: Arc<OwnBuild>,
+    /// The service's build, from connecting until a result reports it. A
+    /// cancelled call drops it with the session, and the next one asks again.
+    service_build: Option<String>,
     workspace_choice: WorkspaceChoice,
 }
 
@@ -1066,6 +1146,7 @@ impl Session {
         token: &Token,
         minted: &Minted,
         claimed: &Arc<Claimed>,
+        build: &Arc<OwnBuild>,
         workspace_choice: WorkspaceChoice,
     ) -> Self {
         Self {
@@ -1076,6 +1157,8 @@ impl Session {
             client: None,
             session_key: session_key(|name| std::env::var(name).ok()).map(Arc::from),
             minted: Arc::clone(minted),
+            build: Arc::clone(build),
+            service_build: None,
             workspace_choice,
         }
     }
@@ -1083,16 +1166,18 @@ impl Session {
     async fn call(&mut self, name: &str, args: &Value) -> Value {
         let mut main = MainReply::default();
         let result = self.run(name, args, &mut main).await;
-        // Workspace and reload notices lead the tool result.
+        let outdated = self.service_build.take().and_then(|b| self.build.tell(b));
+        // Build, workspace and reload notices lead the tool result.
         let fallback = self
             .token
             .lock()
             .await
             .as_mut()
             .and_then(|w| w.fallback.take());
-        let mut content: Vec<Value> = fallback
+        let mut content: Vec<Value> = outdated
+            .map(text_item)
             .into_iter()
-            .map(|reason| text_item(reason.to_owned()))
+            .chain(fallback.map(|reason| text_item(reason.to_owned())))
             .chain(main.notice.iter().map(|n| text_item(describe_notice(n))))
             .collect();
         let mut reply = match result {
@@ -1137,7 +1222,10 @@ impl Session {
     async fn client(&mut self) -> Result<&mut Client, Error> {
         if self.client.is_none() {
             // The first call of the first agent starts the service (#925).
-            self.endpoint.ensure_service().await?;
+            let ensured = self.endpoint.ensure_service().await;
+            // Also when it refused this client: a newer service may.
+            self.service_build = self.build.untold(&self.endpoint).await;
+            ensured?;
             let token = self.workspace_token().await?;
             // Says who this agent is (#907).
             let context = clast_browser_sdk::agent_context("clast-browser-mcp");

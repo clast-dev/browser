@@ -7,14 +7,14 @@ use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{AgentMark, Endpoint, SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 
 use super::menu_bar::Banners;
+use super::sidebar_hint::{self, Place, hinted};
 use super::{Action, Command, Shell, Update, engine_host, theme};
 use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Ended, Row, UNDO_FOR};
@@ -423,7 +423,7 @@ impl Shell {
     /// The browser's totals under the list, labelled as estimates.
     fn stats_footer(&self) -> Option<impl IntoElement + use<>> {
         let (line, note) = sessions::totals(self.fresh_stats()?);
-        let note = SharedString::from(note);
+        let place = Place::Sidebar(self.sidebar_width());
         Some(
             div()
                 .id("sessions-stats")
@@ -435,7 +435,7 @@ impl Shell {
                 .text_size(theme::TEXT_XS)
                 .text_color(theme::FG_3)
                 .truncate()
-                .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
+                .tooltip(move |window, cx| sidebar_hint::build(&note, None, place, window, cx))
                 .child(line),
         )
     }
@@ -655,17 +655,25 @@ impl Shell {
                 let (session, tab) = (row.id.clone(), Tab(tab.clone()));
                 let banner = sessions::watch_banner(row);
                 let selected = watched.is_some_and(|(s, t)| s == session && *t == tab);
-                Button::new(SharedString::from(format!("watch-{}-{}", row.id, tab.0)))
+                let id = format!("watch-{}-{}", row.id, tab.0);
+                let hint = sessions::watch_tooltip(self.fresh_stats(), &row.id, &tab.0);
+                let button = Button::new(SharedString::from(id.clone()))
                     .ghost()
                     .xsmall()
                     .label(format!("Tab {}", i + 1))
                     .selected(selected)
-                    .tooltip(sessions::watch_tooltip(self.fresh_stats(), &row.id, &tab.0))
                     .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.watch_tab(session.clone(), tab.clone(), banner.clone(), cx);
-                    }))
+                    }));
+                let place = Place::Sidebar(self.sidebar_width());
+                hinted(
+                    SharedString::from(format!("{id}-hint")),
+                    hint,
+                    place,
+                    button,
+                )
             }))
     }
 
@@ -676,7 +684,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let card = row.card.clone();
-        let edge = self.sidebar_width();
+        let place = Place::Sidebar(self.sidebar_width());
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
         let (end_tooltip, end_label) = if row.space {
@@ -699,10 +707,10 @@ impl Shell {
             .hover(|row| row.bg(theme::SURFACE))
             .when(settled, |row| row.opacity(0.7))
             .tooltip(move |window, cx| {
-                super::sidebar_hint::build(
+                sidebar_hint::build(
                     &card.join("\n"),
                     avatar.as_deref().map(|shapes| (shapes, color)),
-                    edge,
+                    place,
                     window,
                     cx,
                 )
@@ -767,19 +775,20 @@ impl Shell {
                         })),
                 )
             })
-            .child(
+            .child(hinted(
+                SharedString::from(format!("end-{}-hint", row.id)),
+                end_tooltip,
+                place,
                 Button::new(SharedString::from(format!("end-{}", row.id)))
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip(end_tooltip)
-                    .tooltip_placement(Placement::Right)
                     .accessibility_label(end_label)
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.end_session(end_id.clone(), cx);
                     })),
-            )
+            ))
     }
 }
 

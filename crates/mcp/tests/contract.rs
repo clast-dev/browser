@@ -133,7 +133,12 @@ impl Mcp {
     }
 
     async fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser-mcp"));
+        let exe = Path::new(env!("CARGO_BIN_EXE_clast-browser-mcp"));
+        Self::start_exe(exe, configure).await
+    }
+
+    async fn start_exe(exe: &Path, configure: impl FnOnce(&mut Command)) -> Self {
+        let mut cmd = Command::new(exe);
         cmd.env_remove("CLAST_BROWSER_MODE")
             .env_remove("CLAST_BROWSER_ENGINE");
         configure(&mut cmd);
@@ -371,6 +376,87 @@ impl ShownWorkspace {
 async fn start_tool(mcp: &mut Mcp, name: &str) -> u64 {
     mcp.request("tools/call", json!({ "name": name, "arguments": {} }))
         .await
+}
+
+/// #403: an MCP server older than the service says so in its first tool
+/// result and its instructions, with both builds and what to do; a newer
+/// or equal one says nothing.
+#[tokio::test]
+async fn an_outdated_mcp_names_both_builds_and_the_fix() {
+    let fixture = PairingFixture::start().await;
+    let state = fixture.state.path();
+    // Built in 2100, so newer than the binary under test.
+    let newer = format!(
+        "9.9.9-nightly.21000101.abcdef0+1.{:x}",
+        4102444800u128 * 1_000_000_000
+    );
+    fixture.service.set_build(newer);
+    let ours = clast_browser_sdk::BUILD_ID;
+
+    let mut mcp = Mcp::start(state).await;
+    let first = mcp.ok("tabs", json!({})).await;
+    let notice = first.lines().next().unwrap();
+    for part in [
+        "out of date",
+        &format!("build {ours}"),
+        "9.9.9-nightly.21000101.abcdef0",
+        "Settings > Agents",
+    ] {
+        assert!(notice.contains(part), "{part:?} is not in {notice:?}");
+    }
+    assert!(!notice.contains("4102444800"), "{notice}");
+    let second = mcp.ok("tabs", json!({})).await;
+    assert!(!second.contains("out of date"), "said once: {second}");
+
+    let init = mcp.rpc("initialize", json!({})).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.ends_with(notice), "{instructions}");
+
+    // An older service, and one that names no file.
+    for build in ["0.0.1+abcdef0+1.1", "9.9.9+abcdef0"] {
+        fixture.service.set_build(build.to_owned());
+        let mut mcp = Mcp::start(state).await;
+        let reply = mcp.ok("tabs", json!({})).await;
+        assert!(!reply.contains("out of date"), "{build}: {reply}");
+    }
+}
+
+/// #403: once the app replaced the file a server runs from, restarting the
+/// server is enough.
+#[tokio::test]
+async fn an_mcp_whose_file_was_updated_asks_only_for_a_restart() {
+    let fixture = PairingFixture::start().await;
+    let exe = fixture.state.path().join("clast-browser");
+    std::fs::copy(env!("CARGO_BIN_EXE_clast-browser-mcp"), &exe).unwrap();
+    let mut mcp = Mcp::start_exe(&exe, |cmd| {
+        cmd.env_remove("CLAST_BROWSER_TOKEN")
+            .env_remove("CLAST_BROWSER_SOCKET")
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            // The test renames the service's build, not the file's, so the
+            // two would count as different builds of one age.
+            .env("CLAST_BROWSER_AUTOSTART", "off")
+            .env("CLAST_BROWSER_STATE_DIR", fixture.state.path());
+    })
+    .await;
+
+    // The update: another file at the same path, the one the service runs.
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let update = fixture.state.path().join("update");
+    std::fs::copy(&exe, &update).unwrap();
+    let file = std::fs::File::options().write(true).open(&update).unwrap();
+    file.set_modified(later).unwrap();
+    drop(file);
+    std::fs::rename(&update, &exe).unwrap();
+    let file = clast_browser_sdk::exe_build(&exe).unwrap();
+    let file = file.rsplit_once('+').unwrap().1;
+    fixture.service.set_build(format!("9.9.9+{file}"));
+
+    let first = mcp.ok("tabs", json!({})).await;
+    assert!(first.contains("restart this MCP server"), "{first}");
+    assert!(first.contains("already updated"), "{first}");
+    assert!(!first.contains("Settings > Agents"), "{first}");
 }
 
 #[tokio::test]
@@ -2835,13 +2921,18 @@ async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
     let shop = shop::Shop::start().await;
     let (mut sdk, _) = brief_clients(&browser).await;
     let tab = sdk.open_tab(Some(&shop.url("/body-budget"))).await.unwrap();
-    tokio::time::timeout(FIXTURE_WAIT, async {
-        while sdk.tab_info(&tab).await.unwrap().title.text != "Budget ready" {
+    let mut title = String::new();
+    let ready = tokio::time::timeout(FIXTURE_WAIT, async {
+        while title != "Budget ready" {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            title = sdk.tab_info(&tab).await.unwrap().title.text;
         }
     })
-    .await
-    .expect("fixture did not finish its requests");
+    .await;
+    assert!(
+        ready.is_ok(),
+        "fixture did not finish its requests: {title:?}"
+    );
     let brief = sdk.site_brief(&tab).await.unwrap();
     let json = serde_json::to_value(&brief).unwrap();
     assert!(

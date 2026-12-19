@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 jobs:
-  # Release jobs run on fresh, ephemeral Blacksmith runners, never on the
-  # self-hosted runners that also run pull requests' code.
+  # Release jobs run on fresh, ephemeral Blacksmith runners, never on a
+  # self-hosted runner.
   prepare:
     name: prepare
     runs-on: blacksmith-2vcpu-ubuntu-2404

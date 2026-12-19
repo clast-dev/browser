@@ -3,18 +3,21 @@
 //! person's keys come from AppKit's notification that it opened.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification, NSWindow,
+    NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification, NSScreen,
+    NSWindow,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSPoint, NSRunLoop, NSString, NSTimer,
+    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop, NSString, NSTimer,
 };
 
 /// A key down on the app's event queue, where an open menu reads it.
@@ -37,6 +40,31 @@ fn post_key(window: isize, text: &str, code: u16) {
         .postEvent_atStart(&event, false);
 }
 
+/// With `CLAST_SHELL_CAPTURE_DIR` set, the screen where the window is: an
+/// open menu is a window of its own, which a window capture leaves out.
+fn capture(window: NSRect, pick: &str) {
+    static TAKEN: AtomicUsize = AtomicUsize::new(1);
+    let Some(dir) = std::env::var_os("CLAST_SHELL_CAPTURE_DIR") else {
+        return;
+    };
+    let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
+    // AppKit measures from the bottom of the first screen, screencapture
+    // from its top.
+    let screens = NSScreen::screens(MainThreadMarker::new().unwrap());
+    let height = screens.firstObject().unwrap().frame().size.height;
+    let top = height - window.origin.y - window.size.height;
+    let region = format!(
+        "{},{top},{},{}",
+        window.origin.x, window.size.width, window.size.height
+    );
+    let status = std::process::Command::new("screencapture")
+        .args(["-x", "-R", &region])
+        .arg(PathBuf::from(dir).join(format!("menu-{taken}-{pick}.png")))
+        .status()
+        .unwrap();
+    assert!(status.success(), "screencapture of the menu: {status}");
+}
+
 /// Once, when the next menu starts tracking: records its items (checked,
 /// disabled and indented ones marked), types `keys` into it, and presses
 /// Return once it highlights `pick`. A Return typed along with the keys can
@@ -49,6 +77,7 @@ pub fn type_into_next_menu(
 ) -> Rc<RefCell<Vec<String>>> {
     let (items, seen) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
     let (shown, number) = (items.clone(), window.windowNumber());
+    let frame = window.frame();
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
         // SAFETY: AppKit lends the notification for the call.
         let menu = unsafe { note.as_ref() }.object();
@@ -79,6 +108,7 @@ pub fn type_into_next_menu(
             let highlighted = menu.highlightedItem().map(|item| item.title().to_string());
             if highlighted.as_deref() == Some(pick) {
                 println!("the menu highlights {pick}: Return");
+                capture(frame, pick);
                 post_key(number, "\r", 36);
             } else if Instant::now() < deadline {
                 return;

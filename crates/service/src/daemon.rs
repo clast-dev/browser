@@ -217,7 +217,7 @@ fn resolve_settings(
                 Key::ScanPorts | Key::JournalRecord | Key::JournalFullUrls | Key::AutoAllowJoin,
                 Parsed::Switch(_),
             )
-            | (Key::PortRange, Parsed::PortRange(..))
+            | (Key::PortRange, Parsed::Text)
             | (Key::JournalRetention, Parsed::Time(Some(_)))
             | (Key::JournalMaxSize, Parsed::Bytes(_))
             | (Key::HistoryRecordAgents, Parsed::Switch(_))

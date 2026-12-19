@@ -1180,6 +1180,7 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
             Some(settings::Key::CursorRefActions) => "the next hosted ref action",
             Some(settings::Key::WatchFps | settings::Key::DriveFps) => "the next watch",
             Some(settings::Key::AgentOpen) => "the next agent that joins",
+            Some(settings::Key::UpdateAgents) => "the next app start",
             Some(settings::Key::AgentEngine) => "the next agent workspace",
             Some(settings::Key::PersonalEngine) => "the next personal tab",
             _ => "the next clast-browserd start",
