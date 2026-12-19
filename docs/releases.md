@@ -4,6 +4,89 @@ The nightly publishes itself on a schedule. Alphas and releases are manual: a
 maintainer runs **Actions → Release → Run workflow** on `main`
 (`.github/workflows/release.yml`). Nothing publishes on a push or a tag.
 
+## Install a nightly
+
+Choose a nightly from [Releases](https://github.com/clast-dev/browser/releases)
+and copy its full tag, including the leading `v`. In a Bash shell at the
+repository root, set the tag and pick one install method below. Each uses curl.
+
+```sh
+read -rp 'Nightly tag: ' tag
+```
+
+### Homebrew on Apple silicon
+
+On macOS 13 or later, generate a cask in a local tap. Skip the first command
+if you already created the tap. Start with no other copy in Applications.
+
+```sh
+brew tap-new --no-git local/clast
+tap=$(brew --repository local/clast)
+bash scripts/install.sh "$tag" --brew-cask > "$tap/Casks/clast-browser.rb"
+brew install --cask local/clast/clast-browser
+```
+
+The cask installs the app and links its CLI. Gatekeeper still applies.
+Read the nightly's first-open instructions before deciding whether to run
+an ad-hoc signed build. Use the app's updater for subsequent nightlies.
+To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
+
+### Bash on Linux
+
+All three Linux methods require x86_64 and glibc 2.39 or newer. The Bash
+installer and npm packer use GNU coreutils and tar.
+
+```sh
+bash scripts/install.sh "$tag"
+"$HOME/.local/bin/clast-browser" --version
+```
+
+Add `$HOME/.local/bin` to your `PATH` if needed. The script checks the Linux
+archive against that release's `SHA256SUMS`, checks the build ID and keeps
+the executable and notices together under `~/.local/lib/clast-browser/`.
+It switches the link in `~/.local/bin` only after those checks pass. Run it
+with a newer tag to upgrade or a retained older tag to roll back. Restart
+your MCP client after switching. To uninstall, remove the link and only the
+version directories you installed. Browser data lives separately.
+
+### npm and npx on Linux
+
+For a local npm package, use the same `tag` in the repository root.
+The package contains the verified executable and notices. No npm registry
+account or install hook is needed. Use a fresh directory for each build.
+
+```sh
+installer="$PWD/scripts/install.sh"
+package_dir=$(mktemp -d)
+(cd "$package_dir" && bash "$installer" "$tag" --npm-pack)
+package=("$package_dir"/clast-browser-*.tgz)
+npx --offline --yes --package="${package[0]}" clast-browser --version
+npm install --global --offline "${package[0]}"
+```
+
+Skip the last line for a one-off run. Use a persistent install for MCP or
+an OS service, since npx can discard cached packages. To remove the global
+package, run `npm uninstall --global clast-browser`.
+
+### Homebrew on Linux
+
+Create a local tap once. The generated formula pins the tag and checksum.
+Homebrew downloads and verifies the archive at install time.
+
+```sh
+brew tap-new --no-git local/clast
+tap=$(brew --repository local/clast)
+bash scripts/install.sh "$tag" --brew-formula > "$tap/Formula/clast-browser.rb"
+brew install local/clast/clast-browser
+brew test local/clast/clast-browser
+```
+
+To upgrade, regenerate the formula with a newer tag and run
+`brew upgrade local/clast/clast-browser`. Remove it with
+`brew uninstall local/clast/clast-browser`. Nightly downloads expire, so
+an old formula can stop working. These npm and Homebrew packages are local
+to you. For the Mac app, use the zip below.
+
 ## What a release contains
 
 | Asset                                    | Contents                                                                                       |
