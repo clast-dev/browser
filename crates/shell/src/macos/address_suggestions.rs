@@ -587,6 +587,11 @@ impl Overlay {
             self.selected = selected;
         }
         let was_hidden = self.view.isHidden();
+        // A page that mounted since the list last closed lies above it.
+        // SAFETY: The shell owns this view hierarchy on the main thread.
+        if was_hidden && let Some(chrome) = unsafe { self.view.superview() } {
+            chrome.addSubview_positioned_relativeTo(&self.view, NSWindowOrderingMode::Above, None);
+        }
         self.view.setHidden(false);
         // SAFETY: The document is the live AppKit accessibility list, on the main thread.
         unsafe {

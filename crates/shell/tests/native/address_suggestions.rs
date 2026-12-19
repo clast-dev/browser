@@ -385,6 +385,14 @@ async fn check(
     // installed. Finish drawing Home before sending the first URL.
     cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
         .unwrap();
+    // The list opens before any page does, and must still open over the
+    // page that comes later: the hit test below needs that.
+    env.type_address(cx, "frames");
+    wait_for(cx, "a setting in the list over Home", |_| {
+        (!visible_rows(&env.chrome).is_empty()).then_some(())
+    })
+    .await;
+    env.focus_address(cx).await;
     env.type_address(cx, &atlas);
     enter(window);
     env.wait_for_page(cx, &atlas, "Atlas field notes").await;
