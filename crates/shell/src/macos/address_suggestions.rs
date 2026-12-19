@@ -5,12 +5,12 @@ use clast_browser_sdk::HistoryEntry;
 use gpui::{Bounds, Context, IntoElement, Pixels, Styled as _, Subscription, Task, Window, canvas};
 use objc2::{
     AnyThread as _, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class,
-    msg_send, rc::Retained, runtime::AnyObject,
+    msg_send, rc::Retained, runtime::AnyObject, sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityLayoutChangedNotification,
     NSAccessibilityListRole, NSAccessibilityPostNotification,
-    NSAccessibilitySelectedChildrenChangedNotification, NSEvent, NSFont, NSLineBreakMode,
+    NSAccessibilitySelectedChildrenChangedNotification, NSButton, NSEvent, NSFont, NSLineBreakMode,
     NSScrollView, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -21,6 +21,8 @@ use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame}
 use super::theme::{native_color, set_layer_color};
 use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
 use crate::search::search_engine;
+use crate::settings;
+use crate::settings_search::Target;
 use crate::suggest::{self, Remote, Suggestion};
 use crate::{Action, Frame};
 
@@ -45,9 +47,9 @@ struct Edit {
 }
 
 impl Edit {
-    fn merge(&mut self, frame: &Frame, home: bool) {
+    fn merge(&mut self, frame: &Frame, home: bool, preferences: Option<&std::path::Path>) {
         let selected = self.selected.map(|index| &self.rows[index]);
-        let rows = suggest::merge(
+        let mut rows = suggest::merge(
             &self.text,
             frame.tabs(),
             frame.active().filter(|_| !home).map(|tab| &tab.tab),
@@ -56,7 +58,38 @@ impl Edit {
             &self.engine,
             unix_ms(),
         );
-        self.selected = selected.and_then(|selected| rows.iter().position(|row| row == selected));
+        let switches = rows.iter_mut().filter_map(|row| match row {
+            Suggestion::Setting { entry, checked } => {
+                let Target::Key(key) = entry.target else {
+                    return None;
+                };
+                // A button that says Off while the service still runs with On
+                // misleads; the Settings row shows what waits for a restart.
+                let (on, _) =
+                    settings::switch_values(key).filter(|_| settings::applies_live(key))?;
+                Some((key, on, checked))
+            }
+            _ => None,
+        });
+        let mut switches = switches.peekable();
+        if switches.peek().is_some()
+            && let Some(rows) = preferences.and_then(|dir| settings::service_rows(dir, None).ok())
+        {
+            for (key, on, checked) in switches {
+                *checked = rows
+                    .iter()
+                    .find(|row| row.key == key)
+                    .map(|row| row.value == on);
+            }
+        }
+        self.selected = selected.and_then(|selected| {
+            rows.iter().position(|row| match (row, selected) {
+                (Suggestion::Setting { entry: a, .. }, Suggestion::Setting { entry: b, .. }) => {
+                    a == b
+                }
+                _ => row == selected,
+            })
+        });
         self.rows = rows;
     }
 }
@@ -86,17 +119,21 @@ impl AddressSuggestions {
         let window_id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() != window_id
-                || event.keystroke.modifiers.modified()
-            {
+            if window.window_handle().window_id() != window_id {
                 return;
             }
             let key = event.keystroke.key.as_str();
-            if matches!(key, "up" | "down" | "escape") {
-                let handled = shell.update(cx, |shell, cx| shell.suggestion_key(key, window, cx));
-                if matches!(handled, Ok(true)) {
-                    cx.stop_propagation();
+            let handled = shell.update(cx, |shell, cx| {
+                if shell.settings_open() {
+                    shell.clear_settings_mark(cx);
+                    return false;
                 }
+                !event.keystroke.modifiers.modified()
+                    && matches!(key, "up" | "down" | "escape")
+                    && shell.suggestion_key(key, window, cx)
+            });
+            if matches!(handled, Ok(true)) {
+                cx.stop_propagation();
             }
         })
     }
@@ -201,7 +238,7 @@ impl Shell {
             _remote_task: remote_task,
             _remote: remote,
         };
-        edit.merge(&self.frame, self.home.is_some());
+        edit.merge(&self.frame, self.home.is_some(), preferences);
         self.address_suggestions.edit = Some(edit);
         cx.notify();
     }
@@ -229,7 +266,11 @@ impl Shell {
             && self.address.read(cx).value().as_ref() == edit.text
         {
             update(edit);
-            edit.merge(&self.frame, self.home.is_some());
+            edit.merge(
+                &self.frame,
+                self.home.is_some(),
+                self.preferences.as_deref(),
+            );
             if edit.rows.is_empty()
                 && let Some(overlay) = &self.address_suggestions.overlay
             {
@@ -271,6 +312,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.act_on_suggestion(suggestion, false, window, cx);
+    }
+
+    fn act_on_suggestion(
+        &mut self,
+        suggestion: &Suggestion,
+        toggle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let value = self.address.read(cx).value();
         if !self.address_has_focus(window, cx)
             || !chrome_has_focus(window)
@@ -282,6 +333,20 @@ impl Shell {
         {
             return;
         }
+        if toggle {
+            if let Suggestion::Setting {
+                entry,
+                checked: Some(checked),
+            } = suggestion
+                && let Target::Key(key) = entry.target
+                && let Some((on, off)) = settings::switch_values(key)
+                && let Some(dir) = self.preferences.as_deref()
+            {
+                self.error = settings::set_service(dir, key, if *checked { off } else { on }).err();
+                self.refresh_address_suggestions(window, cx);
+            }
+            return;
+        }
         self.dismiss_address_suggestions(cx);
         match suggestion {
             Suggestion::Tab { tab, .. } => {
@@ -291,6 +356,10 @@ impl Shell {
             }
             Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
                 self.submit_address_url(url.clone(), &value, window, cx);
+            }
+            Suggestion::Setting { entry, .. } => {
+                self.restore_address(window, cx);
+                self.jump_to_setting(entry, window, cx);
             }
         }
     }
@@ -331,10 +400,10 @@ impl Shell {
             let async_cx = cx.to_async();
             Overlay::new(
                 chrome,
-                Rc::new(move |suggestion| {
+                Rc::new(move |suggestion, toggle| {
                     let _ = handle.update(&mut async_cx.clone(), |_, window, cx| {
                         let _ = shell.update(cx, |shell, cx| {
-                            shell.pick_address_suggestion(suggestion, window, cx);
+                            shell.act_on_suggestion(suggestion, toggle, window, cx);
                         });
                     });
                 }),
@@ -347,7 +416,7 @@ impl Shell {
 const ROW_HEIGHT: f64 = 40.;
 const INSET: f64 = 4.;
 
-type Pick = Rc<dyn Fn(&Suggestion)>;
+type Pick = Rc<dyn Fn(&Suggestion, bool)>;
 
 struct RowIvars {
     suggestion: Suggestion,
@@ -400,13 +469,19 @@ define_class!(
             self.pick();
             true
         }
+
+        #[unsafe(method(toggleSetting:))]
+        fn toggle_setting(&self, _: &NSButton) {
+            let ivars = self.ivars();
+            (ivars.pick)(&ivars.suggestion, true);
+        }
     }
 );
 
 impl Row {
     fn pick(&self) {
         let ivars = self.ivars();
-        (ivars.pick)(&ivars.suggestion);
+        (ivars.pick)(&ivars.suggestion, false);
     }
 
     fn update_fill(&self) {
@@ -512,6 +587,11 @@ impl Overlay {
             self.selected = selected;
         }
         let was_hidden = self.view.isHidden();
+        // A page that mounted since the list last closed lies above it.
+        // SAFETY: The shell owns this view hierarchy on the main thread.
+        if was_hidden && let Some(chrome) = unsafe { self.view.superview() } {
+            chrome.addSubview_positioned_relativeTo(&self.view, NSWindowOrderingMode::Above, None);
+        }
         self.view.setHidden(false);
         // SAFETY: The document is the live AppKit accessibility list, on the main thread.
         unsafe {
@@ -536,9 +616,10 @@ impl Overlay {
         set_layer_color(&self.view, theme::SURFACE, false);
         set_layer_color(&self.view, theme::LINE_STRONG, true);
         self.document.setFrameSize(NSSize::new(width, height));
-        for row in self.rows.drain(..) {
+        for row in self.document.subviews().iter() {
             row.removeFromSuperview();
         }
+        self.rows.clear();
         let mtm = MainThreadMarker::new().expect("AppKit layout runs on the main thread");
         for (index, suggestion) in rows.iter().enumerate() {
             let y = height - INSET - ROW_HEIGHT * (index + 1) as f64;
@@ -554,10 +635,15 @@ impl Overlay {
             // SAFETY: NSView's designated initializer with a valid frame.
             let row: Retained<Row> = unsafe { msg_send![super(row), initWithFrame: frame] };
             round_corners(&row, f64::from(f32::from(theme::RADIUS_XS)));
-            let (kind, title, detail) = match suggestion {
-                Suggestion::Tab { title, url, .. } => ("Tab", title, url),
-                Suggestion::History { title, url } => ("History", title, url),
-                Suggestion::Search { query, url } => ("Search", query, url),
+            let (kind, title, detail, checked) = match suggestion {
+                Suggestion::Tab { title, url, .. } => ("Tab", title.as_str(), url.as_str(), None),
+                Suggestion::History { title, url } => {
+                    ("History", title.as_str(), url.as_str(), None)
+                }
+                Suggestion::Search { query, url } => ("Search", query.as_str(), url.as_str(), None),
+                Suggestion::Setting { entry, checked } => {
+                    ("Settings", entry.title.as_str(), entry.hint, *checked)
+                }
             };
             let title = if title.is_empty() { detail } else { title };
             row.setAccessibilityElement(true);
@@ -568,10 +654,32 @@ impl Overlay {
             ))));
             row.track_hover();
             label(&row, kind, [9., 12., 49.], 11., theme::FG_2, mtm);
-            let body = frame.size.width - 70.;
+            let body = frame.size.width - 70. - if checked.is_some() { 54. } else { 0. };
             label(&row, title, [60., 20., body], 13., theme::FG, mtm);
             label(&row, detail, [60., 4., body], 11., theme::FG_2, mtm);
             self.document.addSubview(&row);
+            if let Some(checked) = checked {
+                let state = if checked { "On" } else { "Off" };
+                // SAFETY: The row outlives the button and implements the action.
+                let button = unsafe {
+                    NSButton::buttonWithTitle_target_action(
+                        &NSString::from_str(state),
+                        Some(&row),
+                        Some(sel!(toggleSetting:)),
+                        mtm,
+                    )
+                };
+                button.setRefusesFirstResponder(true);
+                button.setAccessibilityElement(true);
+                button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                    "{title}, {state}, toggle"
+                ))));
+                button.setFrame(NSRect::new(
+                    NSPoint::new(width - INSET - 52., y + 6.),
+                    NSSize::new(48., 28.),
+                ));
+                self.document.addSubview(&button);
+            }
             self.rows.push(row);
         }
     }
@@ -609,6 +717,54 @@ mod tests {
 
     use super::super::Update;
     use super::*;
+
+    #[gpui::test]
+    fn choosing_a_setting_opens_its_section_and_marks_the_row(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, Some(dir.path().into()))
+        });
+        let mut frame = Frame::default();
+        frame.apply(&Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(Update::Changed(frame), window, cx);
+                shell.focus_address(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, window, cx| {
+                shell.address.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "frames", window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.address_suggestions.selected("frames").is_none());
+                assert!(shell.suggestion_key("down", window, cx));
+                shell.submit_address(window, cx);
+                assert_eq!(
+                    shell.marked_setting(),
+                    Some((
+                        settings::Section::Agents,
+                        Target::Key(clast_browser_sdk::settings::Key::WatchFps),
+                    ))
+                );
+                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
+            })
+            .unwrap();
+    }
 
     /// #99: another client moves a background tab while the list is open: its
     /// Tab row gives way to the History row, and comes back with the page.

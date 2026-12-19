@@ -87,6 +87,8 @@ this repository existed; its full history is in `git log`.
 
 ### macOS app
 
+- Find settings from the address bar or the Settings search field. Select
+  a result to jump to its row, or toggle a switch that applies at once.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.
