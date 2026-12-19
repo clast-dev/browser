@@ -43,16 +43,37 @@ impl Drop for EngineHost {
     }
 }
 
-/// The app's persistent WebKit stores, by directory name.
-pub fn stores() -> std::collections::BTreeSet<String> {
-    let dir = std::env::home_dir()
+/// The persistent WebKit stores on disk that the service in `state_dir`
+/// named for its spaces and workspaces, by directory name. Every
+/// `clast-browser-shell` on this Mac keeps its stores in the same directory,
+/// so a test never looks at the others.
+pub fn stores(state_dir: &std::path::Path) -> Vec<String> {
+    let Ok(file) = std::fs::read(state_dir.join("spaces.json")) else {
+        return Vec::new();
+    };
+    let kept: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let list = |key: &str| kept[key].as_array().cloned().unwrap_or_default();
+    let named = list("spaces").into_iter().chain(list("deleted"));
+    let stores = named.map(|entry| entry["store"].clone());
+    stores
+        .chain(list("workspaces"))
+        .map(|id| directory_name(id.as_str().unwrap()))
+        .filter(|name| store_exists(name))
+        .collect()
+}
+
+/// The directory WebKit names after the store `id`, 32 hex digits.
+fn directory_name(id: &str) -> String {
+    [0..8, 8..12, 12..16, 16..20, 20..32]
+        .map(|part| &id[part])
+        .join("-")
+}
+
+/// Whether the store with this directory name is on disk.
+pub fn store_exists(name: &str) -> bool {
+    std::env::home_dir()
         .unwrap()
-        .join("Library/WebKit/clast-browser-shell/WebsiteDataStore");
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+        .join("Library/WebKit/clast-browser-shell/WebsiteDataStore")
+        .join(name)
+        .exists()
 }
