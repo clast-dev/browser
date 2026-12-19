@@ -132,7 +132,12 @@ impl SettingsUi {
         self.preset_notice = notice.or(self.preset_notice.take());
         let values: Vec<_> = Key::ALL
             .iter()
-            .filter_map(|&key| Some((key.name(), self.row(key)?.value.clone())))
+            .filter_map(|&key| {
+                let value = &self.row(key)?.value;
+                // The ports' field adds to the list shown under it.
+                let text = if key == Key::PortRange { "" } else { value };
+                Some((key.name(), text.to_owned()))
+            })
             .collect();
         for (name, value) in values {
             if let Some(input) = self.inputs.get(name)
@@ -353,7 +358,12 @@ impl Shell {
             model::switch_values(key).is_none()
                 && !matches!(key, Key::PersonalEngine | Key::AgentEngine)
         }) {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(key.default_text()));
+            let placeholder = if key == Key::PortRange {
+                "Add a port or range"
+            } else {
+                key.default_text()
+            };
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -363,7 +373,11 @@ impl Shell {
                     };
                     if saves(ui, key.name(), event) {
                         let text = input.read(cx).value();
-                        shell.set_service(key, &text, window, cx);
+                        if key == Key::PortRange {
+                            shell.add_ports(&text, window, cx);
+                        } else {
+                            shell.set_service(key, &text, window, cx);
+                        }
                     }
                 },
             ));
@@ -499,6 +513,17 @@ impl Shell {
         }
         self.edit_settings(key.name(), window, cx, |dir| {
             model::set_service(dir, key, text)
+        });
+    }
+
+    /// Adds what the ports' field holds to the list. An emptied field only
+    /// takes its refusal back.
+    fn add_ports(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+            if text.trim().is_empty() {
+                return Ok(());
+            }
+            model::add_ports(dir, text)
         });
     }
 
@@ -873,7 +898,7 @@ impl Shell {
                                 )
                                 .into_any_element()
                         };
-                        setting_row(
+                        let setting = setting_row(
                             model::key_label(key),
                             Some(if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
                                 model::key_hint(key).to_owned()
@@ -885,7 +910,13 @@ impl Shell {
                             row.pending.clone(),
                             ui.errors.get(key.name()).cloned(),
                             control,
-                        )
+                        );
+                        if key == Key::PortRange {
+                            let list = Self::port_list(&row.value, cx);
+                            div().child(setting).child(list).into_any_element()
+                        } else {
+                            setting
+                        }
                     }),
             )
             .children(self.restart_row(ui, rows, cx))
@@ -901,6 +932,69 @@ impl Shell {
                     )),
             )
             .into_any_element()
+    }
+
+    /// The listed ports, each with a button that takes it off, and the way
+    /// back to the default.
+    fn port_list(value: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let items = model::port_items(value);
+        let only = items.len() == 1;
+        let rows: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(at, item)| {
+                let item = item.to_owned();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_color(theme::FG_2)
+                    .child(item.clone())
+                    .child(
+                        Button::new(("remove-ports", at))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .disabled(only)
+                            .tooltip(if only {
+                                "The list keeps one entry".to_owned()
+                            } else {
+                                format!("Remove {item}")
+                            })
+                            .accessibility_label(format!("Remove {item}"))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+                                    model::remove_ports(dir, &item)
+                                });
+                            })),
+                    )
+            })
+            .collect();
+        let default = Key::PortRange.default_text();
+        let reset = (value != default).then(|| {
+            div().flex().child(
+                Button::new("reset-ports")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RotateCcw)
+                    .label(format!("Reset to {default}"))
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+                            model::set_service(dir, Key::PortRange, Key::PortRange.default_text())
+                        });
+                    })),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme::LINE)
+            .children(rows)
+            .children(reset)
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -1701,6 +1795,51 @@ esac
         let stored = std::fs::read_to_string(&store).unwrap();
         assert!(stored.contains(link.to_str().unwrap()), "{stored}");
         assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
+    }
+
+    /// #412: the ports' field adds to the list and empties; a refused entry
+    /// stays in it with the reason, until it is emptied.
+    #[gpui::test]
+    fn the_ports_field_adds_to_the_list(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        let name = Key::PortRange.name();
+        // Types `text` and presses Enter: the list, the field, the refusal.
+        let enter = |cx: &mut TestAppContext, text: &str| {
+            window
+                .update(cx, |shell, window, cx| {
+                    let ui = shell.settings.as_mut().unwrap();
+                    ui.typed.insert(name.to_owned());
+                    show(&ui.inputs[name], text, window, cx);
+                    shell.add_ports(text, window, cx);
+                    let ui = shell.settings.as_ref().unwrap();
+                    (
+                        ui.row(Key::PortRange).unwrap().value.clone(),
+                        ui.inputs[name].read(cx).value().to_string(),
+                        ui.errors.get(name).cloned(),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.show_settings(window, cx));
+                let ui = shell.settings.as_ref().unwrap();
+                assert_eq!(ui.inputs[name].read(cx).value(), "");
+            })
+            .unwrap();
+        let listed = "3000-9999, 80".to_owned();
+        assert_eq!(enter(cx, "80"), (listed.clone(), String::new(), None));
+        let (value, field, refused) = enter(cx, "99999");
+        assert_eq!((&value, field.as_str()), (&listed, "99999"));
+        assert!(refused.unwrap().contains("from 1 to 65535"));
+        assert_eq!(enter(cx, " "), (listed, String::new(), None));
     }
 
     /// #403: a start updates an agent an older build connected, unless the

@@ -272,7 +272,7 @@ pub fn key_hint(key: Key) -> &'static str {
         | Key::SearchSuggest
         | Key::HistoryRecordAgents => "on or off",
         Key::JournalRecord => "all or off",
-        Key::PortRange => "Like 3000-9999",
+        Key::PortRange => "Ports and ranges, like 8080 or 3000-3999",
         Key::SearchEngine => "google, duckduckgo, bing, brave, kagi, ecosia or a URL with %s",
     }
 }
@@ -370,6 +370,54 @@ pub fn service_rows(
 /// it was.
 pub fn set_service(state_dir: &Path, key: Key, text: &str) -> Result<(), String> {
     settings::set(state_dir, key.name(), text.trim()).map_err(|e| e.to_string())
+}
+
+/// The ports and ranges `newtab.port_range` lists, as they were written.
+pub fn port_items(value: &str) -> Vec<&str> {
+    value.split(',').map(str::trim).collect()
+}
+
+fn ports(state_dir: &Path) -> Result<String, String> {
+    let file = settings::File::read(state_dir).map_err(|e| e.to_string())?;
+    let value = file.get(Key::PortRange);
+    Ok(value.unwrap_or(Key::PortRange.default_text()).to_owned())
+}
+
+/// Adds a port or a range, or several, to the list, without those it has.
+/// One inside a listed range is added: removing that range then narrows
+/// the scan to it.
+pub fn add_ports(state_dir: &Path, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    settings::parse_ports(text)
+        .map_err(|_| "Enter a port from 1 to 65535 or a range, like 8080 or 3000-3999")?;
+    let value = ports(state_dir)?;
+    let mut items = port_items(&value);
+    let before = items.len();
+    for item in port_items(text) {
+        // `80` and `80-80` are one entry.
+        let same = |listed: &&str| settings::parse_ports(listed) == settings::parse_ports(item);
+        if !items.iter().any(same) {
+            items.push(item);
+        }
+    }
+    if items.len() == before {
+        return Err(format!("{text} is already in the list"));
+    }
+    set_service(state_dir, Key::PortRange, &items.join(", "))
+}
+
+/// Takes one item, as [`port_items`] gives it, off the list. The last one
+/// stays: the list is never empty, and the scan has its own switch.
+pub fn remove_ports(state_dir: &Path, item: &str) -> Result<(), String> {
+    let value = ports(state_dir)?;
+    let mut items = port_items(&value);
+    if let Some(at) = items.iter().position(|listed| *listed == item)
+        && items.len() > 1
+    {
+        items.remove(at);
+        set_service(state_dir, Key::PortRange, &items.join(", "))?;
+    }
+    Ok(())
 }
 
 pub fn cursor_path(state_dir: &Path) -> PathBuf {
@@ -638,6 +686,48 @@ mod tests {
         let mut all: Vec<_> = Key::ALL.iter().collect();
         all.sort_by_key(|k| k.name());
         assert_eq!(shown, all);
+    }
+
+    #[test]
+    fn ports_are_added_to_and_removed_from_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let listed = || {
+            let file = settings::File::read(state).unwrap();
+            file.get(Key::PortRange).map(str::to_owned)
+        };
+        // The first change keeps the default it adds to.
+        add_ports(state, " 80 ").unwrap();
+        assert_eq!(listed().as_deref(), Some("3000-9999, 80"));
+        add_ports(state, "9000-10000,443").unwrap();
+        assert_eq!(listed().as_deref(), Some("3000-9999, 80, 9000-10000, 443"));
+
+        for (text, why) in [
+            ("80", "already in the list"),
+            ("80-80, 3000-9999", "already in the list"),
+            ("70000", "Enter a port"),
+            ("web", "Enter a port"),
+        ] {
+            let error = add_ports(state, text).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+        }
+        for item in ["3000-9999", "9000-10000", "5173", "80"] {
+            remove_ports(state, item).unwrap();
+        }
+        assert_eq!(listed().as_deref(), Some("443"));
+        remove_ports(state, "443").unwrap();
+        assert_eq!(listed().as_deref(), Some("443"), "never empty");
+    }
+
+    /// The default's only entry cannot be removed, so narrowing it starts
+    /// with the narrower one.
+    #[test]
+    fn the_default_ports_can_be_narrowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        add_ports(state, "3000-3999, 5173, 3000-3999").unwrap();
+        remove_ports(state, "3000-9999").unwrap();
+        assert_eq!(ports(state).unwrap(), "3000-3999, 5173");
     }
 
     #[test]

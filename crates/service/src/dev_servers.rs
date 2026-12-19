@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clast_browser_protocol::settings::{Key, Parsed, Setting};
+use clast_browser_protocol::settings::{Key, Parsed, Setting, parse_ports};
 use clast_browser_protocol::{DevServer, DevServerProject};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -17,29 +17,30 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(super) struct Discovery {
     routes: Option<PathBuf>,
-    range: Option<RangeInclusive<u16>>,
+    /// The ports to scan, each once; none when scanning is off.
+    ports: Vec<RangeInclusive<u16>>,
     scan: tokio::sync::Mutex<()>,
 }
 
 impl Discovery {
     pub(super) fn new(settings: &[Setting]) -> Self {
-        let read = |key: Key| {
-            let text = settings
-                .iter()
-                .find(|s| s.key == key.name())
-                .map(|s| s.value.as_str());
-            key.parse(text.unwrap_or_else(|| key.default_text()))
-                .expect("effective settings are validated")
+        let text = |key: Key| {
+            let setting = settings.iter().find(|s| s.key == key.name());
+            setting.map_or(key.default_text(), |s| s.value.as_str())
         };
-        let Parsed::PortRange(start, end) = read(Key::PortRange) else {
-            unreachable!()
+        let checked = "effective settings are validated";
+        let scan = Key::ScanPorts.parse(text(Key::ScanPorts)).expect(checked);
+        let ports = if scan == Parsed::Switch(true) {
+            parse_ports(text(Key::PortRange)).expect(checked)
+        } else {
+            Vec::new()
         };
         let routes = std::env::var_os("PORTLESS_ROUTES")
             .map(PathBuf::from)
             .or_else(|| std::env::home_dir().map(|home| home.join(".portless/routes.json")));
         Self {
             routes,
-            range: (read(Key::ScanPorts) == Parsed::Switch(true)).then_some(start..=end),
+            ports,
             scan: tokio::sync::Mutex::new(()),
         }
     }
@@ -59,7 +60,7 @@ impl Discovery {
         routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
 
         let known: BTreeSet<_> = routes.iter().map(|route| route.port).collect();
-        let candidates = self.range.iter().cloned().flatten().filter(|port| {
+        let candidates = self.ports.iter().cloned().flatten().filter(|port| {
             !known.contains(port) && !excluded.contains(port) && Some(*port) != proxy.port
         });
         let mut listening = probe_ports(known.iter().copied().chain(candidates)).await;
@@ -252,7 +253,7 @@ mod tests {
         std::fs::write(dir.path().join("proxy.tls"), "1").unwrap();
         let discovery = Discovery {
             routes: Some(routes),
-            range: None,
+            ports: Vec::new(),
             scan: Default::default(),
         };
         let list = discovery.list(&[]).await;
@@ -300,7 +301,7 @@ mod tests {
         .unwrap();
         let discovery = Discovery {
             routes: Some(routes),
-            range: Some(port..=port),
+            ports: parse_ports(&port.to_string()).unwrap(),
             scan: Default::default(),
         };
         let list = discovery.list(&[]).await;

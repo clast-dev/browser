@@ -259,7 +259,7 @@ full_urls = "off"         # --journal-full-urls, CLAST_BROWSER_JOURNAL_FULL_URLS
 [newtab]
 engine = "automatic"      # personal Mac tabs, also accepts "webkit" or "chromium"
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
-port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
+port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; or a list: "3000-3999, 5173, 8000-8099"
 
 [search]
 engine = "google"         # duckduckgo, bing, brave, kagi, ecosia, or an http(s) URL with %s for the query
