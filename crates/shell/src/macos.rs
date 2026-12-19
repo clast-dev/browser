@@ -4,6 +4,7 @@ mod annotation;
 mod engine_host;
 mod fill_offer;
 mod history;
+mod history_buttons;
 mod home;
 mod idle;
 mod import_keychain;
@@ -84,7 +85,9 @@ use self::{
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
-    watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
+    watch::{
+        FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
+    },
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, submission_url};
@@ -841,6 +844,7 @@ pub struct Shell {
     _address_value: Subscription,
     _address_keys: Subscription,
     _focus_monitor: Option<FocusMonitor>,
+    _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
@@ -909,6 +913,8 @@ impl Shell {
                 })
                 .unwrap_or(false)
         });
+        let history_buttons =
+            history_buttons::monitor(window, cx.entity().downgrade(), cx.to_async());
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
                 shell.dismiss_address_suggestions(cx);
@@ -1056,6 +1062,7 @@ impl Shell {
             _address_value: address_value,
             _address_keys: address_keys,
             _focus_monitor: focus_monitor,
+            _history_buttons: history_buttons,
             _window_activation: window_activation,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
@@ -2409,15 +2416,7 @@ impl Render for Shell {
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
         let chromium = self.personal_tab();
-        let info = self
-            .personal
-            .tabs
-            .iter()
-            .find(|p| Some(&p.tab) == chromium)
-            .and_then(|p| p.info.as_ref());
-        let back = active.is_some_and(|tab| tab.can_go_back) || info.is_some_and(|i| i.can_go_back);
-        let forward =
-            active.is_some_and(|tab| tab.can_go_forward) || info.is_some_and(|i| i.can_go_forward);
+        let [back, forward] = self.page_history();
         let (label, icon, action): (_, _, fn(Tab) -> Action) =
             if active.is_some_and(|tab| tab.loading) {
                 ("Stop", IconName::Square, Action::Stop)
@@ -3615,6 +3614,33 @@ mod tests {
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Browser(Action::Reload(_)))
+        ));
+
+        // #408: a history button moves the tab it was pressed over, or
+        // none if another is on screen when it comes up.
+        let back = history_buttons::Direction::Back;
+        let pressed = window
+            .update(cx, |shell, _, cx| {
+                shell.frame.opened(t2.clone());
+                shell.frame.active = Some(t2.clone());
+                shell.frame.tab_mut(&t2.0).unwrap().can_go_back = true;
+                let pressed = shell.on_screen().expect("the window's page shows");
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.move_in_history(back, &pressed, cx);
+                pressed
+            })
+            .unwrap();
+        let mut start = started(&mut commands);
+        assert!(start.drive.try_recv().is_err(), "another tab was moved");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.stop_watching(cx);
+                shell.move_in_history(back, &pressed, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Back(tab))) if tab == t2
         ));
 
         window
