@@ -152,8 +152,11 @@ async fn an_agent_opened_first_tab_starts_dev_server_discovery() {
     let token = endpoint.token.as_deref().unwrap();
     let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
     agent.open_tab(None).await.unwrap();
+    // The scan can finish while the tab still reports that it loads.
+    let mut scanned = false;
     until(&mut session, |frame, event| {
-        frame.shows_new_tab() && matches!(event, SessionEvent::DevServersChanged)
+        scanned |= matches!(event, SessionEvent::DevServersChanged);
+        scanned && frame.shows_new_tab()
     })
     .await;
     assert!(matches!(
