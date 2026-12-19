@@ -175,9 +175,22 @@ impl SettingsUi {
         if !self.typed.contains(TINT) {
             show(&self.tint, &cursor.colour.tint.to_string(), window, cx);
         }
+        let mut changed = None;
         for (knob, slider) in &self.sliders {
             let value = cursor.get(knob);
+            if knob.group == "motion" && slider.read(cx).value().start() != value {
+                changed.get_or_insert(knob.name);
+            }
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+        // A reset, a preset or an edited file shows on the pages as a moved
+        // slider does. `set_value` emits no `Change`.
+        if let Some(name) = changed {
+            self.preview.update(cx, |preview, _| {
+                if preview.drawn(0).is_some() {
+                    preview.show(name, &cursor);
+                }
+            });
         }
     }
 }
@@ -552,6 +565,7 @@ impl Shell {
                         }
                     }
                     if ui.section == Section::AgentCursor
+                        && ui.search.read(cx).value().trim().is_empty()
                         && ui.preview.update(cx, |preview, _| {
                             preview.refresh_motion() || (window.is_visible() && preview.stalled())
                         })
@@ -988,7 +1002,14 @@ impl Shell {
                                         .flex()
                                         .flex_col()
                                         .gap(px(10.))
-                                        .child(div().flex().child(preview::play_button(ui, cx)))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(preview::play_button(ui, cx))
+                                                .child(preview::hint(ui, cx)),
+                                        )
                                         .child(preview::panel(ui, *cursor, cx))
                                 }))
                                 .child(self.cursor_controls(ui, cx))
@@ -1027,14 +1048,16 @@ impl Shell {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .h(px(28.))
                 .child(
                     div()
+                        .flex_1()
                         .text_lg()
                         .text_color(theme::FG)
                         .child(Section::AgentCursor.label()),
                 )
+                .child(preview::hint(ui, cx))
                 .child(preview::play_button(ui, cx)),
         )
     }

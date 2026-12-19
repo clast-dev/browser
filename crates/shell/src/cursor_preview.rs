@@ -55,17 +55,39 @@ const HELD: f64 = 0.12;
 const TYPING: f64 = 1.4;
 const DRAG_STEPS: u8 = 24;
 const DRAG_TIME: f64 = 1.;
-/// Resting longer would hide the action; a slower breath is cut short.
-const MAX_REST: f64 = 4.;
+/// How many times wider a real page is than the Move sample. A glide there
+/// takes as long as on the real page, or its settings would not show.
+const WIDER: f32 = 8.;
 
 struct Plan {
     steps: Vec<(f64, Step)>,
     /// When the page starts and stops showing the action.
     done: (f64, f64),
+    /// When the cursor has come to its last rest.
+    quiet: f64,
     length: f64,
 }
 
+/// The part of a round that shows a setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Phase {
+    pub from: f64,
+    /// The moment that shows it without motion.
+    pub still: f64,
+    /// When the round is over.
+    pub end: f64,
+}
+
 impl Script {
+    /// The timings this act runs with.
+    fn motion(&self, motion: &Motion) -> Motion {
+        let mut motion = *motion;
+        if self.act == Act::Move {
+            motion.glide_speed /= WIDER;
+        }
+        motion
+    }
+
     fn apply(&self, cursor: &mut Cursor, step: Step, now: f64) -> f64 {
         match step {
             Step::Aim => return cursor.aim(self.at, self.target, now),
@@ -81,7 +103,7 @@ impl Script {
     /// The cursor as a round starts: resting at home, or not there yet.
     fn cursor(&self, motion: &Motion) -> Cursor {
         let mut cursor = Cursor::default();
-        cursor.tune(motion);
+        cursor.tune(&self.motion(motion));
         if self.act != Act::Move {
             cursor.move_to(self.home, -60.);
         }
@@ -90,15 +112,17 @@ impl Script {
 
     /// The events of one round, at the times the settings lead to.
     fn plan(&self, motion: &Motion) -> Plan {
+        let motion = &self.motion(motion);
         let seconds = |value: f32| f64::from(value);
         let glide =
             |a: Point, b: Point| motion.glide_time(f64::from((b[0] - a[0]).hypot(b[1] - a[1])));
-        let rest = (seconds(motion.idle_rest) + seconds(motion.idle_ease)).min(MAX_REST) + 0.6;
+        let rest = seconds(motion.idle_rest) + seconds(motion.idle_ease) + 0.6;
         let mut steps = Vec::new();
         if self.act == Act::Move {
             let second = START + seconds(motion.fade_in) + 0.5;
             let third = second + glide(self.home, self.at) + 0.5;
-            let hide = third + glide(self.at, self.to) + rest;
+            let quiet = third + glide(self.at, self.to);
+            let hide = quiet + rest;
             steps.extend([
                 (START, Step::Move(self.home)),
                 (second, Step::Move(self.at)),
@@ -108,20 +132,16 @@ impl Script {
             return Plan {
                 steps,
                 done: (0., 0.),
+                quiet,
                 length: hide + seconds(motion.fade_out) + 0.4,
             };
         }
-        let arrival = if self.act == Act::Drag {
-            steps.push((START, Step::Move(self.at)));
-            START + glide(self.home, self.at)
-        } else {
-            steps.push((START, Step::Aim));
-            START + self.apply(&mut self.cursor(motion), Step::Aim, START)
-        };
+        steps.push((START, Step::Aim));
+        let arrival = START + self.apply(&mut self.cursor(motion), Step::Aim, START);
         let (done, last, end) = match self.act {
             Act::Move => unreachable!("planned above"),
             Act::Click => {
-                let release = arrival + HELD;
+                let release = arrival + HELD.max(seconds(motion.dip_in));
                 steps.push((arrival, Step::Press));
                 steps.push((release, Step::Release(self.at)));
                 ((arrival, arrival), self.at, release)
@@ -147,11 +167,13 @@ impl Script {
             .max(seconds(motion.dip_out))
             .max(seconds(motion.outline_hold) + seconds(motion.outline_fade));
         let back = end + shown + 0.3;
+        let quiet = back + glide(last, self.home);
         steps.push((back, Step::Move(self.home)));
         Plan {
             steps,
             done,
-            length: back + glide(last, self.home) + rest,
+            quiet,
+            length: quiet + rest,
         }
     }
 
@@ -187,36 +209,67 @@ impl Script {
         Some(Moment { pose, done, moved })
     }
 
-    /// When a round starts to show what the motion setting `name` changes;
-    /// `None` when this act does not show it.
-    pub(crate) fn phase(&self, name: &str, settings: &Settings) -> Option<f64> {
+    /// The part of a round that shows the motion setting `name`; `None`
+    /// when this act does not show it.
+    pub(crate) fn phase(&self, name: &str, settings: &Settings) -> Option<Phase> {
         let plan = self.plan(&settings.motion);
+        let usual = Motion::default();
+        let seconds = |value: f32| f64::from(value);
         let first = |wanted: fn(&Step) -> bool| {
             let step = plan.steps.iter().find(|(_, step)| wanted(step));
             step.map(|(at, _)| *at)
         };
-        let time = match name {
+        let release = || first(|step| matches!(step, Step::Release(_)));
+        // The outline's time runs from the last event in the element.
+        let touched = || {
+            first(|step| matches!(step, Step::Aim)).map(|aim| release().map_or(aim, |r| r.max(aim)))
+        };
+        // Where the setting starts to show, and how long after that its
+        // usual value is about halfway: more or less of it looks different.
+        let (from, half) = match name {
             "glide_min" | "glide_speed" | "glide_max" if self.act == Act::Move => {
-                plan.steps.get(1).map(|(at, _)| *at)
+                (plan.steps.get(1)?.0, 0.15)
             }
-            "glide_min" | "glide_speed" | "glide_max" => Some(START),
-            "drag_step" => first(|step| matches!(step, Step::Drag(_))),
-            "press_dip" | "dip_in" => first(|step| matches!(step, Step::Press)),
-            "dip_out" => first(|step| matches!(step, Step::Release(_))),
-            "fade_in" if self.act == Act::Move => Some(START),
-            "fade_out" => first(|step| matches!(step, Step::Hide)),
-            "outline_hold" | "outline_fade" => {
-                first(|step| matches!(step, Step::Aim)).map(|_| plan.done.1)
-            }
-            "idle" | "idle_speed" | "drift" | "idle_rest" | "idle_ease" => {
-                let gone = first(|step| matches!(step, Step::Hide)).unwrap_or(plan.length);
-                let ease = f64::from(settings.motion.idle_ease);
-                Some((gone - ease - 0.6).max(0.))
-            }
-            name if name.starts_with("ripple_") => first(|step| matches!(step, Step::Release(_))),
-            _ => None,
-        }?;
-        Some((time - 0.05).max(0.))
+            "glide_min" | "glide_speed" | "glide_max" => (START, 0.1),
+            "drag_step" => (first(|step| matches!(step, Step::Drag(_)))?, 0.1),
+            "press_dip" | "dip_in" => (
+                first(|step| matches!(step, Step::Press))?,
+                seconds(usual.dip_in) / 2.,
+            ),
+            "dip_out" => (release()?, seconds(usual.dip_out) / 2.),
+            "fade_in" if self.act == Act::Move => (START, seconds(usual.fade_in) / 2.),
+            "fade_out" => (
+                first(|step| matches!(step, Step::Hide))?,
+                seconds(usual.fade_out) / 2.,
+            ),
+            "outline_hold" => (
+                touched()?,
+                seconds(usual.outline_hold) + seconds(usual.outline_fade) / 2.,
+            ),
+            "outline_fade" => (
+                touched()? + seconds(settings.motion.outline_hold),
+                seconds(usual.outline_fade) / 2.,
+            ),
+            "idle_rest" => (
+                plan.quiet,
+                seconds(usual.idle_rest) + seconds(usual.idle_ease) / 2.,
+            ),
+            "idle_ease" => (
+                plan.quiet + seconds(settings.motion.idle_rest),
+                seconds(usual.idle_ease) / 2.,
+            ),
+            "idle" | "idle_speed" | "drift" => (
+                plan.quiet + seconds(settings.motion.idle_rest),
+                seconds(settings.motion.idle_ease) + 0.1,
+            ),
+            name if name.starts_with("ripple_") => (release()?, 0.1),
+            _ => return None,
+        };
+        Some(Phase {
+            from: (from - 0.05).max(0.),
+            still: (from + half).min(plan.length - 0.01),
+            end: plan.length,
+        })
     }
 
     /// The picture without motion: the cursor at the element, the action
@@ -285,8 +338,8 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    /// The round, and the time in it, that shows the motion setting `name`.
-    pub(crate) fn phase(&self, name: &str, settings: &Settings) -> Option<(usize, f64)> {
+    /// The round, and the part of it, that shows the motion setting `name`.
+    pub(crate) fn phase(&self, name: &str, settings: &Settings) -> Option<(usize, Phase)> {
         self.rounds
             .iter()
             .enumerate()
@@ -425,7 +478,7 @@ mod tests {
             );
             assert_eq!(
                 poses().any(|p| p.outline.is_some()),
-                matches!(act, Act::Click | Act::Type | Act::Fill),
+                act != Act::Move,
                 "{act:?}"
             );
             assert_eq!(round.iter().any(|m| m.pose.is_none()), act == Act::Move);
@@ -518,25 +571,95 @@ mod tests {
         }
     }
 
+    /// The settings the shader reads: a [`Moment`] does not tell them apart.
+    fn only_drawn(name: &str) -> bool {
+        matches!(name, "idle" | "idle_speed" | "drift")
+            || (name.starts_with("ripple_") && name != "ripple_time")
+    }
+
     #[test]
-    fn every_motion_setting_has_a_phase_that_shows_it() {
-        let settings = Settings::default();
+    fn more_or_less_of_a_motion_setting_shows_on_a_page() {
+        let default = Settings::default();
         for knob in Settings::knobs().filter(|knob| knob.group == "motion") {
-            let shown: Vec<_> = ACTS
-                .into_iter()
-                .filter_map(|act| Some((act, script(act).phase(knob.name, &settings)?)))
-                .collect();
-            assert!(!shown.is_empty(), "no act shows {}", knob.name);
-            for (act, time) in shown {
-                let from = script(act).at(&settings, time);
-                let later = script(act).at(&settings, time + 0.3);
-                assert!(from.is_some(), "{act:?} is over before {}", knob.name);
-                if !knob.name.starts_with("idle") && knob.name != "drift" {
-                    assert_ne!(from, later, "{act:?} stands still at {}", knob.name);
+            let usual = default.get(knob);
+            for value in [knob.min, knob.max].into_iter().filter(|v| *v != usual) {
+                let mut settings = default;
+                settings.set(knob, value);
+                let mut shown = PAGES.iter().filter_map(|page| {
+                    let (round, phase) = page.phase(knob.name, &settings)?;
+                    Some((&page.rounds[round].script, phase))
+                });
+                let differs = shown.any(|(script, phase)| {
+                    let moments = |settings: &Settings, from: f64| {
+                        let times = (0..72).map(move |n| from + f64::from(n) / 60.);
+                        times
+                            .map(|time| script.at(settings, time))
+                            .collect::<Vec<_>>()
+                    };
+                    assert!(phase.from < phase.end && phase.still < phase.end);
+                    // Without motion, one picture has to tell them apart.
+                    let before = script.phase(knob.name, &default).unwrap();
+                    let still = script.at(&settings, phase.still);
+                    assert!(still.is_some(), "{} = {value} shows nothing", knob.name);
+                    moments(&settings, phase.from) != moments(&default, before.from)
+                        && still != script.at(&default, before.still)
+                });
+                assert!(
+                    differs || only_drawn(knob.name) || knob.name == "ripple_time",
+                    "{} = {value} looks as usual",
+                    knob.name
+                );
+            }
+        }
+        assert_eq!(script(Act::Type).phase("drag_step", &default), None);
+    }
+
+    #[test]
+    fn the_breath_and_the_ring_are_there_when_their_settings_show() {
+        let mut settings = Settings::default();
+        for rest in [0., 1., 5.] {
+            settings.motion.idle_rest = rest;
+            for act in ACTS {
+                let pose = |name| {
+                    let phase = script(act).phase(name, &settings)?;
+                    script(act).at(&settings, phase.still)?.pose
+                };
+                assert_eq!(pose("idle").unwrap().idle, 1., "{act:?} after {rest} s");
+                if matches!(act, Act::Click | Act::Drag) {
+                    assert!(pose("ripple_size").unwrap().click > 0.);
                 }
             }
         }
-        assert_eq!(script(Act::Type).phase("drag_step", &settings), None);
+    }
+
+    #[test]
+    fn the_outline_setting_shows_a_fading_outline() {
+        let settings = Settings::default();
+        for act in [Act::Click, Act::Type, Act::Fill, Act::Drag] {
+            for name in ["outline_hold", "outline_fade"] {
+                let phase = script(act).phase(name, &settings).unwrap();
+                let pose = script(act).at(&settings, phase.still).unwrap().pose;
+                let opacity = pose.unwrap().outline.unwrap().1;
+                assert!((0.2..0.8).contains(&opacity), "{act:?} {name}: {opacity}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_cursor_stands_where_it_was_put() {
+        let moment = parked([40., 30.], &Settings::default());
+        assert_eq!(moment.pose.unwrap().at, [40., 30.]);
+        assert_eq!(moment.done, 0.);
+    }
+
+    #[test]
+    fn every_picture_has_two_pixels_a_point() {
+        for round in PAGES.iter().flat_map(|page| page.rounds) {
+            for picture in [round.before, round.after] {
+                let side = |at: usize| u32::from_be_bytes(picture[at..at + 4].try_into().unwrap());
+                assert_eq!([side(16), side(20)], PAGE.map(|points| points * 2));
+            }
+        }
     }
 
     #[test]

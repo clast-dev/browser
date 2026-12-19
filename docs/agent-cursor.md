@@ -35,7 +35,10 @@ A real page has one cursor too, and all cursors share these settings.
 
 Moving a motion slider takes the pages to the part it changes. Click or drag on
 a page to put its cursor somewhere; Play lets it go on. With Reduce Motion on,
-the pages stand still. Nothing is drawn while the section is not on screen.
+the pages stand still. Nothing is drawn while the section is not on screen. The
+Move page stands for a page eight times as wide, so a glide takes as long as
+across a real one. In a window lower than 600 points the pages scroll away with
+the settings.
 
 The pages are our own drawings; `crates/shell/assets/cursor-preview/README.md`
 lists them with their licence.

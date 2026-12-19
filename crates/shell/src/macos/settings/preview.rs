@@ -18,8 +18,6 @@ const MAX_STEP: f64 = 0.1;
 /// How long a round shows the setting being changed before it may start
 /// over at that point.
 const PHASE: f64 = 1.2;
-/// Into the phase a still picture is taken from.
-const STILL_AT: f64 = 0.15;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Frame {
@@ -179,6 +177,9 @@ struct Tile {
     last: Option<Frame>,
     busy: bool,
     bounds: Option<Bounds<Pixels>>,
+    /// Whether the page is scrolled into view, also while another window
+    /// covers it.
+    in_view: bool,
     round: usize,
     /// Seconds into the round.
     clock: f64,
@@ -238,6 +239,7 @@ impl Preview {
             && !self.reduce_motion
             && self.tiles.iter().any(|tile| {
                 tile.parked.is_none()
+                    && tile.in_view
                     && !tile.busy
                     && tile
                         .ticked
@@ -272,20 +274,20 @@ impl Preview {
     }
 
     /// Takes each page to where its round shows the motion setting `name`,
-    /// unless it is there already.
+    /// unless it is there already. A placed cursor there goes on, as it
+    /// would not show the change.
     pub(super) fn show(&mut self, name: &str, settings: &Settings) {
+        let held = self.paused || self.reduce_motion;
         for (tile, page) in self.tiles.iter_mut().zip(&PAGES) {
-            let Some((round, time)) = page.phase(name, settings) else {
+            let Some((round, phase)) = page.phase(name, settings) else {
                 continue;
             };
-            let time = if self.paused || self.reduce_motion {
-                time + STILL_AT
-            } else {
-                time
-            };
-            let there = tile.round == round && (time..time + PHASE).contains(&tile.clock);
-            if tile.parked.is_none() && !there {
-                (tile.round, tile.clock, tile.probed) = (round, time, true);
+            tile.parked = None;
+            let until = phase.end.min(phase.from + PHASE);
+            let there = tile.round == round && (phase.from..until).contains(&tile.clock);
+            if held || !there {
+                let clock = if held { phase.still } else { phase.from };
+                (tile.round, tile.clock, tile.probed) = (round, clock, true);
             }
         }
     }
@@ -407,6 +409,25 @@ pub(super) fn play_button(ui: &SettingsUi, cx: &mut Context<Shell>) -> Button {
         })
 }
 
+/// What a click on a page does, and why nothing moves.
+pub(super) fn hint(ui: &SettingsUi, cx: &Context<Shell>) -> AnyElement {
+    let state = ui.preview.read(cx);
+    let text = if state.tiles.iter().any(|tile| tile.parked.is_some()) {
+        "Play lets the placed cursor go on."
+    } else if state.reduce_motion {
+        "Reduce Motion is on. Click a page to place its cursor."
+    } else {
+        "Click a page to place its cursor."
+    };
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(theme::TEXT_XS)
+        .text_color(theme::FG_2)
+        .child(text)
+        .into_any_element()
+}
+
 pub(super) fn panel(ui: &SettingsUi, settings: Settings, cx: &mut Context<Shell>) -> AnyElement {
     if let Some(error) = &ui.preview.read(cx).error {
         return problem(format!("Preview unavailable: {error}"));
@@ -431,11 +452,13 @@ fn tile(ui: &SettingsUi, index: usize, settings: Settings, cx: &mut Context<Shel
     let handle = preview.clone();
     let area = canvas(
         move |bounds, window, cx| {
-            let visible = window.is_visible() && window.content_mask().bounds.intersects(&bounds);
+            let in_view = window.content_mask().bounds.intersects(&bounds);
+            let visible = window.is_visible() && in_view;
             let scale = window.scale_factor();
             window.defer(cx, move |window, cx| {
                 handle.update(cx, |preview, cx| {
                     preview.tiles[index].bounds = Some(bounds);
+                    preview.tiles[index].in_view = in_view;
                     let [w, h] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
                     if !visible || w <= 0. || h <= 0. {
                         return;

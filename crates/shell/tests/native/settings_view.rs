@@ -816,7 +816,13 @@ async fn agent_cursor_follows_the_view(
         delay(cx, Duration::from_millis(400)).await;
         assert_eq!(held(cx), paused, "Pause holds every cursor");
         click(chrome, play.0, play.1);
-        // A motion slider takes the pages to where they show it.
+        // A motion slider takes the pages to where they show it, also one
+        // whose cursor was placed.
+        click(chrome, column + 300., row + 30.);
+        wait_for(cx, "a cursor placed on the click page", |cx| {
+            preview(cx, 1)?.2.is_none().then_some(())
+        })
+        .await;
         window
             .update(cx, |_, window, cx| {
                 shell.update(cx, |shell, cx| {
@@ -824,6 +830,10 @@ async fn agent_cursor_follows_the_view(
                 })
             })
             .unwrap();
+        wait_for(cx, "the placed cursor to show the ring", |cx| {
+            preview(cx, 1)?.2.map(|_| ())
+        })
+        .await;
         capture(cx, &native, "cursor-preview-ripple").await;
     }
     // The largest cursor still fits the pages of the narrowest window.
