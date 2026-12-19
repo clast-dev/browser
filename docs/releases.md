@@ -17,11 +17,12 @@ read -rp 'Nightly tag: ' tag
 **If you ran `clast-browser install-service`**, the OS records the path to
 that build. Before upgrading, rolling back or removing it, finish your
 sessions and run `clast-browser uninstall-service` with the original state
-directory and socket settings. If it reports `service_busy`, wait for the
-listed sessions to end before continuing. After switching builds, run
-`clast-browser install-service` from the new installation with those same
-settings, then restart your MCP client. Skip these steps if you use the
-default on-demand startup.
+directory and socket settings. If it reports `service_busy`, finish any
+work in the listed sessions, end each with `clast-browser sessions end ID`
+and retry. After switching builds, run `clast-browser install-service`
+from the new installation with the same environment, including any
+`CLAST_BROWSER_*` and `XDG_CACHE_HOME` settings. Restart your MCP client.
+Skip these steps if you use the default on-demand startup.
 
 ### Homebrew on Apple silicon
 

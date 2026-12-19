@@ -129,7 +129,8 @@ if [[ -e $dest || -L $dest ]]; then
   [[ -x $dest/clast-browser ]] || fail "not executable at $dest"
 else
   mkdir "$stage/build"
-  cp "${files[@]}" "$stage/build/"
+  # The service uses the executable's timestamp to order builds.
+  cp --preserve=timestamps "${files[@]}" "$stage/build/"
   mv -T "$stage/build" "$dest"
 fi
 ln -s "$dest/clast-browser" "$stage/link"

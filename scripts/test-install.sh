@@ -20,6 +20,7 @@ make_release() {
   mkdir "$name"
   printf '#!/bin/sh\necho "%s"\n' "$version" > "$name/clast-browser"
   chmod +x "$name/clast-browser"
+  touch -d @1700000000 "$name/clast-browser"
   for file in LICENSE NOTICE THIRD-PARTY-NOTICES.md; do echo "$file" > "$name/$file"; done
   tar czf "$assets/$name.tar.gz" "$name"
   (cd "$assets" && sha256sum "$name.tar.gz" > SHA256SUMS)
@@ -43,6 +44,7 @@ unlink "$link"
 bash "$installer" "v$version"
 first=$version
 [[ $("$link" --version) == "$first" ]]
+[[ $(stat -Lc %Y "$link") == 1700000000 ]]
 test -s "$(dirname "$(readlink "$link")")/NOTICE"
 
 make_release def1234
