@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use clast_browser_cursor::Settings as CursorSettings;
 use clast_browser_sdk::settings::Key;
 
+use crate::address_prefix;
 use crate::settings::{self, Section};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub enum Target {
     Login,
     Tint,
     Knob(&'static str, &'static str),
+    Prefixes,
     Section,
 }
 
@@ -46,6 +48,13 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             },
         }));
         let (target, title, hint, key, synonyms) = match section {
+            Section::Search => (
+                Target::Prefixes,
+                address_prefix::LIST_TITLE,
+                address_prefix::LIST_HINT,
+                "address.prefixes",
+                "chrome ch chromium webkit wk settings set aliases shortcuts",
+            ),
             Section::Service => (
                 Target::Login,
                 settings::LOGIN_LABEL,
@@ -146,7 +155,7 @@ mod tests {
     #[test]
     fn every_settings_row_can_be_found_by_its_full_title() {
         let keys = Section::ALL.iter().map(|s| s.keys().len()).sum::<usize>();
-        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 6);
+        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 7);
         for entry in INDEX.iter() {
             let results = find(&entry.title);
             assert!(

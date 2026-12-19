@@ -298,6 +298,13 @@ jump to its row. A switch that applies at once also has an On/Off button
 there; one that needs a restart opens its row instead. The search
 field in Settings finds the same rows.
 
+Use `chrome:` (`ch:`) or `webkit:` (`wk:`) to open a new tab in that
+engine, with an address or search after the colon. Leave it empty for a
+blank tab. Use `settings:` (`set:`) to find only settings. Tab accepts an
+offered prefix, or press Space after selecting it with the arrow keys.
+Backspace removes the prefix from an empty field. See **Settings → Search**
+for the list.
+
 ```sh
 clast-browser config list                 # key, value, source (flag, env, file, default)
 clast-browser config get tabs.max_loaded

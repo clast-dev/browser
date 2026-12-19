@@ -310,17 +310,31 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) {
-        if self.send(Action::Open, cx) {
+    pub(super) fn open_webkit_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let sent = self.send(Action::Open, cx);
+        if sent {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
         }
+        sent
     }
 
     pub(super) fn open_personal(&mut self, cx: &mut Context<Self>) {
-        if !self.personal.opening && self.send_personal(Request::Open, cx) {
-            self.personal.opening = true;
+        self.open_personal_url(None, cx);
+    }
+
+    pub(super) fn open_personal_url(
+        &mut self,
+        url: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.personal.opening
+            || !self.send_personal(url.map_or(Request::Open, Request::OpenUrl), cx)
+        {
+            return false;
         }
+        self.personal.opening = true;
+        true
     }
 
     pub(super) fn close_personal(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,7 +382,7 @@ impl Shell {
         }
         self.stop_watching(cx);
         self.home = None;
-        self.dismiss_address_suggestions(cx);
+        self.reset_address_edit(cx);
         self.history = None;
         self.settings = None;
         self.notes.visible = false;
@@ -398,6 +412,10 @@ impl Shell {
         else {
             return;
         };
+        if let Some((prefix, rest)) = address_prefix::parse(&text) {
+            self.submit_prefixed_address(prefix, rest, window, cx);
+            return;
+        }
         match submission_url(&text, &search_engine(self.preferences.as_deref())) {
             Ok(url) => {
                 if self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx) {

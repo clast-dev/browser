@@ -66,6 +66,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSString};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+use crate::address_prefix::{self, Prefix};
 use crate::alerts::{AgentOpen, AgentTabs, Alert, FirstTab, WindowVisibility};
 
 pub use self::engine_host::host as host_workspace;
@@ -867,7 +868,7 @@ impl Shell {
         let address_blur = cx.on_focus_out(
             &address.read(cx).focus_handle(cx),
             window,
-            |shell, _, _, cx| shell.dismiss_address_suggestions(cx),
+            |shell, _, _, cx| shell.reset_address_edit(cx),
         );
         // The input does not emit Change for IME preedit. Cancel the old
         // request as soon as that preedit changes what the person sees.
@@ -895,7 +896,7 @@ impl Shell {
                         return true;
                     }
                     if shell.page.has_focus(window) {
-                        shell.dismiss_address_suggestions(cx);
+                        shell.reset_address_edit(cx);
                         shell.page_should_have_focus = true;
                         shell.focus.focus(window, cx);
                     }
@@ -905,7 +906,7 @@ impl Shell {
         });
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
-                shell.dismiss_address_suggestions(cx);
+                shell.reset_address_edit(cx);
             }
             shell.report_focus(window, cx);
         });
@@ -1299,7 +1300,7 @@ impl Shell {
         // The next workspace reuses tab ids; an offer must not follow one.
         self.save_offer = None;
         self.fill_offers.clear();
-        self.address_suggestions.clear();
+        self.reset_address_edit(cx);
         self.workspace_token = None;
         self.page.unmount();
         self.page.host = None;
@@ -1391,7 +1392,20 @@ impl Shell {
             self.pick_address_suggestion(&suggestion, window, cx);
             return;
         }
-        self.dismiss_address_suggestions(cx);
+        let prefixed = self
+            .address_suggestions
+            .prefix
+            .map(|prefix| (prefix, value.as_ref()))
+            .or_else(|| address_prefix::parse(&value));
+        let chip = self.address_suggestions.prefix;
+        self.reset_address_edit(cx);
+        if let Some((prefix, text)) = prefixed {
+            if !self.submit_prefixed_address(prefix, text, window, cx) {
+                // The text stays too, so the next Enter means the same.
+                self.address_suggestions.prefix = chip;
+            }
+            return;
+        }
         let engine = search_engine(self.preferences.as_deref());
         let url = match submission_url(&value, &engine) {
             Ok(url) => url,
@@ -1403,6 +1417,74 @@ impl Shell {
             }
         };
         self.submit_address_url(url, &value, window, cx);
+    }
+
+    /// Returns whether the text went where the prefix points.
+    fn submit_prefixed_address(
+        &mut self,
+        prefix: Prefix,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = text.trim();
+        if prefix == Prefix::Settings {
+            if let Some(hit) = crate::settings_search::find(text).first() {
+                self.restore_address(window, cx);
+                self.jump_to_setting(hit.entry, window, cx);
+            } else if text.is_empty() {
+                self.restore_address(window, cx);
+                self.show_settings(window, cx);
+            } else {
+                self.error = Some("No matching settings.".into());
+                cx.notify();
+                return false;
+            }
+            return true;
+        }
+        let url = if text.is_empty() {
+            None
+        } else {
+            match submission_url(text, &search_engine(self.preferences.as_deref())) {
+                Ok(url) => Some(url),
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return false;
+                }
+            }
+        };
+        if prefix == Prefix::Chromium {
+            if !self.open_personal_url(url, cx) {
+                return false;
+            }
+            self.restore_address(window, cx);
+            self.focus.focus(window, cx);
+            true
+        } else if let Some(url) = url {
+            self.open_webkit_url(url, window, cx)
+        } else {
+            self.open_webkit_tab(cx)
+        }
+    }
+
+    fn open_webkit_url(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.home.as_ref().is_some_and(|home| home.opening)
+            || !self.send(Action::OpenUrl(url), cx)
+        {
+            return false;
+        }
+        if let Some(home) = &mut self.home {
+            home.opening = true;
+        } else {
+            self.focus_page(window, cx);
+        }
+        true
     }
 
     fn submit_address_url(
@@ -1417,13 +1499,13 @@ impl Shell {
                 return;
             }
             if personal::prefers_chromium(self.preferences.as_deref()) {
-                if !self.personal.opening && self.send_personal(personal::Request::OpenUrl(url), cx)
-                {
-                    self.personal.opening = true;
-                }
+                self.open_personal_url(Some(url), cx);
                 return;
             }
-            Action::OpenUrl(url)
+            if self.open_webkit_url(url, window, cx) {
+                self.synced_address = value.to_string();
+            }
+            return;
         } else if let Some(tab) = self.frame.active() {
             Action::Submit(tab.tab.clone(), url)
         } else {
@@ -1433,11 +1515,7 @@ impl Shell {
             // Once submitted, a navigation event may replace this value
             // with the committed URL unless the user has started a new edit.
             self.synced_address = value.to_string();
-            if let Some(home) = &mut self.home {
-                home.opening = true;
-            } else {
-                self.focus_page(window, cx);
-            }
+            self.focus_page(window, cx);
         }
     }
 
@@ -1809,7 +1887,7 @@ impl Shell {
         // background selection change must not take the person's keyboard.
         let personal = self.personal_tab().is_some();
         if selected && !personal && !keep_home {
-            self.dismiss_address_suggestions(cx);
+            self.reset_address_edit(cx);
             self.stop_watching(cx);
         }
         let url_changed =
@@ -1997,6 +2075,7 @@ impl Shell {
             let editing = chrome_has_focus(window)
                 && state.focus_handle(cx).is_focused(window)
                 && (state.value().as_ref() != self.synced_address
+                    || self.address_suggestions.prefix.is_some()
                     || state.marked_text_range(window, cx).is_some());
             if selected || !editing {
                 state.set_value(address, window, cx);
@@ -2006,7 +2085,7 @@ impl Shell {
             }
         });
         if updated {
-            self.dismiss_address_suggestions(cx);
+            self.reset_address_edit(cx);
             self.synced_address = address.to_owned();
         }
     }
@@ -2121,7 +2200,18 @@ impl Shell {
             .bg(theme::SURFACE)
             .border_color(theme::LINE)
             .rounded(theme::RADIUS_SM)
-            .prefix(icon)
+            .prefix(if let Some(prefix) = self.address_suggestions.prefix {
+                div()
+                    .rounded(theme::RADIUS_XS)
+                    .bg(theme::SURFACE_3)
+                    .px(px(5.))
+                    .text_size(theme::TEXT_XS)
+                    .text_color(theme::FG)
+                    .child(prefix.label())
+                    .into_any_element()
+            } else {
+                icon.into_any_element()
+            })
             .when_some(state, |field, state| field.suffix(state))
             .disabled(!self.connected || (active.is_none() && self.home.is_none()))
             .into_any_element()
