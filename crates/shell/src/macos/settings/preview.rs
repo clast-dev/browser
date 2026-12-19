@@ -33,12 +33,16 @@ struct Frame {
     moving: bool,
 }
 
+/// What the page under the cursor depends on: the size, the scale, the round
+/// and the moment's `done` and `moved`.
+type Background = ([u32; 2], f32, usize, f32, [f32; 2]);
+
 struct Painter {
     renderer: Renderer,
     /// Each round's page before and after its action, as RGBA.
     pictures: Vec<[Vec<u8>; 2]>,
     background: Vec<u8>,
-    shown: Option<([u32; 2], f32, usize, f32, [f32; 2])>,
+    shown: Option<Background>,
 }
 
 fn picture(png: &[u8]) -> Result<Vec<u8>, String> {
