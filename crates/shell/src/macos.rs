@@ -32,6 +32,7 @@ mod theme;
 mod usage;
 mod viewer;
 mod watch;
+mod window;
 
 use std::path::PathBuf;
 
@@ -48,8 +49,8 @@ use clast_browser_view::{
 use gpui::{
     ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction,
-    Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowOptions,
+    actions, canvas, div, point, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
@@ -817,6 +818,8 @@ pub struct Shell {
     agents_env: Option<crate::agents::Env>,
     guest: GuestSlot,
     watch_view: WatchView,
+    /// Where the window is, for the next one.
+    window_frame: Option<window::Remembered>,
     /// The watched page's text input (#14).
     page_keys: Entity<PageKeys>,
     /// A request's session and tab to show once the session list allows
@@ -1036,6 +1039,9 @@ impl Shell {
             page_keys,
             reveal: None,
             workspace: None,
+            window_frame: preferences
+                .clone()
+                .map(|dir| window::Remembered::new(dir, window, cx)),
             preferences,
             drag_window: false,
             updates,
@@ -2948,15 +2954,13 @@ fn open_window(
         install(cx);
         cx.set_global(Installed(app_runtime));
     }
+    let (window_bounds, display_id) = window::opening(cx, preferences.as_deref(), focus && show);
     cx.open_window(
         WindowOptions {
             focus,
             show,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(960.), px(640.)),
-                cx,
-            ))),
+            window_bounds: Some(window_bounds),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(WINDOW_TITLE.into()),
                 appears_transparent: true,
