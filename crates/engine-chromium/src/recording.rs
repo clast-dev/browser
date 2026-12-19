@@ -53,7 +53,12 @@ const MEASURE: &str = r#"function () {
             if (!event.isTrusted || performance.now() >= pointer.until) return;
             if (event.type === "click" ? event.detail === 0 : !event.isPrimary) return;
             if (event.type === "pointercancel" || event.type === "pointerout") {
-                if (event.type === "pointercancel" || !event.relatedTarget) clear();
+                // A clipped screenshot shrinks the viewport for a moment, away
+                // from a resting pointer. Only a pointer that moved has left.
+                const last = pointer.point;
+                const shrunk = last && event.clientX === last[0] && event.clientY === last[1] &&
+                    (event.clientX >= innerWidth || event.clientY >= innerHeight);
+                if (event.type === "pointercancel" || (!event.relatedTarget && !shrunk)) clear();
                 return;
             }
             if (event.type === "click") pointer.clickedUntil = performance.now() + 350;
