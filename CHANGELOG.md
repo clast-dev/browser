@@ -84,6 +84,10 @@ this repository existed; its full history is in `git log`.
   would show in no frame. A `drive` with `popups: true` answers `popup`, and
   `choose` and `color` name the popup they pick for; without the flag popups
   open as before. Selects and date fields inside iframes are not covered.
+- A mouse's back and forward buttons move the tab under the pointer through its
+  history, in WebKit and Chromium tabs, personal and agent tabs alike. In an
+  agent's tab they take it over, as a click does, unless there is no history
+  that way. A `drive` takes `back` and `forward` for them.
 
 ### macOS app
 

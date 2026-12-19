@@ -3409,6 +3409,13 @@ impl ChromiumContext {
                 }
                 tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }
+            DriveInput::Back | DriveInput::Forward => {
+                let offset = match input {
+                    DriveInput::Back => -1,
+                    _ => 1,
+                };
+                self.step_history(&tab, offset).await?;
+            }
             DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
             DriveInput::Copy { cut } => {
                 let context = self.isolated_world(&tab).await?;
@@ -4639,13 +4646,15 @@ impl Context for ChromiumContext {
                 json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
             params["captureBeyondViewport"] = json!(true);
         }
-        let shot = self.call(&tab, "Page.captureScreenshot", params).await?;
-        if tab.revision.get() != revision {
+        let left = || tab.revision.get() != revision;
+        let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),
                 _ => EngineError::Engine("page navigated during screenshot; retry".into()),
             });
         }
+        let shot = shot.expect("the page is still the one captured")?;
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
@@ -5063,6 +5072,21 @@ impl Context for ChromiumContext {
     }
 }
 
+/// What `capture` answers, or `None` once the page has `left`: Chromium
+/// never answers a capture whose page was replaced, and the tab's other
+/// captures and presses wait for it.
+async fn unless_left<T>(left: impl Fn() -> bool, capture: impl Future<Output = T>) -> Option<T> {
+    let mut capture = std::pin::pin!(capture);
+    loop {
+        tokio::select! {
+            shot = &mut capture => return Some(shot),
+            () = tokio::time::sleep(Duration::from_millis(25)) => if left() {
+                return None;
+            }
+        }
+    }
+}
+
 /// Hands screencast frames to `sender`, the newest replacing any unread,
 /// until the receiver is dropped or the tab is gone; then stops the
 /// screencast. Each frame is acknowledged once taken: Chromium sends the
@@ -5112,6 +5136,9 @@ async fn stream_frames(
     let mut painted = None;
     // A screenshot at the view's new size ([`Tab::resized`]), until taken.
     let mut owed = false;
+    // The CSS size `last` was sent with. A resize during a screenshot gives
+    // the new picture the old size: the same picture at its own size is news.
+    let mut last_css = None;
     loop {
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
         // A frame, a change of density or button that may bring none, or
@@ -5191,6 +5218,8 @@ async fn stream_frames(
             true => {
                 let css = *live.view_size.lock().unwrap_or_else(|e| e.into_inner());
                 known = css.or(known);
+                // A screencast frame of the size before can still arrive.
+                unscaling = css.map(|css| (css, tokio::time::Instant::now() + UNSCALE_WAIT));
                 css.map(|css| Scaled { scale: 1.0, css })
             }
             false => None,
@@ -5200,6 +5229,8 @@ async fn stream_frames(
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
                 let capturing = Arc::clone(&live.capture).lock_owned().await;
+                // The page may have changed during the wait.
+                let captured = live.revision.get();
                 // A density change that went first decides again.
                 let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
                 match live.pressed.load(Ordering::Relaxed) || current != scaled {
@@ -5210,8 +5241,14 @@ async fn stream_frames(
                     false => {
                         let (cdp, session) = (cdp.clone(), session.clone());
                         let (done, shot) = tokio::sync::oneshot::channel();
+                        let tab = tab.clone();
                         tokio::spawn(async move {
-                            let shot = scaled_shot(&cdp, &session, css, scale).await;
+                            let left = || {
+                                tab.upgrade()
+                                    .is_none_or(|tab| tab.revision.get() != captured)
+                            };
+                            let shot = scaled_shot(&cdp, &session, css, scale);
+                            let shot = unless_left(left, shot).await.flatten();
                             drop(capturing);
                             let _ = done.send(shot);
                         });
@@ -5226,12 +5263,13 @@ async fn stream_frames(
             _ => None,
         };
         match &shot {
-            Some(shot) if *shot == last => {
+            Some(shot) if *shot == last && css == last_css => {
                 unchanged += 1;
                 settled = tokio::time::Instant::now();
             }
             Some(shot) => {
                 last.clone_from(shot);
+                last_css = css;
                 unchanged = 0;
                 settled = tokio::time::Instant::now();
             }

@@ -357,3 +357,66 @@ async fn a_popup_a_page_opens_is_a_tab_of_its_context_only() {
         Err(EngineError::UnknownTab(_))
     ));
 }
+
+/// A container or VPN that starts on the machine does not end the load of a
+/// page that is slow to answer. Runs itself again in its own network
+/// namespace, so the new interface is seen by this Firefox only.
+#[tokio::test]
+async fn a_network_change_does_not_end_a_slow_load() {
+    const INSIDE: &str = "CLAST_TEST_OWN_NETWORK";
+    if std::env::var_os(INSIDE).is_none() {
+        // Ubuntu 24.04 denies unprivileged namespaces by default, and a
+        // minimal system has no `ip`.
+        let possible = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--net", "ip", "link", "set", "lo", "up"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !possible {
+            eprintln!("skipped: needs `unshare`, `ip` and unprivileged namespaces");
+            return;
+        }
+        // The namespace has no internet, so install Firefox first.
+        tokio::task::spawn_blocking(|| ensure_firefox(&default_cache_dir()))
+            .await
+            .unwrap()
+            .expect("install the pinned Firefox");
+        let status = tokio::process::Command::new("unshare")
+            .args(["--map-root-user", "--net"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "a_network_change_does_not_end_a_slow_load"])
+            .arg("--nocapture")
+            .env(INSIDE, "1")
+            .status()
+            .await
+            .expect("run unshare");
+        assert!(status.success(), "in its own network: {status}");
+        return;
+    }
+
+    let ip = |args: &str| {
+        let status = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .status()
+            .expect("run ip");
+        assert!(status.success(), "ip {args}: {status}");
+    };
+    ip("link set lo up");
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hang", listener.local_addr().unwrap());
+
+    let change = async {
+        let _held = listener.accept().await.unwrap();
+        ip("link add slow0 type dummy");
+        ip("address add 10.9.9.1/24 dev slow0");
+        ip("link set slow0 up");
+        // Firefox's own limit is 5 seconds.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+    };
+    tokio::select! {
+        ended = context.navigate(&tab, &url) => panic!("the load ended: {ended:?}"),
+        () = change => {}
+    }
+}

@@ -4,6 +4,7 @@ mod annotation;
 mod engine_host;
 mod fill_offer;
 mod history;
+mod history_buttons;
 mod home;
 mod idle;
 mod import_keychain;
@@ -32,6 +33,7 @@ mod theme;
 mod usage;
 mod viewer;
 mod watch;
+mod window;
 
 use std::path::PathBuf;
 
@@ -46,16 +48,15 @@ use clast_browser_view::{
     ViewEvent,
 };
 use gpui::{
-    ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, ElementInputHandler,
+    ActivationPolicy, AnyElement, App, AppContext as _, Bounds, Context, Div, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable as _, KeyBinding, Menu, MenuItem, OsAction,
-    Render, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    Render, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowOptions, actions, canvas, div, point, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Root, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
-    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 use objc2::{MainThreadMarker, MainThreadOnly as _, runtime::ProtocolObject, sel};
@@ -72,6 +73,7 @@ use crate::alerts::{AgentOpen, AgentTabs, Alert, FirstTab, WindowVisibility};
 pub use self::engine_host::host as host_workspace;
 pub use self::menu_bar::{EndpointSource, StatusMenu, open_browser, open_settings, run_app};
 pub use self::passwords::{Authenticate, LoginStore};
+use self::sidebar_hint::{Place, hinted};
 #[doc(hidden)]
 pub use self::site_signin::export as export_site_cookies;
 use self::{
@@ -84,7 +86,9 @@ use self::{
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
-    watch::{FrameSlot, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching},
+    watch::{
+        FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
+    },
 };
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, submission_url};
@@ -816,8 +820,12 @@ pub struct Shell {
     logins: LoginStore,
     /// The agents' environment in place of the process's, for tests.
     agents_env: Option<crate::agents::Env>,
+    /// Updating the connected agents with the app.
+    agent_updates: Entity<settings::AgentUpdates>,
     guest: GuestSlot,
     watch_view: WatchView,
+    /// Where the window is, for the next one.
+    window_frame: Option<window::Remembered>,
     /// The watched page's text input (#14).
     page_keys: Entity<PageKeys>,
     /// A request's session and tab to show once the session list allows
@@ -837,10 +845,12 @@ pub struct Shell {
     _address_value: Subscription,
     _address_keys: Subscription,
     _focus_monitor: Option<FocusMonitor>,
+    _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
     _updates_changed: Subscription,
+    _agents_updated: Subscription,
 }
 
 impl Shell {
@@ -904,6 +914,8 @@ impl Shell {
                 })
                 .unwrap_or(false)
         });
+        let history_buttons =
+            history_buttons::monitor(window, cx.entity().downgrade(), cx.to_async());
         let window_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
                 shell.reset_address_edit(cx);
@@ -963,6 +975,8 @@ impl Shell {
         .detach();
         let updates = settings::app_updates(cx);
         let updates_changed = cx.observe(&updates, |_, _, cx| cx.notify());
+        let agent_updates = settings::agent_updates(cx);
+        let agents_updated = cx.observe(&agent_updates, |shell, _, cx| shell.agents_updated(cx));
         let cursor_settings = preferences
             .as_deref()
             .map(|dir| dir.join(AGENT_CURSOR_FILE));
@@ -1032,11 +1046,15 @@ impl Shell {
             // person's CLIs.
             #[cfg(test)]
             agents_env: Some(crate::agents::Env::isolated()),
+            agent_updates,
             guest,
             watch_view,
             page_keys,
             reveal: None,
             workspace: None,
+            window_frame: preferences
+                .clone()
+                .map(|dir| window::Remembered::new(dir, window, cx)),
             preferences,
             drag_window: false,
             updates,
@@ -1045,10 +1063,12 @@ impl Shell {
             _address_value: address_value,
             _address_keys: address_keys,
             _focus_monitor: focus_monitor,
+            _history_buttons: history_buttons,
             _window_activation: window_activation,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
             _updates_changed: updates_changed,
+            _agents_updated: agents_updated,
         }
     }
 
@@ -2103,15 +2123,13 @@ impl Shell {
         available: bool,
         action: fn(Tab) -> Action,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> Stateful<Div> {
         let personal = self.personal_tab().cloned();
         let tab = self.frame.active().map(|tab| tab.tab.clone());
-        Button::new(label)
+        let button = Button::new(label)
             .ghost()
             .icon(icon)
             .size(px(sidebar::TOOLBAR_BUTTON))
-            .tooltip(label)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
             .disabled(!available || !self.can_act())
             .on_click(
@@ -2128,7 +2146,13 @@ impl Shell {
                         shell.send(action(tab.clone()), cx);
                     }
                 }),
-            )
+            );
+        hinted(
+            SharedString::from(format!("{label}-hint")),
+            label,
+            Place::Toolbar,
+            button,
+        )
     }
 
     /// The address with a lock for HTTPS pages and the tab's load state. A
@@ -2192,7 +2216,9 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(address.clone()))
                 .children(state)
                 .when(!address.is_empty(), |field| {
-                    field.tooltip(move |window, cx| Tooltip::new(address.clone()).build(window, cx))
+                    field.tooltip(move |window, cx| {
+                        sidebar_hint::build(&address, None, Place::Toolbar, window, cx)
+                    })
                 })
                 .into_any_element();
         }
@@ -2480,15 +2506,7 @@ impl Render for Shell {
         // Back, Reload, the inspector and a load error are the own page's.
         let active = self.own_page();
         let chromium = self.personal_tab();
-        let info = self
-            .personal
-            .tabs
-            .iter()
-            .find(|p| Some(&p.tab) == chromium)
-            .and_then(|p| p.info.as_ref());
-        let back = active.is_some_and(|tab| tab.can_go_back) || info.is_some_and(|i| i.can_go_back);
-        let forward =
-            active.is_some_and(|tab| tab.can_go_forward) || info.is_some_and(|i| i.can_go_forward);
+        let [back, forward] = self.page_history();
         let (label, icon, action): (_, _, fn(Tab) -> Action) =
             if active.is_some_and(|tab| tab.loading) {
                 ("Stop", IconName::Square, Action::Stop)
@@ -3044,15 +3062,13 @@ fn open_window(
         install(cx);
         cx.set_global(Installed(app_runtime));
     }
+    let (window_bounds, display_id) = window::opening(cx, preferences.as_deref(), focus && show);
     cx.open_window(
         WindowOptions {
             focus,
             show,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(960.), px(640.)),
-                cx,
-            ))),
+            window_bounds: Some(window_bounds),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(WINDOW_TITLE.into()),
                 appears_transparent: true,
@@ -3068,6 +3084,7 @@ fn open_window(
             let shell = cx.new(|cx| {
                 let mut shell = Shell::new(window, cx, actions, changes, preferences);
                 shell.personal.connect(personal, cx);
+                shell.update_agents_at_start(cx);
                 shell
             });
             cx.new(|cx| Root::new(shell, window, cx))
@@ -3687,6 +3704,33 @@ mod tests {
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Browser(Action::Reload(_)))
+        ));
+
+        // #408: a history button moves the tab it was pressed over, or
+        // none if another is on screen when it comes up.
+        let back = history_buttons::Direction::Back;
+        let pressed = window
+            .update(cx, |shell, _, cx| {
+                shell.frame.opened(t2.clone());
+                shell.frame.active = Some(t2.clone());
+                shell.frame.tab_mut(&t2.0).unwrap().can_go_back = true;
+                let pressed = shell.on_screen().expect("the window's page shows");
+                shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
+                shell.move_in_history(back, &pressed, cx);
+                pressed
+            })
+            .unwrap();
+        let mut start = started(&mut commands);
+        assert!(start.drive.try_recv().is_err(), "another tab was moved");
+        window
+            .update(cx, |shell, _, cx| {
+                shell.stop_watching(cx);
+                shell.move_in_history(back, &pressed, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Back(tab))) if tab == t2
         ));
 
         window

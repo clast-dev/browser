@@ -14,7 +14,7 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
@@ -24,16 +24,19 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::login::{self, LoginItem};
+use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::address_prefix::{self, Prefix};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
 
+mod agent_updates;
 mod import;
 mod passwords;
 mod preview;
 mod updates;
+pub(super) use agent_updates::{AgentUpdates, agent_updates};
 pub(super) use import::ImportProgress;
 pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
@@ -148,7 +151,12 @@ impl SettingsUi {
         self.preset_notice = notice.or(self.preset_notice.take());
         let values: Vec<_> = Key::ALL
             .iter()
-            .filter_map(|&key| Some((key.name(), self.row(key)?.value.clone())))
+            .filter_map(|&key| {
+                let value = &self.row(key)?.value;
+                // The ports' field adds to the list shown under it.
+                let text = if key == Key::PortRange { "" } else { value };
+                Some((key.name(), text.to_owned()))
+            })
             .collect();
         for (name, value) in values {
             if let Some(input) = self.inputs.get(name)
@@ -307,7 +315,8 @@ impl Shell {
         let Some(ui) = &mut self.settings else {
             return;
         };
-        if ui.agents.busy {
+        // Once an update finishes, the window reads the agents again.
+        if ui.agents.busy || self.agent_updates.read(cx).running() {
             return;
         }
         ui.agents.busy = true;
@@ -329,6 +338,9 @@ impl Shell {
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
+                if let (Some((agent, _)), None) = (change, &error) {
+                    shell.agent_updates.update(cx, |u, _| u.forget(agent));
+                }
                 if let Some(ui) = &mut shell.settings {
                     ui.agents = AgentApps {
                         reports: Some(reports),
@@ -340,6 +352,14 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Shows what an update of the agents changed.
+    pub(super) fn agents_updated(&mut self, cx: &mut Context<Self>) {
+        if !self.agent_updates.read(cx).running() {
+            self.agent_apps(None, cx);
+        }
+        cx.notify();
     }
 
     /// Restart browser: stops the service, sparing only this window's own
@@ -425,7 +445,12 @@ impl Shell {
             model::switch_values(key).is_none()
                 && !matches!(key, Key::PersonalEngine | Key::AgentEngine)
         }) {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(key.default_text()));
+            let placeholder = if key == Key::PortRange {
+                "Add a port or range"
+            } else {
+                key.default_text()
+            };
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -435,7 +460,11 @@ impl Shell {
                     };
                     if saves(ui, key.name(), event) {
                         let text = input.read(cx).value();
-                        shell.set_service(key, &text, window, cx);
+                        if key == Key::PortRange {
+                            shell.add_ports(&text, window, cx);
+                        } else {
+                            shell.set_service(key, &text, window, cx);
+                        }
                     }
                 },
             ));
@@ -573,6 +602,17 @@ impl Shell {
         }
         self.edit_settings(key.name(), window, cx, |dir| {
             model::set_service(dir, key, text)
+        });
+    }
+
+    /// Adds what the ports' field holds to the list. An emptied field only
+    /// takes its refusal back.
+    fn add_ports(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+            if text.trim().is_empty() {
+                return Ok(());
+            }
+            model::add_ports(dir, text)
         });
     }
 
@@ -767,7 +807,6 @@ impl Shell {
             .w_full()
             .h(px(32.))
             .rounded(theme::RADIUS_SM)
-            .tooltip_placement(Placement::Right)
             .accessibility_label(label)
             .when(!self.sidebar_collapsed, |button| {
                 button.justify_start().label(label)
@@ -784,12 +823,14 @@ impl Shell {
             } else {
                 IconName::Settings
             })
-            .tooltip(if open {
-                "Back to tabs (⌘,)"
-            } else {
-                "Settings (⌘,)"
-            })
             .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
+        let hint = if open {
+            "Back to tabs (⌘,)"
+        } else {
+            "Settings (⌘,)"
+        };
+        let place = Place::Sidebar(self.sidebar_width());
+        let button = hinted("settings-hint", hint, place, button);
         div()
             .flex_shrink_0()
             .flex()
@@ -1045,7 +1086,7 @@ impl Shell {
                                 )
                                 .into_any_element()
                         };
-                        ui.mark_row(Target::Key(key), setting_row(
+                        let setting = setting_row(
                             model::key_label(key),
                             Some(if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
                                 model::key_hint(key).to_owned()
@@ -1057,7 +1098,14 @@ impl Shell {
                             row.pending.clone(),
                             ui.errors.get(key.name()).cloned(),
                             control,
-                        ))
+                        );
+                        let setting = if key == Key::PortRange {
+                            let list = Self::port_list(&row.value, cx);
+                            div().child(setting).child(list).into_any_element()
+                        } else {
+                            setting
+                        };
+                        ui.mark_row(Target::Key(key), setting)
                     }),
             )
             .children(self.restart_row(ui, rows, cx))
@@ -1073,6 +1121,69 @@ impl Shell {
                     )),
             )
             .into_any_element()
+    }
+
+    /// The listed ports, each with a button that takes it off, and the way
+    /// back to the default.
+    fn port_list(value: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let items = model::port_items(value);
+        let only = items.len() == 1;
+        let rows: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(at, item)| {
+                let item = item.to_owned();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_color(theme::FG_2)
+                    .child(item.clone())
+                    .child(
+                        Button::new(("remove-ports", at))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .disabled(only)
+                            .tooltip(if only {
+                                "The list keeps one entry".to_owned()
+                            } else {
+                                format!("Remove {item}")
+                            })
+                            .accessibility_label(format!("Remove {item}"))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+                                    model::remove_ports(dir, &item)
+                                });
+                            })),
+                    )
+            })
+            .collect();
+        let default = Key::PortRange.default_text();
+        let reset = (value != default).then(|| {
+            div().flex().child(
+                Button::new("reset-ports")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RotateCcw)
+                    .label(format!("Reset to {default}"))
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
+                            model::set_service(dir, Key::PortRange, Key::PortRange.default_text())
+                        });
+                    })),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme::LINE)
+            .children(rows)
+            .children(reset)
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -1107,18 +1218,35 @@ impl Shell {
     /// One row for each coding agent: its state, and the changes it allows.
     fn agent_apps_card(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
         let apps = &ui.agents;
+        let updates = self.agent_updates.read(cx);
+        let busy = apps.busy || updates.running();
         let rows = match &apps.reports {
             Some(reports) => reports
                 .iter()
                 .map(|report| {
-                    let (hint, problems) = agent_text(report);
-                    let buttons = report.actions().into_iter().map(|action| {
-                        let agent = report.agent;
+                    let agent = report.agent;
+                    let outcome = updates.outcome(agent);
+                    let failed = matches!(outcome, Some(Err(_)));
+                    let (hint, problems) = agent_text(report, outcome);
+                    let retry = failed.then(|| {
+                        Button::new(SharedString::from(format!("agent-{agent:?}-Retry")))
+                            .small()
+                            .primary()
+                            .label("Retry")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_agents(Some(agent), cx);
+                            }))
+                    });
+                    // Retry does what Connect and Fix would.
+                    let actions = report.actions().into_iter();
+                    let actions = actions.filter(|&a| !failed || a == Action::Remove);
+                    let buttons = actions.map(|action| {
                         let button =
                             Button::new(SharedString::from(format!("agent-{agent:?}-{action:?}")))
                                 .small()
                                 .label(action.label())
-                                .disabled(apps.busy)
+                                .disabled(busy)
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.agent_apps(Some((agent, action)), cx);
                                 }));
@@ -1133,7 +1261,12 @@ impl Shell {
                         Some(hint),
                         None,
                         problems,
-                        div().flex().gap_2().children(buttons).into_any_element(),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .children(retry)
+                            .children(buttons)
+                            .into_any_element(),
                     )
                 })
                 .collect(),
@@ -1662,7 +1795,11 @@ impl Shell {
 }
 
 /// An agent row's status line, with the bundled build, and what is wrong.
-fn agent_text(report: &Report) -> (String, Option<String>) {
+/// `outcome` is what the app's last update of it came to.
+fn agent_text(
+    report: &Report,
+    outcome: Option<&Result<String, String>>,
+) -> (String, Option<String>) {
     let (status, problems) = match &report.status {
         Status::NotDetected => (
             format!("Not detected: {} is not on PATH", report.agent.label()),
@@ -1672,21 +1809,23 @@ fn agent_text(report: &Report) -> (String, Option<String>) {
         Status::Current => ("Connected".to_owned(), None),
         Status::NeedsFix(problems) => (
             "Registered, but wrong".to_owned(),
-            Some(
-                problems
-                    .iter()
-                    .map(agents::Problem::describe)
-                    .collect::<Vec<_>>()
-                    .join(". "),
-            ),
+            Some(agents::describe(problems)),
         ),
         Status::Unknown(why) => (format!("Could not read its entry: {why}"), None),
     };
     let detected = report.status != Status::NotDetected;
     let mut hint = status;
-    if detected && let Some(build) = &report.build {
-        hint.push_str(&format!(" · bundled build {build}"));
+    match (outcome, &report.build) {
+        (Some(Ok(build)), _) if report.status == Status::Current => {
+            hint.push_str(&format!(" · Updated to {build}"));
+        }
+        (_, Some(build)) if detected => hint.push_str(&format!(" · bundled build {build}")),
+        _ => {}
     }
+    let problems = match outcome {
+        Some(Err(why)) => Some(format!("Could not update it: {why}")),
+        _ => problems,
+    };
     if detected && !report.link_ready {
         hint.push_str(&format!(
             " · {} is missing; install the app with scripts/mac-app.sh --install",
@@ -1856,5 +1995,136 @@ esac
         let stored = std::fs::read_to_string(&store).unwrap();
         assert!(stored.contains(link.to_str().unwrap()), "{stored}");
         assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
+    }
+
+    /// #412: the ports' field adds to the list and empties; a refused entry
+    /// stays in it with the reason, until it is emptied.
+    #[gpui::test]
+    fn the_ports_field_adds_to_the_list(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        let name = Key::PortRange.name();
+        // Types `text` and presses Enter: the list, the field, the refusal.
+        let enter = |cx: &mut TestAppContext, text: &str| {
+            window
+                .update(cx, |shell, window, cx| {
+                    let ui = shell.settings.as_mut().unwrap();
+                    ui.typed.insert(name.to_owned());
+                    show(&ui.inputs[name], text, window, cx);
+                    shell.add_ports(text, window, cx);
+                    let ui = shell.settings.as_ref().unwrap();
+                    (
+                        ui.row(Key::PortRange).unwrap().value.clone(),
+                        ui.inputs[name].read(cx).value().to_string(),
+                        ui.errors.get(name).cloned(),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.show_settings(window, cx));
+                let ui = shell.settings.as_ref().unwrap();
+                assert_eq!(ui.inputs[name].read(cx).value(), "");
+            })
+            .unwrap();
+        let listed = "3000-9999, 80".to_owned();
+        assert_eq!(enter(cx, "80"), (listed.clone(), String::new(), None));
+        let (value, field, refused) = enter(cx, "99999");
+        assert_eq!((&value, field.as_str()), (&listed, "99999"));
+        assert!(refused.unwrap().contains("from 1 to 65535"));
+        assert_eq!(enter(cx, " "), (listed, String::new(), None));
+    }
+
+    /// #403: a start updates an agent an older build connected, unless the
+    /// setting is off; a failure shows why until Retry, or a change by the
+    /// person, replaces it.
+    #[gpui::test]
+    fn a_start_updates_connected_agents_and_a_failure_can_be_retried(cx: &mut TestAppContext) {
+        const NEW: &str = "0.1.0-nightly.20261202.bbbbbbb";
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let store = path("claude.store");
+        let claude = STUB_CLAUDE.replace("STORE", store.to_str().unwrap());
+        executable(&path("bin/claude"), &claude);
+        let old = path("old/clast-browser");
+        executable(&old, "#!/bin/sh\necho 0.1.0-nightly.20261201.aaaaaaa\n");
+        let bundled = path("app/clast-browser");
+        executable(&bundled, &format!("#!/bin/sh\necho {NEW}\n"));
+        std::fs::write(
+            &store,
+            format!("  Command: {}\n  Args: mcp\n", old.display()),
+        )
+        .unwrap();
+        for made in ["state", "home"] {
+            std::fs::create_dir_all(path(made)).unwrap();
+        }
+        service::set(&path("state"), "sessions.update_agents", "off").unwrap();
+        let env = agents::Env {
+            path: std::env::join_paths([path("bin"), "/usr/bin".into(), "/bin".into()]).unwrap(),
+            home: path("home"),
+            link: path("link/clast-browser"),
+            bundled: Some(bundled),
+        };
+        let preferences = Some(path("state"));
+        let window = cx.add_window(move |window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, preferences);
+            shell.agents_env = Some(env);
+            shell
+        });
+        // Claude's row: its text, then what is wrong.
+        let row = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, cx| {
+                    let reports = shell.agent_reports().expect("the agents were read");
+                    let report = reports.iter().find(|r| r.agent == Agent::Claude).unwrap();
+                    agent_text(report, shell.agent_updates.read(cx).outcome(Agent::Claude))
+                })
+                .unwrap()
+        };
+        let update = |cx: &mut TestAppContext, f: fn(&mut Shell, &mut Context<Shell>)| {
+            window.update(cx, |shell, _, cx| f(shell, cx)).unwrap();
+        };
+
+        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        window
+            .update(cx, |shell, window, cx| shell.show_settings(window, cx))
+            .unwrap();
+        let (text, wrong) = row(cx);
+        assert!(text.starts_with("Registered, but wrong"), "off: {text}");
+        assert!(wrong.unwrap().contains("not the app's link"));
+
+        // The next start, with the setting on; `add` fails.
+        service::set(&path("state"), "sessions.update_agents", "on").unwrap();
+        let failing = claude.replace("add) ", "add) echo 'disk full' >&2; exit 1; ");
+        executable(&path("bin/claude"), &failing);
+        cx.update(|cx| {
+            let updates = agent_updates(cx);
+            updates.update(cx, |updates, _| *updates = AgentUpdates::default());
+        });
+        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        let (_, wrong) = row(cx);
+        assert_eq!(wrong.as_deref(), Some("Could not update it: disk full"));
+
+        executable(&path("bin/claude"), &claude);
+        update(cx, |shell, cx| shell.update_agents(Some(Agent::Claude), cx));
+        assert_eq!(row(cx), (format!("Connected · Updated to {NEW}"), None));
+
+        update(cx, |shell, cx| {
+            shell.change_agent(Agent::Claude, Action::Remove, cx)
+        });
+        let (text, wrong) = row(cx);
+        assert!(text.starts_with("Not registered"), "{text}");
+        assert_eq!(wrong, None);
     }
 }

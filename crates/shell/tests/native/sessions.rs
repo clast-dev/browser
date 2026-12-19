@@ -21,6 +21,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[path = "../support/first_tab.rs"]
 mod first_tab;
+#[path = "../support/history_button.rs"]
+mod history_button;
 #[path = "menu_keys.rs"]
 mod menu_keys;
 use menu_keys::type_into_next_menu;
@@ -130,6 +132,46 @@ async fn navigate(
         })
         .await
         .unwrap()
+}
+
+/// [`navigate`], once the person's hand back has reached the service.
+async fn navigate_once_free(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    mut agent: Client,
+    tab: &Tab,
+    url: &str,
+) -> Client {
+    for _ in 0..80 {
+        let (back, navigated) = navigate(env, agent, tab, url).await;
+        agent = back;
+        match navigated {
+            Ok(()) => return agent,
+            Err(error) if error.code() == Some(clast_browser_sdk::ErrorCode::UnderHumanControl) => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            Err(error) => panic!("the agent could not navigate: {error}"),
+        }
+    }
+    let retaken = cx.read_entity(&env.shell, |shell, _| shell.driving());
+    panic!("the tab was not handed back; taken again by input: {retaken}");
+}
+
+/// Waits until the toolbar's address ends with `end`.
+async fn address_becomes(cx: &mut AsyncApp, env: &Env<'_>, end: &str) {
+    let mut seen = String::new();
+    for _ in 0..400 {
+        seen = cx.read_entity(&env.shell, |shell, cx| shell.address_text(cx).to_string());
+        if seen.ends_with(end) {
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("timed out waiting for an address ending {end:?}, saw {seen:?}");
 }
 
 /// The view that draws a watched tab's frames over the page area.
@@ -441,11 +483,12 @@ async fn show_a_backstage_tab(
     assert!(parked > shown_ticks, "the parked page runs");
     println!("ok show_a_backstage_tab_and_park_it_again");
 
-    if crate::native_focus::focus_tests_enabled() {
-        let agent =
-            Agent::try_unwrap(agent).unwrap_or_else(|_| panic!("the fixture owns the agent"));
-        take_a_shown_backstage_tab(cx, env, native, &grant.workspace, &tab, agent.into_inner())
+    let agent = Agent::try_unwrap(agent).unwrap_or_else(|_| panic!("the fixture owns the agent"));
+    let agent =
+        move_a_shown_backstage_tab(cx, env, native, &grant.workspace, &tab, agent.into_inner())
             .await;
+    if crate::native_focus::focus_tests_enabled() {
+        take_a_shown_backstage_tab(cx, env, native, &grant.workspace, &tab, agent).await;
     } else {
         println!(
             "skip take_a_shown_backstage_tab_and_hand_it_back (set CLAST_NATIVE_FOCUS_TESTS=1)"
@@ -458,6 +501,69 @@ async fn show_a_backstage_tab(
         .unwrap();
 }
 
+/// The WebKit page in `view` that is not the window's `own`.
+fn guest_view(view: Retained<NSView>, own: usize) -> Option<Retained<WKWebView>> {
+    if view.isKindOfClass(WKWebView::class()) {
+        return (Retained::as_ptr(&view) as usize != own)
+            .then(|| view.downcast::<WKWebView>().unwrap());
+    }
+    view.subviews()
+        .iter()
+        .find_map(|view| guest_view(view, own))
+}
+
+/// #408: the mouse's history buttons move an agent's WebKit tab, which the
+/// person takes with them only when there is history that way.
+async fn move_a_shown_backstage_tab(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    native: &NSWindow,
+    workspace: &str,
+    tab: &Tab,
+    agent: Client,
+) -> Client {
+    // Nothing in them for WebKit to percent-encode.
+    const ONE: &str = "data:text/html,one";
+    const TWO: &str = "data:text/html,two";
+    let own = guest_view(native.contentView().unwrap(), 0)
+        .map_or(0, |view| Retained::as_ptr(&view) as usize);
+    let banner = cx
+        .read_entity(&env.shell, |shell, cx| {
+            shell.watch_offer(workspace, tab, cx)
+        })
+        .expect("the backstage tab is offered");
+    env.act(cx, |shell, cx| {
+        shell.watch_tab(workspace.into(), tab.clone(), banner, cx)
+    });
+    let view = wait_for(cx, "the shown guest", |_| {
+        guest_view(native.contentView()?, own)
+    })
+    .await;
+    let (agent, navigated) = navigate(env, agent, tab, ONE).await;
+    navigated.unwrap();
+    let (agent, navigated) = navigate(env, agent, tab, TWO).await;
+    navigated.unwrap();
+    address_becomes(cx, env, TWO).await;
+    history_button::press(&view, history_button::FORWARD);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    assert!(
+        !cx.read_entity(&env.shell, |shell, _| shell.driving()),
+        "a button with nowhere to go took the tab"
+    );
+    for (button, want) in [(history_button::BACK, ONE), (history_button::FORWARD, TWO)] {
+        history_button::press(&view, button);
+        address_becomes(cx, env, want).await;
+        assert!(cx.read_entity(&env.shell, |shell, _| shell.driving()));
+    }
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    let agent = navigate_once_free(cx, env, agent, tab, ONE).await;
+    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    println!("ok mouse_history_buttons_move_a_shown_backstage_tab");
+    agent
+}
+
 async fn take_a_shown_backstage_tab(
     cx: &mut AsyncApp,
     env: &Env<'_>,
@@ -466,16 +572,6 @@ async fn take_a_shown_backstage_tab(
     tab: &Tab,
     agent: Client,
 ) {
-    fn guest_view(view: Retained<NSView>, own: usize) -> Option<Retained<WKWebView>> {
-        if view.isKindOfClass(WKWebView::class()) {
-            return (Retained::as_ptr(&view) as usize != own)
-                .then(|| view.downcast::<WKWebView>().unwrap());
-        }
-        view.subviews()
-            .iter()
-            .find_map(|view| guest_view(view, own))
-    }
-
     const FIELD: &str = "data:text/html,<input aria-label=Field value=B style='position:fixed;left:0;top:0;\
         width:100vw;height:100vh;font-size:60px' onmousedown=\"this.value+='D'\" \
         onmouseup=\"this.value+='U';this.setSelectionRange(3,3)\">";
@@ -687,6 +783,160 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
         mounted_hint(&content).is_none().then_some(())
     })
     .await;
+    if surface != "empty" {
+        // The row's card gives way to the hint of the button in the row.
+        hover_until(cx, env, &content, (100., 414.), "the row's card", |hint| {
+            hint.contains("Tabs:")
+        })
+        .await;
+        hover_until(cx, env, &content, (181., 414.), "the End hint", |hint| {
+            hint == "End session"
+        })
+        .await;
+        // SAFETY: AppKit owns the superview on the main thread.
+        let chrome = unsafe { mounted_hint(&content).unwrap().superview() }.unwrap();
+        let class = objc2::runtime::AnyClass::get(c"ClastSidebarHint").unwrap();
+        let cards = chrome.subviews();
+        let cards = cards.iter().filter(|view| view.isKindOfClass(class));
+        assert_eq!(cards.count(), 1, "{surface}: the row's card stays");
+        capture_settled(cx, native, &format!("{surface}-end")).await;
+    }
+    // Buttons whose own tooltip the page would cover.
+    let width = content.bounds().size.width as f32;
+    for (name, x, y, expected) in [
+        ("back", 254., 22., "Back"),
+        ("control", width - 90., 22., "Take control"),
+        ("notes", width - 26., 22., "Show notes"),
+        ("home", 100., 58., "Home"),
+    ] {
+        let card = hover_until(cx, env, &content, (x, y), expected, |hint| hint == expected).await;
+        // SAFETY: AppKit owns the superview on the main thread.
+        let siblings = unsafe { card.superview() }.unwrap().subviews();
+        assert_eq!(
+            siblings.lastObject().as_deref(),
+            Some(&*card),
+            "{surface}-{name}: the page or another view covers the hint"
+        );
+        let frame = card.frame();
+        assert!(frame.origin.x >= 0., "{surface}-{name}: {frame:?}");
+        assert!(frame.origin.x + frame.size.width <= f64::from(width));
+        capture_settled(cx, native, &format!("{surface}-{name}")).await;
+        hover(cx, 600., 300.);
+        wait_for(cx, "the button's hint to go", |_| {
+            mounted_hint(&content).is_none().then_some(())
+        })
+        .await;
+    }
+}
+
+/// Hover `at` until a hint that `wanted` accepts shows; returns its card.
+/// The person's own pointer crossing the window ends the hover, so it is
+/// made again every second.
+async fn hover_until(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    content: &NSView,
+    at: (f32, f32),
+    label: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Retained<NSView> {
+    let mut polls = 0;
+    wait_for(cx, label, |cx| {
+        if polls % 40 == 0 {
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.simulate_mouse_move(gpui::point(gpui::px(at.0), gpui::px(at.1)), cx);
+            })
+            .unwrap();
+        }
+        polls += 1;
+        wanted(&hint_label(content)?)
+            .then(|| mounted_hint(content))
+            .flatten()
+    })
+    .await
+}
+
+/// [`capture`] once the hint has faded in.
+async fn capture_settled(cx: &mut AsyncApp, native: &NSWindow, name: &str) {
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        capture(native, name);
+    }
+}
+
+/// What the hint on screen says.
+fn hint_label(content: &NSView) -> Option<String> {
+    let card = mounted_hint(content).filter(|card| !card.isHidden())?;
+    let parts = card.subviews();
+    let label = parts
+        .iter()
+        .find_map(|part| part.downcast::<NSTextField>().ok())?;
+    Some(label.stringValue().to_string())
+}
+
+/// Right-click the tab row at `y` and pick `pick`, the menu's only item.
+/// A native menu is a window above every view of this one.
+async fn pick_in_tab_menu(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    native: &NSWindow,
+    y: f32,
+    key: &'static [(&'static str, u16)],
+    pick: &'static str,
+) {
+    let items = type_into_next_menu(native, key, pick);
+    cx.update_window(env.window.into(), |_, window, cx| {
+        let position = gpui::point(gpui::px(150.), gpui::px(y));
+        window.simulate_mouse_move(position, cx);
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    wait_for(cx, "the tab's menu", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(items.take(), [pick]);
+}
+
+/// Take the only tab from its row's menu and hand it back.
+async fn check_tab_menu(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    for (key, pick, taken) in [
+        (&[("t", 17)], "Take control", true),
+        (&[("h", 4)], "Hand back", false),
+    ] {
+        // The person's click elsewhere dismisses a menu before its pick.
+        let mut landed = false;
+        for attempt in 1..=3 {
+            pick_in_tab_menu(cx, env, native, 105., key, pick).await;
+            for _ in 0..120 {
+                landed = cx.read_entity(&env.shell, |shell, _| {
+                    shell.frame().tabs().iter().any(|tab| tab.held_by_you) == taken
+                });
+                if landed {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            if landed {
+                break;
+            }
+            eprintln!("{pick} did not land, attempt {attempt}");
+        }
+        assert!(landed, "{pick} from the tab's menu never landed");
+    }
+    println!("ok a_tab_rows_menu_is_native_and_its_pick_lands");
 }
 
 async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine: &str) {
@@ -958,6 +1208,15 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
         })
     })
     .await;
+    // #408: the key made a history entry for the mouse's buttons.
+    for (button, want) in [
+        (history_button::BACK, "#ready"),
+        (history_button::FORWARD, "#h"),
+    ] {
+        history_button::press(&view, button);
+        address_becomes(cx, env, want).await;
+    }
+    println!("ok mouse_history_buttons_move_a_personal_chromium_tab");
     menu_action(cx, env, "View", "Focus Address Bar");
     wait_for(cx, "focus personal address", |cx| {
         env.window
@@ -1199,6 +1458,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         wait_for(cx, "live page", |_| (web_views(&native) > 0).then_some(())).await;
         check_hints(cx, &env, &native, "webkit").await;
         check_usage(cx, &env, &native, "webkit").await;
+        check_tab_menu(cx, &env, &native).await;
         env.runtime
             .spawn(async move { client.close_tab(&live).await.unwrap() })
             .await
@@ -1207,6 +1467,7 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     }
     if !capture_session {
         check_hints(cx, &env, &native, "empty").await;
+        check_tab_menu(cx, &env, &native).await;
         env.act(cx, |shell, cx| shell.toggle_sessions(cx));
     }
 
@@ -1239,6 +1500,17 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         native.setContentSize(objc2_foundation::NSSize::new(720., 640.));
         check_hints(cx, &env, &native, "chromium").await;
         check_usage(cx, &env, &native, "chromium").await;
+        // Taking the window's own tab ends the watch.
+        check_tab_menu(cx, &env, &native).await;
+        let banner = wait_for(cx, "the tab offered to watch again", |cx| {
+            cx.read_entity(&env.shell, |shell, cx| shell.watch_offer(&first, &tab, cx))
+        })
+        .await;
+        let again = tab.clone();
+        env.act(cx, |shell, cx| {
+            shell.watch_tab(first.clone(), again, banner, cx)
+        });
+        wait_for(cx, "a frame of the tab watched again", |cx| frame(cx)).await;
         native.setContentSize(objc2_foundation::NSSize::new(960., 640.));
     }
     let agent = {
@@ -1330,6 +1602,34 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
         }
     }
     println!("ok drive_a_watched_tab_and_hand_it_back");
+
+    // #408: the mouse's history buttons take the tab as a click does, but
+    // not when there is no history that way.
+    let view = wait_for(cx, "the watch view", |_| watch_view(&native)).await;
+    address_becomes(cx, &env, "agent</h1>").await;
+    history_button::press(&view, history_button::FORWARD);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    assert!(
+        !cx.read_entity(&env.shell, |shell, _| shell.driving()),
+        "a button with nowhere to go took the tab"
+    );
+    for (button, want) in [
+        (history_button::BACK, "font-size:60px'>"),
+        (history_button::FORWARD, "agent</h1>"),
+    ] {
+        history_button::press(&view, button);
+        address_becomes(cx, &env, want).await;
+    }
+    wait_for(cx, "the person to drive the tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| shell.driving().then_some(()))
+    })
+    .await;
+    env.act(cx, |shell, cx| shell.hand_back_watched(cx));
+    let held = agent.take().unwrap();
+    agent = Some(navigate_once_free(cx, &env, held, &tab, &page("agent")).await);
+    println!("ok mouse_history_buttons_move_a_watched_chromium_tab");
 
     // #15: a press, a drag and a release in the frame reach the page as one
     // gesture, the page sees the display's density and the frames have it,

@@ -4739,6 +4739,19 @@ impl<E: Engine> Service<E> {
             // Another connection's hold on this tab refuses the drive before
             // anything is handed back.
             entry.leases.check(conn, &client)?;
+            // Nor does a history button with nowhere to go take the tab.
+            use clast_browser_engine::DriveInput as D;
+            if matches!(input, D::Back | D::Forward) {
+                let info = ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
+                let leads = match input {
+                    D::Back => info.can_go_back,
+                    _ => info.can_go_forward,
+                };
+                if !leads {
+                    let none = EngineError::NavigationFailed("no history entry".into());
+                    return Err(fail(none));
+                }
+            }
             let earlier = self.drive.borrow().clone();
             let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
             if let Some(earlier) = earlier.filter(elsewhere) {
@@ -7583,6 +7596,8 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
             popup: *popup,
             value: value.to_ascii_lowercase(),
         },
+        DriveInput::Back => D::Back,
+        DriveInput::Forward => D::Forward,
     })
 }
 

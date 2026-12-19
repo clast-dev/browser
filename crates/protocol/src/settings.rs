@@ -16,6 +16,7 @@
 //! engine = "automatic"        # new workspaces only: chromium, webkit or firefox
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
+//! update_agents = "on"        # or "off": the Mac app updates connected agents
 //!
 //! [journal]
 //! record = "all"             # or "off"
@@ -26,7 +27,7 @@
 //! [newtab]
 //! engine = "automatic"        # personal Mac tabs: webkit or chromium
 //! scan_ports = "on"           # or "off"
-//! port_range = "3000-9999"    # inclusive
+//! port_range = "3000-9999"    # or a list: "3000-3999, 5173, 8000-8099"
 //!
 //! [view]
 //! cursor_ref_actions = "on"  # or "off": show the cursor only for pointer input
@@ -49,6 +50,7 @@
 //! setting comes from its flag, else its environment variable, else the
 //! file, else its default ([`resolve`]).
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -89,6 +91,7 @@ pub enum Key {
     JournalMaxSize,
     JournalFullUrls,
     AutoAllowJoin,
+    UpdateAgents,
     SearchEngine,
     SearchSuggest,
     HistoryRecordAgents,
@@ -96,7 +99,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 24] = [
+    pub const ALL: [Key; 25] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
@@ -117,6 +120,7 @@ impl Key {
         Key::JournalMaxSize,
         Key::JournalFullUrls,
         Key::AutoAllowJoin,
+        Key::UpdateAgents,
         Key::SearchEngine,
         Key::SearchSuggest,
         Key::HistoryRecordAgents,
@@ -146,6 +150,7 @@ impl Key {
             Key::JournalMaxSize => "journal.max_size",
             Key::JournalFullUrls => "journal.full_urls",
             Key::AutoAllowJoin => "sessions.auto_allow_join",
+            Key::UpdateAgents => "sessions.update_agents",
             Key::SearchEngine => "search.engine",
             Key::SearchSuggest => "search.suggest",
             Key::HistoryRecordAgents => "history.record_agents",
@@ -165,7 +170,8 @@ impl Key {
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
-            Key::CursorRefActions
+            Key::UpdateAgents
+            | Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
@@ -195,7 +201,8 @@ impl Key {
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
-            Key::CursorRefActions
+            Key::UpdateAgents
+            | Key::CursorRefActions
             | Key::WatchFps
             | Key::DriveFps
             | Key::AgentOpen
@@ -221,9 +228,11 @@ impl Key {
             Key::MaxLoaded => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
-            Key::ScanPorts | Key::CursorRefActions | Key::AutoAllowJoin | Key::SearchSuggest => {
-                "on"
-            }
+            Key::ScanPorts
+            | Key::CursorRefActions
+            | Key::AutoAllowJoin
+            | Key::UpdateAgents
+            | Key::SearchSuggest => "on",
             Key::PortRange => "3000-9999",
             Key::ServiceExitIdleAfter => "30m",
             Key::WatchFps => "5",
@@ -265,15 +274,14 @@ impl Key {
             | Key::CursorRefActions
             | Key::JournalFullUrls
             | Key::AutoAllowJoin
+            | Key::UpdateAgents
             | Key::SearchSuggest
             | Key::HistoryRecordAgents => match text {
                 "on" => Ok(Parsed::Switch(true)),
                 "off" => Ok(Parsed::Switch(false)),
                 _ => Err(format!("wants on or off; got {text:?}")),
             },
-            Key::PortRange => {
-                parse_port_range(text).map(|(start, end)| Parsed::PortRange(start, end))
-            }
+            Key::PortRange => parse_ports(text).map(|_| Parsed::Text),
             Key::JournalRecord => match text {
                 "all" => Ok(Parsed::Switch(true)),
                 "off" => Ok(Parsed::Switch(false)),
@@ -349,9 +357,8 @@ pub enum Parsed {
     Count(Option<usize>),
     Switch(bool),
     Bytes(u64),
-    /// Inclusive endpoints.
-    PortRange(u16, u16),
-    /// Checked; the setting's own text is the value.
+    /// Checked; the setting's own text is the value ([`parse_ports`] reads
+    /// a port list's).
     Text,
 }
 
@@ -417,11 +424,32 @@ mod journal_tests {
     }
 }
 
-fn parse_port_range(text: &str) -> Result<(u16, u16), String> {
-    text.split_once('-')
-        .and_then(|(start, end)| Some((start.parse().ok()?, end.parse().ok()?)))
-        .filter(|&(start, end)| start > 0 && start <= end)
-        .ok_or_else(|| format!("wants an ascending TCP port range like 3000-9999; got {text:?}"))
+/// The ports a list such as `3000-3999, 5173, 8000-8099` names, ascending
+/// and without overlaps, so each port comes once.
+pub fn parse_ports(text: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
+    let item = |item: &str| {
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let (start, end): (u16, u16) = (start.trim().parse().ok()?, end.trim().parse().ok()?);
+        (start > 0 && start <= end).then_some(start..=end)
+    };
+    let mut ranges = text
+        .split(',')
+        .map(|part| item(part.trim()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            format!("wants TCP ports or ascending ranges like 3000-3999, 5173; got {text:?}")
+        })?;
+    ranges.sort_by_key(|range| *range.start());
+    let mut merged: Vec<RangeInclusive<u16>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start() <= last.end() => {
+                *last = *last.start()..=*last.end().max(range.end());
+            }
+            _ => merged.push(range),
+        }
+    }
+    Ok(merged)
 }
 
 /// `500ms`, `90s`, `10m`, `24h`, `2d` → that duration; `off` → never.
@@ -830,17 +858,56 @@ mod tests {
         );
         assert_eq!(
             pick(range, None, None, &File::default()),
-            (Source::Default, Parsed::PortRange(3000, 9999))
+            (Source::Default, Parsed::Text)
         );
         assert_eq!(
-            pick(range, None, None, &file),
-            (Source::File, Parsed::PortRange(1, 65535))
+            pick(range, None, Some("5173, 8000-8099"), &file),
+            (Source::Env, Parsed::Text)
         );
-        assert_eq!(range.parse("8080-8080"), Ok(Parsed::PortRange(8080, 8080)));
-        for bad in ["0-3000", "65536-65537", "9000-3000", "3000", "3-4-5"] {
-            assert!(range.parse(bad).is_err(), "{bad:?} accepted");
-        }
         assert!(scan.parse("true").is_err());
+    }
+
+    #[test]
+    fn a_port_list_names_each_port_once() {
+        let ends = |text: &str| -> Vec<(u16, u16)> {
+            let ranges = parse_ports(text).unwrap();
+            ranges.iter().map(|r| (*r.start(), *r.end())).collect()
+        };
+        // A file from before lists, and a single port as a whole number.
+        for (file, ports) in [("\"1-65535\"", (1, 65535)), ("8080", (8080, 8080))] {
+            let file = File::parse(&format!("[newtab]\nport_range = {file}\n")).unwrap();
+            assert_eq!(ends(file.get(Key::PortRange).unwrap()), [ports]);
+        }
+        for (text, ports) in [
+            ("8080-8080", &[(8080, 8080)][..]),
+            (
+                "8000-8099, 5173,3000-3999",
+                &[(3000, 3999), (5173, 5173), (8000, 8099)],
+            ),
+            // Overlapping, contained and repeated.
+            (
+                "3000-4000, 3500-4500, 3600, 9000, 9000",
+                &[(3000, 4500), (9000, 9000)],
+            ),
+            ("65535, 1-65535", &[(1, 65535)]),
+        ] {
+            assert_eq!(ends(text), ports, "{text}");
+        }
+        for bad in [
+            "",
+            ",",
+            "3000,",
+            "0",
+            "0-3000",
+            "65536",
+            "9000-3000",
+            "3-4-5",
+            "-5",
+            "3000 5173",
+            "3000, web",
+        ] {
+            assert!(Key::PortRange.parse(bad).is_err(), "{bad:?} accepted");
+        }
     }
 
     #[test]

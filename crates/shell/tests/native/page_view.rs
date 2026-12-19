@@ -37,6 +37,8 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+#[path = "../support/history_button.rs"]
+mod history_button;
 #[path = "menu_keys.rs"]
 mod menu_keys;
 #[path = "recording_clip.rs"]
@@ -729,6 +731,18 @@ async fn hosted_page_navigation_updates_shell_chrome(
         "Back after link click",
     )
     .await;
+    // #408: the mouse's own buttons do the same over the page. The second
+    // Back has nowhere to go.
+    history_button::press(page, history_button::FORWARD);
+    wait_for_page_chrome(cx, shell, &b, "Page B", (true, false), "forward button").await;
+    history_button::press(page, history_button::BACK);
+    wait_for_page_chrome(cx, shell, &a, "Page A", (false, true), "back button").await;
+    history_button::press(page, history_button::BACK);
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    wait_for_page_chrome(cx, shell, &a, "Page A", (false, true), "no history").await;
+    println!("ok mouse_history_buttons_move_the_windows_own_tab");
     let state = fixtures.url("a?mode=detail");
     assert_eq!(
         javascript(
@@ -3712,6 +3726,8 @@ async fn closing_window_releases_leases(
         .unwrap();
     tab_control(&chrome);
     wait_for_lease(cx, &shell, &active, true).await;
+    // The row's menu is native: typing picks its item by title.
+    let items = type_into_next_menu(&native, &[("t", 17)], "Take control");
     // A synthetic AppKit right mouse event still reports button number zero.
     window
         .update(cx, |_, window, cx| {
@@ -3737,12 +3753,8 @@ async fn closing_window_releases_leases(
             );
         })
         .unwrap();
-    cx.background_executor()
-        .timer(Duration::from_millis(100))
-        .await;
-    // The popup opens at the pointer, with its first item just below it.
-    click(&chrome, 55., tab_row(0) + 15.);
     wait_for_lease(cx, &shell, &other, true).await;
+    assert_eq!(items.take(), ["Take control"]);
 
     drop(shell);
     native.performClose(None);

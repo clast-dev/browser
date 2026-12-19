@@ -700,6 +700,11 @@ pub enum DriveInput {
         popup: u64,
         value: String,
     },
+    /// Goes to the previous history entry without waiting for the page.
+    /// Fails with `NavigationFailed` if there is none.
+    Back,
+    /// Goes to the next history entry, as [`DriveInput::Back`].
+    Forward,
 }
 
 /// What [`Context::drive`] answers besides landing.

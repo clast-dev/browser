@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, Stateful, Window, div, prelude::*, px,
+};
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -19,6 +21,7 @@ use gpui_kit_assets::IconName;
 use super::{Shell, card, setting_row};
 use crate::Action;
 use crate::install;
+use crate::macos::sidebar_hint::{Place, hinted};
 use crate::macos::theme;
 use crate::settings::Section;
 use crate::update::{self, Build, Install, Release, Target, UpdateButton, Updates};
@@ -215,42 +218,54 @@ impl Shell {
     }
 
     /// Local builds have no update action.
-    pub(in crate::macos) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+    pub(in crate::macos) fn update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let button = |label| self.footer_button("check-updates", label);
-        Some(match self.updates.read(cx).button()? {
-            UpdateButton::Checking => button("Checking…")
-                .disabled(true)
-                .tab_stop(false)
-                .icon(IconName::RefreshCw)
-                .loading(true)
-                .tooltip("Checking for updates…")
-                .accessibility_label("Checking for updates"),
-            UpdateButton::Check { tooltip } => button("Check for updates")
-                .icon(IconName::RefreshCw)
-                .tooltip(tooltip)
-                .on_click(cx.listener(|shell, _, _, cx| shell.check_for_updates(cx))),
-            UpdateButton::Update { tooltip, release } => button("Update")
-                .icon(Icon::new(IconName::CircleArrowDown).text_color(theme::INFO))
-                .tooltip(tooltip.clone())
-                .accessibility_label(tooltip)
-                .on_click(cx.listener(move |shell, _, _, cx| shell.update_to(&release, cx))),
-            UpdateButton::Downloading { tooltip, percent } => button("Downloading…")
-                .disabled(true)
-                .tab_stop(false)
-                .icon(
-                    ProgressCircle::new("update-progress")
-                        .color(theme::INFO)
-                        .loading(percent.is_none())
-                        .value(f32::from(percent.unwrap_or(0))),
-                )
-                .tooltip(tooltip.clone())
-                .accessibility_label(tooltip),
-            UpdateButton::Restart { tooltip } => button("Restart to update")
-                .icon(Icon::new(IconName::RotateCw).text_color(theme::INFO))
-                .tooltip(tooltip.clone())
-                .accessibility_label(tooltip)
-                .on_click(cx.listener(|shell, _, _, cx| shell.restart_to_update(cx))),
-        })
+        let (button, hint) = match self.updates.read(cx).button()? {
+            UpdateButton::Checking => (
+                button("Checking…")
+                    .disabled(true)
+                    .tab_stop(false)
+                    .icon(IconName::RefreshCw)
+                    .loading(true)
+                    .accessibility_label("Checking for updates"),
+                "Checking for updates…".to_owned(),
+            ),
+            UpdateButton::Check { tooltip } => (
+                button("Check for updates")
+                    .icon(IconName::RefreshCw)
+                    .on_click(cx.listener(|shell, _, _, cx| shell.check_for_updates(cx))),
+                tooltip,
+            ),
+            UpdateButton::Update { tooltip, release } => (
+                button("Update")
+                    .icon(Icon::new(IconName::CircleArrowDown).text_color(theme::INFO))
+                    .accessibility_label(tooltip.clone())
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.update_to(&release, cx))),
+                tooltip,
+            ),
+            UpdateButton::Downloading { tooltip, percent } => (
+                button("Downloading…")
+                    .disabled(true)
+                    .tab_stop(false)
+                    .icon(
+                        ProgressCircle::new("update-progress")
+                            .color(theme::INFO)
+                            .loading(percent.is_none())
+                            .value(f32::from(percent.unwrap_or(0))),
+                    )
+                    .accessibility_label(tooltip.clone()),
+                tooltip,
+            ),
+            UpdateButton::Restart { tooltip } => (
+                button("Restart to update")
+                    .icon(Icon::new(IconName::RotateCw).text_color(theme::INFO))
+                    .accessibility_label(tooltip.clone())
+                    .on_click(cx.listener(|shell, _, _, cx| shell.restart_to_update(cx))),
+                tooltip,
+            ),
+        };
+        let place = Place::Sidebar(self.sidebar_width());
+        Some(hinted("check-updates-hint", hint, place, button))
     }
 
     /// The Updates section: the installed build, the last check, and the

@@ -108,7 +108,8 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   settled [own space](#a-projects-own-space), which is kept), keeps running:
   the client uses it while their protocols overlap, and otherwise fails
   with `service_outdated` naming the sessions. A service that speaks a
-  newer protocol than the client is never replaced by it.
+  newer protocol, or is a newer build, than the client is never replaced by
+  it. Builds are compared by the time their binaries were built.
 - An app restarts the service under its own hosted workspace with
   `Endpoint::stop_service` and then starts it again: the stop carries the
   app's host token, so that one workspace does not keep the service running
@@ -238,6 +239,7 @@ engine = "automatic"      # new agent workspaces only, also accepts "webkit", "c
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
 auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
+update_agents = "on"      # at start, the Mac app updates agents an older build connected; "off" leaves them
 
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
@@ -257,7 +259,7 @@ full_urls = "off"         # --journal-full-urls, CLAST_BROWSER_JOURNAL_FULL_URLS
 [newtab]
 engine = "automatic"      # personal Mac tabs, also accepts "webkit" or "chromium"
 scan_ports = "on"         # --scan-ports, CLAST_BROWSER_SCAN_PORTS; "off" skips the scan
-port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; inclusive TCP ports
+port_range = "3000-9999"  # --port-range, CLAST_BROWSER_PORT_RANGE; or a list: "3000-3999, 5173, 8000-8099"
 
 [search]
 engine = "google"         # duckduckgo, bing, brave, kagi, ecosia, or an http(s) URL with %s for the query
@@ -661,6 +663,18 @@ between untrusted-page-content markers.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
 
+An MCP server keeps the build it started with. When the service is a newer
+build, the server's instructions and its first tool result name both builds
+and say what to do: restart the server, or connect the agent again when it is
+registered with an older copy.
+
+On macOS, each start of a nightly, alpha or release app updates the agents
+that an older build of its channel connected under Settings > Agents: the
+link, the registration and the skill. The agent's row then says “Updated to …”,
+or why it could not, with Retry. Entries you turned off, gave options of their
+own, or pointed at a newer or local build stay as they are.
+`sessions.update_agents = "off"` turns this off.
+
 ### The `/clast-browser` command
 
 `/clast-browser <url> [what to check]` (`$clast-browser` in Codex) has the
@@ -673,7 +687,8 @@ agent also loads it on its own when asked to view a page. It is the skill in
 On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
 `~/.claude/skills/clast-browser/` for Claude Code, `~/.agents/skills/` for
 Codex (read whatever `CODEX_HOME` is) and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
-a copy from another build shows Fix. Elsewhere, copy that directory into the
+a copy from another build shows Fix. The app owns that file: an update
+overwrites changes you make to it. Elsewhere, copy that directory into the
 agent's skills directory.
 
 Visible mode asks Clast Browser to open a window without taking focus when
@@ -1881,7 +1896,8 @@ the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
 `delta_y`, `down` at `x`, `y` (`count` 2 for a double-click's second press),
 `move` at `x`, `y` and `up` at `x`, `y` (`count` as `down`'s), `scale`,
 `text` (plain text where the page's focus is; it commits a
-composition), `key`, `compose`, `paste`, `copy`, `choose` or `color`. A `down` leaves the left
+composition), `key`, `compose`, `paste`, `copy`, `choose`, `color`, `back` or
+`forward`. A `down` leaves the left
 button pressed until `up`, and `move` with `pressed` drags it, so a press,
 moves and a release reach the page as one gesture: sliders, selections, HTML5
 drag and drop. The service releases a button still down when the tab is handed
@@ -1895,7 +1911,9 @@ the shell sends it after its first gesture, so that gesture lands on the
 layout of the frame it was aimed at. `move`, `up`, `wheel` and `scale` only
 continue a drive: from a connection that does not drive the tab (evicted by
 another driver, handed back) they are refused and never take it; a `down`, a
-`click` or a key takes it. Chromium's screencast stays at CSS size, so at a
+`click` or a key takes it. `back` and `forward`, the history buttons of a
+mouse, take it too and do not wait for the page; with no history that way they
+are refused with `navigation_failed` and take nothing. Chromium's screencast stays at CSS size, so at a
 scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
 2×, and a viewport over 1920 CSS px at 2× is scaled down to fit 3840 px. While
 the button is down the stream sends the screencast's 1× frames instead,

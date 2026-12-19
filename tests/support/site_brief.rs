@@ -200,7 +200,14 @@ fn answer(
         "/api/vquietcredential" => json(json!({"ready": true})),
         "/body-budget" => (
             "200 OK", "text/html", String::new(),
-            "<title>Body budget</title><script>(async()=>{await Promise.all(Array.from({length:20},(_,i)=>fetch('/api/large?id='+i).then(r=>r.text())));await fetch('/api/large?latest=1',{method:'POST',body:JSON.stringify({note:'x'.repeat(70000)})}).then(r=>r.text());document.title='Budget ready';})()</script>".into(),
+            // Says what went wrong in the title, which a timed out test prints.
+            "<title>Body budget</title><script>(async()=>{\
+             const open=new Set(),load=(id,init)=>{open.add(id);return fetch('/api/large?'+id,init).then(r=>r.text())\
+             .then(()=>open.delete(id),e=>{document.title='Budget failed: '+id+' '+e;throw e})};\
+             setTimeout(()=>{if(open.size&&document.title==='Body budget')document.title='Budget still open: '+[...open]},20000);\
+             await Promise.all(Array.from({length:20},(_,i)=>load('id='+i)));\
+             await load('latest=1',{method:'POST',body:JSON.stringify({note:'x'.repeat(70000)})});\
+             document.title='Budget ready';})()</script>".into(),
         ),
         "/api/large" => json(json!({"payload": "x".repeat(250 << 10)})),
         "/api/foreigncanary" => json(json!({"foreigncanary": true})),

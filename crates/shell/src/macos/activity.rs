@@ -4,13 +4,14 @@
 use std::time::Duration;
 
 use clast_browser_view::AgentAction;
-use gpui::{Context, Task, div, prelude::*, px};
+use gpui::{Context, Div, Stateful, Task, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme as _, Placement, Selectable as _, StyledExt as _,
+    ActiveTheme as _, Selectable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
 
+use super::sidebar_hint::{Place, hinted};
 use super::{Shell, sidebar};
 
 /// How often the open log looks for new actions. The host sends no event
@@ -34,25 +35,23 @@ impl ActivityUi {
 }
 
 impl Shell {
-    pub(super) fn activity_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn activity_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = if self.activity.visible {
             "Hide agent activity"
         } else {
             "Show agent activity"
         };
-        Button::new("toggle-activity")
+        let button = Button::new("toggle-activity")
             .ghost()
             .size(px(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::Activity)
             .selected(self.activity.visible)
-            .tooltip(label)
-            .tooltip_placement(Placement::Bottom)
             .accessibility_label(label)
-            .flex_shrink_0()
             .on_click(cx.listener(|shell, _, _, cx| {
                 let visible = !shell.activity.visible;
                 shell.show_activity(visible, cx);
-            }))
+            }));
+        hinted("activity-hint", label, Place::Toolbar, button)
     }
 
     pub(super) fn show_activity(&mut self, visible: bool, cx: &mut Context<Self>) {
