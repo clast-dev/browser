@@ -724,8 +724,13 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
             continue;
         }
         let focus = native.firstResponder();
-        hover(cx, x, y);
-        wait_for(cx, expected, |_| {
+        // The person's mouse moves the hover away: point again.
+        let mut polls = 0;
+        wait_for(cx, expected, |cx| {
+            if polls % 40 == 0 {
+                hover(cx, x, y);
+            }
+            polls += 1;
             let hints = hint_text(&content);
             (hints.len() == 1 && hints[0].starts_with(expected)).then_some(())
         })
@@ -887,20 +892,7 @@ async fn pick_in_tab_menu(
     pick: &'static str,
 ) {
     let items = type_into_next_menu(native, key, pick);
-    cx.update_window(env.window.into(), |_, window, cx| {
-        let position = gpui::point(gpui::px(150.), gpui::px(y));
-        window.simulate_mouse_move(position, cx);
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                button: gpui::MouseButton::Right,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }),
-            cx,
-        );
-    })
-    .unwrap();
+    right_click(cx, env, 150., y);
     wait_for(cx, "the tab's menu", |_| {
         (!items.borrow().is_empty()).then_some(())
     })
@@ -1364,6 +1356,172 @@ async fn personal_chromium(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, 
     println!("ok personal_chromium_without_an_agent");
 }
 
+/// The menu on the new-tab button, opened from its arrow, by a right click
+/// on + and from the keyboard. Each pick opens a tab of that engine.
+async fn check_engine_menu(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    const WEBKIT: (&[(&str, u16)], &str) = (&[("\u{f701}", 125)], "New WebKit Tab");
+    const CHROMIUM: (&[(&str, u16)], &str) =
+        (&[("\u{f701}", 125), ("\u{f701}", 125)], "New Chromium Tab");
+    let tabs =
+        |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.frame().tabs().len());
+    let chromium =
+        |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.watched_frame().is_some());
+    let before = tabs(cx);
+    for (how, dark, (keys, pick)) in [
+        ("arrow", false, WEBKIT),
+        ("right click on +", true, CHROMIUM),
+        ("keyboard", false, CHROMIUM),
+        ("keyboard", true, WEBKIT),
+    ] {
+        use_appearance(Some(dark));
+        // The person's click elsewhere dismisses a menu before its pick.
+        let mut opened = false;
+        for attempt in 1..=3 {
+            let items = type_into_next_menu(native, keys, pick);
+            match how {
+                "arrow" => click_at(native, 183., 76.),
+                "keyboard" => press_engine_arrow(cx, env),
+                _ => right_click(cx, env, 165., 76.),
+            }
+            wait_for(cx, &format!("the engine menu by {how}"), |_| {
+                (!items.borrow().is_empty()).then_some(())
+            })
+            .await;
+            assert_eq!(items.take(), [WEBKIT.1, CHROMIUM.1], "by {how}");
+            for _ in 0..400 {
+                opened = if pick == CHROMIUM.1 {
+                    chromium(cx)
+                } else {
+                    tabs(cx) == before + 1
+                };
+                if opened {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            if opened {
+                break;
+            }
+            eprintln!("{pick} by {how} did not land, attempt {attempt}");
+        }
+        assert!(opened, "{pick} by {how} opened no tab");
+        file_action(cx, env, "Close Tab");
+        wait_for(cx, "the new tab to close", |cx| {
+            (tabs(cx) == before && !chromium(cx)).then_some(())
+        })
+        .await;
+    }
+    use_appearance(None);
+    println!("ok the_new_tab_buttons_menu_opens_a_tab_in_each_engine");
+}
+
+/// The engine menu still opens when the press that asks for it is followed
+/// by a Chromium page leaving the window, which closes that page's popups.
+async fn check_menu_outlives_page(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
+    file_action(cx, env, "New Chromium Tab");
+    wait_for(cx, "the Chromium page", |_| watch_view(native)).await;
+    let items = type_into_next_menu(
+        native,
+        &[("\u{f701}", 125), ("\u{f701}", 125)],
+        "New Chromium Tab",
+    );
+    // No await between these: the draw that takes the page away comes after
+    // the press and before AppKit shows the menu.
+    file_action(cx, env, "New Tab");
+    right_click(cx, env, 165., 76.);
+    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    assert!(watch_view(native).is_none(), "the page left the window");
+    wait_for(cx, "the engine menu as a page leaves", |_| {
+        (!items.borrow().is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(items.take(), ["New WebKit Tab", "New Chromium Tab"]);
+    wait_for(cx, "the picked Chromium tab", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            (!shell.home_visible() && shell.watched_frame().is_some()).then_some(())
+        })
+    })
+    .await;
+    for _ in 0..2 {
+        file_action(cx, env, "Close Tab");
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+    }
+    wait_for(cx, "both Chromium tabs to close", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            shell.watched_frame().is_none().then_some(())
+        })
+    })
+    .await;
+    println!("ok the_engine_menu_outlives_a_leaving_page");
+}
+
+/// Draws the app's native parts light or dark, or as the system does.
+fn use_appearance(dark: Option<bool>) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let name = dark.map(|dark| {
+        NSString::from_str(if dark {
+            "NSAppearanceNameDarkAqua"
+        } else {
+            "NSAppearanceNameAqua"
+        })
+    });
+    // SAFETY: NSAppearance's and NSApplication's own methods, on the main
+    // thread; nil gives the app the system's appearance back.
+    unsafe {
+        let appearance: Option<Retained<objc2::runtime::AnyObject>> = name.and_then(
+            |name| objc2::msg_send![objc2::class!(NSAppearance), appearanceNamed: &*name],
+        );
+        let _: () = objc2::msg_send![&app, setAppearance: appearance.as_deref()];
+    }
+}
+
+/// Tab to the arrow, the third stop after Home and +, and press Space.
+fn press_engine_arrow(cx: &mut AsyncApp, env: &Env<'_>) {
+    cx.update_window(*env.window, |_, window, cx| {
+        window.blur(cx);
+        for _ in 0..3 {
+            window.focus_next(cx);
+        }
+        window.draw(cx).clear(cx);
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
+fn right_click(cx: &mut AsyncApp, env: &Env<'_>, x: f32, y: f32) {
+    cx.update_window(env.window.into(), |_, window, cx| {
+        let position = gpui::point(gpui::px(x), gpui::px(y));
+        window.simulate_mouse_move(position, cx);
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
 async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     let native = native_window(cx, env.window);
     // Keep the inactive test window drawing while AppKit mounts each view.
@@ -1381,6 +1539,8 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
     })
     .await;
     personal_chromium(cx, &env, &native, &state_dir).await;
+    check_menu_outlives_page(cx, &env, &native).await;
+    check_engine_menu(cx, &env, &native).await;
     let socket = env.endpoint.socket.clone();
     // An agent connection keeps the shell's own workspace from settling.
     let _own = env

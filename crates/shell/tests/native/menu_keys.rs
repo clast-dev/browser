@@ -104,6 +104,9 @@ pub fn type_into_next_menu(
             post_key(number, text, *code);
         }
         let deadline = Instant::now() + Duration::from_secs(10);
+        // AppKit can drop a key posted as the menu opens: press Down again.
+        let down = keys.last().filter(|(text, _)| *text == "\u{f701}");
+        let again = Cell::new(Instant::now() + Duration::from_secs(1));
         let confirm = RcBlock::new(move |timer: NonNull<NSTimer>| {
             let highlighted = menu.highlightedItem().map(|item| item.title().to_string());
             if highlighted.as_deref() == Some(pick) {
@@ -111,6 +114,12 @@ pub fn type_into_next_menu(
                 capture(frame, pick);
                 post_key(number, "\r", 36);
             } else if Instant::now() < deadline {
+                if let Some((text, code)) = down
+                    && Instant::now() >= again.get()
+                {
+                    post_key(number, text, *code);
+                    again.set(Instant::now() + Duration::from_secs(1));
+                }
                 return;
             } else {
                 eprintln!("the menu highlighted {highlighted:?}, never {pick}");

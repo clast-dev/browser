@@ -28,7 +28,8 @@ downloads the build and prints the executable's path.
 
 ## Personal tabs on Mac
 
-Choose **File → New Chromium Tab** or **+ Chromium** in the sidebar.
+Choose **File → New Chromium Tab**, or **New Chromium Tab** from the arrow
+beside **+** in the sidebar.
 ⌘T still opens WebKit. Each Chromium tab uses the same personal Chromium
 profile in the window. It starts on demand and closes after the last tab.
 Reopening Chromium restores persistent cookies and site storage from

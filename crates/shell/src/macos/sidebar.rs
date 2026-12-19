@@ -1,8 +1,12 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    Context, Div, MouseButton, Pixels, Point, SharedString, Stateful, div, prelude::*, px, relative,
+    Bounds, Context, Div, MouseButton, Pixels, Point, SharedString, Stateful, div, prelude::*, px,
+    relative,
 };
 use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
@@ -29,6 +33,8 @@ pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
 /// Toolbar buttons have fixed point sizes, whatever the theme's base size.
 pub(super) const TOOLBAR_BUTTON: f32 = 28.;
 const ROW_HEIGHT: f32 = 30.;
+const NEW_TAB_BUTTON: f32 = 20.;
+const ENGINE_CHEVRON: f32 = 16.;
 
 impl Shell {
     pub(super) fn sidebar_width(&self) -> f32 {
@@ -200,18 +206,8 @@ impl Shell {
                     .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
             ))
             .child(
-                section_header("TABS", self.sidebar_collapsed).child(hinted(
-                    "new-tab-hint",
-                    "New tab (⌘T)",
-                    place,
-                    Button::new("new-tab")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .accessibility_label("New tab")
-                        .disabled(!self.can_act())
-                        .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
-                )),
+                section_header("TABS", self.sidebar_collapsed)
+                    .child(self.new_tab_buttons(place, cx)),
             )
             .child(
                 div()
@@ -281,27 +277,91 @@ impl Shell {
                                 )
                             })
                     }))
-                    .child(hinted(
-                        "new-chromium-tab-hint",
-                        "New Chromium tab · Personal profile",
-                        place,
-                        Button::new("new-chromium-tab")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Plus)
-                            .when(!self.sidebar_collapsed, |button| {
-                                button.label(if self.personal.opening {
-                                    "Starting…"
-                                } else {
-                                    "Chromium"
-                                })
-                            })
-                            .accessibility_label("New Chromium tab")
-                            .disabled(!self.can_act() || self.personal.opening)
-                            .on_click(cx.listener(|shell, _, _, cx| shell.open_personal(cx))),
-                    )),
+                    // The first start may download Chromium.
+                    .when(self.personal.opening, |tabs| {
+                        tabs.child(
+                            div()
+                                .id("chromium-starting")
+                                .h(px(ROW_HEIGHT))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px(px(8.))
+                                .text_size(theme::TEXT_SM)
+                                .text_color(theme::FG_3)
+                                .child(activity_dot())
+                                .when(!self.sidebar_collapsed, |row| {
+                                    row.child("Starting Chromium…")
+                                }),
+                        )
+                    }),
             )
+    }
+
+    /// The + button, and beside it a chevron with a menu of engines that a
+    /// right click on + opens too.
+    fn new_tab_buttons(&self, place: Place, cx: &mut Context<Self>) -> Div {
+        // Where the menu drops from, for a click and a key alike.
+        let anchor = Rc::new(Cell::new(Bounds::default()));
+        let (measured, dropped) = (anchor.clone(), anchor.clone());
+        div()
+            .flex()
+            .items_center()
+            .child(
+                hinted(
+                    "new-tab-hint",
+                    "New tab (⌘T)",
+                    place,
+                    Button::new("new-tab")
+                        .ghost()
+                        .xsmall()
+                        .size(px(NEW_TAB_BUTTON))
+                        .icon(IconName::Plus)
+                        .accessibility_label("New tab")
+                        .disabled(!self.can_act())
+                        .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.show_engine_menu(anchor.get().bottom_left(), window, cx);
+                    }),
+                ),
+            )
+            .child(hinted(
+                "new-tab-engine-hint",
+                "New tab in another engine",
+                place,
+                Button::new("new-tab-engine")
+                    .ghost()
+                    .xsmall()
+                    .w(px(ENGINE_CHEVRON))
+                    .h(px(NEW_TAB_BUTTON))
+                    .px_0()
+                    .icon(Icon::new(IconName::ChevronDown).size(px(10.)))
+                    .accessibility_label("New tab in another engine")
+                    .disabled(!self.can_act())
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.show_engine_menu(dropped.get().bottom_left(), window, cx);
+                    })),
+            ))
+            .on_prepaint(move |bounds, _, _| measured.set(bounds))
+    }
+
+    fn show_engine_menu(&self, at: Point<Pixels>, window: &gpui::Window, cx: &mut Context<Self>) {
+        let items = vec![
+            ("New WebKit Tab".to_owned(), self.can_act()),
+            (
+                "New Chromium Tab".to_owned(),
+                self.can_act() && !self.personal.opening,
+            ),
+        ];
+        self.show_menu(items, at, window, cx, |shell, index, cx| match index {
+            0 => shell.open_webkit_tab(cx),
+            _ => shell.open_personal(cx),
+        });
     }
 
     fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -424,8 +484,30 @@ impl Shell {
         )
     }
 
-    /// A tab row's menu: a native one, as a GPUI menu would draw under the
-    /// page.
+    /// Shows a native menu with its top left at `at`, as a GPUI menu would
+    /// draw under the page; `pick` gets the index the person chose.
+    fn show_menu(
+        &self,
+        items: Vec<(String, bool)>,
+        at: Point<Pixels>,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+        pick: impl FnOnce(&mut Self, usize, &mut Context<Self>) + 'static,
+    ) {
+        let Some(view) = chrome_view(window) else {
+            return;
+        };
+        let at = NSPoint::new(f64::from(at.x), f64::from(at.y));
+        let (picked, chosen) = oneshot::channel();
+        popup::show_list(items, view.retain(), at, popup::Corner::TopLeft, picked);
+        cx.spawn(async move |shell, cx| {
+            if let Ok(index) = chosen.await {
+                let _ = shell.update(cx, |shell, cx| pick(shell, index, cx));
+            }
+        })
+        .detach();
+    }
+
     fn show_tab_menu(
         &self,
         tab: Tab,
@@ -433,21 +515,12 @@ impl Shell {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = chrome_view(window) else {
-            return;
-        };
         let row = self.frame.tabs().iter().find(|row| row.tab == tab);
         let (label, action) = control_action(row.is_some_and(|row| row.held_by_you));
         let items = vec![(label.to_owned(), row.is_some() && self.can_act())];
-        let at = NSPoint::new(f64::from(at.x), f64::from(at.y));
-        let (picked, chosen) = oneshot::channel();
-        popup::show_list(items, view.retain(), at, popup::Corner::TopLeft, picked);
-        cx.spawn(async move |shell, cx| {
-            if chosen.await.is_ok() {
-                let _ = shell.update(cx, |shell, cx| shell.send(action(tab), cx));
-            }
-        })
-        .detach();
+        self.show_menu(items, at, window, cx, move |shell, _, cx| {
+            shell.send(action(tab), cx);
+        });
     }
 
     fn usage_footer(&self) -> impl IntoElement {
