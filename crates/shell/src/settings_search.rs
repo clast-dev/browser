@@ -65,7 +65,7 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 settings::LOGIN_LABEL,
                 settings::LOGIN_HINT,
                 "start-at-login",
-                "launch startup autostart",
+                "launch startup autostart off service only menu bar open window",
             ),
             Section::AgentCursor => (
                 Target::Tint,
@@ -188,6 +188,13 @@ mod tests {
             find("cursor fps")[0].entry.target,
             Target::Key(Key::WatchFps)
         );
+        for choice in crate::login::AtLogin::ALL {
+            assert!(
+                find(choice.label())
+                    .iter()
+                    .any(|hit| hit.entry.target == Target::Login)
+            );
+        }
         assert!(find("weather berlin").is_empty());
         assert!(find("news").is_empty());
         assert!(!find("fr").is_empty());

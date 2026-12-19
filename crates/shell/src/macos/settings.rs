@@ -28,6 +28,7 @@ use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::address_prefix::{self, Prefix};
 use crate::agents::{self, Action, Agent, Report, Status};
+use crate::login::AtLogin;
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
 
@@ -198,7 +199,7 @@ impl SettingsUi {
 const TINT: &str = "colour.tint";
 /// The presets card's error key.
 const PRESETS: &str = "presets";
-/// The Start at login switch's id and error key.
+/// The Start at login setting's id and error key.
 const LOGIN: &str = "start-at-login";
 
 /// Sets a field's text; `set_value` emits no `Change`, so this does not
@@ -719,11 +720,11 @@ impl Shell {
         self.settings.as_ref()?.preview.read(cx).drawn(index)
     }
 
-    fn set_login(&mut self, on: bool, cx: &mut Context<Self>) {
+    fn set_login(&mut self, choice: AtLogin, cx: &mut Context<Self>) {
         let Some(ui) = &mut self.settings else {
             return;
         };
-        match login::set(on) {
+        match login::set(choice) {
             Ok(()) => ui.errors.remove(LOGIN),
             Err(error) => ui.errors.insert(LOGIN.to_owned(), error),
         };
@@ -1301,21 +1302,26 @@ impl Shell {
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let shell = cx.entity().downgrade();
-        let control = Switch::new(LOGIN)
-            .checked(matches!(ui.login, LoginItem::On | LoginItem::NeedsApproval))
-            .disabled(ui.login == LoginItem::Unavailable)
-            .accessibility_label(model::LOGIN_LABEL)
-            .on_click(move |checked, _, cx| {
-                let on = *checked;
-                let _ = shell.update(cx, |shell, cx| shell.set_login(on, cx));
-            });
-        let hint = if ui.login == LoginItem::Unavailable {
-            "Available when you run Clast Browser.app"
-        } else {
-            model::LOGIN_HINT
+        let (chosen, needs_approval) = match ui.login {
+            LoginItem::Set {
+                choice,
+                needs_approval,
+            } => (Some(choice), needs_approval),
+            LoginItem::Unavailable => (None, false),
         };
-        let pending = (ui.login == LoginItem::NeedsApproval)
+        let choices = AtLogin::ALL.into_iter().map(|choice| {
+            Button::new(SharedString::from(format!("{LOGIN}-{choice:?}")))
+                .small()
+                .label(choice.label())
+                .accessibility_label(format!("{}: {}", model::LOGIN_LABEL, choice.label()))
+                .selected(chosen == Some(choice))
+                .toggled(chosen == Some(choice))
+                .disabled(chosen.is_none())
+                .on_click(cx.listener(move |shell, _, _, cx| shell.set_login(choice, cx)))
+        });
+        let control = div().flex().gap_1().children(choices);
+        let hint = chosen.map_or("Available when you run Clast Browser.app", AtLogin::hint);
+        let pending = needs_approval
             .then(|| "Allow Clast Browser in System Settings → General → Login Items".to_owned());
         ui.mark_row(
             Target::Login,

@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use crate::update::Build;
 
 pub const APP: &str = "Clast Browser.app";
-/// The bundle's launch agent label (`scripts/mac-app.sh`).
+/// The launch agent that keeps the menu bar item (`AtLogin::MenuBar`).
 const LOGIN_AGENT: &str = "dev.clast.browser.login";
 
 /// The bundle the running executable sits in, `<bundle>/Contents/MacOS/<exe>`;
@@ -134,8 +134,8 @@ pub fn unpack(zip: &Path, expected: &Build) -> Result<PathBuf, String> {
 }
 
 /// Waits for `$1` to exit, copies `$2` beside `$3`, swaps it in (putting
-/// the old app back if that fails) and, when `$4` is 1, restarts the login
-/// agent and opens the app. Its staging and rollback copies are its own,
+/// the old app back if that fails) and, when `$4` is 1, restarts the menu
+/// bar agent and opens the app. Its staging and rollback copies are its own,
 /// named after the app and this helper, and helpers replacing the same app
 /// take turns under a lock beside it, taken over when its holder died.
 const SWAP: &str = r#"
