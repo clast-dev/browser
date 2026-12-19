@@ -301,7 +301,7 @@ mod tests {
         .unwrap();
         let discovery = Discovery {
             routes: Some(routes),
-            ports: vec![port..=port],
+            ports: parse_ports(&port.to_string()).unwrap(),
             scan: Default::default(),
         };
         let list = discovery.list(&[]).await;

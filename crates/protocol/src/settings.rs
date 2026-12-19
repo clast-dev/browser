@@ -869,26 +869,29 @@ mod tests {
 
     #[test]
     fn a_port_list_names_each_port_once() {
+        let ends = |text: &str| -> Vec<(u16, u16)> {
+            let ranges = parse_ports(text).unwrap();
+            ranges.iter().map(|r| (*r.start(), *r.end())).collect()
+        };
         // A file from before lists, and a single port as a whole number.
-        for (file, ports) in [("\"1-65535\"", 1..=65535), ("8080", 8080..=8080)] {
+        for (file, ports) in [("\"1-65535\"", (1, 65535)), ("8080", (8080, 8080))] {
             let file = File::parse(&format!("[newtab]\nport_range = {file}\n")).unwrap();
-            let value = file.get(Key::PortRange).unwrap();
-            assert_eq!(parse_ports(value), Ok(vec![ports]));
+            assert_eq!(ends(file.get(Key::PortRange).unwrap()), [ports]);
         }
         for (text, ports) in [
-            ("8080-8080", vec![8080..=8080]),
+            ("8080-8080", &[(8080, 8080)][..]),
             (
                 "8000-8099, 5173,3000-3999",
-                vec![3000..=3999, 5173..=5173, 8000..=8099],
+                &[(3000, 3999), (5173, 5173), (8000, 8099)],
             ),
             // Overlapping, contained and repeated.
             (
                 "3000-4000, 3500-4500, 3600, 9000, 9000",
-                vec![3000..=4500, 9000..=9000],
+                &[(3000, 4500), (9000, 9000)],
             ),
-            ("65535, 1-65535", vec![1..=65535]),
+            ("65535, 1-65535", &[(1, 65535)]),
         ] {
-            assert_eq!(parse_ports(text), Ok(ports), "{text}");
+            assert_eq!(ends(text), ports, "{text}");
         }
         for bad in [
             "",
