@@ -401,6 +401,20 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn navigate_personal(
+        &mut self,
+        tab: Tab,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sent = self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx);
+        if sent {
+            self.focus.focus(window, cx);
+        }
+        sent
+    }
+
     fn submit_personal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.personal_tab().cloned() else {
             return;
@@ -412,15 +426,14 @@ impl Shell {
         else {
             return;
         };
-        if let Some((prefix, rest)) = address_prefix::parse(&text) {
+        let engines = Engines::read(self.preferences.as_deref());
+        if let Some((prefix, rest)) = address_prefix::parse(&text, &engines.active) {
             self.submit_prefixed_address(prefix, rest, window, cx);
             return;
         }
-        match submission_url(&text, &search_engine(self.preferences.as_deref())) {
+        match submission_url(&text, &engines.default) {
             Ok(url) => {
-                if self.send_personal(Request::Navigate(Action::Submit(tab, url)), cx) {
-                    self.focus.focus(window, cx);
-                }
+                self.navigate_personal(tab, url, window, cx);
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -722,6 +735,40 @@ mod tests {
         }
         drop(tx);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_loaded_page_reports_the_description_it_links_to() {
+        let state = tempfile::tempdir().unwrap();
+        let page = state.path().join("page.html");
+        std::fs::write(&page, "<base href='https://wiki.example/a/'><link rel='icon search' type='application/opensearchdescription+xml' href='../o.xml'>").unwrap();
+        let url = url::Url::from_file_path(&page).unwrap();
+        let (updates, mut rx) = mpsc::channel(32);
+        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        tx.send(Request::Open).await.unwrap();
+        let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
+            panic!("open failed")
+        };
+        let (_watch, show) = Watching::personal(tab.clone());
+        tx.send(Request::Show(show)).await.unwrap();
+        tx.send(Request::Navigate(Action::Submit(
+            tab.clone(),
+            url.to_string(),
+        )))
+        .await
+        .unwrap();
+        let link = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Update::SearchLink(from, link) = rx.recv().await.unwrap() {
+                    assert_eq!(from, tab);
+                    return link;
+                }
+            }
+        })
+        .await
+        .expect("the page's link");
+        assert_eq!(link.page, url.as_str());
+        assert_eq!(link.href, "https://wiki.example/o.xml");
     }
 
     #[tokio::test]

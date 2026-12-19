@@ -18,6 +18,7 @@ pub mod logins;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod search;
+pub mod search_engines;
 pub mod sessions;
 pub mod settings;
 pub mod settings_search;

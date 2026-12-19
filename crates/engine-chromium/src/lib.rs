@@ -34,10 +34,11 @@ use clast_browser_engine::{
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
     EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, Messages,
     NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
-    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption,
-    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
-    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
+    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink,
+    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile,
+    Usage, anchor_expression, describe_expression, from_page_json, inspect_expression,
+    parse_inspected,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -3110,6 +3111,29 @@ impl PageDiscovery {
 }
 
 impl ChromiumContext {
+    /// The OpenSearch description the page links to; none for a tab that is
+    /// not loaded.
+    pub async fn search_link(&self, tab: &TabId) -> Result<Option<SearchLink>> {
+        let Some(tab) = self.live_tab(tab).await? else {
+            return Ok(None);
+        };
+        let context = self.isolated_world(&tab).await?;
+        let found = self
+            .call(
+                &tab,
+                "Runtime.evaluate",
+                json!({ "expression": SearchLink::SCRIPT, "contextId": context }),
+            )
+            .await;
+        if found.is_err() {
+            self.forget_world(&tab).await;
+        }
+        let found = found?;
+        Ok(found["result"]["value"]
+            .as_str()
+            .and_then(SearchLink::parse))
+    }
+
     /// Lays `tab` out for the view that shows it (#397): a viewport of
     /// `css` CSS pixels at `scale` pixels each, instead of the launch size
     /// stretched over the view. It stays until the next call.

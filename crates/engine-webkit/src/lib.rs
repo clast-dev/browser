@@ -52,7 +52,7 @@ pub use cookies::{
     write_cookies,
 };
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
-pub use page::{CapturedElement, CapturedShot};
+pub use page::{CapturedElement, CapturedShot, search_link};
 pub use pointer::{Mouse, Placement};
 pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};

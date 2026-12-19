@@ -2,10 +2,10 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use clast_browser_engine::{Capability, Engine, TabId};
+use clast_browser_engine::{Capability, Engine, SearchLink, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
-    inspector, off_screen, persistent_stores,
+    inspector, off_screen, persistent_stores, search_link,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -306,6 +306,20 @@ impl AppKitHost {
             }
         });
         Ok(())
+    }
+
+    /// The OpenSearch description `tab`'s page links to. It reaches the app
+    /// only, never the service.
+    pub fn search_link(
+        &self,
+        tab: &Tab,
+    ) -> Result<impl Future<Output = Option<SearchLink>> + use<>> {
+        let view = self.view(tab)?;
+        let (found, link) = oneshot::channel();
+        search_link(&view, move |link| {
+            let _ = found.send(link);
+        });
+        Ok(async move { link.await.ok().flatten() })
     }
 
     /// The size of the app's page area, for tabs opened from now on: an

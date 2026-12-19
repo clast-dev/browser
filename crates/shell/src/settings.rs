@@ -278,7 +278,7 @@ pub fn key_hint(key: Key) -> &'static str {
         | Key::HistoryRecordAgents => "on or off",
         Key::JournalRecord => "all or off",
         Key::PortRange => "Ports and ranges, like 8080 or 3000-3999",
-        Key::SearchEngine => "google, duckduckgo, bing, brave, kagi, ecosia or a URL with %s",
+        Key::SearchEngine => "Searches address bar text that is not an address",
     }
 }
 

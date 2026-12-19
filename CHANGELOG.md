@@ -95,6 +95,9 @@ this repository existed; its full history is in `git log`.
   a result to jump to its row, or toggle a switch that applies at once.
 - Use address-bar prefixes to open a new Chromium or WebKit tab, or search
   only settings. Tab accepts an offered prefix as a chip.
+- Add your own search engines in Settings → Search, make one the default, or
+  search it with its keyword (`yt cats`). Sites that describe their search
+  appear there too, unused until you enable them.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.
