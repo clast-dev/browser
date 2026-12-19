@@ -295,6 +295,10 @@ path), then `about:blank`, then anything with a scheme is an address;
 that is not a valid http(s) URL or `about:blank` shows an error and goes
 nowhere. Any other text is a query for `search.engine`, which the shell reads
 at each search, so a change in Settings → Search applies at once.
+Matching settings also appear in the address suggestions. Select one to
+jump to its row. A switch that applies at once also has an On/Off button
+there; one that needs a restart opens its row instead. The search
+field in Settings finds the same rows.
 
 ```sh
 clast-browser config list                 # key, value, source (flag, env, file, default)

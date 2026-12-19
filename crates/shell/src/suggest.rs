@@ -16,6 +16,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::FrameTab;
 use crate::search::{Class, classify, search_url};
+use crate::settings_search::{self, Entry};
 
 /// How long typing must pause before the engine is asked.
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -27,6 +28,7 @@ pub const MAX_QUERY_CHARS: usize = 100;
 const MAX_TABS: usize = 3;
 const MAX_HISTORY: usize = 5;
 const MAX_SEARCHES: usize = 4;
+const MAX_SETTINGS: usize = 3;
 /// A visit counts half as much after two weeks.
 const HALF_LIFE_MS: f64 = 14.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
@@ -42,11 +44,14 @@ pub enum Suggestion {
     History { title: String, url: String },
     /// A query the engine suggested, with its results page.
     Search { query: String, url: String },
+    Setting {
+        entry: &'static Entry,
+        checked: Option<bool>,
+    },
 }
 
-/// Open tabs first, then history pages not open in a tab, then the
-/// engine's queries. Everything but the engine's queries matches `text`
-/// in its URL or title, ignoring case; the active tab is left out.
+/// Settings with title hits lead. Other settings follow matching tabs
+/// and history, ahead of the engine's queries.
 pub fn merge(
     text: &str,
     tabs: &[FrameTab],
@@ -95,6 +100,18 @@ pub fn merge(
             .take(MAX_HISTORY)
             .map(|(url, title)| Suggestion::History { title, url }),
     );
+    let settings = settings_search::find(text);
+    for (index, hit) in settings.iter().take(MAX_SETTINGS).enumerate() {
+        let row = Suggestion::Setting {
+            entry: hit.entry,
+            checked: None,
+        };
+        if hit.title_hit {
+            out.insert(index, row);
+        } else {
+            out.push(row);
+        }
+    }
     let mut queries: Vec<&str> = Vec::new();
     for query in remote.iter().map(|query| query.trim()) {
         if !query.is_empty()
@@ -331,12 +348,57 @@ mod tests {
     fn urls(suggestions: &[Suggestion]) -> Vec<&str> {
         suggestions
             .iter()
-            .map(|suggestion| match suggestion {
+            .filter_map(|suggestion| match suggestion {
                 Suggestion::Tab { url, .. }
                 | Suggestion::History { url, .. }
-                | Suggestion::Search { url, .. } => url.as_str(),
+                | Suggestion::Search { url, .. } => Some(url.as_str()),
+                Suggestion::Setting { .. } => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn settings_title_hits_lead_but_other_hits_follow_tabs_and_history() {
+        let tabs = [tab("t1", "https://frames.example/", "cursor fps")];
+        let history = [visit("https://archive.example/", "cursor fps", NOW)];
+        let merge_for = |text| {
+            merge(
+                text,
+                &tabs,
+                None,
+                &history,
+                &["headlines".into()],
+                "google",
+                NOW,
+            )
+        };
+        assert!(matches!(
+            merge_for("frames").first(),
+            Some(Suggestion::Setting { entry, .. })
+                if entry.title == "Frames a second for a watched tab"
+        ));
+        assert!(matches!(
+            merge_for("cursor fps").as_slice(),
+            [
+                Suggestion::Tab { .. },
+                Suggestion::History { .. },
+                Suggestion::Setting { .. },
+                ..
+            ]
+        ));
+        for text in ["news", "weather berlin"] {
+            assert!(matches!(
+                merge_for(text).as_slice(),
+                [Suggestion::Search { .. }]
+            ));
+        }
+        assert_eq!(
+            merge_for("cursor")
+                .iter()
+                .filter(|row| matches!(row, Suggestion::Setting { .. }))
+                .count(),
+            MAX_SETTINGS
+        );
     }
 
     #[test]
@@ -478,7 +540,8 @@ mod tests {
             .collect();
         let remote: Vec<_> = (0..20).map(|n| format!("page {n}")).collect();
         let got = merge("page", &[], None, &history, &remote, "google", NOW);
-        assert_eq!(got.len(), MAX_HISTORY + MAX_SEARCHES);
+        assert_eq!(urls(&got).len(), MAX_HISTORY + MAX_SEARCHES);
+        assert_eq!(got.len(), MAX_HISTORY + MAX_SEARCHES + MAX_SETTINGS);
         assert!(merge("  ", &[], None, &history, &remote, "google", NOW).is_empty());
     }
 

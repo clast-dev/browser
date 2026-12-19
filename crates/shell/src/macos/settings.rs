@@ -10,7 +10,8 @@ use clast_browser_cursor::presets::Library;
 use clast_browser_cursor::{Knob, Settings as CursorSettings};
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
-    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, ScrollAnchor, SharedString, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -27,6 +28,7 @@ use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
+use crate::settings_search::{self, Entry, Target};
 
 mod agent_updates;
 mod import;
@@ -46,6 +48,8 @@ const CONTROL_WIDTH: f32 = 180.;
 pub(super) struct SettingsUi {
     state_dir: PathBuf,
     pub(super) section: Section,
+    search: Entity<InputState>,
+    mark: Option<(Target, ScrollAnchor)>,
     /// The running service's settings, once it answered.
     running: Option<Vec<Setting>>,
     rows: Result<Vec<ServiceRow>, String>,
@@ -109,6 +113,20 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 impl SettingsUi {
+    fn mark_row(&self, target: Target, row: impl IntoElement) -> AnyElement {
+        if let Some((_, anchor)) = self.mark.as_ref().filter(|(marked, _)| *marked == target) {
+            div()
+                .id("marked-setting")
+                .bg(theme::SURFACE_3)
+                .rounded(theme::RADIUS_SM)
+                .anchor_scroll(Some(anchor.clone()))
+                .child(row)
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
+    }
+
     fn stamps(&self) -> [Option<SystemTime>; 3] {
         [
             modified(&service::path(&self.state_dir)),
@@ -222,6 +240,51 @@ impl Shell {
         self.settings_open()
     }
 
+    pub(super) fn jump_to_setting(
+        &mut self,
+        entry: &Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_settings(window, cx) {
+            return;
+        }
+        self.open_settings_section(entry.section, window, cx);
+        let ui = self.settings.as_mut().unwrap();
+        if let Target::Knob(_, name) = entry.target
+            && !matches!(name, "size_px" | "glide_speed")
+        {
+            ui.advanced = true;
+        }
+        let anchor = ScrollAnchor::for_handle(self.settings_scroll.clone());
+        if entry.target != Target::Section {
+            let anchor = anchor.clone();
+            // Give the new section a layout before the anchor reads its position.
+            window.on_next_frame(move |window, cx| {
+                anchor.scroll_to(window, cx);
+                window.on_next_frame(|window, _| window.refresh());
+            });
+        }
+        ui.mark = Some((entry.target, anchor));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_settings_mark(&mut self, cx: &mut Context<Self>) {
+        if let Some(ui) = &mut self.settings
+            && ui.mark.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// The marked setting, for the native shell checks.
+    #[doc(hidden)]
+    pub fn marked_setting(&self) -> Option<(Section, crate::settings_search::Target)> {
+        let ui = self.settings.as_ref()?;
+        Some((ui.section, ui.mark.as_ref()?.0))
+    }
+
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             cx.notify();
@@ -236,6 +299,7 @@ impl Shell {
             return;
         };
         self.dismiss_address_suggestions(cx);
+        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
@@ -353,6 +417,28 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> SettingsUi {
         let mut subscriptions = Vec::new();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        subscriptions.push(
+            cx.subscribe_in(
+                &search,
+                window,
+                |shell, input, event, window, cx| match event {
+                    InputEvent::Change => {
+                        shell
+                            .settings_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                    InputEvent::Focus => shell.clear_settings_mark(cx),
+                    InputEvent::PressEnter { .. } => {
+                        if let Some(hit) = settings_search::find(&input.read(cx).value()).first() {
+                            shell.jump_to_setting(hit.entry, window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            ),
+        );
         let mut inputs = HashMap::new();
         for key in Key::ALL.into_iter().filter(|&key| {
             model::switch_values(key).is_none()
@@ -472,6 +558,8 @@ impl Shell {
             advanced: false,
             state_dir,
             section: Section::default(),
+            search,
+            mark: None,
             running: None,
             rows: Ok(Vec::new()),
             cursor: Ok(CursorSettings::default()),
@@ -630,6 +718,7 @@ impl Shell {
     pub fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(ui) = &mut self.settings {
             ui.section = section;
+            ui.mark = None;
             if section != Section::AgentCursor {
                 ui.preview.update(cx, |preview, _| preview.stop());
             }
@@ -646,6 +735,21 @@ impl Shell {
             }
             cx.notify();
         }
+    }
+
+    fn open_settings_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if section == Section::Import {
+            self.prepare_cookie_import(window, cx);
+        }
+        if let Some(ui) = &self.settings {
+            show(&ui.search, "", window, cx);
+        }
+        self.select_settings_section(section, cx);
     }
 
     /// The sidebar's section list while the view is open.
@@ -691,10 +795,7 @@ impl Shell {
                     )
                     .when(!collapsed, |row| row.child(label))
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        if section == Section::Import {
-                            shell.prepare_cookie_import(window, cx);
-                        }
-                        shell.select_settings_section(section, cx);
+                        shell.open_settings_section(section, window, cx);
                     }))
             }))
     }
@@ -761,6 +862,17 @@ impl Shell {
             .child(div().text_color(theme::FG_3).child("Settings"))
             .child(div().text_color(theme::FG_3).child("/"))
             .child(section)
+            .when_some(self.settings.as_ref(), |header, ui| {
+                header.child(div().flex_1()).child(
+                    div().w(px(224.)).min_w_0().child(
+                        Input::new(&ui.search)
+                            .small()
+                            .bg(theme::BG)
+                            .border_color(theme::LINE)
+                            .rounded(theme::RADIUS_SM),
+                    ),
+                )
+            })
     }
 
     /// The selected section's controls, over the hidden page.
@@ -769,6 +881,7 @@ impl Shell {
             return div().into_any_element();
         };
         let section = ui.section;
+        let query = ui.search.read(cx).value();
         let page = div()
             .id("settings-page")
             .absolute()
@@ -779,6 +892,7 @@ impl Shell {
             .bg(theme::SURFACE)
             .overflow_y_scroll()
             .track_scroll(&self.settings_scroll)
+            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clear_settings_mark(cx)))
             .child(
                 div()
                     .max_w(px(640.))
@@ -787,40 +901,85 @@ impl Shell {
                     .gap_4()
                     .px(px(28.))
                     .py(px(24.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_lg().text_color(theme::FG).child(section.label()))
-                            .child(div().text_color(theme::FG_2).child(
-                                if section == Section::Profile {
-                                    model::profile_description(super::profile::available())
-                                } else {
-                                    section.description()
-                                },
-                            )),
-                    )
                     .map(|page| {
-                        if section == Section::Profile {
-                            page
-                        } else if section == Section::Import {
-                            page.child(self.cookie_import_controls(ui, cx))
-                        } else if section == Section::Updates {
-                            page.child(self.updates_controls(cx))
-                        } else if section == Section::Passwords {
-                            page.child(self.passwords_controls(ui, cx))
-                        } else if section == Section::AgentCursor {
-                            page.child(self.cursor_controls(ui, cx))
-                        } else if section == Section::Agents {
-                            page.child(self.agent_apps_card(ui, cx))
-                                .child(self.service_controls(ui, section, cx))
-                        } else {
-                            page.child(self.service_controls(ui, section, cx))
+                        if !query.trim().is_empty() {
+                            return page.child(self.settings_search_results(&query, cx));
                         }
+                        page.child(
+                            ui.mark_row(
+                                Target::Section,
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .text_color(theme::FG)
+                                            .child(section.label()),
+                                    )
+                                    .child(div().text_color(theme::FG_2).child(
+                                        if section == Section::Profile {
+                                            model::profile_description(super::profile::available())
+                                        } else {
+                                            section.description()
+                                        },
+                                    )),
+                            ),
+                        )
+                        .map(|page| {
+                            if section == Section::Profile {
+                                page
+                            } else if section == Section::Import {
+                                page.child(self.cookie_import_controls(ui, cx))
+                            } else if section == Section::Updates {
+                                page.child(self.updates_controls(cx))
+                            } else if section == Section::Passwords {
+                                page.child(self.passwords_controls(ui, cx))
+                            } else if section == Section::AgentCursor {
+                                page.child(self.cursor_controls(ui, cx))
+                            } else if section == Section::Agents {
+                                page.child(self.agent_apps_card(ui, cx))
+                                    .child(self.service_controls(ui, section, cx))
+                            } else {
+                                page.child(self.service_controls(ui, section, cx))
+                            }
+                        })
                     }),
             );
         page.into_any_element()
+    }
+
+    fn settings_search_results(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = settings_search::find(text);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(hits.is_empty(), |field| {
+                field.child(div().text_color(theme::FG_2).child("No matching settings"))
+            })
+            .children(hits.into_iter().enumerate().map(|(index, hit)| {
+                let entry = hit.entry;
+                Button::new(("settings-result", index))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
+                    // The button centres its content, so one child fills it.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(theme::FG).child(entry.title.clone()))
+                            .child(div().text_color(theme::FG_3).child(entry.section.label())),
+                    )
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.jump_to_setting(entry, window, cx);
+                    }))
+            }))
     }
 
     fn engine_choices(row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
@@ -911,12 +1070,13 @@ impl Shell {
                             ui.errors.get(key.name()).cloned(),
                             control,
                         );
-                        if key == Key::PortRange {
+                        let setting = if key == Key::PortRange {
                             let list = Self::port_list(&row.value, cx);
                             div().child(setting).child(list).into_any_element()
                         } else {
                             setting
-                        }
+                        };
+                        ui.mark_row(Target::Key(key), setting)
                     }),
             )
             .children(self.restart_row(ui, rows, cx))
@@ -1002,7 +1162,7 @@ impl Shell {
         let control = Switch::new(LOGIN)
             .checked(matches!(ui.login, LoginItem::On | LoginItem::NeedsApproval))
             .disabled(ui.login == LoginItem::Unavailable)
-            .accessibility_label("Start at login")
+            .accessibility_label(model::LOGIN_LABEL)
             .on_click(move |checked, _, cx| {
                 let on = *checked;
                 let _ = shell.update(cx, |shell, cx| shell.set_login(on, cx));
@@ -1010,16 +1170,19 @@ impl Shell {
         let hint = if ui.login == LoginItem::Unavailable {
             "Available when you run Clast Browser.app"
         } else {
-            "Opens Clast Browser in the menu bar when you log in"
+            model::LOGIN_HINT
         };
         let pending = (ui.login == LoginItem::NeedsApproval)
             .then(|| "Allow Clast Browser in System Settings → General → Login Items".to_owned());
-        setting_row(
-            "Start at login",
-            Some(hint.to_owned()),
-            pending,
-            ui.errors.get(LOGIN).cloned(),
-            control.into_any_element(),
+        ui.mark_row(
+            Target::Login,
+            setting_row(
+                model::LOGIN_LABEL,
+                Some(hint.to_owned()),
+                pending,
+                ui.errors.get(LOGIN).cloned(),
+                control.into_any_element(),
+            ),
         )
     }
 
@@ -1177,35 +1340,40 @@ impl Shell {
         };
         let size = primary("size_px");
         let motion = primary("glide_speed");
-        let tint = setting_row(
-            "Tint",
-            Some("Hex colour, e.g. #8ccaff. Clear to reset.".into()),
-            None,
-            ui.errors.get("colour.tint").cloned(),
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .w(px(CONTROL_WIDTH))
-                .child(
-                    Input::new(&ui.tint)
-                        .small()
-                        .bg(theme::BG)
-                        .border_color(theme::LINE)
-                        .rounded(theme::RADIUS_SM),
-                )
-                .child(
-                    Button::new("reset-tint")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RotateCcw)
-                        .tooltip("Reset tint")
-                        .accessibility_label("Reset tint")
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, ""));
-                        })),
-                )
-                .into_any_element(),
+        let tint = ui.mark_row(
+            Target::Tint,
+            setting_row(
+                model::TINT_LABEL,
+                Some(model::TINT_HINT.into()),
+                None,
+                ui.errors.get("colour.tint").cloned(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(CONTROL_WIDTH))
+                    .child(
+                        Input::new(&ui.tint)
+                            .small()
+                            .bg(theme::BG)
+                            .border_color(theme::LINE)
+                            .rounded(theme::RADIUS_SM),
+                    )
+                    .child(
+                        Button::new("reset-tint")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RotateCcw)
+                            .tooltip("Reset tint")
+                            .accessibility_label("Reset tint")
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.edit_settings(TINT, window, cx, |dir| {
+                                    model::set_tint(dir, "")
+                                });
+                            })),
+                    )
+                    .into_any_element(),
+            ),
         );
         div()
             .flex()
@@ -1584,12 +1752,15 @@ impl Shell {
                         })),
                 )
             }));
-        setting_row(
-            model::knob_label(knob),
-            (!doc.is_empty()).then(|| doc.to_owned()),
-            None,
-            ui.errors.get(&knob_id(knob)).cloned(),
-            control.into_any_element(),
+        ui.mark_row(
+            Target::Knob(knob.group, knob.name),
+            setting_row(
+                model::knob_label(knob),
+                (!doc.is_empty()).then(|| doc.to_owned()),
+                None,
+                ui.errors.get(&knob_id(knob)).cloned(),
+                control.into_any_element(),
+            ),
         )
     }
 }

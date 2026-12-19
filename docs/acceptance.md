@@ -15,3 +15,9 @@ Linux with Chromium.
 Use the native window size and a resized window. Check a long title, slow
 image loading and missing captures. Review visible changes on a Mac before
 merging, including changes from dependency updates.
+
+## Address bar and Settings
+
+| Journey | Start | Success signal | Test | Native check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Find a setting | Type `frames` in the address bar | The watched-tab frame rate leads and selecting it highlights the row in Settings | `choosing_a_setting_opens_its_section_and_marks_the_row` | Use `-- window address_suggestions` to select the result and search again in Settings | `crates/shell/src/settings_search.rs`, `crates/shell/src/suggest.rs`, `crates/shell/src/macos/address_suggestions.rs`, `crates/shell/src/macos/settings.rs` |
