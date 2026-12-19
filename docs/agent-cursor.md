@@ -26,6 +26,23 @@ Set `cursor_ref_actions = "off"` under `[view]` in `settings.toml`, or run
 skips the cursor and glide wait. Pointer input continues to show the cursor.
 Use `on` to turn ref cues back on without restarting the shell.
 
+## Preview
+
+Settings → Agent cursor shows four sample pages, light, dark, busy and plain,
+each with one cursor that repeats an action: type and fill, click, move, drag.
+They use the renderer and the timeline of the live cursor, and no page or tab.
+A real page has one cursor too, and all cursors share these settings.
+
+Moving a motion slider takes the pages to the part it changes. Click or drag on
+a page to put its cursor somewhere; Play lets it go on. With Reduce Motion on,
+the pages stand still. Nothing is drawn while the section is not on screen. The
+Move page stands for a page eight times as wide, so a glide takes as long as
+across a real one. In a window lower than 600 points the pages scroll away with
+the settings.
+
+The pages are our own drawings; `crates/shell/assets/cursor-preview/README.md`
+lists them with their licence.
+
 ## Settings file
 
 Every value of the cursor's look and motion can be changed without a rebuild.

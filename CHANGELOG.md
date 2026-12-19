@@ -98,6 +98,8 @@ this repository existed; its full history is in `git log`.
 - Add your own search engines in Settings → Search, make one the default, or
   search it with its keyword (`yt cats`). Sites that describe their search
   appear there too, unused until you enable them.
+- Settings → Agent cursor previews the cursor on four sample pages, where it
+  types, fills, clicks, moves and drags. Moving a slider shows what it changes.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.

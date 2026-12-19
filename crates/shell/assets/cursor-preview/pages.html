@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Sample pages of the agent cursor preview</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 288px; height: 112px; overflow: hidden; font: 11px/14px system-ui; }
+  div, b, span, svg { position: absolute; }
+  .form { inset: 0; background: #fbfbfd; color: #23262f; }
+  .form b { left: 12px; top: 9px; font-size: 13px; }
+  .form span { left: 12px; width: 44px; color: #6b7180; line-height: 24px; }
+  .form div { left: 58px; width: 120px; height: 24px; padding: 4px 8px; background: #fff; border: 1px solid #d5d9e2; border-radius: 5px; color: #9aa0ad; }
+  .form div.on { color: #23262f; }
+  .dash { inset: 0; background: #10131b; color: #e7eaf2; }
+  .dash b { left: 12px; top: 9px; font-size: 13px; }
+  .dash div { left: 12px; top: 36px; width: 88px; height: 28px; border-radius: 6px; background: #2c3548; line-height: 28px; text-align: center; }
+  .dash div.on { background: #2f9e78; }
+  .dash span { left: 112px; top: 36px; line-height: 28px; color: #98a1b6; }
+  .board { inset: 0; background: #efe9dc; color: #33302a; }
+  .board div { top: 10px; width: 80px; height: 92px; border-radius: 7px; background: #e2dac8; }
+  .board b { left: 8px; top: 6px; }
+  .board span { left: 6px; width: 68px; height: 24px; padding: 5px 5px; border-radius: 5px; background: #fffdf8; white-space: nowrap; }
+</style>
+<body></body>
+<script>
+  // #name of one of these picks what is drawn. See README.md.
+  const form = (name, day) =>
+    `<div class="form"><b>Plan a visit</b><span style="top:34px">Name</span><div style="top:34px" class="${name ? 'on' : ''}">${name || 'Your name'}</div><span style="top:68px">Day</span><div style="top:68px" class="${day ? 'on' : ''}">${day || 'Any day'}</div></div>`;
+  const dash = on =>
+    `<div class="dash"><b>Harbour lights</b><div class="${on ? 'on' : ''}">${on ? 'Lamp is on' : 'Turn on lamp'}</div><span>${on ? '1 of 48 on' : '0 of 48 on'}</span><svg style="left:12px;top:74px" width="264" height="30" fill="none" stroke="#5ad1a8" stroke-width="2"><path d="M0 20C30 4 55 26 90 14S150 4 180 13 230 24 264 6" /></svg></div>`;
+  const trees = Array.from({ length: 26 }, (_, i) => {
+    const h = 14 + ((i * 7) % 15);
+    return `<path d="M${i * 12 - 4} 112l6-${h} 6 ${h}z" fill="${i % 3 ? '#0f3d3a' : '#1c6b57'}" />`;
+  }).join('');
+  const hills = `<svg width="288" height="112"><defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#ffb36b" /><stop offset=".55" stop-color="#e8648a" /><stop offset="1" stop-color="#5a3fa0" /></linearGradient></defs><path fill="url(#sky)" d="M0 0h288v112H0z" /><circle cx="140" cy="36" r="17" fill="#fff1c9" /><path d="M0 74 36 38 70 70 104 34 150 78 190 50 236 80 288 46v66H0z" fill="#3a2a6b" /><path d="M0 94 44 70 92 96 138 74 188 98 240 78 288 92v20H0z" fill="#1d1740" />${trees}</svg>`;
+  const board = card =>
+    `<div class="board"><div style="left:10px"><b>To do</b>${card ? '<span style="top:26px">Order rope</span>' : ''}<span style="top:56px">Oil hinges</span></div><div style="left:98px"><b>Done</b></div><div style="left:186px"><b>Later</b><span style="top:26px">Repaint</span></div></div>`;
+  const pages = {
+    'form-empty': form(),
+    'form-name': form('Mara Lind'),
+    'form-full': form('Mara Lind', 'Saturday'),
+    'dash-off': dash(false),
+    'dash-on': dash(true),
+    hills,
+    'board-card': board(true),
+    'board-gap': board(false),
+  };
+  document.body.innerHTML = pages[location.hash.slice(1)];
+</script>

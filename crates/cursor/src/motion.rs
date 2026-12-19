@@ -69,6 +69,14 @@ impl Live {
     }
 }
 
+impl Motion {
+    /// How long a glide over `distance` points takes, in seconds.
+    pub fn glide_time(&self, distance: f64) -> f64 {
+        (f64::from(self.glide_min) + distance / f64::from(self.glide_speed))
+            .min(f64::from(self.glide_max))
+    }
+}
+
 /// The agent's pointer in one page. Hidden until its first event.
 #[derive(Debug, Default)]
 pub struct Cursor {
@@ -114,10 +122,7 @@ impl Cursor {
         if distance > 0.5 {
             let from = live.at(now, false);
             let left = f64::from((to[0] - from[0]).hypot(to[1] - from[1]));
-            let over = over.unwrap_or(
-                (f64::from(motion.glide_min) + left / f64::from(motion.glide_speed))
-                    .min(f64::from(motion.glide_max)),
-            );
+            let over = over.unwrap_or(motion.glide_time(left));
             (live.from, live.to, live.start, live.arrive) = (from, to, now, now + over);
         }
         live

@@ -2935,7 +2935,9 @@ impl Render for Shell {
                                         page.child(self.history_page(cx))
                                     })
                                     .when(self.settings_open(), |page| {
-                                        page.child(self.settings_page(cx))
+                                        page.child(
+                                            self.settings_page(window.viewport_size().height, cx),
+                                        )
                                     }),
                             )
                             .when(self.activity.visible, |content| {
