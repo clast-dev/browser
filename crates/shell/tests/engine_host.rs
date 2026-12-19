@@ -3,7 +3,6 @@
 //! workspace. The page runs at full speed with no window the person sees.
 #![cfg(target_os = "macos")]
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -17,7 +16,7 @@ use tokio::time::{sleep, timeout};
 mod daemon;
 #[path = "support/hidden_app.rs"]
 mod hidden_app;
-use hidden_app::{EngineHost, stores};
+use hidden_app::{EngineHost, store_exists, stores};
 #[path = "../../../tests/support/window_lock.rs"]
 mod window_lock;
 
@@ -35,14 +34,13 @@ async fn ticks(agent: &mut Client, tab: &Tab) -> Option<u64> {
 
 #[tokio::test]
 async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() {
-    let _one = only_store_user().await;
+    let _one = one_at_a_time().await;
     let (_daemon, endpoint) = daemon::start().await;
     let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
 
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
-    let before = stores();
     let grant = owner.create_workspace().await.unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
     let created = owner.last_identity().unwrap();
@@ -59,7 +57,7 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
                 <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                 requestAnimationFrame(f)</script>";
     let tab = agent.open_tab(Some(page)).await.unwrap();
-    let ours = persistent_stores().then(|| new_store(&before));
+    let ours = persistent_stores().then(|| own_store(&endpoint));
     let identity = agent.last_identity().unwrap();
     assert_eq!(identity.engine.as_deref(), Some("webkit"));
     eprintln!(
@@ -130,20 +128,22 @@ async fn cookie_server() -> String {
     base
 }
 
-/// The store a workspace created after snapshot `before`: the one store
-/// that appeared since. Other tests and a running Clast Browser create and
-/// delete stores in the same directory, so a test follows its own store and
-/// never compares the whole directory.
-fn new_store(before: &BTreeSet<String>) -> String {
-    let ours: Vec<_> = stores().difference(before).cloned().collect();
-    assert_eq!(ours.len(), 1, "one new store: {ours:?}");
+/// The stores of this test's spaces and workspaces.
+fn own_stores(endpoint: &Endpoint) -> Vec<String> {
+    stores(endpoint.state_dir.as_ref().unwrap())
+}
+
+/// The store of this test's only workspace.
+fn own_store(endpoint: &Endpoint) -> String {
+    let ours = own_stores(endpoint);
+    assert_eq!(ours.len(), 1, "one store: {ours:?}");
     ours.into_iter().next().unwrap()
 }
 
 /// Waits until ending the workspace deleted its store `ours`.
 async fn store_deleted(ours: &str) {
     timeout(Duration::from_secs(60), async {
-        while stores().contains(ours) {
+        while store_exists(ours) {
             sleep(Duration::from_millis(200)).await;
         }
     })
@@ -151,12 +151,11 @@ async fn store_deleted(ours: &str) {
     .expect("ending the workspace deleted its store");
 }
 
-/// Held by each test that creates a WebKit workspace, so one test's new
-/// store is the only one that appears while it runs, also from tests in
-/// other checkouts.
-async fn only_store_user() -> (window_lock::Desktop, tokio::sync::MutexGuard<'static, ()>) {
-    static STORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let here = STORES.lock().await;
+/// Held by each test that creates a WebKit workspace: every one starts an app
+/// of its own, and one of them measures how fast its page runs.
+async fn one_at_a_time() -> (window_lock::Desktop, tokio::sync::MutexGuard<'static, ()>) {
+    static HERE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let here = HERE.lock().await;
     let everywhere = tokio::task::spawn_blocking(window_lock::acquire);
     (everywhere.await.unwrap(), here)
 }
@@ -187,12 +186,11 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = only_store_user().await;
+    let _one = one_at_a_time().await;
     let (_daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
-    let before = stores();
 
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
@@ -209,7 +207,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let first = app_pid(&instance)
         .await
         .expect("the daemon started the app");
-    let ours = new_store(&before);
+    let ours = own_store(&endpoint);
 
     std::process::Command::new("kill")
         .arg(first.to_string())
@@ -291,25 +289,23 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = only_store_user().await;
+    let _one = one_at_a_time().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
-    let before = stores();
     let grant = owner(&endpoint).await.create_webkit_workspace().await;
     let mut agent = Client::connect(&endpoint.socket, &grant.unwrap().token)
         .await
         .unwrap();
     agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
-    let left = new_store(&before);
+    let left = own_store(&endpoint);
 
     quit_app(&instance).await;
     daemon.0.kill().unwrap();
     restart(&mut daemon, &endpoint).await;
-    assert!(stores().contains(&left), "no app ran to delete it");
+    assert!(store_exists(&left), "no app ran to delete it");
 
-    let before = stores();
     let mut owner = owner(&endpoint).await;
     let grant = owner.create_webkit_workspace().await.unwrap();
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
@@ -317,7 +313,7 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
         .unwrap();
     agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
     store_deleted(&left).await;
-    let running = new_store(&before);
+    let running = own_store(&endpoint);
     owner.end_session(&grant.workspace).await.unwrap();
     store_deleted(&running).await;
 }
@@ -388,13 +384,12 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = only_store_user().await;
+    let _one = one_at_a_time().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let read = format!("{base}/read");
-    let before = stores();
 
     let [(_, mut a), (_, mut b)] = own_spaces(&endpoint, ["/a", "/b"]).await;
     let login = a.open_tab(Some(&format!("{base}/set"))).await.unwrap();
@@ -421,7 +416,7 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
         assert!(text.contains("xxxxx") && text.contains('5'), "{text}");
     }
     a.close_tab(&on_a).await.unwrap();
-    let ours: Vec<_> = stores().difference(&before).cloned().collect();
+    let ours = own_stores(&endpoint);
     assert_eq!(ours.len(), 2, "a store each: {ours:?}");
     drop((a, b));
 
@@ -545,13 +540,12 @@ async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
         eprintln!("skipped: WebKit has persistent stores from macOS 14");
         return;
     }
-    let _one = only_store_user().await;
+    let _one = one_at_a_time().await;
     let (mut daemon, endpoint) = daemon::start().await;
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let at = |host: &str| format!("{}/read", base.replace("127.0.0.1", host));
-    let before = stores();
     let mut profile = owner(&endpoint).await.attach_profile().await.unwrap();
     let mut person = owner(&endpoint).await;
 
@@ -596,7 +590,7 @@ async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
     let (_, text) = reopened(&mut a).await;
     assert!(text.contains("cookie none"), "the service ended: {text}");
 
-    let ours: Vec<_> = stores().difference(&before).cloned().collect();
+    let ours = own_stores(&endpoint);
     let mut person = owner(&endpoint).await;
     person.delete_space(&space).await.unwrap();
     person.delete_space(&other).await.unwrap();
