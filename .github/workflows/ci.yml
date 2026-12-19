@@ -93,6 +93,11 @@ jobs:
             echo "CLAST_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           fi
 
+      # `a_network_change_does_not_end_a_slow_load` changes the network of its
+      # own namespace and skips itself where the kernel denies one.
+      - name: Allow unprivileged namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       # Warm the shared cache before the Firefox host's attach timer starts.
       - name: Pinned Firefox
         timeout-minutes: 10
