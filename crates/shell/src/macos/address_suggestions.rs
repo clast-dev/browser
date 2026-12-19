@@ -20,6 +20,7 @@ use super::history::{HistoryCommand, HistoryReply};
 use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame};
 use super::theme::{native_color, set_layer_color};
 use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
+use crate::address_prefix::{self, Prefix};
 use crate::search::search_engine;
 use crate::settings;
 use crate::settings_search::Target;
@@ -28,6 +29,7 @@ use crate::{Action, Frame};
 
 #[derive(Default)]
 pub(super) struct AddressSuggestions {
+    pub(super) prefix: Option<Prefix>,
     edit: Option<Edit>,
     overlay: Option<Overlay>,
 }
@@ -41,23 +43,33 @@ struct Edit {
     selected: Option<usize>,
     // Dropping the edit cancels both receivers, even when the next edit
     // ends up with the same text. Remote also aborts the engine task.
-    _history_task: Task<()>,
+    _history_task: Option<Task<()>>,
     _remote_task: Option<Task<()>>,
     _remote: Option<Remote>,
 }
 
 impl Edit {
-    fn merge(&mut self, frame: &Frame, home: bool, preferences: Option<&std::path::Path>) {
+    fn merge(
+        &mut self,
+        frame: &Frame,
+        home: bool,
+        preferences: Option<&std::path::Path>,
+        prefix: Option<Prefix>,
+    ) {
         let selected = self.selected.map(|index| &self.rows[index]);
-        let mut rows = suggest::merge(
-            &self.text,
-            frame.tabs(),
-            frame.active().filter(|_| !home).map(|tab| &tab.tab),
-            &self.history,
-            &self.queries,
-            &self.engine,
-            unix_ms(),
-        );
+        let mut rows = if let Some(prefix) = prefix {
+            suggest::prefixed(prefix, &self.text)
+        } else {
+            suggest::merge(
+                &self.text,
+                frame.tabs(),
+                frame.active().filter(|_| !home).map(|tab| &tab.tab),
+                &self.history,
+                &self.queries,
+                &self.engine,
+                unix_ms(),
+            )
+        };
         let switches = rows.iter_mut().filter_map(|row| match row {
             Suggestion::Setting { entry, checked } => {
                 let Target::Key(key) = entry.target else {
@@ -129,7 +141,10 @@ impl AddressSuggestions {
                     return false;
                 }
                 !event.keystroke.modifiers.modified()
-                    && matches!(key, "up" | "down" | "escape")
+                    && matches!(
+                        key,
+                        "up" | "down" | "escape" | "tab" | "space" | "backspace"
+                    )
                     && shell.suggestion_key(key, window, cx)
             });
             if matches!(handled, Ok(true)) {
@@ -164,6 +179,13 @@ impl Shell {
         }
     }
 
+    pub(super) fn reset_address_edit(&mut self, cx: &mut Context<Self>) {
+        if self.address_suggestions.prefix.take().is_some() {
+            cx.notify();
+        }
+        self.dismiss_address_suggestions(cx);
+    }
+
     pub(super) fn suggest_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_address_suggestions(cx);
         if self.personal_tab().is_some() {
@@ -186,7 +208,14 @@ impl Shell {
 
         let preferences = self.preferences.as_deref();
         let engine = search_engine(preferences);
-        let endpoint = suggest::endpoint(&engine, suggest::suggestions_on(preferences));
+        let prefix = self.address_suggestions.prefix;
+        // A prefixed edit has its own destination and does not ask history or the search engine.
+        let mixed = prefix.is_none() && address_prefix::parse(&text).is_none();
+        let endpoint = if mixed {
+            suggest::endpoint(&engine, suggest::suggestions_on(preferences))
+        } else {
+            None
+        };
         let mut remote = endpoint
             .zip(cx.try_global::<Installed>())
             .map(|(url, runtime)| Remote::new(Some(url.into()), runtime.0.clone()));
@@ -205,27 +234,29 @@ impl Shell {
                 })
             });
 
-        let actions = self.actions.clone();
-        let query = text.trim().to_owned();
-        let history_task = cx.spawn_in(window, async move |shell, cx| {
-            cx.background_executor().timer(suggest::DEBOUNCE).await;
-            let (reply, entries) = oneshot::channel();
-            if actions
-                .send(Command::History {
-                    op: HistoryCommand::List,
-                    text: Some(query),
-                    reply: HistoryReply::Suggestions(reply),
-                })
-                .await
-                .is_ok()
-                && let Ok(entries) = entries.await
-            {
-                let _ = cx.update(|window, cx| {
-                    let _ = shell.update(cx, |shell, cx| {
-                        shell.update_suggestions(window, cx, |edit| edit.history = entries);
+        let history_task = mixed.then(|| {
+            let actions = self.actions.clone();
+            let query = text.trim().to_owned();
+            cx.spawn_in(window, async move |shell, cx| {
+                cx.background_executor().timer(suggest::DEBOUNCE).await;
+                let (reply, entries) = oneshot::channel();
+                if actions
+                    .send(Command::History {
+                        op: HistoryCommand::List,
+                        text: Some(query),
+                        reply: HistoryReply::Suggestions(reply),
+                    })
+                    .await
+                    .is_ok()
+                    && let Ok(entries) = entries.await
+                {
+                    let _ = cx.update(|window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.update_suggestions(window, cx, |edit| edit.history = entries);
+                        });
                     });
-                });
-            }
+                }
+            })
         });
         let mut edit = Edit {
             text: text.to_string(),
@@ -238,7 +269,7 @@ impl Shell {
             _remote_task: remote_task,
             _remote: remote,
         };
-        edit.merge(&self.frame, self.home.is_some(), preferences);
+        edit.merge(&self.frame, self.home.is_some(), preferences, prefix);
         self.address_suggestions.edit = Some(edit);
         cx.notify();
     }
@@ -270,6 +301,7 @@ impl Shell {
                 &self.frame,
                 self.home.is_some(),
                 self.preferences.as_deref(),
+                self.address_suggestions.prefix,
             );
             if edit.rows.is_empty()
                 && let Some(overlay) = &self.address_suggestions.overlay
@@ -281,10 +313,38 @@ impl Shell {
     }
 
     fn suggestion_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
+        if self.personal_tab().is_some()
+            || !self.address_has_focus(window, cx)
+            || !chrome_has_focus(window)
+        {
             return false;
         }
-        if self.home_key(key, window, cx) {
+        let value = self.address.read(cx).value();
+        if matches!(key, "tab" | "space") {
+            let edit = self
+                .address_suggestions
+                .edit
+                .as_ref()
+                .filter(|edit| edit.text == value.as_ref());
+            let row = edit.and_then(|edit| {
+                let index = edit.selected.or((key == "tab").then_some(0))?;
+                edit.rows.get(index)
+            });
+            if let Some(Suggestion::Prefix(prefix)) = row {
+                self.accept_address_prefix(*prefix, window, cx);
+                return true;
+            }
+            return false;
+        }
+        let chip = self.address_suggestions.prefix.is_some();
+        if chip && (key == "escape" || (key == "backspace" && value.is_empty())) {
+            self.reset_address_edit(cx);
+            return true;
+        }
+        if key == "backspace" {
+            return false;
+        }
+        if !chip && address_prefix::parse(&value).is_none() && self.home_key(key, window, cx) {
             return true;
         }
         let Some(edit) = &mut self.address_suggestions.edit else {
@@ -304,6 +364,19 @@ impl Shell {
         });
         cx.notify();
         true
+    }
+
+    fn accept_address_prefix(
+        &mut self,
+        prefix: Prefix,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.address_suggestions.prefix = Some(prefix);
+        self.address
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.suggest_address(window, cx);
+        cx.notify();
     }
 
     pub(super) fn pick_address_suggestion(
@@ -361,6 +434,7 @@ impl Shell {
                 self.restore_address(window, cx);
                 self.jump_to_setting(entry, window, cx);
             }
+            Suggestion::Prefix(prefix) => self.accept_address_prefix(*prefix, window, cx),
         }
     }
 
@@ -644,6 +718,9 @@ impl Overlay {
                 Suggestion::Setting { entry, checked } => {
                     ("Settings", entry.title.as_str(), entry.hint, *checked)
                 }
+                Suggestion::Prefix(prefix) => {
+                    ("Prefix", prefix.label(), prefix.description(), None)
+                }
             };
             let title = if title.is_empty() { detail } else { title };
             row.setAccessibilityElement(true);
@@ -712,43 +789,17 @@ fn label(
 #[cfg(test)]
 mod tests {
     use clast_browser_sdk::{Event, Tab};
-    use gpui::{EntityInputHandler as _, TestAppContext};
+    use gpui::{EntityInputHandler as _, TestAppContext, WindowHandle};
     use tokio::sync::mpsc;
 
-    use super::super::Update;
+    use super::super::{Update, personal};
     use super::*;
 
     #[gpui::test]
     fn choosing_a_setting_opens_its_section_and_marks_the_row(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();
-        let (actions, _commands) = mpsc::channel(8);
-        let window = cx.add_window(|window, cx| {
-            let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates, Some(dir.path().into()))
-        });
-        let mut frame = Frame::default();
-        frame.apply(&Event::TabOpened {
-            tab: "t1".into(),
-            identity: None,
-        });
-        window
-            .update(cx, |shell, window, cx| {
-                shell.connected = true;
-                shell.update(Update::Changed(frame), window, cx);
-                shell.focus_address(window, cx);
-            })
-            .unwrap();
-        cx.run_until_parked();
-
-        window
-            .update(cx, |shell, window, cx| {
-                shell.address.update(cx, |state, cx| {
-                    state.replace_text_in_range(None, "frames", window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let (window, _commands) = address_window(cx, dir.path());
+        type_address(window, cx, "frames");
         window
             .update(cx, |shell, window, cx| {
                 assert!(shell.address_suggestions.selected("frames").is_none());
@@ -764,6 +815,205 @@ mod tests {
                 assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
             })
             .unwrap();
+    }
+
+    fn address_window(
+        cx: &mut TestAppContext,
+        preferences: &std::path::Path,
+    ) -> (WindowHandle<Shell>, mpsc::Receiver<Command>) {
+        cx.update(gpui_component::init);
+        let (actions, commands) = mpsc::channel(16);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, Some(preferences.into()))
+        });
+        let mut frame = Frame::default();
+        frame.apply(&Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(Update::Changed(frame), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (window, commands)
+    }
+
+    fn type_address(window: WindowHandle<Shell>, cx: &mut TestAppContext, text: &str) {
+        window
+            .update(cx, |shell, window, cx| shell.focus_address(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                let address = if shell.personal_tab().is_some() {
+                    &shell.personal.address
+                } else {
+                    &shell.address
+                };
+                address.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, text, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_prefix_chip_follows_the_address_edit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, _commands) = address_window(cx, dir.path());
+        // GPUI only delivers focus-out events for an active window.
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let chip = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.address_suggestions.prefix)
+                .unwrap()
+        };
+        let keys = |cx: &mut TestAppContext, keys: &str| {
+            cx.simulate_keystrokes(window.into(), keys);
+            cx.run_until_parked();
+        };
+        type_address(window, cx, "ch");
+        keys(cx, "tab");
+        assert_eq!(chip(cx), Some(Prefix::Chromium));
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.address.read(cx).value().is_empty())
+            })
+            .unwrap();
+        keys(cx, "backspace");
+        assert_eq!(chip(cx), None);
+
+        type_address(window, cx, "set");
+        keys(cx, "space");
+        assert_eq!(chip(cx), None);
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.address.read(cx).value(), "set ")
+            })
+            .unwrap();
+
+        type_address(window, cx, "set");
+        keys(cx, "down space");
+        assert_eq!(chip(cx), Some(Prefix::Settings));
+        keys(cx, "escape");
+        assert_eq!(chip(cx), None);
+
+        type_address(window, cx, "wk");
+        keys(cx, "tab");
+        assert_eq!(chip(cx), Some(Prefix::WebKit));
+        window
+            .update(cx, |shell, window, cx| shell.focus.focus(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(chip(cx), None);
+
+        type_address(window, cx, "wk");
+        keys(cx, "tab");
+        assert_eq!(chip(cx), Some(Prefix::WebKit));
+        window
+            .update(cx, |shell, window, cx| {
+                let mut frame = shell.frame.clone();
+                frame.apply(&Event::TabOpened {
+                    tab: "t2".into(),
+                    identity: None,
+                });
+                frame.active = Some(Tab("t2".into()));
+                shell.update(Update::Selected(frame), window, cx);
+            })
+            .unwrap();
+        assert_eq!(chip(cx), None);
+
+        type_address(window, cx, "set");
+        keys(cx, "tab");
+        type_address(window, cx, "zzzz");
+        keys(cx, "enter");
+        assert_eq!(chip(cx), Some(Prefix::Settings), "ready to try again");
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.error.is_some() && !shell.settings_are_open());
+                assert_eq!(shell.address.read(cx).value(), "zzzz");
+            })
+            .unwrap();
+        keys(cx, "escape");
+
+        type_address(window, cx, "set");
+        keys(cx, "tab enter");
+        assert_eq!(chip(cx), None);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.settings_are_open());
+                assert_eq!(shell.marked_setting(), None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn engine_prefixes_open_new_tabs_from_both_address_fields(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, mut commands) = address_window(cx, dir.path());
+        let (tx, mut requests) = mpsc::channel(8);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.personal.connect((tx, runtime.spawn(async {})), cx);
+            })
+            .unwrap();
+        let submit = |cx: &mut TestAppContext, text| {
+            type_address(window, cx, text);
+            cx.simulate_keystrokes(window.into(), "enter");
+            cx.run_until_parked();
+        };
+        let next_browser = |commands: &mut mpsc::Receiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+                Command::Browser(action) => Some(action),
+                _ => None,
+            })
+        };
+        submit(cx, "wk: example.com");
+        assert!(
+            matches!(next_browser(&mut commands), Some(Action::OpenUrl(url)) if url == "https://example.com/")
+        );
+        submit(cx, "wk:");
+        assert!(matches!(next_browser(&mut commands), Some(Action::Open)));
+        submit(cx, "ch: example.com");
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
+            })
+            .unwrap();
+        assert!(
+            matches!(requests.try_recv(), Ok(personal::Request::OpenUrl(url)) if url == "https://example.com/")
+        );
+        submit(cx, "ch: example.com");
+        assert!(
+            requests.try_recv().is_err(),
+            "wait for Chromium to finish opening"
+        );
+
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.personal.opening);
+                shell.personal_reply(personal::Reply::Opened(Tab("personal".into())), window, cx);
+            })
+            .unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(personal::Request::Show(_))
+        ));
+        submit(cx, "ch:");
+        assert!(matches!(requests.try_recv(), Ok(personal::Request::Open)));
+        submit(cx, "wk: two words");
+        assert!(
+            matches!(next_browser(&mut commands), Some(Action::OpenUrl(url)) if url == "https://www.google.com/search?q=two%20words")
+        );
     }
 
     /// #99: another client moves a background tab while the list is open: its

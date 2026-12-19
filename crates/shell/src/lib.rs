@@ -1,6 +1,7 @@
 //! Browser chrome state and its SDK session.
 #![cfg(unix)]
 
+pub mod address_prefix;
 pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]

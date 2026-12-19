@@ -93,6 +93,8 @@ this repository existed; its full history is in `git log`.
 
 - Find settings from the address bar or the Settings search field. Select
   a result to jump to its row, or toggle a switch that applies at once.
+- Use address-bar prefixes to open a new Chromium or WebKit tab, or search
+  only settings. Tab accepts an offered prefix as a chip.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.

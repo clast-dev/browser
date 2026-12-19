@@ -1162,7 +1162,7 @@ impl Shell {
             return;
         }
         self.recording.stop();
-        self.dismiss_address_suggestions(cx);
+        self.reset_address_edit(cx);
         self.stop_showing();
         self.sessions.waking = None;
         if let Some(host) = super::engine_host::backstaged(cx, &session) {

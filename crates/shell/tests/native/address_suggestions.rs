@@ -343,6 +343,24 @@ impl Env {
         );
     }
 
+    fn type_settings(&self, cx: &mut AsyncApp, text: &str) {
+        let y = if self.chrome.isFlipped() {
+            22.
+        } else {
+            self.chrome.bounds().size.height - 22.
+        };
+        let draw = |cx: &mut AsyncApp| {
+            cx.update_window(*self.window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        // A click only finds the field once Settings has been drawn.
+        draw(cx);
+        click_at(&self.chrome, self.chrome.bounds().size.width - 130., y);
+        // The newly focused field installs its input handler when it draws.
+        draw(cx);
+        type_text(&self.native, text);
+    }
+
     async fn wait_for_page(&self, cx: &mut AsyncApp, url: &str, title: &str) {
         wait_for(cx, title, |cx| {
             cx.read_entity(&self.shell, |shell, _| {
@@ -708,20 +726,7 @@ async fn check(
     .await;
     capture(cx, window, "settings-highlighted-row").await;
 
-    // The Settings search field is at the right of the toolbar.
-    let y = if env.chrome.isFlipped() {
-        22.
-    } else {
-        env.chrome.bounds().size.height - 22.
-    };
-    // A click only finds the field once Settings has been drawn.
-    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
-        .unwrap();
-    click_at(&env.chrome, env.chrome.bounds().size.width - 130., y);
-    // The newly focused field installs its input handler when it draws.
-    cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
-        .unwrap();
-    type_text(window, "tint");
+    env.type_settings(cx, "tint");
     capture(cx, window, "settings-search-field").await;
     enter(window);
     wait_for(cx, "the Settings search to jump to Tint", |cx| {
@@ -729,6 +734,82 @@ async fn check(
             == Some((Section::AgentCursor, Target::Tint)))
         .then_some(())
     })
+    .await;
+
+    env.type_settings(cx, "address bar prefixes");
+    enter(window);
+    wait_for(
+        cx,
+        "the prefix list to be marked in Settings → Search",
+        |cx| {
+            (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+                == Some((Section::Search, Target::Prefixes)))
+            .then_some(())
+        },
+    )
+    .await;
+    capture(cx, window, "settings-address-prefixes").await;
+
+    let foot = if env.chrome.isFlipped() {
+        env.chrome.bounds().size.height - 18.
+    } else {
+        18.
+    };
+    click_at(&env.chrome, 100., foot);
+    wait_for(cx, "Back to tabs", |cx| {
+        (!cx.read_entity(&env.shell, |shell, _| shell.settings_are_open())).then_some(())
+    })
+    .await;
+    env.focus_address(cx).await;
+    env.type_address(cx, "ch");
+    wait_for(cx, "chrome: as the first suggestion", |_| {
+        (row_labels(&env.chrome).first()?.get(1)? == "chrome:").then_some(())
+    })
+    .await;
+    key(window, "\t", 48, Mods::empty());
+    wait_for(
+        cx,
+        "Tab to accept the prefix into the address field",
+        |cx| {
+            (env.address_has_focus(cx)
+                && cx.read_entity(&env.shell, |shell, cx| shell.address_text(cx).is_empty()))
+            .then_some(())
+        },
+    )
+    .await;
+    capture(cx, window, "address-prefix-chip").await;
+    key(window, "\u{7f}", 51, Mods::empty());
+
+    env.type_address(cx, &format!("wk: {atlas}"));
+    enter(window);
+    env.wait_for_page(cx, &atlas, "Atlas field notes").await;
+    assert_eq!(
+        cx.read_entity(&env.shell, |shell, _| shell.frame().tabs().len()),
+        2
+    );
+
+    env.focus_address(cx).await;
+    env.type_address(cx, "settings: cursor");
+    wait_for(cx, "only settings rows, without the mixed-list cap", |_| {
+        let rows = row_labels(&env.chrome);
+        (rows.len() > 3 && rows.iter().all(|row| row[0] == "Settings")).then_some(())
+    })
+    .await;
+    assert!(
+        visible_rows(&env.chrome)
+            .iter()
+            .all(|row| !row.isAccessibilitySelected())
+    );
+    enter(window);
+    wait_for(
+        cx,
+        "unselected Return to open the best settings match",
+        |cx| {
+            (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+                == Some((Section::Agents, Target::Key(Key::CursorRefActions))))
+            .then_some(())
+        },
+    )
     .await;
     println!("ok native_address_suggestions_support_keyboard_and_mouse");
 }
