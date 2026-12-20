@@ -1,0 +1,73 @@
+{
+  "matrix_version": 1,
+  "fixture": {
+    "version": 1,
+    "page": "qa.html",
+    "task": "Open the workshop signup, inspect it, enter Cedar in the Name field, click Reserve seat, verify Seat reserved, and capture the viewport.",
+    "form_heading": "Workshop signup",
+    "input": "Name",
+    "value": "Cedar",
+    "submit": "Reserve seat",
+    "confirmation": "Seat reserved"
+  },
+  "platform": "linux",
+  "mode": "headless",
+  "viewport": [1280, 720, 1],
+  "chromium": "157.0.8103.78",
+  "contenders": [
+    {"id": "clast-chromium", "tool": "clast", "version": "0.1.0", "engine": "chromium", "build": "157.0.8103.78", "table": "agentic"},
+    {"id": "agent-browser", "tool": "agent-browser", "version": "0.43.0", "engine": "chromium", "build": "157.0.8103.78", "table": "agentic"},
+    {"id": "playwright-mcp", "tool": "playwright-mcp", "version": "0.0.88", "engine": "chromium", "build": "157.0.8103.78", "table": "agentic"},
+    {"id": "clast-firefox", "tool": "clast", "version": "0.1.0", "engine": "firefox", "build": "161.0", "table": "agentic", "outer_window": [1280, 806]},
+    {"id": "playwright", "tool": "playwright", "version": "1.66.1", "engine": "chromium", "build": "157.0.8103.78", "table": "reference"}
+  ],
+  "baselines": {"agentic/chromium": "agent-browser", "reference/chromium": "playwright"},
+  "scenarios": [
+    {"id": "clean-idle", "sessions": 1, "idle_tabs": 0, "workflows": 0},
+    {"id": "one-tab", "sessions": 1, "idle_tabs": 1, "workflows": 0},
+    {"id": "multiple-tabs", "sessions": 1, "idle_tabs": 5, "workflows": 0},
+    {"id": "active", "sessions": 1, "idle_tabs": 0, "workflows": 3},
+    {"id": "after-close", "sessions": 1, "idle_tabs": 5, "workflows": 0, "close_tabs": true},
+    {"id": "sessions-1", "sessions": 1, "idle_tabs": 0, "workflows": 1},
+    {"id": "sessions-5", "sessions": 5, "idle_tabs": 0, "workflows": 1},
+    {"id": "sessions-10", "sessions": 10, "idle_tabs": 0, "workflows": 1}
+  ],
+  "not_tested": [
+    {"cell": "Linux headed Chromium", "reason": "Blocked on #455"},
+    {"cell": "Headed Gecko", "reason": "No headed Gecko integration in this matrix"},
+    {"cell": "Linux WebKit", "reason": "No Linux WebKit integration"},
+    {"cell": "100-active-tab ramp", "reason": "Supplemental workload, fixture not implemented"},
+    {"cell": "10 simultaneous videos", "reason": "Supplemental workload, fixture not implemented"},
+    {"cell": "Mixed sleep/wake tabs", "reason": "Supplemental workload, fixture not implemented"}
+  ],
+  "sampling": {
+    "repetitions": 20,
+    "minimum_p95_samples": 20,
+    "pss_interval_seconds": 0.15,
+    "settle_seconds": 3,
+    "baseline_seconds": 2,
+    "process_boundary": "Per-trial Python controller and its descendants, including service, peer daemons, Node and browser children. Excludes outer sampler and fixture server equally.",
+    "startup": "Before launching the controller to all sessions ready with one blank control tab each",
+    "step": "Before dispatch to successful tool reply, including response parsing and screenshot writes where applicable",
+    "throughput": "Successfully verified workflows divided by wall time from workload dispatch to batch completion, including tab closes between serial workflows"
+  },
+  "budgets": {
+    "memory_stop_bytes": 10737418240,
+    "machine_reserve_bytes": 2147483648,
+    "baseline_busy_fraction": 0.10,
+    "startup_ms": 30000,
+    "step_ms": 5000,
+    "workflow_ms": 20000,
+    "error_rate": 0,
+    "timeout_rate": 0,
+    "rpc_stop_seconds": 20,
+    "trial_stop_seconds": 100
+  },
+  "smoke": {
+    "repetitions": 1,
+    "scenarios": ["sessions-1", "sessions-5"],
+    "baseline_seconds": 0.5,
+    "settle_seconds": 1,
+    "memory_stop_bytes": 5368709120
+  }
+}
