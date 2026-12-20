@@ -1,17 +1,21 @@
 //! One watched Chromium tab in a native Wayland window.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, io::ErrorKind, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use clast_browser_sdk::{DRIVE_KEYS, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab};
 use gpui::{
-    Bounds, Context, CursorStyle, DispatchPhase, FocusHandle, Image, ImageFormat, Keystroke,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta,
-    SvgRenderer, Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas,
-    div, img, prelude::*, px, rgb, size,
+    Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, SvgRenderer, UTF16Selection,
+    Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas, div, img,
+    prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 
-use crate::watched_input::{PageCursor, ended_message, merge, page_point, page_point_clamped};
+use crate::watched_input::{
+    Composer, PageCursor, ended_message, merge, page_point, page_point_clamped,
+};
 
 const BAR: Pixels = px(42.0);
 
@@ -40,6 +44,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (frames, mut frame_updates) = watch::channel(Feed::Waiting);
         let (control, mut control_updates) = watch::channel(Control::default());
         let (send, receive) = mpsc::unbounded_channel();
+        let (copied, mut copy_results) = mpsc::unbounded_channel();
         let svg = cx.svg_renderer();
         tasks.spawn(read_frames(
             endpoint.clone(),
@@ -48,7 +53,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             svg,
             frames,
         ));
-        tasks.spawn(drive(endpoint, session, tab.clone(), receive, control));
+        tasks.spawn(drive(
+            endpoint,
+            session,
+            tab.clone(),
+            receive,
+            control,
+            copied,
+        ));
         let options = WindowOptions {
             app_id: Some("clast-linux-watch".into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -68,6 +80,35 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cx.spawn_in(window, async move |this, window| {
                     loop {
                         tokio::select! {
+                            biased;
+                            Some(text) = copy_results.recv() => {
+                                if this.update_in(window, |view, _, cx| {
+                                    view.copied(text, cx);
+                                }).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(()) = control_updates.changed() => {
+                                let control = control_updates.borrow_and_update().clone();
+                                if this.update_in(window, |view, _, cx| {
+                                    // A result can arrive after select polled the clipboard
+                                    // receiver but before it saw the new control state.
+                                    while let Ok(text) = copy_results.try_recv() {
+                                        view.copied(text, cx);
+                                    }
+                                    if view.control.transition != control.transition {
+                                        view.pending = false;
+                                    }
+                                    view.control = control;
+                                    if !view.control.driving {
+                                        view.press = None;
+                                        view.composer.cancel();
+                                    }
+                                    cx.notify();
+                                }).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(()) = frame_updates.changed() => {
                                 let frame = frame_updates.borrow_and_update().clone();
                                 if this.update_in(window, |view, window, cx| {
@@ -80,23 +121,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         Feed::Ended(message) => {
                                             view.send.send(Command::HandBack).ok();
+                                            view.composer.cancel();
                                             view.ended = Some(message);
                                         }
-                                    }
-                                    cx.notify();
-                                }).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(()) = control_updates.changed() => {
-                                let control = control_updates.borrow_and_update().clone();
-                                if this.update_in(window, |view, _, cx| {
-                                    if view.control.transition != control.transition {
-                                        view.pending = false;
-                                    }
-                                    view.control = control;
-                                    if !view.control.driving {
-                                        view.press = None;
                                     }
                                     cx.notify();
                                 }).is_err() {
@@ -116,6 +143,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     control: Control::default(),
                     pending: false,
                     press: None,
+                    composer: Composer::default(),
+                    copies_pending: 0,
                     send,
                 }
             })
@@ -126,6 +155,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     result.replace(Ok(()))
+}
+
+const SERVICE_STOPPED: &str = "The browser service stopped.";
+
+fn connection_message(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Rejected(_) => Some("The browser service refused the window's connection."),
+        Error::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound
+            ) =>
+        {
+            Some("Could not connect to the browser service.")
+        }
+        _ => None,
+    }
+}
+
+fn watch_ended(error: &Error) -> String {
+    connection_message(error).map_or_else(|| ended_message(error), str::to_owned)
 }
 
 #[derive(Clone)]
@@ -152,9 +202,9 @@ async fn read_frames(
         let mut watch = endpoint
             .watch(&session, &tab)
             .await
-            .map_err(|error| ended_message(&error))?;
+            .map_err(|error| watch_ended(&error))?;
         let mut bad = 0;
-        while let Some(frame) = watch.next().await.map_err(|error| ended_message(&error))? {
+        while let Some(frame) = watch.next().await.map_err(|error| watch_ended(&error))? {
             let format = match frame.format {
                 FrameFormat::Jpeg => ImageFormat::Jpeg,
                 FrameFormat::Png => ImageFormat::Png,
@@ -181,9 +231,7 @@ async fn read_frames(
         Ok::<(), String>(())
     }
     .await;
-    let message = result
-        .err()
-        .unwrap_or_else(|| "The browser service stopped.".into());
+    let message = result.err().unwrap_or_else(|| SERVICE_STOPPED.into());
     updates.send(Feed::Ended(message)).ok();
 }
 
@@ -192,6 +240,36 @@ enum Command {
     TakeControl,
     HandBack,
     Input(DriveInput),
+    /// `after_copy`, here and on a paste: an earlier copy was still running.
+    Copy {
+        cut: bool,
+        after_copy: bool,
+    },
+    Paste {
+        fallback: Option<String>,
+        after_copy: bool,
+    },
+}
+
+/// The text a paste queued behind this copy gets: an empty copy leaves the
+/// clipboard to the copy still running ahead of it, never to an older one.
+fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<String> {
+    if text.is_empty() {
+        earlier.filter(|_| after_copy)
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn paste_text(
+    fallback: Option<String>,
+    after_copy: bool,
+    last_copy: Option<&str>,
+) -> Option<String> {
+    if after_copy && let Some(text) = last_copy {
+        return Some(text.to_owned());
+    }
+    fallback
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,9 +286,11 @@ async fn drive(
     tab: Tab,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: watch::Sender<Control>,
+    copied: mpsc::UnboundedSender<Option<String>>,
 ) {
     let mut driver = None;
     let mut state = Control::default();
+    let mut last_copy = None;
     while let Some(first) = commands.recv().await {
         let mut batch = vec![first];
         while let Ok(next) = commands.try_recv() {
@@ -225,8 +305,12 @@ async fn drive(
         }
         for command in batch {
             let previous = state.clone();
-            let transition = matches!(command, Command::TakeControl | Command::HandBack);
-            let result = async {
+            let limit = match command {
+                Command::TakeControl => Some((30, "Taking control of the tab timed out.")),
+                Command::HandBack => Some((10, "Handing the tab back timed out.")),
+                _ => None,
+            };
+            let run = async {
                 match command {
                     Command::TakeControl if driver.is_none() => {
                         let mut client = endpoint.driver().await?;
@@ -265,20 +349,61 @@ async fn drive(
                             }
                         }
                     }
+                    Command::Copy { cut, after_copy } => {
+                        let result = match driver.as_mut() {
+                            Some(client) => client.drive_copy(&session, &tab, cut).await,
+                            None => Ok(String::new()),
+                        };
+                        let text = result.as_deref().unwrap_or_default();
+                        last_copy = copied_text(last_copy.take(), after_copy, text);
+                        copied
+                            .send((!text.is_empty()).then(|| text.to_owned()))
+                            .ok();
+                        result?;
+                    }
+                    Command::Paste {
+                        fallback,
+                        after_copy,
+                    } => {
+                        if let Some(client) = driver.as_mut()
+                            && let Some(text) =
+                                paste_text(fallback, after_copy, last_copy.as_deref())
+                        {
+                            client
+                                .drive(&session, &tab, DriveInput::Paste { text })
+                                .await?;
+                        }
+                    }
                     Command::TakeControl => {}
                 }
                 Ok::<(), Error>(())
-            }
-            .await;
-            if let Err(error) = &result
-                && error.code() != Some(ErrorCode::DialogOpen)
-            {
+            };
+            let result = match limit {
+                Some((seconds, message)) => timeout(Duration::from_secs(seconds), run)
+                    .await
+                    .map_err(|_| message),
+                None => Ok(run.await),
+            };
+            let (error, disconnect) = match result {
+                Ok(Ok(())) => (None, false),
+                Ok(Err(error)) => (
+                    Some(
+                        connection_message(&error).map_or_else(|| error.to_string(), str::to_owned),
+                    ),
+                    error.code() != Some(ErrorCode::DialogOpen),
+                ),
+                Err(message) => (Some(message.into()), true),
+            };
+            if disconnect {
                 driver = None;
                 state.cursor = PageCursor::Arrow;
             }
             state.driving = driver.is_some();
-            state.error = result.err().map(|error| error.to_string());
-            if transition {
+            if !state.driving {
+                last_copy = None;
+            }
+            state.error = error;
+            if limit.is_some() {
                 state.transition += 1;
             }
             if state != previous && updates.send(state.clone()).is_err() {
@@ -297,6 +422,8 @@ struct WatchWindow {
     control: Control,
     pending: bool,
     press: Option<u8>,
+    composer: Composer,
+    copies_pending: usize,
     send: mpsc::UnboundedSender<Command>,
 }
 
@@ -313,18 +440,126 @@ impl WatchWindow {
         }
     }
 
+    fn can_drive(&self) -> bool {
+        self.control.driving && !self.pending && self.ended.is_none()
+    }
+
     fn input(&self, input: DriveInput) {
-        if self.control.driving && !self.pending {
+        if self.can_drive() {
             self.send.send(Command::Input(input)).ok();
         }
     }
 
-    fn release(&mut self, event: &MouseUpEvent, window: &mut Window, _: &mut Context<Self>) {
+    fn copied(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.copies_pending -= 1;
+        // A copy queued before Hand back still belongs to the person.
+        if self.control.driving
+            && self.ended.is_none()
+            && let Some(text) = text
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn release(&mut self, position: Point<Pixels>, window: &Window) {
         if let Some(count) = self.press.take()
-            && let Some([x, y]) = self.at(event.position, window, true)
+            && let Some([x, y]) = self.at(position, window, true)
         {
             self.input(DriveInput::Up { x, y, count });
         }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, _: &mut Context<Self>) {
+        self.release(event.position, window);
+    }
+
+    fn compose(&mut self, edit: impl FnOnce(&mut Composer) -> Option<DriveInput>) {
+        if self.can_drive()
+            && let Some(input) = edit(&mut self.composer)
+        {
+            self.input(input);
+        }
+    }
+
+    fn marked_len(&self) -> usize {
+        self.composer.marked().encode_utf16().count()
+    }
+}
+
+impl EntityInputHandler for WatchWindow {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        *adjusted_range = Some(0..self.marked_len());
+        Some(self.composer.marked().to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composer.selected(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        (!self.composer.marked().is_empty()).then(|| 0..self.marked_len())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.compose(Composer::unmark);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.compose(|composer| composer.commit(text));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.compose(|composer| composer.mark(text, selection));
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -363,13 +598,16 @@ impl Render for WatchWindow {
                     .when(enabled, |button| {
                         button
                             .cursor_pointer()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                let command = if driving {
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                let command = if view.control.driving {
                                     Command::HandBack
                                 } else {
                                     Command::TakeControl
                                 };
-                                if !view.pending && view.send.send(command).is_ok() {
+                                if view.ended.is_none()
+                                    && !view.pending
+                                    && view.send.send(command).is_ok()
+                                {
                                     view.pending = true;
                                     view.focus.focus(window, cx);
                                     cx.notify();
@@ -388,10 +626,29 @@ impl Render for WatchWindow {
             .bg(rgb(0x10151d))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
-                if let Some(input) = key_input(&event.keystroke) {
-                    view.input(input);
-                    cx.stop_propagation();
+                if !view.can_drive() {
+                    return;
                 }
+                match key_input(&event.keystroke) {
+                    Some(KeyInput::Drive(input)) => view.input(input),
+                    Some(KeyInput::Copy { cut }) => {
+                        let after_copy = view.copies_pending != 0;
+                        if view.send.send(Command::Copy { cut, after_copy }).is_ok() {
+                            view.copies_pending += 1;
+                        }
+                    }
+                    Some(KeyInput::Paste) => {
+                        let fallback = cx.read_from_clipboard().and_then(|item| item.text());
+                        view.send
+                            .send(Command::Paste {
+                                fallback,
+                                after_copy: view.copies_pending != 0,
+                            })
+                            .ok();
+                    }
+                    None => return,
+                }
+                cx.stop_propagation();
             }))
             .child(toolbar)
             .child(
@@ -404,8 +661,7 @@ impl Render for WatchWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            if view.control.driving
-                                && !view.pending
+                            if view.can_drive()
                                 && let Some([x, y]) = view.at(event.position, window, false)
                             {
                                 let count = event.click_count.clamp(1, 2) as u8;
@@ -415,8 +671,8 @@ impl Render for WatchWindow {
                             }
                         }),
                     )
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
                         if view.press.is_none()
                             && let Some([x, y]) = view.at(event.position, window, false)
@@ -459,18 +715,34 @@ impl Render for WatchWindow {
                     .child(
                         canvas(
                             |_, _, _| {},
-                            move |_, (), window, _| {
+                            move |bounds, (), window, cx| {
+                                let state = view.read(cx);
+                                if state.can_drive() {
+                                    window.handle_input(
+                                        &state.focus,
+                                        ElementInputHandler::new(bounds, view.clone()),
+                                        cx,
+                                    );
+                                }
                                 window.on_mouse_event(
                                     move |event: &MouseMoveEvent, phase, window, cx| {
                                         if phase != DispatchPhase::Capture {
                                             return;
                                         }
-                                        let view = view.read(cx);
-                                        if view.press.is_some()
-                                            && let Some([x, y]) =
-                                                view.at(event.position, window, true)
+                                        let state = view.read(cx);
+                                        if state.press.is_none() {
+                                            return;
+                                        }
+                                        // The release never reached the window. Another button
+                                        // pressed meanwhile shows here in the left one's place.
+                                        if event.pressed_button.is_none() {
+                                            view.update(cx, |state, _| {
+                                                state.release(event.position, window)
+                                            });
+                                        } else if let Some([x, y]) =
+                                            state.at(event.position, window, true)
                                         {
-                                            view.input(DriveInput::Move {
+                                            state.input(DriveInput::Move {
                                                 x,
                                                 y,
                                                 pressed: true,
@@ -481,13 +753,22 @@ impl Render for WatchWindow {
                             },
                         )
                         .absolute()
-                        .size_0(),
+                        .top_0()
+                        .left_0()
+                        .size_full(),
                     ),
             )
     }
 }
 
-fn key_input(stroke: &Keystroke) -> Option<DriveInput> {
+#[derive(Debug, PartialEq)]
+enum KeyInput {
+    Drive(DriveInput),
+    Copy { cut: bool },
+    Paste,
+}
+
+fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
     let modifiers = stroke.modifiers;
     if modifiers.platform {
         return None;
@@ -508,20 +789,24 @@ fn key_input(stroke: &Keystroke) -> Option<DriveInput> {
     if key.is_some() || letter {
         let name = key.map_or_else(|| stroke.key.to_ascii_uppercase(), str::to_owned);
         if matches!(name.as_str(), "C" | "X" | "V") {
-            return None;
+            if modifiers.alt || modifiers.shift {
+                return None;
+            }
+            return Some(match name.as_str() {
+                "V" => KeyInput::Paste,
+                _ => KeyInput::Copy { cut: name == "X" },
+            });
         }
         let control = if modifiers.control { "Mod+" } else { "" };
         let alt = if modifiers.alt { "Alt+" } else { "" };
         let shift = if modifiers.shift { "Shift+" } else { "" };
-        return Some(DriveInput::Key {
+        return Some(KeyInput::Drive(DriveInput::Key {
             key: format!("{control}{alt}{shift}{name}"),
-        });
+        }));
     }
-    stroke
-        .key_char
-        .clone()
-        .filter(|_| !modifiers.control && !modifiers.alt)
-        .map(|text| DriveInput::Text { text })
+    // Let Wayland hand printable keys to the input handler, including
+    // a finished dead-key composition or an input method's ASCII commit.
+    None
 }
 
 fn cursor_style(cursor: PageCursor) -> CursorStyle {
@@ -546,9 +831,10 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_sdk::ErrorBody;
 
     #[test]
-    fn wayland_keys_use_page_chords_and_printable_unicode() {
+    fn wayland_keys_send_page_chords_and_leave_text_to_the_input_handler() {
         let shifted_left = Keystroke {
             key: "left".into(),
             key_char: None,
@@ -556,19 +842,10 @@ mod tests {
         };
         assert_eq!(
             key_input(&shifted_left),
-            Some(DriveInput::Key {
+            Some(KeyInput::Drive(DriveInput::Key {
                 key: "Shift+ArrowLeft".into()
-            })
+            }))
         );
-        let clipboard = Keystroke {
-            key: "c".into(),
-            key_char: None,
-            modifiers: gpui::Modifiers {
-                control: true,
-                ..Default::default()
-            },
-        };
-        assert_eq!(key_input(&clipboard), None);
         let menu = Keystroke {
             key: "f".into(),
             key_char: Some("f".into()),
@@ -583,9 +860,84 @@ mod tests {
             key_char: Some("é".into()),
             modifiers: Default::default(),
         };
+        assert_eq!(key_input(&unicode), None);
         assert_eq!(
-            key_input(&unicode),
-            Some(DriveInput::Text { text: "é".into() })
+            key_input(&Keystroke {
+                key: "a".into(),
+                key_char: Some("a".into()),
+                modifiers: Default::default(),
+            }),
+            None
         );
+    }
+
+    #[test]
+    fn only_plain_ctrl_clipboard_chords_are_handled() {
+        for (key, action) in [
+            ("c", KeyInput::Copy { cut: false }),
+            ("x", KeyInput::Copy { cut: true }),
+            ("v", KeyInput::Paste),
+        ] {
+            let mut stroke = Keystroke {
+                key: key.into(),
+                key_char: None,
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(key_input(&stroke), Some(action));
+            stroke.modifiers.shift = true;
+            assert_eq!(key_input(&stroke), None);
+            stroke.modifiers.shift = false;
+            stroke.modifiers.alt = true;
+            assert_eq!(key_input(&stroke), None);
+            stroke.modifiers.alt = false;
+            stroke.modifiers.platform = true;
+            assert_eq!(key_input(&stroke), None);
+        }
+    }
+
+    #[test]
+    fn a_paste_waits_for_the_copy_ahead_of_it_and_falls_back_to_the_keypress_read() {
+        let fallback = || Some("äußere".into());
+        let copied = Some("Grüße");
+        assert_eq!(paste_text(fallback(), true, copied).as_deref(), copied);
+        assert_eq!(paste_text(None, true, copied).as_deref(), copied);
+        assert_eq!(paste_text(fallback(), true, None), fallback());
+        assert_eq!(paste_text(fallback(), false, copied), fallback());
+    }
+
+    #[test]
+    fn an_empty_copy_keeps_the_text_of_the_copy_still_running_ahead_of_it() {
+        let cut = copied_text(None, false, "Grüße");
+        assert_eq!(cut.as_deref(), Some("Grüße"));
+        assert_eq!(copied_text(cut.clone(), true, ""), cut);
+        assert_eq!(
+            copied_text(cut.clone(), true, "neu").as_deref(),
+            Some("neu")
+        );
+        assert_eq!(copied_text(cut, false, ""), None, "an older copy");
+    }
+
+    #[test]
+    fn a_refused_owner_connection_has_a_plain_message() {
+        let rejected = Error::Rejected(ErrorBody {
+            code: ErrorCode::Unauthorized,
+            message: "invalid token".into(),
+        });
+        for (error, message) in [
+            (
+                rejected,
+                "The browser service refused the window's connection.",
+            ),
+            (
+                Error::Io(ErrorKind::ConnectionRefused.into()),
+                "Could not connect to the browser service.",
+            ),
+        ] {
+            assert_eq!(connection_message(&error), Some(message));
+            assert_eq!(watch_ended(&error), message);
+        }
     }
 }

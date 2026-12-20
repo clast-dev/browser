@@ -40,9 +40,10 @@ use super::show::Showing;
 use super::{Command, Shell, Update, popup};
 use crate::FrameTab;
 use crate::drive::{
-    Composer, DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput,
-    merge, page_point, page_point_clamped,
+    DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
+    page_point, page_point_clamped,
 };
+use crate::watched_input::Composer;
 
 /// A frame to draw: the encoded image (PNG or JPEG), the viewport it
 /// shows, in CSS pixels, and the tab's address, when the service said.
