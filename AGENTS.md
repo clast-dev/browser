@@ -75,6 +75,18 @@ overrides that limit. Raise it only for a run meant to be long, such as a
 soak; otherwise a stopped test is a hang to fix. Never wrap a build or the
 whole suite in `lockf`: everyone else's native tests wait for it.
 
+## Agent benchmark
+
+[#459](https://github.com/clast-dev/browser/issues/459) is the standing runbook
+for comparing how well agents understand and test websites with Clast Browser
+and other browsers, and what it costs in tokens. Read it when someone asks for
+a run, or when a browser tool, engine or model change looks worth rechecking.
+A run needs approved model access and budget first.
+
+The issue stays open, so the scheduled queue never picks it as a ticket. Post
+each run's summary there, and refer to it in PRs and commits as
+`Benchmark run for #459`, without a closing keyword.
+
 ## Scheduled queue
 
 This section is for the maintainers' scheduled agents; `kit:autopilot` is
