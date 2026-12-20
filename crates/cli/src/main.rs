@@ -116,7 +116,7 @@
 //! `provenance` `mcp_auto` or `explicit`, the times in Unix milliseconds,
 //! `color` a name from the session palette, `needs` the open requests for
 //! the person as `TAB:REASON` joined by commas, and `-` for no agent call
-//! yet or nothing reported. `tabs ID` prints tab ID, marked title and URL
+//! yet or nothing reported. `tabs ID` prints tab ID, URL and marked title
 //! in open order, separated by tabs, with line breaks and tabs in fields
 //! escaped. It does not start or wake the session's browser.
 
@@ -896,8 +896,8 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                 println!(
                     "{}\t{}\t{}",
                     t.tab.0,
-                    t.title.marked().escape_debug(),
-                    t.url.escape_debug()
+                    t.url.escape_debug(),
+                    t.title.marked().escape_debug()
                 );
             }
         }

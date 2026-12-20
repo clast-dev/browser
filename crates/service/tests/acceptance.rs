@@ -3561,6 +3561,34 @@ async fn a_crash_reaches_its_session_once_and_the_next_call_runs_in_a_new_browse
     );
 }
 
+/// The owner reading a crashed session's tabs starts no browser and leaves
+/// the crash for the session's agent to hear.
+#[tokio::test]
+async fn listing_a_crashed_sessions_tabs_leaves_the_crash_to_its_agent() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut ws = service.workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let [old] = service.browsers()[..] else {
+        panic!("one browser: {:?}", service.browsers())
+    };
+    let session = owner.list_sessions().await.unwrap().remove(0);
+
+    kill(old);
+    let _ = owner.session_tabs(&session.id).await;
+    let _ = owner.session_tabs(&session.id).await;
+    // The killed one may not be reaped yet; no other may start.
+    let now = service.browsers();
+    assert!(now.iter().all(|pid| *pid == old), "{old} then {now:?}");
+    let err = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
+}
+
 /// #12: a renderer stuck in a script leaves only its own tab's heap
 /// unknown, within the read deadline, not the 30 s CDP timeout.
 #[tokio::test]

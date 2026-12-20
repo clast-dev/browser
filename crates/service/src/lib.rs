@@ -2959,12 +2959,11 @@ impl<E: Engine> Service<E> {
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
             (Grant::Owner, Op::ListSessionTabs { session }) => {
-                let entry = match self.find_session(&session).await {
-                    Ok(entry) => entry,
-                    Err(e) => return (Err(e), None),
+                let reply = match self.find_session(&session).await {
+                    Ok(entry) => self.session_tabs(&entry).await,
+                    Err(e) => Err(e),
                 };
-                let grant = Grant::Workspace(entry, Access::Owner);
-                return Box::pin(self.run_op(&grant, conn, Op::ListTabs, dispatched)).await;
+                return (reply, None);
             }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
@@ -5469,6 +5468,35 @@ impl<E: Engine> Service<E> {
             can_go_forward: info.can_go_forward,
             agent: None,
         }
+    }
+
+    /// One session's open tabs for the owner ([`Op::ListSessionTabs`]).
+    /// Reads only what is there, like [`session_stats`]: it never starts,
+    /// wakes or rehosts a browser, so the session's agent still meets a
+    /// crash or restart on its own next call.
+    async fn session_tabs(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Result<Reply, ErrorBody> {
+        let (tabs, epoch) = if let Some(h) = &ws.hosted {
+            (h.list_tabs().await.map_err(error)?, 0)
+        } else {
+            let b = ws.binding.lock().await;
+            let epoch = b.epoch;
+            match b.context.as_ref().map(|(_, c)| c.clone()) {
+                Some(c) => {
+                    drop(b);
+                    (c.list_tabs().await.map_err(error)?, epoch)
+                }
+                None => {
+                    let asleep = b.asleep.iter().flat_map(|c| &c.tabs);
+                    let tabs = asleep.map(|(t, info, _)| (t.clone(), info.clone()));
+                    (tabs.collect(), epoch)
+                }
+            }
+        };
+        let tabs = tabs
+            .into_iter()
+            .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
+            .collect();
+        Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
     }
 
     fn untrusted(&self, url: &str, text: String) -> Untrusted {
