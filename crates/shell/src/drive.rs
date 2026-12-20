@@ -123,6 +123,11 @@ impl OpenPopup {
             _ => true,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn id(&self) -> Option<u64> {
+        self.0
+    }
 }
 
 /// When the display's density reaches a driven tab (#15): only once the

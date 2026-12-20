@@ -6,7 +6,9 @@ pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]
 mod clip;
-#[cfg(any(target_os = "macos", test))]
+// Linux uses only its popup rules. The Mac build still finds dead code here.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
 mod drive;
 pub mod history;
 #[cfg(target_os = "macos")]
@@ -19,6 +21,8 @@ pub mod login;
 pub mod logins;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(test, target_os = "linux"))]
+mod popup_panel;
 pub mod search;
 pub mod search_engines;
 pub mod sessions;

@@ -10,8 +10,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
-    WatchedDialog, WatchedDialogState,
+    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Popup,
+    Tab, WatchedDialog, WatchedDialogState,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
@@ -23,6 +23,10 @@ use gpui::{
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+mod popup;
+
+use crate::drive::OpenPopup;
+use crate::popup_panel::passes_open_popup;
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, dialog_origin,
     prompt_for, visible_char,
@@ -105,7 +109,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Ok(()) = control_updates.changed() => {
                                 let control = control_updates.borrow_and_update().clone();
-                                if this.update_in(window, |view, _, cx| {
+                                if this.update_in(window, |view, window, cx| {
                                     // A result can arrive after select polled the clipboard
                                     // receiver but before it saw the new control state.
                                     while let Ok(text) = copy_results.try_recv() {
@@ -114,7 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     if view.control.transition != control.transition {
                                         view.pending = None;
                                     }
-                                    view.update_control(control);
+                                    view.update_control(control, window);
                                     cx.notify();
                                 }).is_err() {
                                     break;
@@ -129,12 +133,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             if let Some(previous) = view.frame.replace(frame) {
                                                 cx.drop_image(previous.image, Some(window));
                                             }
+                                            view.close_popup_of_another_document();
                                         }
                                         Feed::Ended(message) => {
                                             view.send.send(Command::Stop).ok();
                                             view.composer.cancel();
                                             view.press = None;
                                             view.prompt = None;
+                                            view.popup = None;
                                             view.ended = Some(message);
                                         }
                                     }
@@ -160,6 +166,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     prompt: None,
                     dialog_input: DialogInput::default(),
                     message_scroll: ScrollHandle::new(),
+                    popup: None,
+                    last_popup: None,
+                    input_revision: Cell::default(),
                     page_bounds: Cell::default(),
                     copies_pending: 0,
                     send,
@@ -199,6 +208,8 @@ fn watch_ended(error: &Error) -> String {
 struct Frame {
     image: Arc<RenderImage>,
     css: [f64; 2],
+    /// Counts the tab's documents.
+    revision: u64,
 }
 
 #[derive(Clone)]
@@ -238,7 +249,12 @@ async fn read_frames(
                     let css = frame
                         .css_size
                         .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
-                    if updates.send(Feed::Frame(Frame { image, css })).is_err() {
+                    let frame = Frame {
+                        image,
+                        css,
+                        revision: frame.revision,
+                    };
+                    if updates.send(Feed::Frame(frame)).is_err() {
                         return Ok(());
                     }
                 }
@@ -269,6 +285,8 @@ enum Command {
         text: Option<String>,
     },
     Input(DriveInput),
+    /// The window closed this popup: input is the page's again.
+    ClosePopup(u64),
     /// `after_copy`, here and on a paste: an earlier copy was still running.
     Copy {
         cut: bool,
@@ -310,6 +328,7 @@ struct Control {
     right_click_notice: bool,
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
+    popup: Option<Arc<Popup>>,
     error: Option<String>,
     /// The error answers the person or says why control ended: a later
     /// dialog poll that succeeds does not clear it.
@@ -346,6 +365,11 @@ async fn drive(
 ) {
     let mut client = None;
     let mut state = Control::default();
+    let mut open_popup = OpenPopup::default();
+    // A popup a press answered shows once its button is up, so the rest of
+    // the press goes to the page and not to the popup. Until then it holds
+    // back no input: the release may never come.
+    let mut pressed_popup = None;
     let mut last_copy = None;
     let mut legacy = false;
     let mut poll = tokio::time::interval(DIALOG_POLL);
@@ -426,7 +450,11 @@ async fn drive(
                         }
                     }
                     Command::Input(input) => {
-                        if let Some(client) = page_driver(&mut client, &state) {
+                        if let Some(client) = page_driver(&mut client, &state)
+                            && open_popup.admits(&input)
+                            && (state.popup.is_none() || passes_open_popup(&input))
+                        {
+                            open_popup.sending(&input);
                             match input {
                                 DriveInput::RightClick { .. } if !state.right_click => {
                                     state.right_click_notice = true;
@@ -439,12 +467,44 @@ async fn drive(
                                     let cursor = client.drive_hover(&session, &tab, [x, y]).await?;
                                     state.cursor = PageCursor::from_css(&cursor);
                                 }
-                                _ => client.drive(&session, &tab, input).await?,
+                                DriveInput::Choose { .. } | DriveInput::Color { .. } => {
+                                    match client.drive(&session, &tab, input).await {
+                                        // The page changed or removed the control meanwhile.
+                                        Err(error)
+                                            if error.code() == Some(ErrorCode::NotInteractable) => {
+                                        }
+                                        sent => sent?,
+                                    }
+                                }
+                                _ => {
+                                    let down = matches!(input, DriveInput::Down { .. });
+                                    let up = matches!(input, DriveInput::Up { .. });
+                                    let mut popup =
+                                        client.drive_popups(&session, &tab, input).await?;
+                                    if let Some(popup) = &popup {
+                                        open_popup.answered(popup);
+                                    }
+                                    if down {
+                                        pressed_popup = popup.take();
+                                    } else if up {
+                                        popup = popup.or(pressed_popup.take());
+                                    }
+                                    if let Some(popup) = popup {
+                                        state.popup = Some(Arc::new(popup));
+                                    }
+                                }
                             }
                         }
                     }
+                    Command::ClosePopup(id) => {
+                        if open_popup.id() == Some(id) {
+                            open_popup.close();
+                        }
+                    }
                     Command::Copy { cut, after_copy } => {
-                        let result = match page_driver(&mut client, &state) {
+                        let page =
+                            page_driver(&mut client, &state).filter(|_| state.popup.is_none());
+                        let result = match page {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
                         };
@@ -460,6 +520,7 @@ async fn drive(
                         after_copy,
                     } => {
                         if let Some(client) = page_driver(&mut client, &state)
+                            && state.popup.is_none()
                             && let Some(text) =
                                 paste_text(fallback, after_copy, last_copy.as_deref())
                         {
@@ -535,6 +596,13 @@ async fn drive(
             if !state.driving {
                 last_copy = None;
             }
+            if !state.driving || state.dialog.is_some() {
+                open_popup.close();
+            }
+            state.popup = state
+                .popup
+                .take()
+                .filter(|popup| open_popup.id() == Some(popup.id()));
             state.update_error(error, refresh, previous.driving);
             if limit.is_some() && !refresh {
                 state.transition += 1;
@@ -596,6 +664,11 @@ struct WatchWindow {
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     message_scroll: ScrollHandle,
+    popup: Option<popup::OpenPanel>,
+    /// The popup shown last, which never opens again.
+    last_popup: Option<u64>,
+    /// The document the last press or key was for, and a popup it opens.
+    input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
     send: mpsc::UnboundedSender<Command>,
@@ -706,7 +779,7 @@ impl WatchWindow {
         }
     }
 
-    fn update_control(&mut self, control: Control) {
+    fn update_control(&mut self, control: Control, window: &Window) {
         let id = |state: &Control| state.dialog.as_ref().map(|open| open.id);
         let new_dialog = id(&self.control) != id(&control);
         let changed = self.control.driving != control.driving || new_dialog;
@@ -724,11 +797,17 @@ impl WatchWindow {
             control.dialog.as_ref(),
             control.driving && self.ended.is_none(),
         );
+        self.track_popup(&control, window);
         self.control = control;
     }
 
     fn input(&self, input: DriveInput) {
         if self.can_drive() {
+            if matches!(input, DriveInput::Down { .. } | DriveInput::Key { .. })
+                && let Some(frame) = &self.frame
+            {
+                self.input_revision.set(frame.revision);
+            }
             self.send.send(Command::Input(input)).ok();
         }
     }
@@ -778,6 +857,7 @@ impl WatchWindow {
             }
             cx.notify();
         } else if self.can_drive()
+            && self.popup.is_none()
             && let Some(input) = edit(&mut self.composer)
         {
             self.input(input);
@@ -1203,6 +1283,7 @@ impl Render for WatchWindow {
                                     && view.send.send(command).is_ok()
                                 {
                                     view.pending = Some(pending);
+                                    view.popup = None;
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
@@ -1256,6 +1337,10 @@ impl Render for WatchWindow {
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 if view.control.dialog.is_some() {
                     view.dialog_key_down(event, cx);
+                    return;
+                }
+                if view.popup.is_some() {
+                    view.popup_key_down(event, cx);
                     return;
                 }
                 if view
@@ -1371,7 +1456,7 @@ impl Render for WatchWindow {
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
                                 state.page_bounds.set(bounds);
-                                if state.can_drive() {
+                                if state.can_drive() && state.popup.is_none() {
                                     window.handle_input(
                                         &state.focus,
                                         ElementInputHandler::new(bounds, view.clone()),
@@ -1427,6 +1512,7 @@ impl Render for WatchWindow {
                         .left_0()
                         .size_full(),
                     )
+                    .children(self.popup_panel(cx))
                     .children(self.dialog_panel(window, cx)),
             )
     }
