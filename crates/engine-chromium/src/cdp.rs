@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::Duration;
 
@@ -82,11 +82,15 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Entry>>>>;
 /// instead of the broadcast (see [`Cdp::route`]).
 type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>>;
 /// What the pipe reader keeps per page session, before any subscriber
-/// could lag past it: the document count and the open dialog.
+/// could lag past it: the document count, the open dialog and whether
+/// another document is on its way.
 type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 
 struct Tracked {
+    /// The main frame's id: the target's.
+    main: String,
     revision: Arc<AtomicU64>,
+    opening: Arc<AtomicBool>,
     dialog: watch::Sender<Option<Shown>>,
     passwords: Arc<Mutex<Passwords>>,
 }
@@ -243,19 +247,24 @@ impl Cdp {
     pub fn track_revision(
         &self,
         session: &str,
+        main: &str,
         initial: u64,
         passwords: Arc<Mutex<Passwords>>,
     ) -> Revision {
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
+        let opening = Arc::new(AtomicBool::new(false));
         let tracked = Tracked {
+            main: main.to_owned(),
             revision: value.clone(),
+            opening: opening.clone(),
             dialog,
             passwords,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
             value,
+            opening,
             shown,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
@@ -282,6 +291,7 @@ impl Cdp {
 
 pub struct Revision {
     value: Arc<AtomicU64>,
+    opening: Arc<AtomicBool>,
     shown: watch::Receiver<Option<Shown>>,
     session: String,
     revisions: Revisions,
@@ -290,6 +300,12 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// Whether the main frame is loading another document that has not
+    /// replaced this one yet.
+    pub fn opening(&self) -> bool {
+        self.opening.load(Ordering::Relaxed)
     }
 
     /// The session's open dialog now, and every change of it. Set when
@@ -699,6 +715,7 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(session)
             {
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
+                tracked.opening.store(false, Ordering::Relaxed);
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
             }
@@ -714,11 +731,23 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(ended)
             {
                 tracked.dialog.send_replace(None);
+                tracked.opening.store(false, Ordering::Relaxed);
             }
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
             {
+                let in_main = params["frameId"] == tracked.main.as_str();
                 match method.as_str() {
+                    "Page.frameStartedNavigating" if in_main => {
+                        let kind = params["navigationType"].as_str();
+                        if !matches!(kind, Some("sameDocument" | "historySameDocument")) {
+                            tracked.opening.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    // Stopped, or the answer was no page.
+                    "Page.frameStoppedLoading" if in_main => {
+                        tracked.opening.store(false, Ordering::Relaxed);
+                    }
                     "Page.javascriptDialogOpening" => {
                         next_dialog += 1;
                         let id = next_dialog;
@@ -1108,8 +1137,8 @@ mod tests {
     #[test]
     fn revisions_follow_main_frame_commits_even_when_a_loader_repeats() {
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
-        let tab = cdp.track_revision("S1", 1, Arc::default());
-        let other = cdp.track_revision("S2", 1, Arc::default());
+        let tab = cdp.track_revision("S1", "T1", 1, Arc::default());
+        let other = cdp.track_revision("S2", "T2", 1, Arc::default());
         let events_from_browser = [
             ("Page.frameNavigated", json!({"frame": {"loaderId": "A"}})),
             (
@@ -1146,13 +1175,53 @@ mod tests {
         assert_eq!(other.get(), 1);
     }
 
+    #[test]
+    fn a_tab_opens_a_document_until_it_commits_or_stops() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "T", 1, Arc::default());
+        let after = |method: &str, params: Value| {
+            let msg = json!({"sessionId": "S1", "method": method, "params": params});
+            let mut wire = msg.to_string().into_bytes();
+            wire.push(0);
+            read_loop(
+                std::io::Cursor::new(wire),
+                cdp.pending.clone(),
+                events.clone(),
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+            );
+            tab.opening()
+        };
+        let start = |frame: &str, kind: &str| {
+            after(
+                "Page.frameStartedNavigating",
+                json!({"frameId": frame, "navigationType": kind}),
+            )
+        };
+        let stop = |frame: &str| after("Page.frameStoppedLoading", json!({"frameId": frame}));
+        assert!(!start("T", "sameDocument"));
+        assert!(!start("T", "historySameDocument"));
+        assert!(!start("child", "differentDocument"));
+        for kind in ["differentDocument", "reload", "historyDifferentDocument"] {
+            assert!(start("T", kind), "{kind}");
+            assert!(stop("child"), "a subframe's stop says nothing");
+            assert!(!stop("T"));
+        }
+        start("T", "differentDocument");
+        let child = json!({"frame": {"parentId": "T"}});
+        assert!(after("Page.frameNavigated", child));
+        assert!(!after("Page.frameNavigated", json!({"frame": {"id": "T"}})));
+        start("T", "reload");
+        assert!(!after("Inspector.targetCrashed", json!({})));
+    }
+
     /// The reader keeps each session's open dialog, so a subscriber that
     /// lags never loses it, and a new document ends it.
     #[test]
     fn a_dialog_is_open_from_its_opening_to_its_close_or_the_next_document() {
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
-        let tab = cdp.track_revision("S1", 1, Arc::default());
-        let other = cdp.track_revision("S2", 1, Arc::default());
+        let tab = cdp.track_revision("S1", "T1", 1, Arc::default());
+        let other = cdp.track_revision("S2", "T2", 1, Arc::default());
         let (shown, elsewhere) = (tab.dialog(), other.dialog());
         let read = |incoming: &[(&str, Value)]| {
             let mut wire = Vec::new();

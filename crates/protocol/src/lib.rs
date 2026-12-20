@@ -3651,8 +3651,10 @@ pub struct PopupOption {
 /// local file, a script or a page of the browser itself.
 fn is_page_address(url: &str) -> bool {
     url == "about:blank"
-        || url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        || url.split_once("://").is_some_and(|(scheme, rest)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.is_empty()
+                && !rest.starts_with(['/', '?', '#'])
         })
 }
 
@@ -4171,6 +4173,10 @@ pub enum Reply {
         /// Whether the service understands the `right_click` drive input.
         #[serde(default)]
         right_click: bool,
+        /// Whether the tab is loading another page that has not replaced
+        /// this one yet. Chromium holds back input to this one meanwhile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        opening: bool,
     },
     Screenshot {
         png_base64: String,
@@ -5403,6 +5409,8 @@ mod tests {
             "chrome://settings",
             "about:config",
             "https:example.com",
+            "https://",
+            "http:///path",
         ] {
             assert!(open(bad).check().is_err(), "{bad}");
         }
@@ -5445,6 +5453,7 @@ mod tests {
             Reply::WatchedDialog {
                 driving: true,
                 right_click: false,
+                opening: false,
                 ..
             }
         ));

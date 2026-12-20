@@ -1132,6 +1132,20 @@ impl Context for FakeContext {
         self.with_page(tab, |page| page.dialog.clone())
     }
 
+    /// A tab sent to an address that contains `never` waits for it until it
+    /// is sent elsewhere or stopped.
+    async fn opening(&self, tab: &TabId) -> Result<bool> {
+        let Some(log) = &self.log else {
+            return Ok(false);
+        };
+        let lines = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prefixes = ["drive_navigate", "drive_stop"].map(|op| format!("{op} {}", tab.0));
+        let last = lines
+            .iter()
+            .rfind(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)));
+        Ok(last.is_some_and(|line| line.contains("never")))
+    }
+
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
         self.with_page(tab, |page| {
             page.dialog.clone().map(|dialog| (page.dialog_id, dialog))

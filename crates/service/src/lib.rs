@@ -4926,6 +4926,7 @@ impl<E: Engine> Service<E> {
                 dialog: current().await?,
                 driving: false,
                 right_click: true,
+                opening: ws.opening(tab).await.map_err(fail)?,
             });
         }
         let _driving = self.driving.lock().await;
@@ -4972,6 +4973,7 @@ impl<E: Engine> Service<E> {
             dialog,
             driving,
             right_click: true,
+            opening: ws.opening(tab).await.map_err(fail)?,
         })
     }
 

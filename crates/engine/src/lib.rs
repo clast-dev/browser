@@ -1823,6 +1823,13 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// Whether the tab is loading another document that has not replaced its
+    /// page yet. An engine that does not know says it is not.
+    fn opening(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = tab;
+        async { Ok(false) }
+    }
+
     /// The open dialog and its identity for a watched-tab driver.
     fn identified_dialog(
         &self,

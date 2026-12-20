@@ -590,6 +590,25 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
     );
     let refused = agent.navigate(&env.tab, "http://fixture.test/d").await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+
+    // While the server has not answered, the watched state says so.
+    for (input, opening) in [
+        (open("http://fixture.test/never"), true),
+        (DriveInput::Stop, false),
+    ] {
+        driver.drive(&env.session, &env.tab, input).await.unwrap();
+        let state = driver.watched_dialog(&env.session, &env.tab).await;
+        assert_eq!(state.unwrap().opening, opening);
+    }
+
+    // A reload takes the tab as well.
+    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .drive(&env.session, &env.tab, DriveInput::Reload)
+        .await
+        .unwrap();
+    let refused = agent.navigate(&env.tab, "http://fixture.test/d").await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
 }
 
 // #14: typing, shortcuts and the clipboard in a driven tab.

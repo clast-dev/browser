@@ -1934,8 +1934,9 @@ take the tab and do not wait for the page either. `navigate` opens only `http`
 and `https` addresses and `about:blank`, and waits up to a second, so that a
 load that fails at once (an unknown host, say) answers `navigation_failed`.
 `stop` stops the loading; like `move` it only continues a drive. Until a
-server answers, Chromium holds back input to the page before, so a client
-should send it none meanwhile. Chromium's screencast stays at CSS size, so at a
+server answers, Chromium holds back input to the page before, and what is
+sent after that input waits with it. `watched_dialog` answers `opening` during
+that time: send the page no input then. Chromium's screencast stays at CSS size, so at a
 scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
 2×, and a viewport over 1920 CSS px at 2× is scaled down to fit 3840 px. While
 the button is down the stream sends the screencast's 1× frames instead,

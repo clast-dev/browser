@@ -81,6 +81,7 @@ impl<C: Context> Context for Ctx<C> {
         dialog(tab: &TabId) -> Option<Dialog>;
         answer_dialog(tab: &TabId, accept: bool, text: Option<&str>) -> ();
         identified_dialog(tab: &TabId) -> Option<(u64, Dialog)>;
+        opening(tab: &TabId) -> bool;
         answer_identified_dialog(tab: &TabId, id: u64, accept: bool, text: Option<&str>) -> ();
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();

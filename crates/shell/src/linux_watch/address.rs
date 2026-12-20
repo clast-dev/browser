@@ -1,8 +1,6 @@
 //! The watched tab's address bar: its address, the history buttons and
 //! reload, for the person while they control the tab.
 
-use std::time::{Duration, Instant};
-
 use clast_browser_sdk::{DriveInput, Error};
 use gpui::{
     ClipboardItem, Context, CursorStyle, Keystroke, Pixels, Window, div, prelude::*, px, rgb,
@@ -21,26 +19,13 @@ const PADDING: Pixels = px(12.);
 /// An address longer than this shows cut off and starts an empty edit.
 const MAX_ADDRESS: usize = 2048;
 
-/// A load the server has not answered after this long is stopped.
-const OPENING: Duration = Duration::from_secs(30);
-
 #[derive(Default)]
 pub(super) struct AddressBar {
     edit: Option<LineEdit>,
     /// Why the tab did not go where the person sent it.
     error: Option<String>,
-    opening: Option<Opening>,
-}
-
-/// A load of which the tab shows nothing yet. Chromium holds back input to
-/// the page before until the server answers, and everything sent after that
-/// input waits too. So the window sends the page none, which leaves Hand back,
-/// Stop and another address free to go out.
-struct Opening {
-    host: String,
-    since: Instant,
-    /// The document shown when it began.
-    revision: u64,
+    /// How many loads the person asked for, to tell which of them failed.
+    loads: u64,
 }
 
 impl AddressBar {
@@ -58,29 +43,22 @@ impl AddressBar {
         self.error.as_deref()
     }
 
-    /// "Opening example.com…", until the tab shows the page.
-    pub(super) fn opening(&self) -> Option<String> {
-        self.opening
-            .as_ref()
-            .map(|opening| format!("Opening {}…", opening.host))
+    /// The edit and the notice go; what the count says stays true.
+    pub(super) fn reset(&mut self) {
+        self.edit = None;
+        self.error = None;
     }
 
-    pub(super) fn failed(&mut self, error: String) {
-        self.opening = None;
-        self.error = Some(error);
+    /// Load `id` failed: the notice says why, unless the person has asked
+    /// for another one since.
+    pub(super) fn failed(&mut self, (id, error): &(u64, String)) {
+        if *id == self.loads {
+            self.error = Some(error.clone());
+        }
     }
 
     pub(super) fn clear_error(&mut self) {
         self.error = None;
-    }
-
-    pub(super) fn is_opening(&self) -> bool {
-        self.opening.is_some()
-    }
-
-    /// The tab shows its document `revision`.
-    pub(super) fn shows(&mut self, revision: u64) {
-        self.opening.take_if(|opening| opening.revision != revision);
     }
 }
 
@@ -103,12 +81,6 @@ pub(super) fn shortcut(stroke: &Keystroke) -> Option<Shortcut> {
         ("right", false, true) => Some(Shortcut::Go(DriveInput::Forward)),
         _ => None,
     }
-}
-
-/// Whether a load of `to` from `from` only moves within the document.
-fn same_document(from: &str, to: &str) -> bool {
-    let page = |url: &str| url.split('#').next().map(str::to_owned);
-    to.contains('#') && page(from) == page(to)
 }
 
 /// Why `input` did not leave the page, for the person.
@@ -195,46 +167,21 @@ impl WatchWindow {
         self.stop_editing_address(cx);
         self.compose(Composer::unmark, cx);
         self.close_popup(cx);
-        self.address_bar.opening = None;
         self.address_bar.error = None;
-        let url = match &input {
-            DriveInput::Navigate { url } => Some(url.as_str()),
-            DriveInput::Reload => Some(self.address()),
-            // A step through the history may stay in the document.
-            _ => None,
-        };
-        if let (Some(url), Some(frame)) = (url, &self.frame)
-            && (input == DriveInput::Reload || !same_document(&frame.url, url))
-        {
-            let since = Instant::now();
-            self.address_bar.opening = Some(Opening {
-                host: host(url),
-                since,
-                revision: frame.revision,
-            });
-            cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(OPENING).await;
-                let _ = view.update(cx, |view, cx| {
-                    if let Some(opening) = &view.address_bar.opening
-                        && opening.since == since
-                    {
-                        let error = format!("{} did not answer.", opening.host);
-                        view.stop_loading(cx);
-                        view.address_bar.failed(error);
-                    }
-                });
-            })
-            .detach();
-        }
-        self.send.send(Command::Input(input)).ok();
+        self.address_bar.loads += 1;
+        self.send_load(input);
         cx.notify();
     }
 
-    pub(super) fn stop_loading(&mut self, cx: &mut Context<Self>) {
-        if self.can_drive() && self.address_bar.opening.take().is_some() {
-            self.send.send(Command::Input(DriveInput::Stop)).ok();
-            cx.notify();
+    pub(super) fn stop_loading(&mut self) {
+        if self.can_drive() && self.control.opening {
+            self.send_load(DriveInput::Stop);
         }
+    }
+
+    fn send_load(&self, input: DriveInput) {
+        let id = self.address_bar.loads;
+        self.send.send(Command::Load { id, input }).ok();
     }
 
     fn submit_address(&mut self, cx: &mut Context<Self>) {
@@ -312,7 +259,7 @@ impl WatchWindow {
         let buttons = [
             ("back", "←", DriveInput::Back),
             ("forward", "→", DriveInput::Forward),
-            if self.address_bar.is_opening() {
+            if self.control.opening {
                 ("stop", "✕", DriveInput::Stop)
             } else {
                 ("reload", "↻", DriveInput::Reload)
@@ -334,7 +281,7 @@ impl WatchWindow {
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(0x375d8c)))
                         .on_click(cx.listener(move |view, _, _, cx| match &input {
-                            DriveInput::Stop => view.stop_loading(cx),
+                            DriveInput::Stop => view.stop_loading(),
                             input => view.go(input.clone(), cx),
                         }))
                 })
@@ -438,28 +385,17 @@ mod tests {
     }
 
     #[test]
-    fn opening_lasts_until_the_tab_shows_another_document() {
+    fn only_the_newest_loads_failure_shows() {
         let mut bar = AddressBar {
-            opening: Some(Opening {
-                host: host("https://user@example.com:8443/a"),
-                since: Instant::now(),
-                revision: 4,
-            }),
+            loads: 2,
             ..Default::default()
         };
-        bar.shows(4);
-        assert_eq!(bar.opening().as_deref(), Some("Opening example.com:8443…"));
-        bar.shows(5);
-        assert_eq!(bar.opening(), None);
-    }
-
-    #[test]
-    fn only_a_fragment_of_the_same_page_stays_in_the_document() {
-        assert!(same_document("http://a/b?c", "http://a/b?c#d"));
-        assert!(same_document("http://a/b#c", "http://a/b#d"));
-        assert!(!same_document("http://a/b#c", "http://a/b"));
-        assert!(!same_document("http://a/b", "http://a/b"));
-        assert!(!same_document("http://a/b", "http://a/c#d"));
+        bar.failed(&(1, "Could not find a.test.".into()));
+        assert_eq!(bar.error(), None);
+        bar.failed(&(2, "Could not find b.test.".into()));
+        assert_eq!(bar.error(), Some("Could not find b.test."));
+        bar.reset();
+        assert_eq!((bar.error(), bar.loads), (None, 2));
     }
 
     #[test]

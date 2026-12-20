@@ -162,6 +162,10 @@ pub struct WatchedDialogState {
     /// The service accepts the right-click input on the wire. An engine
     /// without Drive support still refuses it with `Unsupported`.
     pub right_click: bool,
+    /// The tab is loading another page that has not replaced this one yet:
+    /// input to this one, and what is sent after it, waits until then.
+    /// False from a service that does not say.
+    pub opening: bool,
 }
 
 pub use clast_browser_protocol::{
@@ -1392,10 +1396,12 @@ impl Client {
                 dialog,
                 driving,
                 right_click,
+                opening,
             }) => Ok(WatchedDialogState {
                 dialog,
                 driving,
                 right_click,
+                opening,
             }),
             Ok(other) => Err(unexpected(other)),
             Err(Error::Rejected(body))

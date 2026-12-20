@@ -135,7 +135,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     match frame {
                                         Feed::Waiting => {}
                                         Feed::Frame(frame) => {
-                                            view.address_bar.shows(frame.revision);
                                             if let Some(previous) = view.frame.replace(frame) {
                                                 cx.drop_image(previous.image, Some(window));
                                             }
@@ -147,7 +146,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             view.press = None;
                                             view.prompt = None;
                                             view.popup = None;
-                                            view.address_bar = AddressBar::default();
+                                            view.address_bar.reset();
                                             view.ended = Some(message);
                                         }
                                     }
@@ -276,6 +275,11 @@ enum Command {
         text: Option<String>,
     },
     Input(DriveInput),
+    /// Sends the tab to another page, or stops that. `id` counts the loads.
+    Load {
+        id: u64,
+        input: DriveInput,
+    },
     /// The window closed this popup: input is the page's again.
     ClosePopup(u64),
     /// `after_copy`, here and on a paste: an earlier copy was still running.
@@ -320,9 +324,13 @@ struct Control {
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
     popup: Option<Arc<Popup>>,
-    /// How often the tab did not go to another page, and why the last time.
-    /// The count tells the same failure twice apart.
-    navigation_failure: (u64, String),
+    /// The tab waits for another page. Chromium holds back input to this one
+    /// until the server answers, and everything sent after that input waits
+    /// too. So the page gets none, which leaves Hand back, Stop and another
+    /// address free to go out.
+    opening: bool,
+    /// The load that failed last, and why.
+    load_failure: Option<(u64, String)>,
     error: Option<String>,
     /// The error answers the person or says why control ended: a later
     /// dialog poll that succeeds does not clear it.
@@ -334,6 +342,8 @@ impl Control {
     fn update_dialog(&mut self, next: WatchedDialogState) {
         self.driving = next.driving;
         self.right_click = next.right_click;
+        // A page asking whether to leave is not left yet.
+        self.opening = next.driving && next.opening && next.dialog.is_none();
         self.dialog = next.dialog;
         if !self.driving || self.dialog.is_some() {
             self.cursor = PageCursor::Arrow;
@@ -403,6 +413,7 @@ async fn drive(
             let refresh = matches!(command, Command::RefreshDialog);
             let answer = matches!(command, Command::Answer { .. });
             let changes_control = matches!(command, Command::TakeControl | Command::HandBack);
+            let loads = matches!(command, Command::Load { .. });
             let run = async {
                 match command {
                     Command::RefreshDialog => {
@@ -445,29 +456,13 @@ async fn drive(
                     }
                     Command::Input(input) => {
                         if let Some(client) = page_driver(&mut client, &state)
+                            // A release ends a press from before the load.
+                            && (!state.opening || matches!(input, DriveInput::Up { .. }))
                             && open_popup.admits(&input)
                             && (state.popup.is_none() || passes_open_popup(&input))
                         {
                             open_popup.sending(&input);
                             match input {
-                                DriveInput::Back
-                                | DriveInput::Forward
-                                | DriveInput::Navigate { .. }
-                                | DriveInput::Reload
-                                | DriveInput::Stop => {
-                                    match client.drive(&session, &tab, input.clone()).await {
-                                        Err(error)
-                                            if error.code()
-                                                == Some(ErrorCode::NavigationFailed) =>
-                                        {
-                                            state.navigation_failure = (
-                                                state.navigation_failure.0 + 1,
-                                                address::failure(&input, &error),
-                                            );
-                                        }
-                                        sent => sent?,
-                                    }
-                                }
                                 DriveInput::RightClick { .. } if !state.right_click => {
                                     state.right_click_notice = true;
                                 }
@@ -508,14 +503,28 @@ async fn drive(
                             }
                         }
                     }
+                    Command::Load { id, input } => {
+                        // A popup the window has not shown yet goes too.
+                        open_popup.close();
+                        pressed_popup = None;
+                        if let Some(client) = page_driver(&mut client, &state) {
+                            match client.drive(&session, &tab, input.clone()).await {
+                                Err(error) if error.code() == Some(ErrorCode::NavigationFailed) => {
+                                    state.load_failure =
+                                        Some((id, address::failure(&input, &error)));
+                                }
+                                sent => sent?,
+                            }
+                        }
+                    }
                     Command::ClosePopup(id) => {
                         if open_popup.id() == Some(id) {
                             open_popup.close();
                         }
                     }
                     Command::Copy { cut, after_copy } => {
-                        let page =
-                            page_driver(&mut client, &state).filter(|_| state.popup.is_none());
+                        let page = page_driver(&mut client, &state)
+                            .filter(|_| state.popup.is_none() && !state.opening);
                         let result = match page {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
@@ -533,6 +542,7 @@ async fn drive(
                     } => {
                         if let Some(client) = page_driver(&mut client, &state)
                             && state.popup.is_none()
+                            && !state.opening
                             && let Some(text) =
                                 paste_text(fallback, after_copy, last_copy.as_deref())
                         {
@@ -554,7 +564,7 @@ async fn drive(
             let mut reread = false;
             let (mut error, disconnect) = match result {
                 Ok(Ok(())) => {
-                    reread = changes_control && !legacy;
+                    reread = (changes_control || loads) && !legacy;
                     (None, false)
                 }
                 Ok(Err(error))
@@ -574,7 +584,7 @@ async fn drive(
                     )
                 }
                 // A service from before the address bar does not know its input.
-                Ok(Err(Error::Rejected(body))) if body.code == ErrorCode::BadRequest => (
+                Ok(Err(Error::Rejected(body))) if loads && body.code == ErrorCode::BadRequest => (
                     Some("Update the browser service to use the address bar.".into()),
                     true,
                 ),
@@ -612,6 +622,7 @@ async fn drive(
             }
             if !state.driving {
                 last_copy = None;
+                state.opening = false;
             }
             if !state.driving || state.dialog.is_some() {
                 open_popup.close();
@@ -713,7 +724,7 @@ impl WatchWindow {
 
     /// Whether the person's input goes to the page.
     fn can_reach_page(&self) -> bool {
-        self.can_drive() && !self.address_bar.is_opening()
+        self.can_drive() && !self.control.opening
     }
 
     fn can_answer(&self) -> bool {
@@ -823,10 +834,11 @@ impl WatchWindow {
             control.driving && self.ended.is_none(),
         );
         if !control.driving || control.dialog.is_some() {
-            self.address_bar = AddressBar::default();
-        } else if control.navigation_failure.0 != self.control.navigation_failure.0 {
-            self.address_bar
-                .failed(control.navigation_failure.1.clone());
+            self.address_bar.reset();
+        } else if let Some(failure) = &control.load_failure
+            && control.load_failure != self.control.load_failure
+        {
+            self.address_bar.failed(failure);
         }
         self.track_popup(&control, window);
         self.control = control;
@@ -1297,16 +1309,14 @@ impl Render for WatchWindow {
         }
         let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
         let status = match &self.pending {
-            _ if ended => "Watch ended".into(),
-            _ if !live => "Connecting…".into(),
-            Some(Pending::Answer) => "Answering the page dialog…".into(),
-            Some(Pending::HandBack) => "Handing back…".into(),
-            Some(Pending::TakeControl) => "Taking control…".into(),
-            None if driving => self
-                .address_bar
-                .opening()
-                .unwrap_or_else(|| "Human control".into()),
-            None => "Agent control".into(),
+            _ if ended => "Watch ended",
+            _ if !live => "Connecting…",
+            Some(Pending::Answer) => "Answering the page dialog…",
+            Some(Pending::HandBack) => "Handing back…",
+            Some(Pending::TakeControl) => "Taking control…",
+            None if self.control.opening => "Opening the page…",
+            None if driving => "Human control",
+            None => "Agent control",
         };
         let notice = self
             .ended
@@ -1351,7 +1361,7 @@ impl Render for WatchWindow {
                                 {
                                     view.pending = Some(pending);
                                     view.popup = None;
-                                    view.address_bar = AddressBar::default();
+                                    view.address_bar.reset();
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
@@ -1435,8 +1445,8 @@ impl Render for WatchWindow {
                     cx.stop_propagation();
                     return;
                 }
-                if view.address_bar.is_opening() && event.keystroke.key == "escape" {
-                    view.stop_loading(cx);
+                if view.control.opening && event.keystroke.key == "escape" {
+                    view.stop_loading();
                     cx.stop_propagation();
                     return;
                 }
