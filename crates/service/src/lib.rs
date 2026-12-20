@@ -2958,6 +2958,14 @@ impl<E: Engine> Service<E> {
                 return (started(startup).await.map(|()| reply), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::ListSessionTabs { session }) => {
+                let entry = match self.find_session(&session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                return Box::pin(self.run_op(&grant, conn, Op::ListTabs, dispatched)).await;
+            }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
@@ -3143,6 +3151,7 @@ impl<E: Engine> Service<E> {
             (
                 Grant::Workspace(..),
                 Op::ListSessions
+                | Op::ListSessionTabs { .. }
                 | Op::EndSession { .. }
                 | Op::CancelEnd { .. }
                 | Op::ReviveSession { .. }
@@ -3814,6 +3823,7 @@ impl<E: Engine> Service<E> {
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
+            | Op::ListSessionTabs { .. }
             | Op::Watch { .. }
             | Op::WatchClip { .. }
             | Op::AttachProfile
@@ -8587,6 +8597,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
@@ -8693,6 +8704,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
@@ -8776,6 +8788,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile

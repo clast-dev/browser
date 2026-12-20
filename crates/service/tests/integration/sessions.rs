@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::fake::{FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{
     BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
 };
@@ -128,6 +128,56 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
 
     drop(second);
     env.agents(&explicit.workspace, 1).await;
+}
+
+#[tokio::test]
+async fn only_the_owner_lists_open_tabs_in_a_session() {
+    let mut env = start().await;
+    let grant = env.owner.create_workspace().await.unwrap();
+    let other = env.owner.create_workspace().await.unwrap();
+    let id = grant.workspace.as_str();
+    let mut agent = env.agent(&grant).await;
+    let mut other_agent = env.agent(&other).await;
+    let mut host = Client::connect(&env.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let first = agent.open_tab(None).await.unwrap();
+    let closed = agent.open_tab(None).await.unwrap();
+    let last_url = "https://fixture.test/last";
+    let last = agent.open_tab(Some(last_url)).await.unwrap();
+    let first_url = "https://fixture.test/first";
+    agent.navigate(&first, first_url).await.unwrap();
+    agent.close_tab(&closed).await.unwrap();
+    other_agent
+        .open_tab(Some("https://fixture.test/other"))
+        .await
+        .unwrap();
+
+    let tabs = env.owner.session_tabs(id).await.unwrap();
+    let listed: Vec<_> = tabs
+        .iter()
+        .map(|t| (&t.tab, t.url.as_str(), t.title.text.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (&first, first_url, FAKE_TITLE),
+            (&last, last_url, FAKE_TITLE)
+        ]
+    );
+    assert!(tabs[0].can_go_back);
+    assert!(!tabs[1].can_go_back);
+
+    assert_eq!(code(agent.session_tabs(id).await), ErrorCode::Forbidden);
+    assert_eq!(
+        code(other_agent.session_tabs(id).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(code(host.session_tabs(id).await), ErrorCode::Forbidden);
+    assert_eq!(
+        code(env.owner.session_tabs("w99").await),
+        ErrorCode::UnknownSession
+    );
 }
 
 #[tokio::test]

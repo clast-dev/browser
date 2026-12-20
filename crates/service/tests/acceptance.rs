@@ -3676,6 +3676,15 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     let tabs = ws.list_tabs().await.unwrap();
     assert_eq!(tabs.len(), 1);
     assert_eq!((&tabs[0].tab, tabs[0].url.as_str()), (&tab, url.as_str()));
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let session = owner.list_sessions().await.unwrap().remove(0);
+    let tabs = owner.session_tabs(&session.id).await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!((&tabs[0].tab, tabs[0].url.as_str()), (&tab, url.as_str()));
+    assert_eq!(tabs[0].title.text, "Counter");
+    assert!(service.browsers().is_empty());
     assert_eq!(ws.take_notice(), None, "a sleep is no restart");
     let snap = ws.snapshot(&tab).await.unwrap().content.text;
     assert!(snap.contains(r#"heading "Count: 0""#), "{snap}");

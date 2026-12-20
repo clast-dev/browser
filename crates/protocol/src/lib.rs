@@ -1481,6 +1481,11 @@ pub enum Op {
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
     ListSessions,
+    /// Owner only: one session's open tabs as [`Reply::Tabs`], in the
+    /// order they were opened. Does not start or wake its browser.
+    ListSessionTabs {
+        session: String,
+    },
     /// Owner only: the UTC days with journal entries for each session.
     JournalList,
     /// Owner only: a page of one session's journal, oldest first.

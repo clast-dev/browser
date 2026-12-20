@@ -396,7 +396,8 @@ impl Screenshot {
     }
 }
 
-/// One open tab from [`Client::list_tabs`]. The title is page text.
+/// One open tab from [`Client::list_tabs`] or [`Client::session_tabs`].
+/// The title is page text.
 #[derive(Debug, Clone)]
 pub struct TabSummary {
     pub tab: Tab,
@@ -1207,7 +1208,20 @@ impl Client {
 
     /// The workspace's open tabs, in the order they were opened.
     pub async fn list_tabs(&mut self) -> Result<Vec<TabSummary>> {
-        match self.request(Op::ListTabs).await? {
+        self.request_tabs(Op::ListTabs).await
+    }
+
+    /// One session's open tabs, in the order they were opened. Owner only.
+    /// Does not start or wake its browser.
+    pub async fn session_tabs(&mut self, session: &str) -> Result<Vec<TabSummary>> {
+        self.request_tabs(Op::ListSessionTabs {
+            session: session.to_owned(),
+        })
+        .await
+    }
+
+    async fn request_tabs(&mut self, op: Op) -> Result<Vec<TabSummary>> {
+        match self.request(op).await? {
             Reply::Tabs { tabs } => Ok(tabs
                 .into_iter()
                 .map(|t| TabSummary {
