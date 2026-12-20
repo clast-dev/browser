@@ -144,7 +144,7 @@ class CompareTests(unittest.TestCase):
         self.assertIn("repetition 1: test failure", report)
         self.assertNotIn("-50.0%", report)
 
-    def test_report_requires_matching_renderers_and_throughput_for_all_deltas(self):
+    def test_report_requires_matching_renderers_and_comparable_work_for_resource_deltas(self):
         data = self.report_data()
         contender = data["repetitions"][1]
         flow = contender["sessions"][0]["workflows"][0]
@@ -155,7 +155,12 @@ class CompareTests(unittest.TestCase):
         contender["workflows_per_minute"] = 110
         self.assertIn("-50.0%", render(data))
         contender["workflows_per_minute"] = 111
-        self.assertNotIn("%)", render(data))
+        row = next(line for line in render(data).splitlines() if "| clast-chromium | 1/1 |" in line)
+        peak, settled, cpu, settle_cpu, startup, rate = row.strip("| ").split(" | ")[-6:]
+        for resource in (peak, settled, cpu, settle_cpu):
+            self.assertNotIn("%", resource)
+        self.assertIn("(-50.0%)", startup)
+        self.assertIn("(+11.0%)", rate)
 
     def test_report_uses_platform_view_mode_workload_and_engine_from_results(self):
         data = self.report_data()

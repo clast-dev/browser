@@ -111,8 +111,7 @@ temporary state and sockets, and partial artifacts can remain.
   161.0 exposes a 634 px content area with a 720 px headless window on the
   Linux host used for the smoke run. The matrix requests an 806 px outer window through
   `MOZ_HEADLESS_HEIGHT` and checks the actual 720 px content viewport on
-  every fixture load. Clast's MCP footer can label this engine `visible`
-  on Linux. The measured Firefox process identifies itself with `--headless`.
+  every fixture load.
 - The fixture requires a matching viewport and DPR, one correct submission
   per workflow, a session-specific storage marker, a confirmation snapshot
   and a PNG at the expected dimensions. Screenshots are evidence for visual

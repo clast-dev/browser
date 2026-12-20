@@ -81,8 +81,8 @@ def render(data):
             versions = ", ".join(f"{c['id']} {c['version']} ({engine} {c['build']})" for c in contenders)
             lines += [f"## {label} · {engine} · {mode}", "",
                       f"Tools: {versions}. Baseline: {baseline_id or 'none'}.",
-                      "Relative changes require completed work with matched renderers and, where measured, "
-                      "median throughput within 10%.", "",
+                      "Relative changes require completed work with matched renderers. Memory and CPU changes also "
+                      "require median throughput within 10%, where measured.", "",
                       "| Scenario | Tool | Trials passed | Workflows passed | Errors | Timeouts | Peak MiB | Settled MiB | Total CPU s | Settle CPU s | Startup ms | Workflows/min |",
                       "|---|---|---|---:|---:|---:|---|---|---|---|---|---|"]
             steps, workflows = [], []
@@ -105,14 +105,14 @@ def render(data):
                     comparable_work = ((rate is None and base_rate is None)
                                        or (rate and base_rate and base_rate["median"] > 0
                                            and abs(rate["median"] - base_rate["median"]) <= 0.10 * base_rate["median"]))
-                    paired = (allowed and tool["id"] != baseline_id and comparable_work
-                              and equivalent(rows, base_rows, count)
+                    paired = (allowed and tool["id"] != baseline_id and equivalent(rows, base_rows, count)
                               and tool["build"] == next(c["build"] for c in contenders if c["id"] == baseline_id))
                     values = []
                     for key, scale in metrics:
                         p95 = None if key == "workflows_per_minute" else minimum
+                        delta = paired and (comparable_work or key in ("startup_ms", "workflows_per_minute"))
                         values.append(format_metric(metric(passed, key, scale, p95),
-                                                    metric(base_passed, key, scale, p95) if paired else None))
+                                                    metric(base_passed, key, scale, p95) if delta else None))
                     trials = f"{len(passed)}/{len(rows)}" + (" **Incomplete**" if len(passed) != len(rows) else "")
                     lines.append(f"| {name} | {tool['id']} | {trials} | {done}/{expected} "
                                  f"| {errors} | {timeouts} | " + " | ".join(values) + " |")
