@@ -714,7 +714,7 @@ impl Session {
             tokio::select! {
                 event = self.events.next() => return event?
                     .map(SessionEvent::Browser)
-                    .ok_or_else(|| Error::Protocol("The browser service disconnected.".into())),
+                    .ok_or_else(|| Error::Protocol(watched_input::SERVICE_STOPPED.into())),
                 completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
                     finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
                     self.start_markers();
