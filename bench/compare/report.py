@@ -33,7 +33,7 @@ def equivalent(rows, baseline, count):
         return False
     return (all(row["status"] == "passed" for row in rows + baseline)
             and {row["repetition"] for row in rows} == {row["repetition"] for row in baseline}
-            and renderers(rows) == renderers(baseline))
+            and renderers(rows) == renderers(baseline) and len(renderers(rows)) <= 1)
 
 
 def metric(rows, key, scale, minimum):

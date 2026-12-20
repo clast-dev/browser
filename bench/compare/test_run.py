@@ -162,6 +162,19 @@ class CompareTests(unittest.TestCase):
         self.assertIn("(-50.0%)", startup)
         self.assertIn("(+11.0%)", rate)
 
+    def test_report_refuses_deltas_when_both_cells_mix_renderers(self):
+        data = self.report_data()
+        for row in data["repetitions"]:
+            row["sessions"][0]["workflows"][0]["receipt"]["observations"].append({"renderer": "other"})
+        self.assertNotIn("%)", render(data))
+
+    def test_report_survives_a_baseline_without_completed_work(self):
+        data = self.report_data()
+        data["repetitions"][0].update(status="failed", successful_workflows=0, workflows_per_minute=0)
+        report = render(data)
+        self.assertIn("**Incomplete**", report)
+        self.assertNotIn("%)", report)
+
     def test_report_uses_platform_view_mode_workload_and_engine_from_results(self):
         data = self.report_data()
         data.update(platform="macos", view_mode="headed", workload_kind="agent")
