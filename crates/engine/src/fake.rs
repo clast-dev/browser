@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
+    Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
     Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine, EngineError,
     FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot, PointFrame,
     Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame,
@@ -410,6 +410,8 @@ pub struct FakeContext {
     log: Option<KeyLog>,
     /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
     shows: bool,
+    /// A [`DrivingEngine`]'s [`Context::changes`]: a navigation raises it.
+    painted: tokio::sync::watch::Sender<u64>,
     /// How many cleanups were refused ([`FakeContext::drive`]).
     refused: std::sync::atomic::AtomicU8,
     /// The id of the last popup a press answered.
@@ -428,6 +430,7 @@ impl Default for FakeContext {
             lifecycle: TabLifecycle::default(),
             log: None,
             shows: false,
+            painted: Default::default(),
             refused: Default::default(),
             popups: Default::default(),
             jar: None,
@@ -845,6 +848,7 @@ impl Context for FakeContext {
             self.with_page(tab, |_| ())?;
             std::future::pending::<()>().await;
         }
+        self.painted.send_modify(|changes| *changes += 1);
         let new_document = self.with_page(tab, |page| {
             let (current, document) = &page.history[page.index];
             // As in Chromium: a URL with a fragment on the same document
@@ -1311,6 +1315,7 @@ impl Context for FakeContext {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Screenshot));
         }
+        self.log(format!("screenshot {}", tab.0));
         Ok(Screenshot {
             png: FAKE_PNG.to_vec(),
             revision: self.with_page(tab, |page| page.revision)?,
@@ -1346,6 +1351,13 @@ impl Context for FakeContext {
             log.lock().unwrap_or_else(|e| e.into_inner()).push(end);
         });
         Ok(stream)
+    }
+
+    async fn changes(&self, _: &TabId) -> Result<Changes> {
+        match self.shows {
+            true => Ok(self.painted.subscribe()),
+            false => Err(EngineError::Unsupported(Capability::Drive)),
+        }
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {

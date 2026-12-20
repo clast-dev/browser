@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::passwords;
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Carried, Chord, CloseReason, ConsoleMessage, Context, Cookie,
-    CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine,
-    EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, Messages,
-    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ConsoleMessage, Context,
+    Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot,
+    Engine, EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located,
+    Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
     Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink,
     SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
     TabLifecycleEvent, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile,
@@ -5147,6 +5147,18 @@ impl Context for ChromiumContext {
         Ok(frames)
     }
 
+    async fn changes(&self, tab: &TabId) -> Result<Changes> {
+        let tab = self.tab(tab).await?;
+        let (sender, changes) = tokio::sync::watch::channel(0);
+        tokio::spawn(count_changes(
+            self.cdp.clone(),
+            Arc::downgrade(&tab.0),
+            tab.target.clone(),
+            sender,
+        ));
+        Ok(changes)
+    }
+
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
         let tab = self.tab(tab).await?;
         let [width, height, ..] = self.viewport_sample(&tab).await?;
@@ -5410,6 +5422,66 @@ async fn stream_frames(
             .await;
         tab.streaming.store(false, Ordering::Relaxed);
     }
+}
+
+/// Raises `sender` each time `target` looks different, until the receiver is
+/// dropped or the tab is gone.
+///
+/// The frames come from a session of its own: Chromium runs one screencast
+/// per session, so the tab's stays free for a recording or a driven stream.
+/// A page that paints nothing sends none. Each screenshot of the tab, anyone's,
+/// makes it paint and send the same picture again: that is no change, or a
+/// watcher that captures on a change would never stop.
+async fn count_changes(
+    cdp: Arc<Cdp>,
+    tab: Weak<Tab>,
+    target: String,
+    sender: tokio::sync::watch::Sender<u64>,
+) {
+    let attach = json!({ "targetId": target, "flatten": true });
+    let Ok(attached) = cdp.call(None, "Target.attachToTarget", attach).await else {
+        return;
+    };
+    let Ok(session) = str_field(&attached, "sessionId") else {
+        return;
+    };
+    // Routed before the screencast starts, so the first frame is kept.
+    let mut routed = cdp.route(&session, "Page.screencastFrame");
+    let params = json!({
+        "format": "jpeg",
+        "quality": RECORDING_QUALITY,
+        "maxWidth": STREAM_MAX_SIDE,
+        "maxHeight": STREAM_MAX_SIDE,
+    });
+    let started = cdp.call(Some(&session), "Page.startScreencast", params);
+    if started.await.is_ok() {
+        let mut last = None;
+        loop {
+            let frame = tokio::select! {
+                Some(frame) = routed.rx.recv() => frame,
+                () = sender.closed() => break,
+                // No frame says that the tab was unloaded.
+                () = tokio::time::sleep(Duration::from_secs(1)) => match tab.strong_count() {
+                    0 => break,
+                    _ => continue,
+                },
+            };
+            let data = frame.get("data").and_then(Value::as_str);
+            if data != last.as_deref() {
+                last = data.map(str::to_owned);
+                sender.send_modify(|changes| *changes += 1);
+            }
+            if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
+                cdp.send_and_forget(
+                    Some(&session),
+                    "Page.screencastFrameAck",
+                    json!({ "sessionId": id }),
+                );
+            }
+        }
+    }
+    let detach = json!({ "sessionId": session });
+    let _ = cdp.call(None, "Target.detachFromTarget", detach).await;
 }
 
 /// How soon after a capture that showed nothing new a screencast frame is

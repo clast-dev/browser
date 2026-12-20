@@ -491,6 +491,27 @@ async fn disconnecting_the_driver_releases_control() {
 }
 
 #[tokio::test]
+async fn watching_a_page_that_stays_the_same_takes_no_screenshots_until_it_changes() {
+    let env = start().await;
+    let mut watch = env.watch(&env.tab).await;
+    frame(&mut watch).await;
+    let shots = || env.lines("screenshot t1").len();
+    // The watch settles once a tick finds nothing new.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let settled = shots();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(shots(), settled, "five ticks of a still page");
+    // It looks for itself from time to time.
+    until(&env, |_| shots() > settled).await;
+
+    let before = shots();
+    let url = "http://fixture.test/b";
+    env.agent().await.navigate(&env.tab, url).await.unwrap();
+    assert_eq!(frame(&mut watch).await.url.as_deref(), Some(url));
+    assert!(shots() > before);
+}
+
+#[tokio::test]
 async fn bad_input_and_agents_are_refused_before_any_takeover() {
     let env = start().await;
     let mut driver = env.owner().await;

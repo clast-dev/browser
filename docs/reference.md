@@ -449,8 +449,11 @@ A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
 closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
 session does not settle. A hosted session's tabs are already visible in its
-app: watching one is `unsupported`. Polling a screenshot at 5 fps costs the
-browser about 10% of a core on an animating 1280×800 page.
+app: watching one is `unsupported`. A Chromium tab is captured only after it
+paints something new, which a screencast of the watch's own reports, and at
+least every 2 seconds: a still page costs the browser about 1% of a core.
+While the page keeps changing, the watch captures at each tick, about 10% of
+a core on an animating 1280×800 page at 5 fps.
 
 ### Agent audit log
 
