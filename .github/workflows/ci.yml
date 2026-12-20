@@ -53,6 +53,13 @@ jobs:
             .browser-cache
           key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
 
+      # The Linux window builds against these (CONTRIBUTING.md).
+      - name: Linux window libraries
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libfontconfig-dev libxkbcommon-dev
+
       # `--all-targets` skips the `test = false` window programs.
       - name: Format and lint
         run: |
