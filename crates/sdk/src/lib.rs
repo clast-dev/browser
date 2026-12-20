@@ -37,6 +37,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+pub use clast_browser_protocol::WatchedDialog;
 pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
@@ -152,6 +153,13 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A watched tab's open dialog and whether this client can answer it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchedDialogState {
+    pub dialog: Option<WatchedDialog>,
+    pub driving: bool,
+}
 
 pub use clast_browser_protocol::{
     MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNK, MAX_UPLOAD_FILES, MAX_UPLOAD_STAGED,
@@ -1331,6 +1339,68 @@ impl Client {
             popups: false,
         };
         self.done(op).await
+    }
+
+    /// Owner only: the dialog open in a watched tab, even before takeover.
+    /// A service without support for this operation answers
+    /// [`ErrorCode::Unsupported`] and closes the connection.
+    pub async fn watched_dialog(&mut self, session: &str, tab: &Tab) -> Result<WatchedDialogState> {
+        self.request_watched_dialog(session, tab, None).await
+    }
+
+    /// Answers the identified dialog from the connection driving the tab
+    /// and returns the dialog now open, if any. An answer to a closed or
+    /// replaced dialog fails with [`ErrorCode::NoDialog`].
+    pub async fn answer_watched_dialog(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        dialog_id: u64,
+        accept: bool,
+        text: Option<String>,
+    ) -> Result<WatchedDialogState> {
+        self.request_watched_dialog(
+            session,
+            tab,
+            Some(clast_browser_protocol::WatchedDialogAnswer {
+                id: dialog_id,
+                accept,
+                text,
+            }),
+        )
+        .await
+    }
+
+    async fn request_watched_dialog(
+        &mut self,
+        session: &str,
+        tab: &Tab,
+        answer: Option<clast_browser_protocol::WatchedDialogAnswer>,
+    ) -> Result<WatchedDialogState> {
+        let reply = self
+            .request(Op::WatchedDialog {
+                session: session.to_owned(),
+                tab: tab.0.clone(),
+                answer,
+            })
+            .await;
+        match reply {
+            Ok(Reply::WatchedDialog { dialog, driving }) => {
+                Ok(WatchedDialogState { dialog, driving })
+            }
+            Ok(other) => Err(unexpected(other)),
+            Err(Error::Rejected(body))
+                if body.code == ErrorCode::BadRequest
+                    && body.message.contains("unknown variant `watched_dialog`") =>
+            {
+                Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Unsupported,
+                    message: "Update the browser service to show dialogs in the watched tab."
+                        .into(),
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Owner only: [`Client::drive`] for a client that shows the page's
@@ -3433,6 +3503,37 @@ mod tests {
             .await
             .unwrap();
         assert!(client.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watched_dialog_requires_a_service_that_knows_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            let send = |message| format!("{}\n", serde_json::to_string(&message).unwrap());
+            let welcome = ServerMessage::Welcome { role: Role::Owner };
+            write.write_all(send(welcome).as_bytes()).await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let rejected = ServerMessage::Rejected {
+                error: ErrorBody {
+                    code: ErrorCode::BadRequest,
+                    message: "unknown variant `watched_dialog`".into(),
+                },
+            };
+            write.write_all(send(rejected).as_bytes()).await.unwrap();
+        });
+        let mut client = Client::connect(&socket, "owner").await.unwrap();
+        let refused = client
+            .watched_dialog("session", &Tab("t1".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
+        server.await.unwrap();
     }
 
     /// #21: a service from before own spaces ignores `own_space` and would

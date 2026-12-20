@@ -25,13 +25,24 @@
   <output id="saved">Saved: —</output>
   <output id="geometry"></output>
 </header>
-<main id="rows"></main>
+<main id="rows">
+  <section>
+    <h2>Page dialogs</h2>
+    <button id="alert">Alert</button>
+    <button id="confirm">Confirm</button>
+    <button id="prompt">Prompt</button>
+    <button id="timer">Confirm after 2 seconds</button>
+    <button id="leave">Open leave-page dialog</button>
+    <output id="answer" aria-live="polite">Answer: —</output>
+  </section>
+</main>
 <script>
   const marker = document.querySelector('#marker');
   const message = document.querySelector('#message');
   const saved = document.querySelector('#saved');
   const geometry = document.querySelector('#geometry');
   const rows = document.querySelector('#rows');
+  const answer = document.querySelector('#answer');
   let animated = false;
   let typed = 0;
   let frame = 0;
@@ -64,6 +75,40 @@
     animated = !animated;
     if (animated) requestAnimationFrame(animate);
   });
+
+  function showAnswer(value) {
+    answer.textContent = `Answer: ${value}`;
+  }
+  function confirmChange() {
+    showAnswer(confirm('Save the changes?') ? 'Confirmed' : 'Canceled');
+  }
+  document.querySelector('#alert').addEventListener('click', () => {
+    alert('The message is ready.');
+    showAnswer('Alert acknowledged');
+  });
+  document.querySelector('#confirm').addEventListener('click', confirmChange);
+  document.querySelector('#prompt').addEventListener('click', () => {
+    const text = prompt('What should the message say?', 'Grüße');
+    showAnswer(text === null ? 'Canceled' : JSON.stringify(text));
+  });
+  document.querySelector('#timer').addEventListener('click', () => {
+    answer.textContent = 'Waiting for the timer…';
+    setTimeout(confirmChange, 2000);
+  });
+  document.querySelector('#leave').addEventListener('click', () => {
+    window.onbeforeunload = (event) => {
+      event.preventDefault();
+      event.returnValue = true;
+      setTimeout(() => {
+        window.onbeforeunload = null;
+        showAnswer('Stayed on the page');
+      }, 0);
+    };
+    const next = new URL(location.href);
+    next.searchParams.set('left', next.searchParams.get('left') === '1' ? '2' : '1');
+    location.assign(next);
+  });
+  if (new URLSearchParams(location.search).has('left')) showAnswer('Left the page');
 
   function animate() {
     if (!animated) return;

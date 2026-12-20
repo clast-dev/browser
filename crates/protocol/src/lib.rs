@@ -1372,6 +1372,22 @@ pub struct Dialog {
     pub default_prompt: Option<Untrusted>,
 }
 
+/// The current dialog of a watched tab. The ID distinguishes consecutive
+/// dialogs even when their page text is identical.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchedDialog {
+    pub id: u64,
+    pub dialog: Dialog,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchedDialogAnswer {
+    pub id: u64,
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// A box in viewport CSS pixels, unless the field holding it says
 /// otherwise.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -2033,6 +2049,15 @@ pub enum Op {
     DriveEnd {
         session: String,
         tab: String,
+    },
+    /// Owner only: read the current dialog, including one opened before
+    /// watching. Only the connection driving the tab may also answer.
+    /// A closed or replaced ID answers [`ErrorCode::NoDialog`].
+    WatchedDialog {
+        session: String,
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<WatchedDialogAnswer>,
     },
     /// Owner only: registers this connection as the profile host, the app
     /// whose windows share the person's one persistent browser profile.
@@ -4107,6 +4132,12 @@ pub enum Reply {
     /// that need the blocked page fail with [`ErrorCode::DialogOpen`].
     DialogOpen {
         dialog: Dialog,
+    },
+    /// The current dialog after [`Op::WatchedDialog`], if one is open.
+    WatchedDialog {
+        dialog: Option<WatchedDialog>,
+        /// Whether this connection currently drives the tab.
+        driving: bool,
     },
     Screenshot {
         png_base64: String,

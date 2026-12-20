@@ -80,6 +80,8 @@ impl<C: Context> Context for Ctx<C> {
         pointer(tab: &TabId, r: &str, pointer: &Pointer, frame: PointFrame) -> ();
         dialog(tab: &TabId) -> Option<Dialog>;
         answer_dialog(tab: &TabId, accept: bool, text: Option<&str>) -> ();
+        identified_dialog(tab: &TabId) -> Option<(u64, Dialog)>;
+        answer_identified_dialog(tab: &TabId, id: u64, accept: bool, text: Option<&str>) -> ();
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();
         release_keys(tab: &TabId) -> ();

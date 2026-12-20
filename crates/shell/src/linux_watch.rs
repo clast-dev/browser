@@ -1,23 +1,38 @@
 //! One watched Chromium tab in a native Wayland window.
 
-use std::{cell::RefCell, io::ErrorKind, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    io::ErrorKind,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use clast_browser_sdk::{DRIVE_KEYS, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab};
+use clast_browser_sdk::{
+    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
+    WatchedDialog, WatchedDialogState,
+};
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, SvgRenderer, UTF16Selection,
-    Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas, div, img,
-    prelude::*, px, rgb, size,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SvgRenderer,
+    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas,
+    div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+use crate::watched_input::dialogs::{
+    DialogInput, DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, dialog_origin,
+    prompt_for, visible_char,
+};
 use crate::watched_input::{
     Composer, PageCursor, ended_message, merge, page_point, page_point_clamped,
 };
 
 const BAR: Pixels = px(42.0);
+const DIALOG_LINE_HEIGHT: Pixels = px(20.);
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -97,13 +112,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         view.copied(text, cx);
                                     }
                                     if view.control.transition != control.transition {
-                                        view.pending = false;
+                                        view.pending = None;
                                     }
-                                    view.control = control;
-                                    if !view.control.driving {
-                                        view.press = None;
-                                        view.composer.cancel();
-                                    }
+                                    view.update_control(control);
                                     cx.notify();
                                 }).is_err() {
                                     break;
@@ -120,8 +131,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                         Feed::Ended(message) => {
-                                            view.send.send(Command::HandBack).ok();
+                                            view.send.send(Command::Stop).ok();
                                             view.composer.cancel();
+                                            view.press = None;
+                                            view.prompt = None;
                                             view.ended = Some(message);
                                         }
                                     }
@@ -141,9 +154,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     frame: None,
                     ended: None,
                     control: Control::default(),
-                    pending: false,
+                    pending: None,
                     press: None,
                     composer: Composer::default(),
+                    prompt: None,
+                    dialog_input: DialogInput::default(),
+                    message_scroll: ScrollHandle::new(),
+                    page_bounds: Cell::default(),
                     copies_pending: 0,
                     send,
                 }
@@ -199,10 +216,15 @@ async fn read_frames(
     updates: watch::Sender<Feed>,
 ) {
     let result = async {
-        let mut watch = endpoint
-            .watch(&session, &tab)
-            .await
-            .map_err(|error| watch_ended(&error))?;
+        let mut watch = loop {
+            match endpoint.watch(&session, &tab).await {
+                Ok(watch) => break watch,
+                // Chromium cannot take a first frame while a dialog blocks
+                // the page. The control connection can show and answer it.
+                Err(error) if is_dialog_open(&error) => tokio::time::sleep(DIALOG_POLL).await,
+                Err(error) => return Err(watch_ended(&error)),
+            }
+        };
         let mut bad = 0;
         while let Some(frame) = watch.next().await.map_err(|error| watch_ended(&error))? {
             let format = match frame.format {
@@ -237,8 +259,15 @@ async fn read_frames(
 
 #[derive(Debug)]
 enum Command {
+    Stop,
+    RefreshDialog,
     TakeControl,
     HandBack,
+    Answer {
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+    },
     Input(DriveInput),
     /// `after_copy`, here and on a paste: an earlier copy was still running.
     Copy {
@@ -261,6 +290,8 @@ fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<
     }
 }
 
+const DIALOG_POLL: Duration = Duration::from_millis(150);
+
 fn paste_text(
     fallback: Option<String>,
     after_copy: bool,
@@ -272,12 +303,34 @@ fn paste_text(
     fallback
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Control {
     driving: bool,
     cursor: PageCursor,
+    dialog: Option<WatchedDialog>,
     error: Option<String>,
+    /// The error answers the person or says why control ended: a later
+    /// dialog poll that succeeds does not clear it.
+    keep_error: bool,
     transition: u64,
+}
+
+impl Control {
+    fn update_dialog(&mut self, next: WatchedDialogState) {
+        self.driving = next.driving;
+        self.dialog = next.dialog;
+        if !self.driving || self.dialog.is_some() {
+            self.cursor = PageCursor::Arrow;
+        }
+    }
+
+    fn update_error(&mut self, error: Option<String>, refresh: bool, was_driving: bool) {
+        if !refresh || !self.keep_error || self.driving {
+            let lost = was_driving && !self.driving;
+            self.keep_error = error.is_some() && (!refresh || lost);
+            self.error = error;
+        }
+    }
 }
 
 async fn drive(
@@ -288,10 +341,21 @@ async fn drive(
     updates: watch::Sender<Control>,
     copied: mpsc::UnboundedSender<Option<String>>,
 ) {
-    let mut driver = None;
+    let mut client = None;
     let mut state = Control::default();
     let mut last_copy = None;
-    while let Some(first) = commands.recv().await {
+    let mut legacy = false;
+    let mut poll = tokio::time::interval(DIALOG_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let first = tokio::select! {
+            biased;
+            _ = poll.tick(), if !legacy => Command::RefreshDialog,
+            command = commands.recv() => match command {
+                Some(command) => command,
+                None => return,
+            },
+        };
         let mut batch = vec![first];
         while let Ok(next) = commands.try_recv() {
             match (batch.last_mut(), next) {
@@ -304,16 +368,28 @@ async fn drive(
             }
         }
         for command in batch {
+            if matches!(command, Command::Stop) {
+                return;
+            }
             let previous = state.clone();
             let limit = match command {
                 Command::TakeControl => Some((30, "Taking control of the tab timed out.")),
                 Command::HandBack => Some((10, "Handing the tab back timed out.")),
+                Command::Answer { .. } => Some((10, "Answering the page dialog timed out.")),
+                Command::RefreshDialog => Some((3, "Could not read the page dialog in time.")),
                 _ => None,
             };
+            let refresh = matches!(command, Command::RefreshDialog);
+            let answer = matches!(command, Command::Answer { .. });
+            let changes_control = matches!(command, Command::TakeControl | Command::HandBack);
             let run = async {
                 match command {
-                    Command::TakeControl if driver.is_none() => {
-                        let mut client = endpoint.driver().await?;
+                    Command::RefreshDialog => {
+                        let client = connect_driver(&mut client, &endpoint).await?;
+                        state.update_dialog(client.watched_dialog(&session, &tab).await?);
+                    }
+                    Command::TakeControl if !state.driving => {
+                        let client = connect_driver(&mut client, &endpoint).await?;
                         // Chromium treats cancellation with no composition as a no-op.
                         // The first drive acquires the lease without a page click or key.
                         client
@@ -326,16 +402,28 @@ async fn drive(
                                 },
                             )
                             .await?;
-                        driver = Some(client);
+                        state.driving = true;
                     }
                     Command::HandBack => {
-                        if let Some(mut client) = driver.take() {
+                        if let Some(client) = client.as_mut().filter(|_| state.driving) {
                             client.drive_end(&session, &tab).await?;
                         }
+                        state.driving = false;
                         state.cursor = PageCursor::Arrow;
                     }
+                    Command::Answer { id, accept, text } => {
+                        if let Some(client) = client.as_mut().filter(|_| state.driving)
+                            && state.dialog.as_ref().is_some_and(|open| open.id == id)
+                        {
+                            state.update_dialog(
+                                client
+                                    .answer_watched_dialog(&session, &tab, id, accept, text)
+                                    .await?,
+                            );
+                        }
+                    }
                     Command::Input(input) => {
-                        if let Some(client) = driver.as_mut() {
+                        if let Some(client) = page_driver(&mut client, &state) {
                             match input {
                                 DriveInput::Move {
                                     x,
@@ -350,7 +438,7 @@ async fn drive(
                         }
                     }
                     Command::Copy { cut, after_copy } => {
-                        let result = match driver.as_mut() {
+                        let result = match page_driver(&mut client, &state) {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
                         };
@@ -365,7 +453,7 @@ async fn drive(
                         fallback,
                         after_copy,
                     } => {
-                        if let Some(client) = driver.as_mut()
+                        if let Some(client) = page_driver(&mut client, &state)
                             && let Some(text) =
                                 paste_text(fallback, after_copy, last_copy.as_deref())
                         {
@@ -374,7 +462,7 @@ async fn drive(
                                 .await?;
                         }
                     }
-                    Command::TakeControl => {}
+                    Command::TakeControl | Command::Stop => {}
                 }
                 Ok::<(), Error>(())
             };
@@ -384,26 +472,65 @@ async fn drive(
                     .map_err(|_| message),
                 None => Ok(run.await),
             };
-            let (error, disconnect) = match result {
-                Ok(Ok(())) => (None, false),
+            let mut reread = false;
+            let (mut error, disconnect) = match result {
+                Ok(Ok(())) => {
+                    reread = changes_control && !legacy;
+                    (None, false)
+                }
+                Ok(Err(error))
+                    if is_dialog_open(&error)
+                        || (answer && error.code() == Some(ErrorCode::NoDialog)) =>
+                {
+                    reread = !legacy;
+                    (legacy.then(|| "A page dialog is open. Update the browser service to answer it here.".into()), false)
+                }
+                Ok(Err(error)) if refresh && error.code() == Some(ErrorCode::Unsupported) => {
+                    legacy = true;
+                    (
+                        Some(
+                            "Update the browser service to show dialogs in the watched tab.".into(),
+                        ),
+                        true,
+                    )
+                }
+                Ok(Err(_)) if answer => (Some("Could not answer the page dialog.".into()), true),
                 Ok(Err(error)) => (
                     Some(
                         connection_message(&error).map_or_else(|| error.to_string(), str::to_owned),
                     ),
-                    error.code() != Some(ErrorCode::DialogOpen),
+                    true,
                 ),
                 Err(message) => (Some(message.into()), true),
             };
             if disconnect {
-                driver = None;
+                client = None;
+                state.driving = false;
+                state.dialog = None;
                 state.cursor = PageCursor::Arrow;
             }
-            state.driving = driver.is_some();
+            if reread && let Some(connection) = client.as_mut() {
+                match timeout(
+                    Duration::from_secs(3),
+                    connection.watched_dialog(&session, &tab),
+                )
+                .await
+                {
+                    Ok(Ok(dialog)) => state.update_dialog(dialog),
+                    _ => {
+                        client = None;
+                        state.driving = false;
+                        state.dialog = None;
+                        state.cursor = PageCursor::Arrow;
+                        error = Some("Could not read the page dialog.".into());
+                    }
+                }
+            }
             if !state.driving {
                 last_copy = None;
             }
-            state.error = error;
-            if limit.is_some() {
+            state.update_error(error, refresh, previous.driving);
+            if limit.is_some() && !refresh {
                 state.transition += 1;
             }
             if state != previous && updates.send(state.clone()).is_err() {
@@ -413,6 +540,32 @@ async fn drive(
     }
 }
 
+fn is_dialog_open(error: &Error) -> bool {
+    error.code() == Some(ErrorCode::DialogOpen)
+}
+
+async fn connect_driver<'a>(
+    client: &'a mut Option<Client>,
+    endpoint: &Endpoint,
+) -> Result<&'a mut Client, Error> {
+    if client.is_none() {
+        *client = Some(endpoint.driver().await?);
+    }
+    Ok(client.as_mut().expect("connected above"))
+}
+
+fn page_driver<'a>(client: &'a mut Option<Client>, state: &Control) -> Option<&'a mut Client> {
+    client
+        .as_mut()
+        .filter(|_| state.driving && state.dialog.is_none())
+}
+
+enum Pending {
+    TakeControl,
+    HandBack,
+    Answer,
+}
+
 struct WatchWindow {
     focus: FocusHandle,
     tab: Tab,
@@ -420,28 +573,141 @@ struct WatchWindow {
     frame: Option<Frame>,
     ended: Option<String>,
     control: Control,
-    pending: bool,
+    pending: Option<Pending>,
     press: Option<u8>,
     composer: Composer,
+    prompt: Option<Prompt>,
+    dialog_input: DialogInput,
+    message_scroll: ScrollHandle,
+    page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
     send: mpsc::UnboundedSender<Command>,
 }
 
 impl WatchWindow {
-    fn at(&self, point: Point<Pixels>, window: &Window, clamp: bool) -> Option<[f64; 2]> {
-        let frame = self.frame.as_ref()?;
-        let viewport = window.viewport_size();
-        let size = [f64::from(viewport.width), f64::from(viewport.height - BAR)];
-        let point = [f64::from(point.x), f64::from(point.y - BAR)];
-        if clamp {
-            page_point_clamped(point, size, frame.css)
-        } else {
-            page_point(point, size, frame.css)
-        }
+    fn at(&self, point: Point<Pixels>, clamp: bool) -> Option<[f64; 2]> {
+        point_on_frame(
+            point,
+            self.page_bounds.get(),
+            self.frame.as_ref()?.css,
+            clamp,
+        )
     }
 
     fn can_drive(&self) -> bool {
-        self.control.driving && !self.pending && self.ended.is_none()
+        self.control.driving
+            && self.control.dialog.is_none()
+            && self.pending.is_none()
+            && self.ended.is_none()
+    }
+
+    fn can_answer(&self) -> bool {
+        self.control.driving
+            && self.control.dialog.is_some()
+            && self.pending.is_none()
+            && self.ended.is_none()
+            && self.dialog_input.ready(Instant::now())
+    }
+
+    fn answer_dialog(&mut self, id: u64, accept: bool, cx: &mut Context<Self>) {
+        if !self.can_answer()
+            || self
+                .control
+                .dialog
+                .as_ref()
+                .is_none_or(|open| open.id != id)
+        {
+            return;
+        }
+        if accept {
+            self.compose(Composer::unmark, cx);
+        }
+        let text = if accept {
+            self.prompt.as_ref().and_then(Prompt::answer)
+        } else {
+            None
+        };
+        if self.send.send(Command::Answer { id, accept, text }).is_ok() {
+            self.pending = Some(Pending::Answer);
+            cx.notify();
+        }
+    }
+
+    fn dialog_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let open = self.control.dialog.as_ref().expect("open dialog");
+        let (id, kind) = (open.id, open.dialog.kind);
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        let plain = !modifiers.alt && !modifiers.shift && !modifiers.platform;
+        let allowed = self.can_answer();
+        let allowed = self
+            .dialog_input
+            .key_down(&stroke.key, event.is_held, allowed);
+        // Printable keys still go to the local input handler on Wayland.
+        match dialog_key(kind, &stroke.key, modifiers.control, plain) {
+            Some(DialogKey::ScrollLine(lines)) => {
+                self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
+            }
+            Some(DialogKey::ScrollPage(pages)) => {
+                self.scroll_message(
+                    self.message_scroll.bounds().size.height * f32::from(pages),
+                    cx,
+                );
+            }
+            _ if !allowed => {}
+            Some(DialogKey::Answer(accept)) if !event.is_held => self.answer_dialog(id, accept, cx),
+            Some(DialogKey::Answer(_)) => {}
+            Some(DialogKey::Paste) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.compose(|composer| composer.commit(&text), cx);
+                }
+            }
+            Some(action @ (DialogKey::Edit | DialogKey::SelectAll))
+                if self.composer.marked().is_empty() && !modifiers.alt && !modifiers.platform =>
+            {
+                if let Some(prompt) = &mut self.prompt {
+                    if action == DialogKey::SelectAll {
+                        prompt.select_all();
+                    } else {
+                        prompt.edit(&stroke.key);
+                    }
+                    cx.notify();
+                }
+            }
+            None if self.prompt.is_some() && stroke.key_char.is_some() => return,
+            _ => {}
+        }
+        cx.stop_propagation();
+    }
+
+    fn scroll_message(&self, distance: Pixels, cx: &mut Context<Self>) {
+        let scroll = &self.message_scroll;
+        let offset = (scroll.offset().y - distance).clamp(-scroll.max_offset().y, px(0.));
+        if offset != scroll.offset().y {
+            scroll.set_offset(point(px(0.), offset));
+            cx.notify();
+        }
+    }
+
+    fn update_control(&mut self, control: Control) {
+        let id = |state: &Control| state.dialog.as_ref().map(|open| open.id);
+        let new_dialog = id(&self.control) != id(&control);
+        let changed = self.control.driving != control.driving || new_dialog;
+        self.dialog_input
+            .track(id(&control).filter(|_| control.driving));
+        if new_dialog {
+            self.message_scroll = ScrollHandle::new();
+        }
+        if !control.driving || changed {
+            self.press = None;
+            self.composer.cancel();
+        }
+        self.prompt = prompt_for(
+            self.prompt.take(),
+            control.dialog.as_ref(),
+            control.driving && self.ended.is_none(),
+        );
+        self.control = control;
     }
 
     fn input(&self, input: DriveInput) {
@@ -461,20 +727,31 @@ impl WatchWindow {
         }
     }
 
-    fn release(&mut self, position: Point<Pixels>, window: &Window) {
+    fn release(&mut self, position: Point<Pixels>) {
         if let Some(count) = self.press.take()
-            && let Some([x, y]) = self.at(position, window, true)
+            && let Some([x, y]) = self.at(position, true)
         {
             self.input(DriveInput::Up { x, y, count });
         }
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, _: &mut Context<Self>) {
-        self.release(event.position, window);
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.release(event.position);
     }
 
-    fn compose(&mut self, edit: impl FnOnce(&mut Composer) -> Option<DriveInput>) {
-        if self.can_drive()
+    fn compose(
+        &mut self,
+        edit: impl FnOnce(&mut Composer) -> Option<DriveInput>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_answer()
+            && let Some(prompt) = &mut self.prompt
+        {
+            if let Some(DriveInput::Text { text }) = edit(&mut self.composer) {
+                prompt.insert(&text);
+            }
+            cx.notify();
+        } else if self.can_drive()
             && let Some(input) = edit(&mut self.composer)
         {
             self.input(input);
@@ -484,16 +761,272 @@ impl WatchWindow {
     fn marked_len(&self) -> usize {
         self.composer.marked().encode_utf16().count()
     }
+
+    fn dialog_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let opened = self
+            .control
+            .dialog
+            .as_ref()
+            .filter(|_| self.ended.is_none())?;
+        let id = opened.id;
+        let kind = opened.dialog.kind;
+        let (title, accept, dismiss) = dialog_labels(kind);
+        let enabled = self.can_answer();
+        let panel_width = (window.viewport_size().width - px(32.)).min(px(520.));
+        let inset = px(8.);
+        let prompt = self.prompt.as_ref().map(|prompt| {
+            let (before, selected, after) = prompt.parts();
+            let selection = if self.composer.marked().is_empty() {
+                selected
+            } else {
+                self.composer.marked()
+            };
+            let before: String = before.chars().map(visible_char).collect();
+            let selection: String = selection.chars().map(visible_char).collect();
+            let after: String = after.chars().map(visible_char).collect();
+            let style = window.text_style();
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let text_width = |text: &str| {
+                window
+                    .text_system()
+                    .layout_line(text, font_size, &[style.to_run(text.len())], None)
+                    .width
+            };
+            let field_width = panel_width - inset * 4. - px(2.);
+            let caret_width = px(1.);
+            let caret = text_width(&before) + text_width(&selection) + caret_width;
+            let shift = (caret - field_width).max(px(0.));
+            let view = cx.entity();
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(inset)
+                .h(px(30.))
+                .border_1()
+                .border_color(rgb(0x7196c2))
+                .rounded_sm()
+                .cursor(CursorStyle::IBeam)
+                .child(
+                    div().w_full().min_w_0().overflow_hidden().child(
+                        div()
+                            .relative()
+                            .left(-shift)
+                            .flex()
+                            .items_center()
+                            .text_size(font_size)
+                            .whitespace_nowrap()
+                            .child(div().flex_none().child(before))
+                            .child(div().flex_none().bg(rgb(0x375d8c)).child(selection))
+                            .child(
+                                div()
+                                    .w(caret_width)
+                                    .h(px(16.))
+                                    .flex_none()
+                                    .bg(rgb(0xf1f5f9)),
+                            )
+                            .child(div().flex_none().child(after)),
+                    ),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, cx| {
+                            let state = view.read(cx);
+                            if state.can_answer() {
+                                window.handle_input(
+                                    &state.focus,
+                                    ElementInputHandler::new(bounds, view.clone()),
+                                    cx,
+                                );
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+        });
+        let button = |label: &'static str, accept, cx: &mut Context<Self>| {
+            div()
+                .id((label, id))
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(if accept { 0x375d8c } else { 0x465269 }))
+                .when(enabled, |button| button.cursor_pointer())
+                .when(!enabled, |button| button.opacity(0.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, _| {
+                        let enabled = view.can_answer()
+                            && view
+                                .control
+                                .dialog
+                                .as_ref()
+                                .is_some_and(|open| open.id == id);
+                        view.dialog_input.press_button(accept, enabled);
+                    }),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.dialog_input.take_button_press(accept) {
+                        view.answer_dialog(id, accept, cx);
+                    }
+                }))
+                .child(label)
+        };
+        let buttons = self.control.driving.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .justify_end()
+                .children(dismiss.map(|label| button(label, false, cx)))
+                .child(button(accept, true, cx))
+        });
+        let leave = kind == DialogKind::BeforeUnload;
+        let origin =
+            dialog_origin(&opened.dialog.message.origin).unwrap_or_else(|| "this page".into());
+        let (message, truncated) = if leave {
+            (String::new(), false)
+        } else {
+            dialog_message(&opened.dialog.message.text)
+        };
+        let scroll = self.message_scroll.clone();
+        Some(
+            div()
+                .id(("dialog", id))
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x10151dbf))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(panel_width)
+                        .max_h_full()
+                        .p(inset)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .bg(rgb(0x263346))
+                        .text_color(rgb(0xf1f5f9))
+                        .text_sm()
+                        .line_height(DIALOG_LINE_HEIGHT)
+                        .rounded_md()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .text_color(rgb(0xb9c9dd))
+                                .child(div().flex_none().child(if leave {
+                                    "Requested by"
+                                } else {
+                                    "Message from"
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_start()
+                                        .child(origin),
+                                ),
+                        )
+                        .children(leave.then(|| {
+                            div()
+                                .flex_none()
+                                .child("Changes you made may not be saved.")
+                        }))
+                        .children((!message.is_empty()).then(|| {
+                            div()
+                                .relative()
+                                .min_h_0()
+                                .max_h(px(280.))
+                                .flex()
+                                .flex_col()
+                                .bg(rgb(0x10151d))
+                                .child(
+                                    div()
+                                        .id(("message", id))
+                                        .min_h_0()
+                                        .px(inset)
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .restrict_scroll_to_axis()
+                                        .whitespace_normal()
+                                        .child(message),
+                                )
+                                .child(message_scrollbar(scroll))
+                        }))
+                        .children(
+                            truncated.then(|| {
+                                div().flex_none().child("The page message was shortened.")
+                            }),
+                        )
+                        .children(
+                            (!self.control.driving)
+                                .then(|| div().flex_none().child("Take control to answer.")),
+                        )
+                        .children(prompt)
+                        .children(buttons),
+                ),
+        )
+    }
+}
+
+fn message_scrollbar(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let max = scroll.max_offset().y;
+            let height = bounds.size.height;
+            if max > px(0.) && height > px(0.) {
+                let thumb = (height * (height / (height + max))).clamp(px(12.).min(height), height);
+                let y = bounds.top() + (height - thumb) * (-scroll.offset().y / max);
+                let thumb = Bounds::new(point(bounds.left(), y), size(bounds.size.width, thumb));
+                window.paint_quad(fill(thumb, rgb(0x9bb7d5)));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .right(px(2.))
+    .h_full()
+    .w(px(4.))
 }
 
 impl EntityInputHandler for WatchWindow {
     fn text_for_range(
         &mut self,
-        _range: Range<usize>,
+        range: Range<usize>,
         adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if let Some(prompt) = &self.prompt {
+            let (before, selected, after) = prompt.parts();
+            let mark = self.composer.marked();
+            let middle = if mark.is_empty() { selected } else { mark };
+            let display: Vec<u16> = [before, middle, after].concat().encode_utf16().collect();
+            let end = range.end.min(display.len());
+            let range = range.start.min(end)..end;
+            let text = String::from_utf16_lossy(&display[range.clone()]);
+            *adjusted_range = Some(range);
+            return Some(text);
+        }
         *adjusted_range = Some(0..self.marked_len());
         Some(self.composer.marked().to_owned())
     }
@@ -504,8 +1037,17 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let range = match &self.prompt {
+            Some(prompt) if self.composer.marked().is_empty() => prompt.selection_utf16(),
+            Some(prompt) => {
+                let start = prompt.selection_utf16().start;
+                let active = self.composer.selected();
+                start + active.start..start + active.end
+            }
+            None => self.composer.selected(),
+        };
         Some(UTF16Selection {
-            range: self.composer.selected(),
+            range,
             reversed: false,
         })
     }
@@ -515,11 +1057,17 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        (!self.composer.marked().is_empty()).then(|| 0..self.marked_len())
+        (!self.composer.marked().is_empty()).then(|| {
+            let start = self
+                .prompt
+                .as_ref()
+                .map_or(0, |prompt| prompt.selection_utf16().start);
+            start..start + self.marked_len()
+        })
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.compose(Composer::unmark);
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.compose(Composer::unmark, cx);
     }
 
     fn replace_text_in_range(
@@ -527,9 +1075,9 @@ impl EntityInputHandler for WatchWindow {
         _range: Option<Range<usize>>,
         text: &str,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.compose(|composer| composer.commit(text));
+        self.compose(|composer| composer.commit(text), cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -538,9 +1086,9 @@ impl EntityInputHandler for WatchWindow {
         text: &str,
         selection: Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.compose(|composer| composer.mark(text, selection));
+        self.compose(|composer| composer.mark(text, selection), cx);
     }
 
     fn bounds_for_range(
@@ -564,33 +1112,49 @@ impl EntityInputHandler for WatchWindow {
 }
 
 impl Render for WatchWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
-        let live = self.frame.is_some() && !ended;
-        let status = match &self.ended {
-            Some(message) => message.clone(),
-            None if self.frame.is_none() => "Connecting…".into(),
-            None if self.pending && driving => "Handing back…".into(),
-            None if self.pending => "Taking control after the agent's current action…".into(),
-            None if driving => "Human control".into(),
-            None => "Agent control".into(),
+        if !ended && let Some(deadline) = self.dialog_input.show(Instant::now()) {
+            let timer = cx
+                .background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()));
+            cx.spawn_in(window, async move |view, window| {
+                timer.await;
+                let _ = view.update_in(window, |_, _, cx| cx.notify());
+            })
+            .detach();
+        }
+        let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
+        let status = match &self.pending {
+            _ if ended => "Watch ended",
+            _ if !live => "Connecting…",
+            Some(Pending::Answer) => "Answering the page dialog…",
+            Some(Pending::HandBack) => "Handing back…",
+            Some(Pending::TakeControl) => "Taking control…",
+            None if driving => "Human control",
+            None => "Agent control",
         };
+        let notice = self
+            .ended
+            .as_deref()
+            .or(self.control.error.as_deref())
+            .or(matches!(self.pending, Some(Pending::TakeControl))
+                .then_some("Waiting for the agent's current action to finish."));
         let view = cx.entity();
-        let enabled = live && !self.pending;
-        let toolbar = div()
+        let enabled = live && self.pending.is_none();
+        let toolbar_row = div()
             .h(BAR)
             .flex_none()
             .px_3()
             .gap_3()
             .flex()
             .items_center()
-            .bg(rgb(0x263346))
-            .text_color(rgb(0xf1f5f9))
             .children((!ended).then(|| {
                 div()
                     .id("control")
+                    .flex_none()
                     .px_3()
                     .py_1()
                     .rounded_sm()
@@ -599,16 +1163,16 @@ impl Render for WatchWindow {
                         button
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, window, cx| {
-                                let command = if view.control.driving {
-                                    Command::HandBack
+                                let (command, pending) = if view.control.driving {
+                                    (Command::HandBack, Pending::HandBack)
                                 } else {
-                                    Command::TakeControl
+                                    (Command::TakeControl, Pending::TakeControl)
                                 };
                                 if view.ended.is_none()
-                                    && !view.pending
+                                    && view.pending.is_none()
                                     && view.send.send(command).is_ok()
                                 {
-                                    view.pending = true;
+                                    view.pending = Some(pending);
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
@@ -616,16 +1180,61 @@ impl Render for WatchWindow {
                     })
                     .child(label)
             }))
-            .child(status)
-            .child(format!("Tab {}", self.tab.0))
-            .children(self.control.error.clone().filter(|_| !ended));
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_sm()
+                    .line_height(px(16.))
+                    .child(status),
+            )
+            .child(
+                div()
+                    .max_w(px(130.))
+                    .truncate()
+                    .text_sm()
+                    .child(format!("Tab {}", self.tab.0)),
+            );
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .bg(rgb(0x263346))
+            .text_color(rgb(0xf1f5f9))
+            .child(toolbar_row)
+            .children(notice.map(|message| {
+                div()
+                    .id("notice")
+                    .max_h(px(54.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .line_height(px(18.))
+                    .whitespace_normal()
+                    .child(message.to_owned())
+            }));
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0x10151d))
             .track_focus(&self.focus)
+            .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
+                view.dialog_input.key_up(&event.keystroke.key);
+            }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+                if view.control.dialog.is_some() {
+                    view.dialog_key_down(event, cx);
+                    return;
+                }
+                if view
+                    .dialog_input
+                    .blocks_page_key(&event.keystroke.key, event.is_held)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !view.can_drive() {
                     return;
                 }
@@ -654,6 +1263,7 @@ impl Render for WatchWindow {
             .child(
                 div()
                     .id("page")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
@@ -662,7 +1272,7 @@ impl Render for WatchWindow {
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                             if view.can_drive()
-                                && let Some([x, y]) = view.at(event.position, window, false)
+                                && let Some([x, y]) = view.at(event.position, false)
                             {
                                 let count = event.click_count.clamp(1, 2) as u8;
                                 view.press = Some(count);
@@ -673,9 +1283,9 @@ impl Render for WatchWindow {
                     )
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
+                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
                         if view.press.is_none()
-                            && let Some([x, y]) = view.at(event.position, window, false)
+                            && let Some([x, y]) = view.at(event.position, false)
                         {
                             view.input(DriveInput::Move {
                                 x,
@@ -684,8 +1294,8 @@ impl Render for WatchWindow {
                             });
                         }
                     }))
-                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, window, _| {
-                        if let Some([x, y]) = view.at(event.position, window, false) {
+                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
+                        if let Some([x, y]) = view.at(event.position, false) {
                             let [delta_x, delta_y] = match event.delta {
                                 ScrollDelta::Pixels(delta) => {
                                     [-f64::from(delta.x), -f64::from(delta.y)]
@@ -717,6 +1327,7 @@ impl Render for WatchWindow {
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
+                                state.page_bounds.set(bounds);
                                 if state.can_drive() {
                                     window.handle_input(
                                         &state.focus,
@@ -725,7 +1336,7 @@ impl Render for WatchWindow {
                                     );
                                 }
                                 window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
                                         if phase != DispatchPhase::Capture {
                                             return;
                                         }
@@ -737,10 +1348,9 @@ impl Render for WatchWindow {
                                         // pressed meanwhile shows here in the left one's place.
                                         if event.pressed_button.is_none() {
                                             view.update(cx, |state, _| {
-                                                state.release(event.position, window)
+                                                state.release(event.position)
                                             });
-                                        } else if let Some([x, y]) =
-                                            state.at(event.position, window, true)
+                                        } else if let Some([x, y]) = state.at(event.position, true)
                                         {
                                             state.input(DriveInput::Move {
                                                 x,
@@ -756,8 +1366,28 @@ impl Render for WatchWindow {
                         .top_0()
                         .left_0()
                         .size_full(),
-                    ),
+                    )
+                    .children(self.dialog_panel(window, cx)),
             )
+    }
+}
+
+fn point_on_frame(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    css: [f64; 2],
+    clamp: bool,
+) -> Option<[f64; 2]> {
+    let view = [f64::from(bounds.size.width), f64::from(bounds.size.height)];
+    if view[0] <= 0. || view[1] <= 0. {
+        return None;
+    }
+    let local = position - bounds.origin;
+    let local = [f64::from(local.x), f64::from(local.y)];
+    if clamp {
+        page_point_clamped(local, view, css)
+    } else {
+        page_point(local, view, css)
     }
 }
 
@@ -834,6 +1464,35 @@ mod tests {
     use clast_browser_sdk::ErrorBody;
 
     #[test]
+    fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {
+        let viewport = size(px(420.), px(260.));
+        let css = [800., 400.];
+        let frame_bounds = |toolbar_height| {
+            Bounds::new(
+                point(px(0.), toolbar_height),
+                size(viewport.width, viewport.height - toolbar_height),
+            )
+        };
+        let normal = frame_bounds(BAR);
+        let with_notice = frame_bounds(BAR + px(36.));
+        let center = point(px(210.), px(169.));
+        assert_eq!(
+            point_on_frame(center, with_notice, css, false),
+            Some([400., 200.])
+        );
+        assert_ne!(
+            point_on_frame(center, normal, css, false),
+            Some([400., 200.])
+        );
+        let notice = point(px(210.), BAR + px(10.));
+        assert!(point_on_frame(notice, with_notice, css, false).is_none());
+        assert_eq!(
+            point_on_frame(notice, with_notice, css, true),
+            Some([400., 0.])
+        );
+    }
+
+    #[test]
     fn wayland_keys_send_page_chords_and_leave_text_to_the_input_handler() {
         let shifted_left = Keystroke {
             key: "left".into(),
@@ -896,6 +1555,26 @@ mod tests {
             stroke.modifiers.platform = true;
             assert_eq!(key_input(&stroke), None);
         }
+    }
+
+    #[test]
+    fn successful_dialog_polls_clear_only_the_errors_of_polls() {
+        let mut control = Control::default();
+        control.update_error(Some("Transient failure".into()), true, false);
+        control.update_error(None, true, false);
+        assert_eq!(control.error, None);
+
+        control.update_error(Some("Take control refused".into()), false, false);
+        control.update_error(None, true, false);
+        assert_eq!(control.error.as_deref(), Some("Take control refused"));
+        control.update_error(None, false, false);
+
+        control.update_error(Some("Control lost".into()), true, true);
+        control.update_error(None, true, false);
+        assert_eq!(control.error.as_deref(), Some("Control lost"));
+        control.driving = true;
+        control.update_error(None, false, false);
+        assert_eq!(control.error, None);
     }
 
     #[test]
