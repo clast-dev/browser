@@ -7242,6 +7242,112 @@ async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
 }
 
 #[tokio::test]
+async fn a_right_click_reaches_the_watched_page_and_releases_after_a_dialog() {
+    use clast_browser_sdk::DriveInput;
+
+    let service = Service::start().await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut driver, &service).await;
+    let tab = agent
+        .open_tab(Some(
+            "data:text/html,<body style='margin:0'>\
+             <div style='display:flex'>\
+             <button id='plain' style='width:120px;height:40px'>Plain</button>\
+             <button id='dialog' style='width:120px;height:40px'>Dialog</button>\
+             </div><input aria-label='Message'><p id='log'></p><script>\
+             document.addEventListener('compositionend', e => log.append('committed-'+e.data+' '));\
+             for (const type of ['mousedown', 'mouseup', 'contextmenu', 'click']) {\
+               document.addEventListener(type, e => {\
+                 log.append(e.target.id+'-'+type+'-'+e.button+'-'+e.buttons+' ');\
+                 if (type === 'contextmenu' && e.target.id === 'dialog') {\
+                   e.preventDefault(); alert('From right click');\
+                 }\
+               });\
+             }\
+             </script>",
+        ))
+        .await
+        .unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    assert!(
+        driver
+            .watched_dialog(&session, &tab)
+            .await
+            .unwrap()
+            .right_click
+    );
+    let right = |x| DriveInput::RightClick { x, y: 20.0 };
+    let left = |y| DriveInput::Click {
+        x: 60.0,
+        y,
+        count: 1,
+    };
+    driver.drive(&session, &tab, left(50.0)).await.unwrap();
+    driver
+        .drive(
+            &session,
+            &tab,
+            DriveInput::Compose {
+                text: "é".into(),
+                selection: None,
+            },
+        )
+        .await
+        .unwrap();
+    driver.drive(&session, &tab, right(60.0)).await.unwrap();
+    let page = snapshot_with(&mut agent, &tab, "committed-é").await;
+    assert!(page.contains(r#"textbox "Message""#), "{page}");
+    // The Plain button has no custom menu. The following left click
+    // reaches it even though the listener did not cancel contextmenu.
+    driver.drive(&session, &tab, left(20.0)).await.unwrap();
+    snapshot_with(&mut agent, &tab, "plain-click-0-0").await;
+
+    let opened = driver
+        .drive(&session, &tab, right(180.0))
+        .await
+        .unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
+    let open = driver
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    assert_eq!(open.dialog.message.text, "From right click");
+    let refused = driver.drive(&session, &tab, right(60.0)).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen));
+    driver
+        .answer_watched_dialog(&session, &tab, open.id, true, None)
+        .await
+        .unwrap();
+    driver.drive(&session, &tab, left(20.0)).await.unwrap();
+    driver.drive_end(&session, &tab).await.unwrap();
+    let page = snapshot_with(&mut agent, &tab, "dialog-mouseup-2-0").await;
+    assert_eq!(page.matches("plain-click-0-0").count(), 2, "{page}");
+    for target in ["plain", "dialog"] {
+        let down = format!("{target}-mousedown-2-2");
+        let up = format!("{target}-mouseup-2-0");
+        let menu = format!("{target}-contextmenu-2-");
+        assert_eq!(page.matches(&down).count(), 1, "{page}");
+        assert_eq!(page.matches(&up).count(), 1, "{page}");
+        assert_eq!(page.matches(&menu).count(), 1, "{page}");
+        assert!(!page.contains(&format!("{target}-click-2-")), "{page}");
+        assert!(page.find(&down) < page.find(&up), "{page}");
+        if cfg!(target_os = "linux") {
+            let menu = format!("{menu}2");
+            let menu = page.find(&menu).unwrap_or_else(|| panic!("{page}"));
+            assert!(
+                page.find(&down).unwrap() < menu && menu < page.find(&up).unwrap(),
+                "{page}"
+            );
+        }
+    }
+    agent.press(&tab, None, "Tab").await.unwrap();
+}
+
+#[tokio::test]
 async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
     use clast_browser_sdk::DriveInput;
 

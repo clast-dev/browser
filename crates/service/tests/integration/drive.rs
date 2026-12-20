@@ -680,6 +680,44 @@ fn pressed_move(x: f64, y: f64) -> DriveInput {
 }
 
 #[tokio::test]
+async fn right_click_reaches_only_the_driver_and_leaves_no_button_to_release() {
+    let env = start().await;
+    let (session, tab) = (&env.session, &env.tab);
+    let (mut driver, mut other, mut agent) =
+        (env.owner().await, env.owner().await, env.agent().await);
+    let click = DriveInput::RightClick { x: 30.0, y: 40.0 };
+    assert_eq!(
+        code(agent.drive(session, tab, click.clone()).await),
+        Some(ErrorCode::Forbidden)
+    );
+    driver.drive(session, tab, down(10.0, 20.0)).await.unwrap();
+    assert_eq!(
+        code(other.drive(session, tab, click.clone()).await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    driver.drive(session, tab, click.clone()).await.unwrap();
+    driver
+        .drive(session, tab, pressed_move(20.0, 30.0))
+        .await
+        .unwrap();
+    assert!(env.lines("drive_right_click").is_empty());
+    driver.drive_end(session, tab).await.unwrap();
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
+
+    driver.drive(session, tab, click).await.unwrap();
+    driver.drive_end(session, tab).await.unwrap();
+    assert_eq!(
+        env.lines("drive_right_click"),
+        ["drive_right_click t1 30,40"]
+    );
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
+    agent
+        .navigate(tab, "http://fixture.test/after")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers_a_cursor() {
     let env = start().await;
     let (mut driver, mut events) = (env.owner().await, env.events().await);

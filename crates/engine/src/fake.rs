@@ -636,6 +636,9 @@ impl FakeContext {
             DriveInput::Click { at, count } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
             }
+            DriveInput::RightClick { at } => {
+                format!("drive_right_click {} {},{}", tab.0, at[0], at[1])
+            }
             DriveInput::Wheel(at, delta) => format!(
                 "drive_wheel {} {},{} {},{}",
                 tab.0, at[0], at[1], delta[0], delta[1]

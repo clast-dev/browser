@@ -159,6 +159,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct WatchedDialogState {
     pub dialog: Option<WatchedDialog>,
     pub driving: bool,
+    /// The service accepts the right-click input on the wire. An engine
+    /// without Drive support still refuses it with `Unsupported`.
+    pub right_click: bool,
 }
 
 pub use clast_browser_protocol::{
@@ -1385,9 +1388,15 @@ impl Client {
             })
             .await;
         match reply {
-            Ok(Reply::WatchedDialog { dialog, driving }) => {
-                Ok(WatchedDialogState { dialog, driving })
-            }
+            Ok(Reply::WatchedDialog {
+                dialog,
+                driving,
+                right_click,
+            }) => Ok(WatchedDialogState {
+                dialog,
+                driving,
+                right_click,
+            }),
             Ok(other) => Err(unexpected(other)),
             Err(Error::Rejected(body))
                 if body.code == ErrorCode::BadRequest

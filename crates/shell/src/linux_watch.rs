@@ -15,10 +15,10 @@ use clast_browser_sdk::{
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SvgRenderer,
-    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas,
-    div, fill, img, point, prelude::*, px, rgb, size,
+    EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
+    SvgRenderer, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
+    WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -306,6 +306,8 @@ fn paste_text(
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Control {
     driving: bool,
+    right_click: bool,
+    right_click_notice: bool,
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
     error: Option<String>,
@@ -318,6 +320,7 @@ struct Control {
 impl Control {
     fn update_dialog(&mut self, next: WatchedDialogState) {
         self.driving = next.driving;
+        self.right_click = next.right_click;
         self.dialog = next.dialog;
         if !self.driving || self.dialog.is_some() {
             self.cursor = PageCursor::Arrow;
@@ -425,6 +428,9 @@ async fn drive(
                     Command::Input(input) => {
                         if let Some(client) = page_driver(&mut client, &state) {
                             match input {
+                                DriveInput::RightClick { .. } if !state.right_click => {
+                                    state.right_click_notice = true;
+                                }
                                 DriveInput::Move {
                                     x,
                                     y,
@@ -566,6 +572,17 @@ enum Pending {
     Answer,
 }
 
+struct LeftPress {
+    count: u8,
+    other_button_released: bool,
+}
+
+impl LeftPress {
+    fn lost(&self, reported: Option<MouseButton>) -> bool {
+        reported.is_none() && !self.other_button_released
+    }
+}
+
 struct WatchWindow {
     focus: FocusHandle,
     tab: Tab,
@@ -574,7 +591,7 @@ struct WatchWindow {
     ended: Option<String>,
     control: Control,
     pending: Option<Pending>,
-    press: Option<u8>,
+    press: Option<LeftPress>,
     composer: Composer,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
@@ -728,15 +745,24 @@ impl WatchWindow {
     }
 
     fn release(&mut self, position: Point<Pixels>) {
-        if let Some(count) = self.press.take()
+        if let Some(press) = self.press.take()
             && let Some([x, y]) = self.at(position, true)
         {
-            self.input(DriveInput::Up { x, y, count });
+            self.input(DriveInput::Up {
+                x,
+                y,
+                count: press.count,
+            });
         }
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.release(event.position);
+    fn mouse_up(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.release(event.position);
+        } else if let Some(press) = &mut self.press {
+            // GPUI now reports no button, even if left is still held.
+            press.other_button_released = true;
+        }
     }
 
     fn compose(
@@ -1141,7 +1167,11 @@ impl Render for WatchWindow {
             .as_deref()
             .or(self.control.error.as_deref())
             .or(matches!(self.pending, Some(Pending::TakeControl))
-                .then_some("Waiting for the agent's current action to finish."));
+                .then_some("Waiting for the agent's current action to finish."))
+            .or(
+                (self.control.right_click_notice && !self.control.right_click)
+                    .then_some("Update the browser service to enable right-click."),
+            );
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
         let toolbar_row = div()
@@ -1275,14 +1305,27 @@ impl Render for WatchWindow {
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
                                 let count = event.click_count.clamp(1, 2) as u8;
-                                view.press = Some(count);
+                                view.press = Some(LeftPress {
+                                    count,
+                                    other_button_released: false,
+                                });
                                 view.focus.focus(window, cx);
                                 view.input(DriveInput::Down { x, y, count });
                             }
                         }),
                     )
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                            if view.can_drive()
+                                && view.press.is_none()
+                                && let Some([x, y]) = view.at(event.position, false)
+                            {
+                                view.focus.focus(window, cx);
+                                view.input(DriveInput::RightClick { x, y });
+                            }
+                        }),
+                    )
                     .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
                         if view.press.is_none()
                             && let Some([x, y]) = view.at(event.position, false)
@@ -1335,18 +1378,35 @@ impl Render for WatchWindow {
                                         cx,
                                     );
                                 }
+                                let mouse_up = view.clone();
+                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && mouse_up.read(cx).press.is_some()
+                                    {
+                                        mouse_up.update(cx, |state, _| state.mouse_up(event));
+                                    }
+                                });
+                                let exit = view.clone();
+                                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        exit.update(cx, |state, _| {
+                                            if let Some(press) = &mut state.press {
+                                                // On reentry a buttonless move can signal a missed left release.
+                                                press.other_button_released = false;
+                                            }
+                                        });
+                                    }
+                                });
                                 window.on_mouse_event(
                                     move |event: &MouseMoveEvent, phase, _, cx| {
                                         if phase != DispatchPhase::Capture {
                                             return;
                                         }
                                         let state = view.read(cx);
-                                        if state.press.is_none() {
+                                        let Some(press) = &state.press else {
                                             return;
-                                        }
-                                        // The release never reached the window. Another button
-                                        // pressed meanwhile shows here in the left one's place.
-                                        if event.pressed_button.is_none() {
+                                        };
+                                        if press.lost(event.pressed_button) {
                                             view.update(cx, |state, _| {
                                                 state.release(event.position)
                                             });
@@ -1555,6 +1615,22 @@ mod tests {
             stroke.modifiers.platform = true;
             assert_eq!(key_input(&stroke), None);
         }
+    }
+
+    #[test]
+    fn a_secondary_release_only_makes_buttonless_moves_ambiguous_until_exit() {
+        let mut press = LeftPress {
+            count: 1,
+            other_button_released: false,
+        };
+        assert!(!press.lost(Some(MouseButton::Left)));
+        assert!(!press.lost(Some(MouseButton::Right)));
+        assert!(press.lost(None));
+
+        press.other_button_released = true;
+        assert!(!press.lost(None));
+        press.other_button_released = false;
+        assert!(press.lost(None));
     }
 
     #[test]

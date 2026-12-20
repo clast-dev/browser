@@ -3410,6 +3410,31 @@ impl ChromiumContext {
                 let clicked = clicked.await;
                 return self.taken(&tab, armed, clicked).await;
             }
+            DriveInput::RightClick { at: [x, y] } => {
+                self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
+                    .await?;
+                let button = |kind, buttons| {
+                    json!({
+                        "type": kind, "x": x, "y": y,
+                        "button": "right", "buttons": buttons, "clickCount": 1,
+                    })
+                };
+                let released = button("mouseReleased", 0);
+                let undo = Undo::new(&self.cdp, &tab, mouse, released.clone());
+                let pressed = self.call(&tab, mouse, button("mousePressed", 2)).await;
+                if matches!(pressed, Ok(_) | Err(EngineError::DialogOpened(_))) {
+                    tab.composing.store(false, Ordering::Relaxed);
+                }
+                // A dialog opened by the press defers its release via Undo.
+                // If a dialog was already open, there was no press to undo.
+                if let Err(error @ EngineError::DialogOpen(_)) = pressed {
+                    undo.disarm();
+                    return Err(error);
+                }
+                pressed?;
+                undo.disarm();
+                self.release_input(&tab, mouse, released).await?;
+            }
             DriveInput::Wheel([x, y], [dx, dy]) => {
                 let wheel =
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });

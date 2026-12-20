@@ -15,6 +15,10 @@
   section { height: 440px; padding: 16px 24px; box-sizing: border-box; }
   section:nth-child(even) { background: #c4d9f9; }
   #rows { background: repeating-linear-gradient(#ebf4ff 0 34px, #b7d5ff 34px 68px); }
+  #menu-target { display: inline-block; margin-top: 16px; padding: 8px 12px;
+    background: #fff; border: 1px solid #264a78; }
+  #context-menu { position: fixed; z-index: 2; background: #fff; border: 1px solid #264a78; }
+  #menu-choice { display: inline; margin-left: 8px; }
 </style>
 <header>
   <h1>Watched tab fixture</h1>
@@ -34,6 +38,9 @@
     <button id="timer">Confirm after 2 seconds</button>
     <button id="leave">Open leave-page dialog</button>
     <output id="answer" aria-live="polite">Answer: —</output>
+    <div id="menu-target">Right-click here</div>
+    <output id="menu-choice" aria-live="polite"></output>
+    <div id="context-menu" hidden><button type="button">Mark as reviewed</button></div>
   </section>
 </main>
 <script>
@@ -82,10 +89,27 @@
   function confirmChange() {
     showAnswer(confirm('Save the changes?') ? 'Confirmed' : 'Canceled');
   }
-  document.querySelector('#alert').addEventListener('click', () => {
+  function acknowledge() {
     alert('The message is ready.');
     showAnswer('Alert acknowledged');
+  }
+  const alertButton = document.querySelector('#alert');
+  alertButton.addEventListener('click', acknowledge);
+  alertButton.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    acknowledge();
   });
+  const menu = document.querySelector('#context-menu');
+  document.querySelector('#menu-target').addEventListener('contextmenu', event => {
+    event.preventDefault();
+    menu.style.left = `${event.clientX}px`;
+    menu.style.top = `${event.clientY}px`;
+    menu.hidden = false;
+  });
+  menu.querySelector('button').addEventListener('click', () => {
+    document.querySelector('#menu-choice').textContent = 'Chosen: Mark as reviewed';
+  });
+  document.addEventListener('click', () => { menu.hidden = true; });
   document.querySelector('#confirm').addEventListener('click', confirmChange);
   document.querySelector('#prompt').addEventListener('click', () => {
     const text = prompt('What should the message say?', 'Grüße');
