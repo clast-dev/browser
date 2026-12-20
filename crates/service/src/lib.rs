@@ -4985,11 +4985,10 @@ impl<E: Engine> Service<E> {
             }
             let owner = Some((driven.conn, held));
             hand_back(&entry, live, driven.tab.clone(), disconnected, owner).await?;
-        } else {
-            // The tab is gone, and with it whatever was left open there. The
-            // record must not outlive it: the next drive would read it as its own.
-            *lock(&self.open) = Open::default();
         }
+        // Settled above, or gone with its tab or browser. The next drive
+        // must not read what is left of the record as its own.
+        *lock(&self.open) = Open::default();
         self.forget_drive(driven);
         Ok(())
     }
