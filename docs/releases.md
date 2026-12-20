@@ -80,18 +80,24 @@ then act as your user, so use it only for pages you trust.
 
 ### Bash on Linux
 
+This needs no checkout. It installs the newest release, or the newest alpha
+while there is no release, or else the newest nightly.
+
 ```sh
-bash scripts/install.sh "$tag"
+curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
 "$HOME/.local/bin/clast-browser" --version
 ```
 
+To choose a build, end the first line with `| bash -s -- "$tag"`. From a
+checkout, run `bash scripts/install.sh "$tag"`.
+
 Add `$HOME/.local/bin` to your `PATH` if needed. The script checks the Linux
-archive against that release's `SHA256SUMS`, checks the build ID and keeps
-the executable and notices together under `~/.local/lib/clast-browser/`.
-It switches the link in `~/.local/bin` only after those checks pass. Run it
-with a newer tag to upgrade or a retained older tag to roll back. Restart
-your MCP client after switching. To uninstall, remove the link and only the
-version directories you installed. Browser data lives separately.
+archive against that release's `SHA256SUMS`, checks the build ID and keeps the
+executable and notices together under `~/.local/lib/clast-browser/`. It
+switches the link in `~/.local/bin` only after those checks pass. Run it again
+without a tag, or with a newer one, to upgrade or a retained older tag to roll
+back. Restart your MCP client after switching. To uninstall, remove the link
+and only the version directories you installed. Browser data lives separately.
 
 ### npm and npx on Linux
 

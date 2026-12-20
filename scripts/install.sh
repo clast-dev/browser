@@ -1,13 +1,34 @@
 #!/usr/bin/env bash
-# Install a Linux nightly or prepare a local package from a GitHub release.
+# Install a Linux build or prepare a local package from a GitHub release.
+# Without a tag it takes the newest release, else alpha, else nightly.
+#
+#   curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
 set -euo pipefail
+# Bash reads to the closing brace first, so a download cut short runs nothing.
+{
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
-usage="bash scripts/install.sh vX.Y.Z-nightly.YYYYMMDD.COMMIT [--npm-pack | --brew-formula | --brew-cask]"
-nightly='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9a-f]{7,40}$'
-[[ $# -ge 1 && $# -le 2 && $1 == v* && ${1#v} =~ $nightly ]] || fail "$usage"
-version=${1#v}
-case ${2-} in
+usage="install.sh [vX.Y.Z | vX.Y.Z-alpha.N | vX.Y.Z-nightly.YYYYMMDD.COMMIT] [--npm-pack | --brew-formula | --brew-cask]"
+number='[0-9]+\.[0-9]+\.[0-9]+'
+alpha='-alpha\.[0-9]+'
+nightly='-nightly\.[0-9]{8}\.[0-9a-f]{7,40}'
+tag=
+if [[ ${1-} == v* ]]; then tag=$1; shift; fi
+mode=${1-}
+[[ $# -le 1 ]] || fail "$usage"
+if [[ -z $tag ]]; then
+  releases=$(curl -q --proto '=https' --fail --silent --show-error --location \
+    'https://api.github.com/repos/clast-dev/browser/releases?per_page=100') || fail "cannot list the releases"
+  for channel in '' "$alpha" "$nightly"; do
+    # GitHub lists the newest first.
+    tag=$(grep -oE "\"tag_name\": *\"v$number$channel\"" <<< "$releases" | head -1 | cut -d'"' -f4) || true
+    [[ -z $tag ]] || break
+  done
+  [[ -n $tag ]] || fail "found no release"
+fi
+[[ ${tag#v} =~ ^$number($alpha|$nightly)?$ ]] || fail "$usage"
+version=${tag#v}
+case $mode in
   --brew-cask) asset=Clast-Browser-$version-macos-arm64.zip ;;
   ''|--npm-pack|--brew-formula)
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail "requires x86_64 Linux"
@@ -17,7 +38,7 @@ case ${2-} in
     ;;
   *) fail "$usage" ;;
 esac
-url=https://github.com/clast-dev/browser/releases/download/$1
+url=https://github.com/clast-dev/browser/releases/download/$tag
 out=$PWD
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -27,7 +48,7 @@ fetch SHA256SUMS
 hash=$(awk -v file="$asset" '$2 == file { print $1 }' SHA256SUMS)
 [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail "expected one checksum for $asset"
 
-if [[ ${2-} == --brew-cask ]]; then
+if [[ $mode == --brew-cask ]]; then
   cat <<EOF
 cask "clast-browser" do
   version "$version"
@@ -49,7 +70,7 @@ EOF
   exit
 fi
 
-if [[ ${2-} == --brew-formula ]]; then
+if [[ $mode == --brew-formula ]]; then
   cat <<EOF
 class ClastBrowser < Formula
   desc "Browser service, CLI and MCP server for coding agents"
@@ -68,7 +89,7 @@ class ClastBrowser < Formula
   end
 
   test do
-    assert_equal version.to_s, shell_output("#{bin}/clast-browser --version").strip
+    assert_equal version.to_s, shell_output("#{bin}/clast-browser --version").strip.split("+").first
   end
 end
 EOF
@@ -83,11 +104,14 @@ files=(clast-browser LICENSE NOTICE THIRD-PARTY-NOTICES.md)
 for file in "${files[@]}"; do
   [[ -f $file && -s $file && ! -L $file ]] || fail "invalid or missing $file"
 done
-[[ $(./clast-browser --version) == "$version" ]] || fail "unexpected build"
+# An alpha or release also names its commit, as in 0.1.0-alpha.1+1a4e7b2.
+built=$(./clast-browser --version)
+[[ ${built%%+*} == "$version" ]] || fail "unexpected build"
 
-if [[ ${2-} == --npm-pack ]]; then
+if [[ $mode == --npm-pack ]]; then
+  npm_version=$version
   # A numeric commit starting with zero isn't a valid SemVer identifier.
-  npm_version=${version%.*}.g${version##*.}
+  [[ $version != *-nightly.* ]] || npm_version=${version%.*}.g${version##*.}
   # npm resets mtimes on extraction. Restore the release time before the
   # service compares builds, including when install scripts are disabled.
   cat > run.sh <<EOF
@@ -126,7 +150,7 @@ if [[ -L $link ]]; then
   target=$(readlink "$link")
   old=${target#"$root"/}
   old=${old%/clast-browser}
-  [[ $old =~ $nightly && $target == "$root/$old/clast-browser" ]] || fail "unmanaged link at $link"
+  [[ $old =~ ^$number($alpha|$nightly)?$ && $target == "$root/$old/clast-browser" ]] || fail "unmanaged link at $link"
 elif [[ -e $link ]]; then
   fail "file exists at $link"
 fi
@@ -150,3 +174,5 @@ fi
 ln -s "$dest/clast-browser" "$stage/link"
 mv -Tf "$stage/link" "$link"
 echo "Installed $version at $link"
+exit
+}
