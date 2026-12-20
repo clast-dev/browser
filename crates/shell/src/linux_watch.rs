@@ -4,16 +4,19 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use clast_browser_sdk::{DRIVE_KEYS, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab};
 use gpui::{
-    Bounds, Context, CursorStyle, FocusHandle, Image, ImageFormat, Keystroke, MouseButton,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, SvgRenderer, Window,
-    WindowBounds, WindowDecorations, WindowOptions, WindowingModes, div, img, prelude::*, px, rgb,
-    size,
+    Bounds, Context, CursorStyle, DispatchPhase, FocusHandle, Image, ImageFormat, Keystroke,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta,
+    SvgRenderer, Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas,
+    div, img, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::watched_input::{PageCursor, merge, page_point, page_point_clamped};
+use crate::watched_input::{PageCursor, ended_message, merge, page_point, page_point_clamped};
 
 const BAR: Pixels = px(42.0);
+
+/// This many frames in a row that do not decode end the watch.
+const MAX_BAD_FRAMES: usize = 10;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -68,13 +71,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(()) = frame_updates.changed() => {
                                 let frame = frame_updates.borrow_and_update().clone();
                                 if this.update_in(window, |view, window, cx| {
-                                    if let Feed::Frame(previous) = &view.feed {
-                                        cx.drop_image(previous.image.clone(), Some(window));
+                                    match frame {
+                                        Feed::Waiting => {}
+                                        Feed::Frame(frame) => {
+                                            if let Some(previous) = view.frame.replace(frame) {
+                                                cx.drop_image(previous.image, Some(window));
+                                            }
+                                        }
+                                        Feed::Ended(message) => {
+                                            view.send.send(Command::HandBack).ok();
+                                            view.ended = Some(message);
+                                        }
                                     }
-                                    if matches!(frame, Feed::Ended(_)) {
-                                        view.send.send(Command::HandBack).ok();
-                                    }
-                                    view.feed = frame;
                                     cx.notify();
                                 }).is_err() {
                                     break;
@@ -103,7 +111,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WatchWindow {
                     focus,
                     tab,
-                    feed: Feed::Waiting,
+                    frame: None,
+                    ended: None,
                     control: Control::default(),
                     pending: false,
                     press: None,
@@ -140,14 +149,19 @@ async fn read_frames(
     updates: watch::Sender<Feed>,
 ) {
     let result = async {
-        let mut watch = endpoint.watch(&session, &tab).await?;
-        while let Some(frame) = watch.next().await? {
+        let mut watch = endpoint
+            .watch(&session, &tab)
+            .await
+            .map_err(|error| ended_message(&error))?;
+        let mut bad = 0;
+        while let Some(frame) = watch.next().await.map_err(|error| ended_message(&error))? {
             let format = match frame.format {
                 FrameFormat::Jpeg => ImageFormat::Jpeg,
                 FrameFormat::Png => ImageFormat::Png,
             };
             match Image::from_bytes(format, frame.image).to_image_data(svg.clone()) {
                 Ok(image) => {
+                    bad = 0;
                     let size = image.size(0);
                     let css = frame
                         .css_size
@@ -156,15 +170,20 @@ async fn read_frames(
                         return Ok(());
                     }
                 }
-                Err(error) => eprintln!("Could not decode watched frame: {error}"),
+                Err(error) => {
+                    bad += 1;
+                    if bad == MAX_BAD_FRAMES {
+                        return Err(format!("Watching stopped: {error}"));
+                    }
+                }
             }
         }
-        Ok::<(), Error>(())
+        Ok::<(), String>(())
     }
     .await;
     let message = result
         .err()
-        .map_or_else(|| "Watch ended.".into(), |error| error.to_string());
+        .unwrap_or_else(|| "The browser service stopped.".into());
     updates.send(Feed::Ended(message)).ok();
 }
 
@@ -272,7 +291,9 @@ async fn drive(
 struct WatchWindow {
     focus: FocusHandle,
     tab: Tab,
-    feed: Feed,
+    /// The newest frame. It stays, dimmed, after the watch ended.
+    frame: Option<Frame>,
+    ended: Option<String>,
     control: Control,
     pending: bool,
     press: Option<u8>,
@@ -281,9 +302,7 @@ struct WatchWindow {
 
 impl WatchWindow {
     fn at(&self, point: Point<Pixels>, window: &Window, clamp: bool) -> Option<[f64; 2]> {
-        let Feed::Frame(frame) = &self.feed else {
-            return None;
-        };
+        let frame = self.frame.as_ref()?;
         let viewport = window.viewport_size();
         let size = [f64::from(viewport.width), f64::from(viewport.height - BAR)];
         let point = [f64::from(point.x), f64::from(point.y - BAR)];
@@ -313,14 +332,17 @@ impl Render for WatchWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
-        let live = matches!(self.feed, Feed::Frame(_));
-        let status = match (&self.feed, self.pending, self.control.driving) {
-            (Feed::Waiting, _, _) => "Connecting…",
-            (Feed::Ended(message), _, _) => message,
-            (_, true, _) => "Changing control…",
-            (_, _, true) => "Human control",
-            _ => "Agent control",
+        let ended = self.ended.is_some();
+        let live = self.frame.is_some() && !ended;
+        let status = match &self.ended {
+            Some(message) => message.clone(),
+            None if self.frame.is_none() => "Connecting…".into(),
+            None if self.pending && driving => "Handing back…".into(),
+            None if self.pending => "Taking control after the agent's current action…".into(),
+            None if driving => "Human control".into(),
+            None => "Agent control".into(),
         };
+        let view = cx.entity();
         let enabled = live && !self.pending;
         let toolbar = div()
             .h(BAR)
@@ -331,7 +353,7 @@ impl Render for WatchWindow {
             .items_center()
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
-            .child(
+            .children((!ended).then(|| {
                 div()
                     .id("control")
                     .px_3()
@@ -354,11 +376,11 @@ impl Render for WatchWindow {
                                 }
                             }))
                     })
-                    .child(label),
-            )
-            .child(status.to_owned())
+                    .child(label)
+            }))
+            .child(status)
             .child(format!("Tab {}", self.tab.0))
-            .children(self.control.error.clone());
+            .children(self.control.error.clone().filter(|_| !ended));
         div()
             .size_full()
             .flex()
@@ -395,14 +417,17 @@ impl Render for WatchWindow {
                     )
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
-                    .on_mouse_move(
-                        cx.listener(|view, event: &gpui::MouseMoveEvent, window, _| {
-                            let pressed = view.press.is_some();
-                            if let Some([x, y]) = view.at(event.position, window, pressed) {
-                                view.input(DriveInput::Move { x, y, pressed });
-                            }
-                        }),
-                    )
+                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
+                        if view.press.is_none()
+                            && let Some([x, y]) = view.at(event.position, window, false)
+                        {
+                            view.input(DriveInput::Move {
+                                x,
+                                y,
+                                pressed: false,
+                            });
+                        }
+                    }))
                     .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, window, _| {
                         if let Some([x, y]) = view.at(event.position, window, false) {
                             let [delta_x, delta_y] = match event.delta {
@@ -423,14 +448,41 @@ impl Render for WatchWindow {
                             }
                         }
                     }))
-                    .children(match &self.feed {
-                        Feed::Frame(frame) => Some(
-                            img(frame.image.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                        _ => None,
-                    }),
+                    .children(self.frame.as_ref().map(|frame| {
+                        img(frame.image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .when(ended, |image| image.opacity(0.4))
+                    }))
+                    // An element hears moves only while hovered; a drag goes on
+                    // outside the page.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, (), window, _| {
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Capture {
+                                            return;
+                                        }
+                                        let view = view.read(cx);
+                                        if view.press.is_some()
+                                            && let Some([x, y]) =
+                                                view.at(event.position, window, true)
+                                        {
+                                            view.input(DriveInput::Move {
+                                                x,
+                                                y,
+                                                pressed: true,
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_0(),
+                    ),
             )
     }
 }
@@ -468,7 +520,7 @@ fn key_input(stroke: &Keystroke) -> Option<DriveInput> {
     stroke
         .key_char
         .clone()
-        .filter(|_| !modifiers.control)
+        .filter(|_| !modifiers.control && !modifiers.alt)
         .map(|text| DriveInput::Text { text })
 }
 
@@ -517,6 +569,15 @@ mod tests {
             },
         };
         assert_eq!(key_input(&clipboard), None);
+        let menu = Keystroke {
+            key: "f".into(),
+            key_char: Some("f".into()),
+            modifiers: gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(key_input(&menu), None);
         let unicode = Keystroke {
             key: "e".into(),
             key_char: Some("é".into()),
