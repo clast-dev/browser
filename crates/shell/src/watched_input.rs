@@ -475,6 +475,7 @@ pub(crate) mod dialogs {
             }
         }
 
+        #[cfg(target_os = "linux")]
         pub(crate) fn text(&self) -> &str {
             &self.text
         }
