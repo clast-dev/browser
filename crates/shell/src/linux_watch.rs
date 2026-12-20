@@ -301,7 +301,9 @@ struct Control {
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
     error: Option<String>,
-    control_lost: bool,
+    /// The error answers the person or says why control ended: a later
+    /// dialog poll that succeeds does not clear it.
+    keep_error: bool,
     transition: u64,
 }
 
@@ -315,8 +317,9 @@ impl Control {
     }
 
     fn update_error(&mut self, error: Option<String>, refresh: bool, was_driving: bool) {
-        if !refresh || !self.control_lost || self.driving {
-            self.control_lost = was_driving && !self.driving && error.is_some();
+        if !refresh || !self.keep_error || self.driving {
+            let lost = was_driving && !self.driving;
+            self.keep_error = error.is_some() && (!refresh || lost);
             self.error = error;
         }
     }
@@ -1333,11 +1336,16 @@ mod tests {
     }
 
     #[test]
-    fn successful_dialog_polls_clear_refresh_errors_and_keep_the_control_loss_reason() {
+    fn successful_dialog_polls_clear_only_the_errors_of_polls() {
         let mut control = Control::default();
         control.update_error(Some("Transient failure".into()), true, false);
         control.update_error(None, true, false);
         assert_eq!(control.error, None);
+
+        control.update_error(Some("Take control refused".into()), false, false);
+        control.update_error(None, true, false);
+        assert_eq!(control.error.as_deref(), Some("Take control refused"));
+        control.update_error(None, false, false);
 
         control.update_error(Some("Control lost".into()), true, true);
         control.update_error(None, true, false);

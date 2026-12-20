@@ -4774,7 +4774,8 @@ impl<E: Engine> Service<E> {
             .into());
         }
         // A dialog poll can already have taken over this gesture's cleanup.
-        if matches!(input, D::Up { .. }) && lock(&self.open).pressed.is_none() {
+        let gesture = matches!(input, D::Up { .. } | D::Move { pressed: true, .. });
+        if gesture && lock(&self.open).pressed.is_none() {
             return Ok(Reply::Done);
         }
         self.drain_stranded(&entry.id, &client, ws, &TabId(tab.clone()))

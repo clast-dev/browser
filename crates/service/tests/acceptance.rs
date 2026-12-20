@@ -7330,6 +7330,17 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
     let page = snapshot_with(&mut agent, &tab, "up at -1").await;
     assert!(page.contains("up at -1"), "{page}");
     assert_eq!(page.matches("up at ").count(), 3, "{page}");
+
+    // A late drag segment must not press again what the cleanup released.
+    let held = DriveInput::Move {
+        x: 200.0,
+        y: 20.0,
+        pressed: true,
+    };
+    driver.drive(&session, &tab, held).await.unwrap();
+    driver.drive(&session, &tab, up(200.0)).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert_eq!(page.matches("up at ").count(), 3, "{page}");
 }
 
 #[tokio::test]
