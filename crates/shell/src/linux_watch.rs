@@ -1,8 +1,12 @@
 //! One watched Chromium tab in a native Wayland window.
 
 use std::{
-    cell::RefCell, collections::HashSet, io::ErrorKind, ops::Range, rc::Rc, sync::Arc,
-    time::Duration,
+    cell::{Cell, RefCell},
+    io::ErrorKind,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use clast_browser_sdk::{
@@ -12,21 +16,23 @@ use clast_browser_sdk::{
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, SvgRenderer, UTF16Selection,
-    Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas, div, img,
-    prelude::*, px, rgb, size,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SvgRenderer,
+    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, WindowingModes, canvas,
+    div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use crate::watched_input::dialogs::{
-    DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, prompt_for, visible_char,
+    DialogInput, DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, dialog_origin,
+    prompt_for, visible_char,
 };
 use crate::watched_input::{
     Composer, PageCursor, ended_message, merge, page_point, page_point_clamped,
 };
 
 const BAR: Pixels = px(42.0);
+const DIALOG_LINE_HEIGHT: Pixels = px(20.);
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -152,7 +158,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     press: None,
                     composer: Composer::default(),
                     prompt: None,
-                    dialog_keys: HashSet::new(),
+                    dialog_input: DialogInput::default(),
+                    message_scroll: ScrollHandle::new(),
+                    page_bounds: Cell::default(),
                     copies_pending: 0,
                     send,
                 }
@@ -569,22 +577,21 @@ struct WatchWindow {
     press: Option<u8>,
     composer: Composer,
     prompt: Option<Prompt>,
-    dialog_keys: HashSet<String>,
+    dialog_input: DialogInput,
+    message_scroll: ScrollHandle,
+    page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
     send: mpsc::UnboundedSender<Command>,
 }
 
 impl WatchWindow {
-    fn at(&self, point: Point<Pixels>, window: &Window, clamp: bool) -> Option<[f64; 2]> {
-        let frame = self.frame.as_ref()?;
-        let viewport = window.viewport_size();
-        let size = [f64::from(viewport.width), f64::from(viewport.height - BAR)];
-        let point = [f64::from(point.x), f64::from(point.y - BAR)];
-        if clamp {
-            page_point_clamped(point, size, frame.css)
-        } else {
-            page_point(point, size, frame.css)
-        }
+    fn at(&self, point: Point<Pixels>, clamp: bool) -> Option<[f64; 2]> {
+        point_on_frame(
+            point,
+            self.page_bounds.get(),
+            self.frame.as_ref()?.css,
+            clamp,
+        )
     }
 
     fn can_drive(&self) -> bool {
@@ -599,6 +606,7 @@ impl WatchWindow {
             && self.control.dialog.is_some()
             && self.pending.is_none()
             && self.ended.is_none()
+            && self.dialog_input.ready(Instant::now())
     }
 
     fn answer_dialog(&mut self, id: u64, accept: bool, cx: &mut Context<Self>) {
@@ -626,17 +634,27 @@ impl WatchWindow {
     }
 
     fn dialog_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.can_answer() {
-            cx.stop_propagation();
-            return;
-        }
-        let open = self.control.dialog.as_ref().expect("answerable dialog");
+        let open = self.control.dialog.as_ref().expect("open dialog");
         let (id, kind) = (open.id, open.dialog.kind);
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         let plain = !modifiers.alt && !modifiers.shift && !modifiers.platform;
+        let allowed = self.can_answer();
+        let allowed = self
+            .dialog_input
+            .key_down(&stroke.key, event.is_held, allowed);
         // Printable keys still go to the local input handler on Wayland.
         match dialog_key(kind, &stroke.key, modifiers.control, plain) {
+            Some(DialogKey::ScrollLine(lines)) => {
+                self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
+            }
+            Some(DialogKey::ScrollPage(pages)) => {
+                self.scroll_message(
+                    self.message_scroll.bounds().size.height * f32::from(pages),
+                    cx,
+                );
+            }
+            _ if !allowed => {}
             Some(DialogKey::Answer(accept)) if !event.is_held => self.answer_dialog(id, accept, cx),
             Some(DialogKey::Answer(_)) => {}
             Some(DialogKey::Paste) => {
@@ -662,12 +680,25 @@ impl WatchWindow {
         cx.stop_propagation();
     }
 
+    fn scroll_message(&self, distance: Pixels, cx: &mut Context<Self>) {
+        let scroll = &self.message_scroll;
+        let offset = (scroll.offset().y - distance).clamp(-scroll.max_offset().y, px(0.));
+        if offset != scroll.offset().y {
+            scroll.set_offset(point(px(0.), offset));
+            cx.notify();
+        }
+    }
+
     fn update_control(&mut self, control: Control) {
         let id = |state: &Control| state.dialog.as_ref().map(|open| open.id);
-        if !control.driving
-            || self.control.driving != control.driving
-            || id(&self.control) != id(&control)
-        {
+        let new_dialog = id(&self.control) != id(&control);
+        let changed = self.control.driving != control.driving || new_dialog;
+        self.dialog_input
+            .track(id(&control).filter(|_| control.driving));
+        if new_dialog {
+            self.message_scroll = ScrollHandle::new();
+        }
+        if !control.driving || changed {
             self.press = None;
             self.composer.cancel();
         }
@@ -696,16 +727,16 @@ impl WatchWindow {
         }
     }
 
-    fn release(&mut self, position: Point<Pixels>, window: &Window) {
+    fn release(&mut self, position: Point<Pixels>) {
         if let Some(count) = self.press.take()
-            && let Some([x, y]) = self.at(position, window, true)
+            && let Some([x, y]) = self.at(position, true)
         {
             self.input(DriveInput::Up { x, y, count });
         }
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, _: &mut Context<Self>) {
-        self.release(event.position, window);
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.release(event.position);
     }
 
     fn compose(
@@ -740,39 +771,64 @@ impl WatchWindow {
         let id = opened.id;
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
+        let enabled = self.can_answer();
+        let panel_width = (window.viewport_size().width - px(32.)).min(px(520.));
+        let inset = px(8.);
         let prompt = self.prompt.as_ref().map(|prompt| {
             let (before, selected, after) = prompt.parts();
-            // Keep the text beside the caret visible in the small window.
-            let before_start = before
-                .char_indices()
-                .rev()
-                .nth(23)
-                .map_or(0, |(index, _)| index);
-            let before: String = before[before_start..].chars().map(visible_char).collect();
             let selection = if self.composer.marked().is_empty() {
                 selected
             } else {
                 self.composer.marked()
             };
-            let selection: String = selection.chars().take(24).map(visible_char).collect();
-            let after: String = after.chars().take(24).map(visible_char).collect();
+            let before: String = before.chars().map(visible_char).collect();
+            let selection: String = selection.chars().map(visible_char).collect();
+            let after: String = after.chars().map(visible_char).collect();
+            let style = window.text_style();
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let text_width = |text: &str| {
+                window
+                    .text_system()
+                    .layout_line(text, font_size, &[style.to_run(text.len())], None)
+                    .width
+            };
+            let field_width = panel_width - inset * 4. - px(2.);
+            let caret_width = px(1.);
+            let caret = text_width(&before) + text_width(&selection) + caret_width;
+            let shift = (caret - field_width).max(px(0.));
             let view = cx.entity();
             div()
                 .relative()
                 .flex()
+                .flex_none()
                 .items_center()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .px_2()
+                .px(inset)
                 .h(px(30.))
                 .border_1()
                 .border_color(rgb(0x7196c2))
                 .rounded_sm()
                 .cursor(CursorStyle::IBeam)
-                .child(before)
-                .child(div().bg(rgb(0x375d8c)).child(selection))
-                .child(div().w(px(1.)).h(px(16.)).flex_none().bg(rgb(0xf1f5f9)))
-                .child(after)
+                .child(
+                    div().w_full().min_w_0().overflow_hidden().child(
+                        div()
+                            .relative()
+                            .left(-shift)
+                            .flex()
+                            .items_center()
+                            .text_size(font_size)
+                            .whitespace_nowrap()
+                            .child(div().flex_none().child(before))
+                            .child(div().flex_none().bg(rgb(0x375d8c)).child(selection))
+                            .child(
+                                div()
+                                    .w(caret_width)
+                                    .h(px(16.))
+                                    .flex_none()
+                                    .bg(rgb(0xf1f5f9)),
+                            )
+                            .child(div().flex_none().child(after)),
+                    ),
+                )
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -800,27 +856,45 @@ impl WatchWindow {
                 .py_1()
                 .rounded_sm()
                 .bg(rgb(if accept { 0x375d8c } else { 0x465269 }))
-                .when(self.can_answer(), |button| {
-                    button
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.answer_dialog(id, accept, cx);
-                        }))
-                })
+                .when(enabled, |button| button.cursor_pointer())
+                .when(!enabled, |button| button.opacity(0.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, _| {
+                        let enabled = view.can_answer()
+                            && view
+                                .control
+                                .dialog
+                                .as_ref()
+                                .is_some_and(|open| open.id == id);
+                        view.dialog_input.press_button(accept, enabled);
+                    }),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.dialog_input.take_button_press(accept) {
+                        view.answer_dialog(id, accept, cx);
+                    }
+                }))
                 .child(label)
         };
         let buttons = self.control.driving.then(|| {
             div()
                 .flex()
+                .flex_none()
                 .gap_2()
                 .justify_end()
                 .children(dismiss.map(|label| button(label, false, cx)))
                 .child(button(accept, true, cx))
         });
-        let (message, truncated) = dialog_message(&opened.dialog.message.text);
-        // Leave room for the prompt, buttons and truncation notice at the minimum size.
-        let message_height =
-            (window.viewport_size().height - BAR - px(170.)).clamp(px(36.), px(280.));
+        let leave = kind == DialogKind::BeforeUnload;
+        let origin =
+            dialog_origin(&opened.dialog.message.origin).unwrap_or_else(|| "this page".into());
+        let (message, truncated) = if leave {
+            (String::new(), false)
+        } else {
+            dialog_message(&opened.dialog.message.text)
+        };
+        let scroll = self.message_scroll.clone();
         Some(
             div()
                 .id(("dialog", id))
@@ -833,51 +907,105 @@ impl WatchWindow {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w(px(520.))
-                        .mx_4()
-                        .p_2()
+                        .w(panel_width)
+                        .max_h_full()
+                        .p(inset)
                         .flex()
                         .flex_col()
                         .gap_1()
                         .bg(rgb(0x263346))
                         .text_color(rgb(0xf1f5f9))
+                        .text_sm()
+                        .line_height(DIALOG_LINE_HEIGHT)
                         .rounded_md()
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                        .children(
-                            (kind == DialogKind::BeforeUnload)
-                                .then_some("Changes you made may not be saved."),
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .text_color(rgb(0xb9c9dd))
+                                .child(div().flex_none().child(if leave {
+                                    "Requested by"
+                                } else {
+                                    "Message from"
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_start()
+                                        .child(origin),
+                                ),
+                        )
+                        .children(leave.then(|| {
+                            div()
+                                .flex_none()
+                                .child("Changes you made may not be saved.")
+                        }))
                         .children((!message.is_empty()).then(|| {
                             div()
-                                .px_2()
-                                .py_1()
+                                .relative()
+                                .min_h_0()
+                                .max_h(px(280.))
+                                .flex()
+                                .flex_col()
                                 .bg(rgb(0x10151d))
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .text_color(rgb(0xb9c9dd))
-                                        .child("Message from the page"),
-                                )
-                                .child(
-                                    div()
-                                        .id("message")
-                                        .w_full()
-                                        .max_h(message_height)
+                                        .id(("message", id))
+                                        .min_h_0()
+                                        .px(inset)
                                         .overflow_y_scroll()
+                                        .track_scroll(&scroll)
                                         .restrict_scroll_to_axis()
                                         .whitespace_normal()
                                         .child(message),
                                 )
+                                .child(message_scrollbar(scroll))
                         }))
-                        .children(truncated.then_some("The page message was shortened."))
-                        .children((!self.control.driving).then_some("Take control to answer."))
+                        .children(
+                            truncated.then(|| {
+                                div().flex_none().child("The page message was shortened.")
+                            }),
+                        )
+                        .children(
+                            (!self.control.driving)
+                                .then(|| div().flex_none().child("Take control to answer.")),
+                        )
                         .children(prompt)
                         .children(buttons),
                 ),
         )
     }
+}
+
+fn message_scrollbar(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let max = scroll.max_offset().y;
+            let height = bounds.size.height;
+            if max > px(0.) && height > px(0.) {
+                let thumb = (height * (height / (height + max))).clamp(px(12.).min(height), height);
+                let y = bounds.top() + (height - thumb) * (-scroll.offset().y / max);
+                let thumb = Bounds::new(point(bounds.left(), y), size(bounds.size.width, thumb));
+                window.paint_quad(fill(thumb, rgb(0x9bb7d5)));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .right(px(2.))
+    .h_full()
+    .w(px(4.))
 }
 
 impl EntityInputHandler for WatchWindow {
@@ -988,30 +1116,45 @@ impl Render for WatchWindow {
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
+        if !ended && let Some(deadline) = self.dialog_input.show(Instant::now()) {
+            let timer = cx
+                .background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()));
+            cx.spawn_in(window, async move |view, window| {
+                timer.await;
+                let _ = view.update_in(window, |_, _, cx| cx.notify());
+            })
+            .detach();
+        }
         let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
-        let status = match (&self.ended, &self.pending) {
-            (Some(message), _) => message.as_str(),
-            (_, _) if !live => "Connecting…",
-            (_, Some(Pending::Answer)) => "Answering the page dialog…",
-            (_, Some(Pending::HandBack)) => "Handing back…",
-            (_, Some(Pending::TakeControl)) => "Taking control after the agent's current action…",
-            (_, None) if driving => "Human control",
-            (_, None) => "Agent control",
+        let status = match &self.pending {
+            _ if ended => "Watch ended",
+            _ if !live => "Connecting…",
+            Some(Pending::Answer) => "Answering the page dialog…",
+            Some(Pending::HandBack) => "Handing back…",
+            Some(Pending::TakeControl) => "Taking control…",
+            None if driving => "Human control",
+            None => "Agent control",
         };
+        let notice = self
+            .ended
+            .as_deref()
+            .or(self.control.error.as_deref())
+            .or(matches!(self.pending, Some(Pending::TakeControl))
+                .then_some("Waiting for the agent's current action to finish."));
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
-        let toolbar = div()
+        let toolbar_row = div()
             .h(BAR)
             .flex_none()
             .px_3()
             .gap_3()
             .flex()
             .items_center()
-            .bg(rgb(0x263346))
-            .text_color(rgb(0xf1f5f9))
             .children((!ended).then(|| {
                 div()
                     .id("control")
+                    .flex_none()
                     .px_3()
                     .py_1()
                     .rounded_sm()
@@ -1037,9 +1180,40 @@ impl Render for WatchWindow {
                     })
                     .child(label)
             }))
-            .child(status.to_owned())
-            .child(format!("Tab {}", self.tab.0))
-            .children(self.control.error.clone().filter(|_| !ended));
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_sm()
+                    .line_height(px(16.))
+                    .child(status),
+            )
+            .child(
+                div()
+                    .max_w(px(130.))
+                    .truncate()
+                    .text_sm()
+                    .child(format!("Tab {}", self.tab.0)),
+            );
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .bg(rgb(0x263346))
+            .text_color(rgb(0xf1f5f9))
+            .child(toolbar_row)
+            .children(notice.map(|message| {
+                div()
+                    .id("notice")
+                    .max_h(px(54.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .line_height(px(18.))
+                    .whitespace_normal()
+                    .child(message.to_owned())
+            }));
         div()
             .size_full()
             .flex()
@@ -1047,17 +1221,17 @@ impl Render for WatchWindow {
             .bg(rgb(0x10151d))
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
-                view.dialog_keys.remove(&event.keystroke.key);
+                view.dialog_input.key_up(&event.keystroke.key);
             }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 if view.control.dialog.is_some() {
-                    view.dialog_keys.insert(event.keystroke.key.clone());
                     view.dialog_key_down(event, cx);
                     return;
                 }
-                if !event.is_held {
-                    view.dialog_keys.remove(&event.keystroke.key);
-                } else if view.dialog_keys.contains(&event.keystroke.key) {
+                if view
+                    .dialog_input
+                    .blocks_page_key(&event.keystroke.key, event.is_held)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -1098,7 +1272,7 @@ impl Render for WatchWindow {
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                             if view.can_drive()
-                                && let Some([x, y]) = view.at(event.position, window, false)
+                                && let Some([x, y]) = view.at(event.position, false)
                             {
                                 let count = event.click_count.clamp(1, 2) as u8;
                                 view.press = Some(count);
@@ -1109,9 +1283,9 @@ impl Render for WatchWindow {
                     )
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
+                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
                         if view.press.is_none()
-                            && let Some([x, y]) = view.at(event.position, window, false)
+                            && let Some([x, y]) = view.at(event.position, false)
                         {
                             view.input(DriveInput::Move {
                                 x,
@@ -1120,8 +1294,8 @@ impl Render for WatchWindow {
                             });
                         }
                     }))
-                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, window, _| {
-                        if let Some([x, y]) = view.at(event.position, window, false) {
+                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
+                        if let Some([x, y]) = view.at(event.position, false) {
                             let [delta_x, delta_y] = match event.delta {
                                 ScrollDelta::Pixels(delta) => {
                                     [-f64::from(delta.x), -f64::from(delta.y)]
@@ -1153,6 +1327,7 @@ impl Render for WatchWindow {
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
+                                state.page_bounds.set(bounds);
                                 if state.can_drive() {
                                     window.handle_input(
                                         &state.focus,
@@ -1161,7 +1336,7 @@ impl Render for WatchWindow {
                                     );
                                 }
                                 window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
                                         if phase != DispatchPhase::Capture {
                                             return;
                                         }
@@ -1173,10 +1348,9 @@ impl Render for WatchWindow {
                                         // pressed meanwhile shows here in the left one's place.
                                         if event.pressed_button.is_none() {
                                             view.update(cx, |state, _| {
-                                                state.release(event.position, window)
+                                                state.release(event.position)
                                             });
-                                        } else if let Some([x, y]) =
-                                            state.at(event.position, window, true)
+                                        } else if let Some([x, y]) = state.at(event.position, true)
                                         {
                                             state.input(DriveInput::Move {
                                                 x,
@@ -1195,6 +1369,25 @@ impl Render for WatchWindow {
                     )
                     .children(self.dialog_panel(window, cx)),
             )
+    }
+}
+
+fn point_on_frame(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    css: [f64; 2],
+    clamp: bool,
+) -> Option<[f64; 2]> {
+    let view = [f64::from(bounds.size.width), f64::from(bounds.size.height)];
+    if view[0] <= 0. || view[1] <= 0. {
+        return None;
+    }
+    let local = position - bounds.origin;
+    let local = [f64::from(local.x), f64::from(local.y)];
+    if clamp {
+        page_point_clamped(local, view, css)
+    } else {
+        page_point(local, view, css)
     }
 }
 
@@ -1269,6 +1462,35 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
+
+    #[test]
+    fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {
+        let viewport = size(px(420.), px(260.));
+        let css = [800., 400.];
+        let frame_bounds = |toolbar_height| {
+            Bounds::new(
+                point(px(0.), toolbar_height),
+                size(viewport.width, viewport.height - toolbar_height),
+            )
+        };
+        let normal = frame_bounds(BAR);
+        let with_notice = frame_bounds(BAR + px(36.));
+        let center = point(px(210.), px(169.));
+        assert_eq!(
+            point_on_frame(center, with_notice, css, false),
+            Some([400., 200.])
+        );
+        assert_ne!(
+            point_on_frame(center, normal, css, false),
+            Some([400., 200.])
+        );
+        let notice = point(px(210.), BAR + px(10.));
+        assert!(point_on_frame(notice, with_notice, css, false).is_none());
+        assert_eq!(
+            point_on_frame(notice, with_notice, css, true),
+            Some([400., 0.])
+        );
+    }
 
     #[test]
     fn wayland_keys_send_page_chords_and_leave_text_to_the_input_handler() {

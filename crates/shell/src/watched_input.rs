@@ -237,7 +237,74 @@ impl Composer {
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
-    use std::ops::Range;
+    use std::{
+        collections::HashMap,
+        ops::Range,
+        time::{Duration, Instant},
+    };
+
+    const ANSWER_DELAY: Duration = Duration::from_millis(400);
+
+    #[derive(Default)]
+    pub(crate) struct DialogInput {
+        dialog: Option<u64>,
+        ready_at: Option<Instant>,
+        keys: HashMap<String, bool>,
+        button_press: Option<bool>,
+    }
+
+    impl DialogInput {
+        pub(crate) fn track(&mut self, dialog: Option<u64>) {
+            if self.dialog == dialog {
+                return;
+            }
+            self.dialog = dialog;
+            self.ready_at = None;
+            self.button_press = None;
+            // Until release, repeats still belong to the previous input context.
+            self.keys.values_mut().for_each(|allowed| *allowed = false);
+        }
+
+        pub(crate) fn show(&mut self, now: Instant) -> Option<Instant> {
+            if self.dialog.is_none() || self.ready_at.is_some() {
+                return None;
+            }
+            let ready_at = now + ANSWER_DELAY;
+            self.ready_at = Some(ready_at);
+            Some(ready_at)
+        }
+
+        pub(crate) fn ready(&self, now: Instant) -> bool {
+            self.ready_at.is_some_and(|ready_at| now >= ready_at)
+        }
+
+        pub(crate) fn key_down(&mut self, key: &str, held: bool, enabled: bool) -> bool {
+            let allowed = self.keys.entry(key.to_owned()).or_default();
+            if !held {
+                *allowed = enabled;
+            }
+            enabled && *allowed
+        }
+
+        pub(crate) fn key_up(&mut self, key: &str) {
+            self.keys.remove(key);
+        }
+
+        pub(crate) fn blocks_page_key(&mut self, key: &str, held: bool) -> bool {
+            if !held {
+                self.key_up(key);
+            }
+            self.keys.contains_key(key)
+        }
+
+        pub(crate) fn press_button(&mut self, accept: bool, enabled: bool) {
+            self.button_press = enabled.then_some(accept);
+        }
+
+        pub(crate) fn take_button_press(&mut self, accept: bool) -> bool {
+            self.button_press.take() == Some(accept)
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum DialogKey {
@@ -245,6 +312,8 @@ pub(crate) mod dialogs {
         Paste,
         SelectAll,
         Edit,
+        ScrollLine(i8),
+        ScrollPage(i8),
     }
 
     pub(crate) fn dialog_key(
@@ -257,6 +326,10 @@ pub(crate) mod dialogs {
             ("enter", false, true, _) => Some(DialogKey::Answer(true)),
             // Dismissing an alert acknowledges its only button.
             ("escape", false, true, kind) => Some(DialogKey::Answer(kind == DialogKind::Alert)),
+            ("up", false, true, _) => Some(DialogKey::ScrollLine(-1)),
+            ("down", false, true, _) => Some(DialogKey::ScrollLine(1)),
+            ("pageup", false, true, _) => Some(DialogKey::ScrollPage(-1)),
+            ("pagedown", false, true, _) => Some(DialogKey::ScrollPage(1)),
             ("v", true, true, DialogKind::Prompt) => Some(DialogKey::Paste),
             ("a", true, true, DialogKind::Prompt) => Some(DialogKey::SelectAll),
             (
@@ -278,6 +351,15 @@ pub(crate) mod dialogs {
             DialogKind::Prompt => ("Prompt", "OK", Some("Cancel")),
             DialogKind::BeforeUnload => ("Leave this page?", "Leave", Some("Stay")),
         }
+    }
+
+    pub(crate) fn dialog_origin(origin: &str) -> Option<String> {
+        let clean: String = origin.chars().map(visible_char).collect();
+        if clean.contains(' ') {
+            return None;
+        }
+        let origin = url::Url::parse(&clean).ok()?.origin();
+        matches!(origin, url::Origin::Tuple(..)).then(|| origin.ascii_serialization())
     }
 
     /// Limit the text the window lays out and preserve the page's line breaks.
@@ -483,6 +565,90 @@ pub(crate) mod dialogs {
             assert!(dialog_labels(DialogKind::Alert).2.is_none());
             assert!(dialog_labels(DialogKind::BeforeUnload).2.is_some());
             assert_eq!(dialog_key(DialogKind::Prompt, "ü", false, true), None);
+        }
+
+        #[test]
+        fn dialog_input_waits_after_each_show_and_rejects_early_presses_afterward() {
+            let mut input = DialogInput::default();
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(400);
+            assert!(input.show(start).is_none());
+            input.track(Some(1));
+            assert!(!input.ready(start));
+            assert_eq!(input.show(start), Some(deadline));
+            let early = deadline - Duration::from_millis(1);
+            input.track(Some(1));
+            assert!(input.show(early).is_none());
+            assert!(!input.ready(early));
+            assert!(!input.key_down("enter", false, input.ready(early)));
+            assert!(!input.key_down("x", false, input.ready(early)));
+            input.press_button(true, input.ready(early));
+
+            assert!(input.ready(deadline));
+            assert!(!input.key_down("enter", true, input.ready(deadline)));
+            assert!(!input.key_down("x", true, input.ready(deadline)));
+            assert!(!input.key_down("held-from-page", true, input.ready(deadline)));
+            assert!(!input.take_button_press(true));
+            input.key_up("enter");
+            assert!(input.key_down("enter", false, input.ready(deadline)));
+            input.press_button(true, input.ready(deadline));
+            assert!(input.take_button_press(true));
+
+            input.press_button(true, input.ready(deadline));
+            input.track(Some(2));
+            assert!(input.blocks_page_key("enter", true));
+            let next_deadline = input.show(deadline).unwrap();
+            assert!(!input.ready(deadline));
+            assert!(!input.key_down("enter", true, input.ready(next_deadline)));
+            assert!(!input.take_button_press(true));
+
+            input.track(None);
+            assert!(!input.ready(next_deadline));
+            assert!(input.show(next_deadline).is_none());
+            input.track(Some(2));
+            assert!(input.show(next_deadline).is_some());
+            assert!(!input.ready(next_deadline));
+        }
+
+        #[test]
+        fn reading_keys_scroll_every_kind_and_horizontal_keys_edit_the_prompt() {
+            for kind in [
+                DialogKind::Alert,
+                DialogKind::Confirm,
+                DialogKind::Prompt,
+                DialogKind::BeforeUnload,
+            ] {
+                for (key, action) in [
+                    ("up", DialogKey::ScrollLine(-1)),
+                    ("down", DialogKey::ScrollLine(1)),
+                    ("pageup", DialogKey::ScrollPage(-1)),
+                    ("pagedown", DialogKey::ScrollPage(1)),
+                ] {
+                    assert_eq!(dialog_key(kind, key, false, true), Some(action));
+                }
+            }
+            for key in ["left", "right", "home", "end"] {
+                assert_eq!(
+                    dialog_key(DialogKind::Prompt, key, false, true),
+                    Some(DialogKey::Edit)
+                );
+            }
+        }
+
+        #[test]
+        fn dialog_origin_shows_the_host_and_excludes_opaque_or_unsafe_text() {
+            let origin = dialog_origin("https://name@sub.example.co.uk:8443/path").unwrap();
+            assert_eq!(origin, "https://sub.example.co.uk:8443");
+            for origin in [
+                "",
+                "unknown",
+                "data:",
+                "about:blank",
+                "https://exam\u{202e}ple.com",
+                "https://exam\nple.com",
+            ] {
+                assert_eq!(dialog_origin(origin), None);
+            }
         }
 
         #[test]
