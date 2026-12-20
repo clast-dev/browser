@@ -3654,7 +3654,7 @@ fn is_page_address(url: &str) -> bool {
         || url.split_once("://").is_some_and(|(scheme, rest)| {
             (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
                 && !rest.is_empty()
-                && !rest.starts_with(['/', '?', '#'])
+                && !rest.starts_with(['/', '?', '#', ':', '@'])
         })
 }
 
@@ -5411,6 +5411,8 @@ mod tests {
             "https:example.com",
             "https://",
             "http:///path",
+            "https://:443/",
+            "https://@/",
         ] {
             assert!(open(bad).check().is_err(), "{bad}");
         }

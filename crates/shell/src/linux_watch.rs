@@ -374,6 +374,9 @@ async fn drive(
     // the press goes to the page and not to the popup. Until then it holds
     // back no input: the release may never come.
     let mut pressed_popup = None;
+    // A release that came while the tab waited for another page. Sent then,
+    // it would wait behind the load, and so would Stop and Hand back.
+    let mut owed_release = None;
     let mut last_copy = None;
     let mut legacy = false;
     let mut poll = tokio::time::interval(DIALOG_POLL);
@@ -388,6 +391,11 @@ async fn drive(
             },
         };
         let mut batch = vec![first];
+        if !state.opening
+            && let Some(release) = owed_release.take()
+        {
+            batch.insert(0, Command::Input(release));
+        }
         while let Ok(next) = commands.try_recv() {
             match (batch.last_mut(), next) {
                 (Some(Command::Input(last)), Command::Input(next)) => {
@@ -454,10 +462,12 @@ async fn drive(
                             );
                         }
                     }
+                    Command::Input(input @ DriveInput::Up { .. }) if state.opening => {
+                        owed_release = Some(input);
+                    }
                     Command::Input(input) => {
                         if let Some(client) = page_driver(&mut client, &state)
-                            // A release ends a press from before the load.
-                            && (!state.opening || matches!(input, DriveInput::Up { .. }))
+                            && !state.opening
                             && open_popup.admits(&input)
                             && (state.popup.is_none() || passes_open_popup(&input))
                         {
@@ -623,6 +633,8 @@ async fn drive(
             if !state.driving {
                 last_copy = None;
                 state.opening = false;
+                // The hand back releases a button still down.
+                owed_release = None;
             }
             if !state.driving || state.dialog.is_some() {
                 open_popup.close();
@@ -845,7 +857,9 @@ impl WatchWindow {
     }
 
     fn input(&self, input: DriveInput) {
-        if self.can_reach_page() {
+        // A release ends a press from before the load; the loop holds it.
+        let release = matches!(input, DriveInput::Up { .. }) && self.can_drive();
+        if self.can_reach_page() || release {
             if matches!(input, DriveInput::Down { .. } | DriveInput::Key { .. })
                 && let Some(frame) = &self.frame
             {
