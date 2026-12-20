@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, ErrorCode, Event, Gesture, Origin, Unit};
+use clast_browser_sdk::{BrowserMode, Client, ErrorCode, Event, Gesture, Origin, Unit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -233,6 +233,7 @@ async fn an_agent_drives_a_page_in_firefox() {
         .unwrap();
     let identity = ws.last_identity().expect("a reply identity").clone();
     assert_eq!(identity.engine.as_deref(), Some("firefox"));
+    assert_eq!(identity.mode, BrowserMode::Headless);
     let page = ws.snapshot(&counter).await.unwrap();
     assert!(page.content.text.contains("Count: 0"), "{page:?}");
     ws.click(&counter, &ref_of(&page.content.text, "Add one"))
