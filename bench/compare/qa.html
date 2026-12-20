@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workshop signup</title>
+<style>
+  body { margin: 3rem auto; max-width: 35rem; padding: 0 1rem; font: 1.15rem system-ui; }
+  input, button { font: inherit; margin: .5rem; }
+</style>
+<h1>Workshop signup</h1>
+<form method="post">
+  <label for="name">Name</label>
+  <input id="name" name="name" required>
+  <input id="owner" name="owner" type="hidden">
+  <button type="submit">Reserve seat</button>
+</form>
+<script>
+  const query = new URLSearchParams(location.search);
+  const session = query.get("session");
+  const key = "workshop-session";
+  const previous = localStorage.getItem(key);
+  if (session) localStorage.setItem(key, session);
+  document.querySelector("form").addEventListener("submit", () => {
+    document.querySelector("#owner").value = localStorage.getItem(key) || "";
+  });
+  const gl = document.createElement("canvas").getContext("webgl");
+  const ext = gl?.getExtension("WEBGL_debug_renderer_info");
+  const renderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : "unavailable";
+  fetch("/observe?" + query, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({previous, viewport: [innerWidth, innerHeight, devicePixelRatio], renderer}),
+    keepalive: true
+  });
+</script>
+</html>

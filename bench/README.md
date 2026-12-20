@@ -3,6 +3,8 @@
 Does one shared browser use less memory than one browser per agent? This
 bench answers it for the real service, replacing the pre-build baseline.
 The other measurement, tokens per completed task, is in [tokens/](tokens/README.md).
+The [headless comparison](compare/README.md) runs one deterministic QA task
+across local agentic tools and direct Playwright.
 
 ```sh
 cargo build --release --locked
