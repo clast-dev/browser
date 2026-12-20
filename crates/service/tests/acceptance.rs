@@ -7146,6 +7146,160 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
     );
 }
 
+#[tokio::test]
+async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
+    use clast_browser_sdk::{DriveInput, WatchedDialog};
+
+    async fn wait_for_dialog(driver: &mut Client, session: &str, tab: &Tab) -> WatchedDialog {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(dialog) = driver.watched_dialog(session, tab).await.unwrap().dialog {
+                    return dialog;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the page opened a dialog")
+    }
+
+    let service = Service::start().await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut driver, &service).await;
+    let tab = agent.open_tab(Some(
+        "data:text/html;charset=utf-8,<body style='margin:0'>\
+         <button onclick=\"setTimeout(()=>result.textContent=prompt('Type a name', 'Grüße'), 100)\">Timer</button>\
+         <button style='position:absolute;left:40px;top:80px;width:120px;height:40px' \
+          onmousedown=\"pointer.textContent='Mouse held';confirm('Same question');confirm('Same question');result.textContent='Both answered'\">Drag</button>\
+         <button style='position:absolute;left:40px;top:160px;width:120px;height:40px' \
+          onmousedown=\"pointer.textContent='Mouse held';alert('Hand back');result.textContent='Agent answered'\">Hand back</button>\
+         <input aria-label='Field'><p id='result'></p><p id='pointer'></p>\
+         <script>document.onmouseup=()=>pointer.textContent='Mouse released'</script>",
+    )).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    agent
+        .click(&tab, &ref_of(&snapshot, "button \"Timer\""))
+        .await
+        .unwrap();
+    let prompt = wait_for_dialog(&mut driver, &session, &tab).await;
+    assert_eq!(prompt.dialog.kind, DialogKind::Prompt);
+    assert_eq!(prompt.dialog.default_prompt.unwrap().text, "Grüße");
+    driver
+        .drive(
+            &session,
+            &tab,
+            DriveInput::Compose {
+                text: String::new(),
+                selection: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent
+            .answer_dialog(&tab, false, None)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert_eq!(
+        driver
+            .drive(
+                &session,
+                &tab,
+                DriveInput::Key {
+                    key: "Enter".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::DialogOpen)
+    );
+    driver
+        .answer_watched_dialog(&session, &tab, prompt.id, true, Some("Äpfel".into()))
+        .await
+        .unwrap();
+    assert!(
+        snapshot_with(&mut agent, &tab, "Äpfel")
+            .await
+            .contains("Äpfel")
+    );
+
+    let down = DriveInput::Down {
+        x: 100.0,
+        y: 100.0,
+        count: 1,
+    };
+    assert_eq!(
+        driver.drive(&session, &tab, down).await.unwrap_err().code(),
+        Some(ErrorCode::DialogOpen)
+    );
+    let first = wait_for_dialog(&mut driver, &session, &tab).await;
+    driver
+        .answer_watched_dialog(&session, &tab, first.id, false, None)
+        .await
+        .unwrap();
+    let second = wait_for_dialog(&mut driver, &session, &tab).await;
+    assert_ne!(first.id, second.id);
+    assert_eq!(
+        driver
+            .answer_watched_dialog(&session, &tab, first.id, true, None)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::NoDialog)
+    );
+    driver
+        .answer_watched_dialog(&session, &tab, second.id, true, None)
+        .await
+        .unwrap();
+    assert!(
+        snapshot_with(&mut agent, &tab, "Both answered")
+            .await
+            .contains("Both answered")
+    );
+    let down = DriveInput::Down {
+        x: 100.0,
+        y: 180.0,
+        count: 1,
+    };
+    assert_eq!(
+        driver.drive(&session, &tab, down).await.unwrap_err().code(),
+        Some(ErrorCode::DialogOpen)
+    );
+    assert_eq!(
+        wait_for_dialog(&mut driver, &session, &tab)
+            .await
+            .dialog
+            .kind,
+        DialogKind::Alert
+    );
+    driver.drive_end(&session, &tab).await.unwrap();
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    assert!(
+        driver
+            .watched_dialog(&session, &tab)
+            .await
+            .unwrap()
+            .dialog
+            .is_none()
+    );
+    let snapshot = snapshot_with(&mut agent, &tab, "Mouse released").await;
+    assert!(snapshot.contains("Mouse released"), "{snapshot}");
+    assert!(snapshot.contains("Agent answered"), "{snapshot}");
+    let field = ref_of(&snapshot, "textbox \"Field\"");
+    agent
+        .fill(&tab, &field, "back with the agent")
+        .await
+        .unwrap();
+    let restored = snapshot_with(&mut agent, &tab, "back with the agent").await;
+    assert!(restored.contains("back with the agent"), "{restored}");
+}
+
 /// A dialog the first composition step opens does not lose the
 /// composition: it was applied, so Hand back still cancels it once the
 /// dialog is answered (#84).

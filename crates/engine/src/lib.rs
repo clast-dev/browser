@@ -1812,6 +1812,28 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// The open dialog and its identity for a watched-tab driver.
+    fn identified_dialog(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<Option<(u64, Dialog)>>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Dialogs)) }
+    }
+
+    /// Answers only the observed dialog. A closed or replaced dialog is
+    /// [`EngineError::NoDialog`].
+    fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, id, accept, text);
+        async { Err(EngineError::Unsupported(Capability::Dialogs)) }
+    }
+
     /// Accepts or dismisses the tab's open dialog; `text` answers a prompt
     /// and is ignored by the other kinds. Accepting a prompt without `text`
     /// answers the default text the prompt shows. Fails with

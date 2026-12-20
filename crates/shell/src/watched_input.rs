@@ -234,6 +234,272 @@ impl Composer {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod dialogs {
+    use clast_browser_sdk::{DialogKind, WatchedDialog};
+    use std::ops::Range;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum DialogKey {
+        Answer(bool),
+        Paste,
+        SelectAll,
+        Edit,
+    }
+
+    pub(crate) fn dialog_key(
+        kind: DialogKind,
+        key: &str,
+        control: bool,
+        plain: bool,
+    ) -> Option<DialogKey> {
+        match (key, control, plain, kind) {
+            ("enter", false, true, _) => Some(DialogKey::Answer(true)),
+            // Dismissing an alert acknowledges its only button.
+            ("escape", false, true, kind) => Some(DialogKey::Answer(kind == DialogKind::Alert)),
+            ("v", true, true, DialogKind::Prompt) => Some(DialogKey::Paste),
+            ("a", true, true, DialogKind::Prompt) => Some(DialogKey::SelectAll),
+            (
+                "left" | "right" | "home" | "end" | "backspace" | "delete",
+                false,
+                _,
+                DialogKind::Prompt,
+            ) => Some(DialogKey::Edit),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dialog_labels(
+        kind: DialogKind,
+    ) -> (&'static str, &'static str, Option<&'static str>) {
+        match kind {
+            DialogKind::Alert => ("Alert", "OK", None),
+            DialogKind::Confirm => ("Confirmation", "OK", Some("Cancel")),
+            DialogKind::Prompt => ("Prompt", "OK", Some("Cancel")),
+            DialogKind::BeforeUnload => ("Leave this page?", "Leave", Some("Stay")),
+        }
+    }
+
+    /// Keep page text inside its own small region, including long unbroken lines.
+    pub(crate) fn dialog_message(text: &str) -> String {
+        let mut clean = String::new();
+        let mut lines = 1;
+        for (index, ch) in text.chars().enumerate() {
+            if index == 320 || (ch == '\n' && lines == 3) {
+                clean.push('…');
+                break;
+            }
+            if ch == '\n' {
+                lines += 1;
+                clean.push(ch);
+            } else if ch != '\r' {
+                clean.push(visible_char(ch));
+            }
+        }
+        clean
+    }
+
+    pub(crate) fn visible_char(ch: char) -> char {
+        match ch {
+            // Explicit bidirectional formatting and line separators cannot
+            // rearrange chrome or expand a single line.
+            '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{061c}' => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        }
+    }
+
+    /// The prompt belongs to this dialog ID and this stint of human control.
+    pub(crate) fn prompt_for(
+        prompt: Option<Prompt>,
+        dialog: Option<&WatchedDialog>,
+        driving: bool,
+    ) -> Option<Prompt> {
+        let dialog = dialog.filter(|open| driving && open.dialog.kind == DialogKind::Prompt)?;
+        prompt.filter(|prompt| prompt.id == dialog.id).or_else(|| {
+            let text = dialog
+                .dialog
+                .default_prompt
+                .as_ref()
+                .map_or("", |text| text.text.as_str());
+            Some(Prompt {
+                id: dialog.id,
+                text: text.to_owned(),
+                selection: text.len()..text.len(),
+                edited: false,
+            })
+        })
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Prompt {
+        id: u64,
+        text: String,
+        selection: Range<usize>,
+        edited: bool,
+    }
+
+    impl Prompt {
+        /// Omit an untouched default so the browser uses the page's full value.
+        pub(crate) fn answer(&self) -> Option<String> {
+            self.edited.then(|| self.text.clone())
+        }
+
+        pub(crate) fn parts(&self) -> (&str, &str, &str) {
+            (
+                &self.text[..self.selection.start],
+                &self.text[self.selection.clone()],
+                &self.text[self.selection.end..],
+            )
+        }
+
+        pub(crate) fn selection_utf16(&self) -> Range<usize> {
+            let (before, selected, _) = self.parts();
+            let start = before.encode_utf16().count();
+            start..start + selected.encode_utf16().count()
+        }
+
+        pub(crate) fn insert(&mut self, text: &str) {
+            // A prompt is single-line. Keep Unicode input intact.
+            let text: String = text
+                .chars()
+                .filter(|ch| !matches!(ch, '\r' | '\n'))
+                .collect();
+            self.text.replace_range(self.selection.clone(), &text);
+            let end = self.selection.start + text.len();
+            self.selection = end..end;
+            self.edited = true;
+        }
+
+        pub(crate) fn select_all(&mut self) {
+            self.selection = 0..self.text.len();
+        }
+
+        pub(crate) fn edit(&mut self, key: &str) {
+            let (before, _, after) = self.parts();
+            let start = self.selection.start;
+            let end = self.selection.end;
+            let prev = || {
+                before
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(index, _)| index)
+            };
+            let next = || end + after.chars().next().map_or(0, char::len_utf8);
+            match key {
+                "left" => {
+                    let at = if start == end { prev() } else { start };
+                    self.selection = at..at;
+                }
+                "right" => {
+                    let at = if start == end { next() } else { end };
+                    self.selection = at..at;
+                }
+                "home" => self.selection = 0..0,
+                "end" => self.selection = self.text.len()..self.text.len(),
+                "backspace" | "delete" => {
+                    if start == end {
+                        self.selection = if key == "backspace" {
+                            prev()..end
+                        } else {
+                            start..next()
+                        };
+                    }
+                    if !self.selection.is_empty() {
+                        self.insert("");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use clast_browser_sdk::{Dialog, Untrusted};
+
+        fn prompt(id: u64) -> WatchedDialog {
+            let page = |text: &str| Untrusted {
+                text: text.into(),
+                origin: "fixture.test".into(),
+                nonce: "page".into(),
+            };
+            WatchedDialog {
+                id,
+                dialog: Dialog {
+                    kind: DialogKind::Prompt,
+                    message: page("Say something"),
+                    default_prompt: Some(page("Grüße")),
+                },
+            }
+        }
+
+        #[test]
+        fn watched_dialog_prompt_draft_belongs_to_one_dialog_and_lease() {
+            let first = prompt(1);
+            assert!(prompt_for(None, Some(&first), false).is_none());
+            let mut draft = prompt_for(None, Some(&first), true).unwrap();
+            assert_eq!(draft.parts().0, "Grüße");
+            assert_eq!(draft.answer(), None);
+            draft.select_all();
+            assert_eq!(draft.selection_utf16(), 0..5);
+            draft.insert("Äpfel 🍏");
+            draft.edit("backspace");
+            draft.edit("left");
+            draft.insert("é");
+            let draft = prompt_for(Some(draft), Some(&first), true).unwrap();
+            assert_eq!(draft.answer().as_deref(), Some("Äpfelé "));
+            let second = prompt(2);
+            let draft = prompt_for(Some(draft), Some(&second), true).unwrap();
+            assert_eq!(draft.parts().0, "Grüße");
+            assert!(prompt_for(Some(draft), None, true).is_none());
+            assert!(
+                prompt_for(prompt_for(None, Some(&second), true), Some(&second), false).is_none()
+            );
+        }
+
+        #[test]
+        fn watched_dialog_keys_only_offer_answers_and_prompt_editing() {
+            let kind = DialogKind::Confirm;
+            assert_eq!(
+                dialog_key(kind, "enter", false, true),
+                Some(DialogKey::Answer(true))
+            );
+            assert_eq!(
+                dialog_key(kind, "escape", false, true),
+                Some(DialogKey::Answer(false))
+            );
+            assert_eq!(dialog_key(kind, "v", true, true), None);
+            assert_eq!(
+                dialog_key(DialogKind::Prompt, "v", true, true),
+                Some(DialogKey::Paste)
+            );
+            assert_eq!(
+                dialog_key(DialogKind::Alert, "escape", false, true),
+                Some(DialogKey::Answer(true))
+            );
+            assert!(dialog_labels(DialogKind::Alert).2.is_none());
+            assert!(dialog_labels(DialogKind::BeforeUnload).2.is_some());
+            assert_eq!(dialog_key(DialogKind::Prompt, "ü", false, true), None);
+        }
+
+        #[test]
+        fn watched_dialog_page_message_is_bounded_and_cannot_add_more_lines() {
+            let text = dialog_message(&format!("one\ntwo\nthree\nfour\n{}", "ü".repeat(900)));
+            assert_eq!(text.lines().count(), 3);
+            assert!(!text.contains("four"));
+            let text = dialog_message(&format!("\u{202e}{}", "ä".repeat(900)));
+            assert!(!text.contains('\u{202e}'));
+            assert!(text.chars().count() <= 321);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

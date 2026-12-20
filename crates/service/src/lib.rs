@@ -48,6 +48,7 @@ use clast_browser_protocol::{
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
 };
+use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -2964,8 +2965,14 @@ impl<E: Engine> Service<E> {
                 };
                 return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
             }
-            (Grant::Owner, op @ (Op::Drive { .. } | Op::DriveEnd { .. })) => {
-                let (Op::Drive { session, .. } | Op::DriveEnd { session, .. }) = &op else {
+            (
+                Grant::Owner,
+                op @ (Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. }),
+            ) => {
+                let (Op::Drive { session, .. }
+                | Op::DriveEnd { session, .. }
+                | Op::WatchedDialog { session, .. }) = &op
+                else {
                     unreachable!("matched above")
                 };
                 let entry = match self.find_session(session).await {
@@ -3089,9 +3096,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the owner token replays saved workflows");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(_, access), Op::Drive { .. } | Op::DriveEnd { .. })
-                if *access != Access::Owner =>
-            {
+            (
+                Grant::Workspace(_, access),
+                Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. },
+            ) if *access != Access::Owner => {
                 let denied = forbidden("only the owner token drives a watched tab");
                 return (Err(denied), None);
             }
@@ -4008,12 +4016,15 @@ impl<E: Engine> Service<E> {
             Op::AnswerDialog { tab, accept, text } => {
                 // Input like the rest (lease, hold and picker checks), but
                 // the one change a dialog does not refuse.
-                let _gate = entry
-                    .input_gate(conn, &client_tab(tab.clone(), epoch))
-                    .await?;
-                ws.answer_dialog(&TabId(tab), accept, text.as_deref())
+                let client = client_tab(tab.clone(), epoch);
+                let _gate = entry.input_gate(conn, &client).await?;
+                let tab = TabId(tab);
+                ws.answer_dialog(&tab, accept, text.as_deref())
                     .await
                     .map_err(fail)?;
+                // Hand back may have happened while the dialog was blocking
+                // a release. The page can take that release now.
+                self.drain_stranded(&entry.id, &client, ws, &tab).await;
                 Ok(Reply::Done)
             }
             Op::Pointer {
@@ -4482,6 +4493,14 @@ impl<E: Engine> Service<E> {
             Op::Drive {
                 tab, input, popups, ..
             } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups)).await,
+            Op::WatchedDialog { tab, answer, .. } => {
+                let driven = Driven {
+                    session: entry.id.clone(),
+                    tab: client_tab(tab.clone(), epoch),
+                    conn,
+                };
+                Box::pin(self.watched_dialog(entry, ws, &driven, &TabId(tab), answer)).await
+            }
             Op::NoteCreate {
                 tab,
                 r#ref,
@@ -4844,6 +4863,62 @@ impl<E: Engine> Service<E> {
             },
             R::Done => Reply::Done,
         })
+    }
+
+    async fn watched_dialog(
+        &self,
+        entry: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &Ctx<E::Context>,
+        driven: &Driven,
+        tab: &TabId,
+        answer: Option<WatchedDialogAnswer>,
+    ) -> Result<Reply, Failure> {
+        let current = || async {
+            ws.identified_dialog(tab).await.map_err(fail).map(|open| {
+                open.map(|(id, dialog)| WatchedDialog {
+                    id,
+                    dialog: wire_dialog(dialog, &self.nonce),
+                })
+            })
+        };
+        let ours = || {
+            self.drive.borrow().as_ref() == Some(driven)
+                && entry.leases.holder(&driven.tab) == Some(driven.conn)
+        };
+        if answer.is_none() && !ours() {
+            return Ok(Reply::WatchedDialog {
+                dialog: current().await?,
+                driving: false,
+            });
+        }
+        let _driving = self.driving.lock().await;
+        if let Some(answer) = answer {
+            let _gate = entry.input_gate(driven.conn, &driven.tab).await?;
+            if !ours() {
+                return Err(forbidden(
+                    "only the tab's active driver may answer its watched dialog",
+                )
+                .into());
+            }
+            ws.answer_identified_dialog(tab, answer.id, answer.accept, answer.text.as_deref())
+                .await
+                .map_err(fail)?;
+            self.settle_driven(&driven.session, &driven.tab, ws, tab)
+                .await;
+        }
+        let dialog = current().await?;
+        let driving = ours();
+        if driving {
+            if dialog.is_some() {
+                // Cancel input interrupted by an open dialog.
+                self.settle_driven(&driven.session, &driven.tab, ws, tab)
+                    .await;
+            } else {
+                self.drain_stranded(&driven.session, &driven.tab, ws, tab)
+                    .await;
+            }
+        }
+        Ok(Reply::WatchedDialog { dialog, driving })
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
@@ -8319,6 +8394,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::HandBack { tab }
         | Op::Drive { tab, .. }
         | Op::DriveEnd { tab, .. }
+        | Op::WatchedDialog { tab, .. }
         | Op::NoteCreate { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         | Op::NoteClaim { tab, .. }
@@ -8461,6 +8537,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::PickCancel { .. }
         // An unloaded tab has no dialog to answer, and is not loaded for one.
         | Op::AnswerDialog { .. }
+        | Op::WatchedDialog { .. }
         | Op::Console { .. }
         | Op::Network { .. }
         | Op::NetworkMessages { .. }
@@ -8561,6 +8638,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
         Op::Drive { .. } | Op::DriveEnd { .. } => Capability::Drive,
+        Op::WatchedDialog { .. } => Capability::Dialogs,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History

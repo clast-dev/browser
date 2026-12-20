@@ -84,6 +84,102 @@ fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<Erro
     result.expect_err("the call ran").code()
 }
 
+#[tokio::test]
+async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dialog() {
+    let env = start().await;
+    let (session, tab) = (&env.session, &env.tab);
+    let mut agent = env.agent().await;
+    let mut driver = env.owner().await;
+    let mut other_owner = env.owner().await;
+    agent
+        .navigate(tab, "http://fixture.test/dialog")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(agent.press(tab, None, "Enter").await),
+        Some(ErrorCode::DialogOpen)
+    );
+    let before = driver.watched_dialog(session, tab).await.unwrap();
+    assert!(!before.driving);
+    let first = before.dialog.unwrap();
+    assert_eq!(
+        code(agent.watched_dialog(session, tab).await),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        code(
+            driver
+                .answer_watched_dialog(session, tab, first.id, true, None)
+                .await
+        ),
+        Some(ErrorCode::Forbidden)
+    );
+    let take = || DriveInput::Compose {
+        text: String::new(),
+        selection: None,
+    };
+    driver.drive(session, tab, take()).await.unwrap();
+    assert!(driver.watched_dialog(session, tab).await.unwrap().driving);
+    assert_eq!(
+        code(agent.answer_dialog(tab, true, None).await),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert_eq!(
+        code(
+            other_owner
+                .answer_watched_dialog(session, tab, first.id, true, None)
+                .await
+        ),
+        Some(ErrorCode::UnderHumanControl)
+    );
+    assert!(
+        driver
+            .answer_watched_dialog(session, tab, first.id, true, None)
+            .await
+            .unwrap()
+            .dialog
+            .is_none()
+    );
+    driver.drive_end(session, tab).await.unwrap();
+
+    assert_eq!(
+        code(agent.press(tab, None, "Enter").await),
+        Some(ErrorCode::DialogOpen)
+    );
+    let second = driver
+        .watched_dialog(session, tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    driver.drive(session, tab, take()).await.unwrap();
+    assert_eq!(
+        code(
+            driver
+                .answer_watched_dialog(session, tab, first.id, true, None)
+                .await
+        ),
+        Some(ErrorCode::NoDialog)
+    );
+    assert_eq!(
+        driver
+            .watched_dialog(session, tab)
+            .await
+            .unwrap()
+            .dialog
+            .unwrap()
+            .id,
+        second.id
+    );
+    driver.drive_end(session, tab).await.unwrap();
+    agent.answer_dialog(tab, true, None).await.unwrap();
+    let after = driver.watched_dialog(session, tab).await.unwrap();
+    assert!(!after.driving);
+    assert!(after.dialog.is_none());
+    agent.navigate(tab, "http://fixture.test/a").await.unwrap();
+}
+
 /// The next lease event, skipping page events.
 async fn lease_event(events: &mut Subscription) -> Event {
     loop {

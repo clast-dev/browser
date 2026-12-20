@@ -1897,6 +1897,68 @@ impl Shared {
             .map_err(engine)
     }
 
+    async fn answer_shown(
+        &self,
+        id: &TabId,
+        expected: Option<u64>,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let none = || EngineError::NoDialog(id.0.clone());
+        let tab = self.live_tab(id).await?.ok_or_else(none)?;
+        let mut shown = tab.revision.dialog();
+        let open = shown.borrow().clone().ok_or_else(none)?;
+        if expected.is_some_and(|id| id != open.id) {
+            return Err(none());
+        }
+        let mut params = json!({ "accept": accept });
+        // OK on a prompt without text keeps the default it shows, as a
+        // person's does; the page's own text, not the display copy.
+        let default = (accept && open.dialog.kind == DialogKind::Prompt)
+            .then_some(open.default_answer.as_deref())
+            .flatten();
+        if let Some(text) = text.or(default) {
+            params["promptText"] = json!(text);
+        }
+        // CDP takes no dialog ID. Refuse a replacement already reported
+        // before sending the command.
+        if expected.is_some_and(|id| {
+            shown
+                .borrow()
+                .as_ref()
+                .is_none_or(|current| current.id != id)
+        }) {
+            return Err(none());
+        }
+        // Not through `call`: this is the one call a dialog must not stop.
+        if let Err(e) = self
+            .call_any(&tab, "Page.handleJavaScriptDialog", params)
+            .await
+        {
+            // Closed by the person or the page since the check, and its
+            // close event never came: the state was stale.
+            return Err(match e {
+                EngineError::Engine(m) if m.contains("No dialog") => {
+                    tab.revision.forget_dialog(open.id);
+                    none()
+                }
+                e => e,
+            });
+        }
+        // Chromium reports the close right after the answer; a change that
+        // follows must not still see the dialog, nor lose a new one the page
+        // opens at once (`id` tells them apart). Without the report the
+        // answer stands, so the state is dropped here.
+        let gone = shown.wait_for(|d| d.as_ref().is_none_or(|d| d.id != open.id));
+        if tokio::time::timeout(Duration::from_secs(2), gone)
+            .await
+            .is_err()
+        {
+            tab.revision.forget_dialog(open.id);
+        }
+        Ok(())
+    }
+
     async fn start_screencast(&self, tab: &Tab, max_side: u32) -> Result<()> {
         let params = json!({
             "format": "jpeg",
@@ -4549,6 +4611,10 @@ impl Context for ChromiumContext {
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        Ok(self.identified_dialog(tab).await?.map(|(_, dialog)| dialog))
+    }
+
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
         // An unloaded tab has no page, so no dialog.
         self.slot(tab, |slot| match slot {
             Slot::Live(t) => t
@@ -4556,53 +4622,24 @@ impl Context for ChromiumContext {
                 .dialog()
                 .borrow()
                 .as_ref()
-                .map(|d| d.dialog.clone()),
+                .map(|d| (d.id, d.dialog.clone())),
             Slot::Unloaded(_) => None,
         })
         .await
     }
 
     async fn answer_dialog(&self, id: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
-        let none = || EngineError::NoDialog(id.0.clone());
-        let tab = self.live_tab(id).await?.ok_or_else(none)?;
-        let mut shown = tab.revision.dialog();
-        let open = shown.borrow().clone().ok_or_else(none)?;
-        let mut params = json!({ "accept": accept });
-        // OK on a prompt without text keeps the default it shows, as a
-        // person's does; the page's own text, not the display copy.
-        let default = (accept && open.dialog.kind == DialogKind::Prompt)
-            .then_some(open.default_answer.as_deref())
-            .flatten();
-        if let Some(text) = text.or(default) {
-            params["promptText"] = json!(text);
-        }
-        // Not through `call`: this is the one call a dialog must not stop.
-        if let Err(e) = self
-            .call_any(&tab, "Page.handleJavaScriptDialog", params)
-            .await
-        {
-            // Closed by the person or the page since the check, and its
-            // close event never came: the state was stale.
-            return Err(match e {
-                EngineError::Engine(m) if m.contains("No dialog") => {
-                    tab.revision.forget_dialog(open.id);
-                    none()
-                }
-                e => e,
-            });
-        }
-        // Chromium reports the close right after the answer; a change that
-        // follows must not still see the dialog, nor lose a new one the page
-        // opens at once (`id` tells them apart). Without the report the
-        // answer stands, so the state is dropped here.
-        let gone = shown.wait_for(|d| d.as_ref().is_none_or(|d| d.id != open.id));
-        if tokio::time::timeout(Duration::from_secs(2), gone)
-            .await
-            .is_err()
-        {
-            tab.revision.forget_dialog(open.id);
-        }
-        Ok(())
+        self.answer_shown(id, None, accept, text).await
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.answer_shown(tab, Some(id), accept, text).await
     }
 
     async fn note_viewport(&self, tab: &TabId) -> Result<Screenshot> {

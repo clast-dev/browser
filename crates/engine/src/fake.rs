@@ -126,6 +126,7 @@ impl Engine for DrivingEngine {
             Capability::Pointer,
             Capability::Screenshot,
             Capability::Drive,
+            Capability::Dialogs,
         ]
     }
 
@@ -448,6 +449,7 @@ struct Page {
     held: Vec<String>,
     /// The open dialog; a new document ends it.
     dialog: Option<Dialog>,
+    dialog_id: u64,
     /// Where the pointer is while its button is down.
     button: Option<[f64; 2]>,
 }
@@ -531,6 +533,30 @@ impl FakeContext {
         } else {
             self.emit(tab, TabEventKind::UrlChanged { url });
         }
+    }
+
+    /// Logs `answer_dialog t1 accept|dismiss [text]`.
+    fn answer_fake_dialog(
+        &self,
+        tab: &TabId,
+        expected: Option<u64>,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        if self.log.is_none() {
+            return Err(EngineError::Unsupported(Capability::Dialogs));
+        }
+        let open = self.with_page(tab, |page| {
+            expected.is_none_or(|id| id == page.dialog_id) && page.dialog.take().is_some()
+        })?;
+        if !open {
+            return Err(EngineError::NoDialog(tab.0.clone()));
+        }
+        let verdict = if accept { "accept" } else { "dismiss" };
+        let text = text.map(|t| format!(" {t}")).unwrap_or_default();
+        self.log(format!("answer_dialog {} {verdict}{text}", tab.0));
+        self.emit(tab, TabEventKind::DialogClosed);
+        Ok(())
     }
 
     fn log(&self, line: String) {
@@ -683,6 +709,7 @@ impl Context for FakeContext {
                     picking: false,
                     held: Vec::new(),
                     dialog: None,
+                    dialog_id: 0,
                     button: None,
                 },
             ));
@@ -1071,6 +1098,7 @@ impl Context for FakeContext {
                     default_prompt: None,
                 };
                 page.dialog = Some(dialog.clone());
+                page.dialog_id += 1;
                 dialog
             })
         })?;
@@ -1086,20 +1114,24 @@ impl Context for FakeContext {
         self.with_page(tab, |page| page.dialog.clone())
     }
 
-    /// Logs `answer_dialog t1 accept|dismiss [text]`.
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
+        self.with_page(tab, |page| {
+            page.dialog.clone().map(|dialog| (page.dialog_id, dialog))
+        })
+    }
+
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
-        if self.log.is_none() {
-            return Err(EngineError::Unsupported(Capability::Dialogs));
-        }
-        let open = self.with_page(tab, |page| page.dialog.take().is_some())?;
-        if !open {
-            return Err(EngineError::NoDialog(tab.0.clone()));
-        }
-        let verdict = if accept { "accept" } else { "dismiss" };
-        let text = text.map(|t| format!(" {t}")).unwrap_or_default();
-        self.log(format!("answer_dialog {} {verdict}{text}", tab.0));
-        self.emit(tab, TabEventKind::DialogClosed);
-        Ok(())
+        self.answer_fake_dialog(tab, None, accept, text)
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.answer_fake_dialog(tab, Some(id), accept, text)
     }
 
     /// Only a logging context selects: the line is `select_option t1 <ref>
