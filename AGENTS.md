@@ -78,14 +78,14 @@ whole suite in `lockf`: everyone else's native tests wait for it.
 ## Agent benchmark
 
 [#459](https://github.com/clast-dev/browser/issues/459) is the standing runbook
-for comparing how well agents understand and test websites with Clast Browser
-and other browsers, and what it costs in tokens. Read it when someone asks for
-a run, or when a browser tool, engine or model change looks worth rechecking.
-A run needs approved model access and budget first.
+for comparing how well agents understand and test websites in Clast Browser and
+other browsers, and the tokens it takes. Read it when asked for a run, or before
+proposing one after a browser tool, engine or model change. Start a run only
+when a maintainer has approved its model access and budget.
 
-The issue stays open, so the scheduled queue never picks it as a ticket. Post
-each run's summary there, and refer to it in PRs and commits as
-`Benchmark run for #459`, without a closing keyword.
+Post each run's summary there. In PRs and commits write
+`Benchmark run for #459`, never a closing keyword or a closing sidebar link: the
+issue stays open.
 
 ## Scheduled queue
 
@@ -97,7 +97,8 @@ Use `kit:autopilot` queue mode and its `references/queue.md` for selection,
 per-issue ownership, delivery, review and cleanup, with its default candidate
 rules. Beyond those defaults:
 
-- Skip `status:deferred`, `needs:decision` and `spec` issues. Verify a
+- Skip `status:deferred`, `needs:decision` and `spec` issues, and #459, a
+  standing runbook. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
   only a blocker closed as completed counts as done.
 - macOS work needs a Mac: Linux CI never compiles
