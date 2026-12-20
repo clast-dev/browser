@@ -701,7 +701,9 @@ impl Render for WatchWindow {
                                         if state.press.is_none() {
                                             return;
                                         }
-                                        if event.pressed_button != Some(MouseButton::Left) {
+                                        // The release never reached the window. Another button
+                                        // pressed meanwhile shows here in the left one's place.
+                                        if event.pressed_button.is_none() {
                                             view.update(cx, |state, _| {
                                                 state.release(event.position, window)
                                             });
