@@ -75,6 +75,18 @@ overrides that limit. Raise it only for a run meant to be long, such as a
 soak; otherwise a stopped test is a hang to fix. Never wrap a build or the
 whole suite in `lockf`: everyone else's native tests wait for it.
 
+## Agent benchmark
+
+[#459](https://github.com/clast-dev/browser/issues/459) is the standing runbook
+for comparing how well agents understand and test websites in Clast Browser and
+other browsers, and the tokens it takes. Read it when asked for a run, or before
+proposing one after a browser tool, engine or model change. Start a run only
+when a maintainer has approved its model access and budget.
+
+Post each run's summary there. In PRs and commits write
+`Benchmark run for #459`, never a closing keyword or a closing sidebar link: the
+issue stays open.
+
 ## Scheduled queue
 
 This section is for the maintainers' scheduled agents; `kit:autopilot` is
@@ -85,7 +97,8 @@ Use `kit:autopilot` queue mode and its `references/queue.md` for selection,
 per-issue ownership, delivery, review and cleanup, with its default candidate
 rules. Beyond those defaults:
 
-- Skip `status:deferred`, `needs:decision` and `spec` issues. Verify a
+- Skip `status:deferred`, `needs:decision` and `spec` issues, and #459, a
+  standing runbook. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
   only a blocker closed as completed counts as done.
 - macOS work needs a Mac: Linux CI never compiles
