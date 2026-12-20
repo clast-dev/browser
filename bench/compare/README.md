@@ -43,7 +43,6 @@ python3 bench/compare/run.py --tools "$bench_dir/tools" --chrome "$chrome" \
 python3 bench/compare/run.py --report "$bench_dir/headless.json"
 ```
 
-In the shared agent environment, prefix the runner with `browser-gate run --`.
 Smoke runs one repetition each at 1 and 5 sessions and stops all further
 trials at the first whole-stack PSS sample at or above 5 GiB. Lower the VM's
 other load before a dedicated run. The report withholds relative differences
@@ -83,7 +82,7 @@ another runner can use the same transitive versions with `npm ci`.
   uses a browser and context per session. These are measurements of the
   tested stack configurations. Firefox has its own engine group. Firefox
   161.0 exposes a 634 px content area with a 720 px headless window on the
-  smoke host. The matrix requests an 806 px outer window through
+  Linux host used for the smoke run. The matrix requests an 806 px outer window through
   `MOZ_HEADLESS_HEIGHT` and checks the actual 720 px content viewport on
   every fixture load. Clast's MCP footer can label this engine `visible`
   on Linux. The measured Firefox process identifies itself with `--headless`.
