@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -22,13 +23,16 @@ use gpui::{
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+mod address;
 mod popup;
+
+use address::{AddressBar, Shortcut};
 
 use crate::drive::OpenPopup;
 use crate::popup_panel::passes_open_popup;
 use crate::watched_input::dialogs::{
-    DialogInput, DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, dialog_origin,
-    prompt_for, visible_char,
+    DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
+    dialog_origin, prompt_for, visible_char,
 };
 use crate::watched_input::{
     Composer, PageCursor, SERVICE_STOPPED, connection_message, ended_message, merge, page_point,
@@ -51,6 +55,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let endpoint = Endpoint::from_env()?;
+    let state_dir = endpoint.state_dir.clone();
     let tab = Tab(tab);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -130,6 +135,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     match frame {
                                         Feed::Waiting => {}
                                         Feed::Frame(frame) => {
+                                            view.address_bar.shows(frame.revision);
                                             if let Some(previous) = view.frame.replace(frame) {
                                                 cx.drop_image(previous.image, Some(window));
                                             }
@@ -141,6 +147,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             view.press = None;
                                             view.prompt = None;
                                             view.popup = None;
+                                            view.address_bar = AddressBar::default();
                                             view.ended = Some(message);
                                         }
                                     }
@@ -168,6 +175,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     message_scroll: ScrollHandle::new(),
                     popup: None,
                     last_popup: None,
+                    address_bar: AddressBar::default(),
+                    state_dir,
                     input_revision: Cell::default(),
                     page_bounds: Cell::default(),
                     copies_pending: 0,
@@ -189,6 +198,8 @@ struct Frame {
     css: [f64; 2],
     /// Counts the tab's documents.
     revision: u64,
+    /// Empty while the service does not say.
+    url: String,
 }
 
 #[derive(Clone)]
@@ -232,6 +243,7 @@ async fn read_frames(
                         image,
                         css,
                         revision: frame.revision,
+                        url: frame.url.unwrap_or_default(),
                     };
                     if updates.send(Feed::Frame(frame)).is_err() {
                         return Ok(());
@@ -308,6 +320,9 @@ struct Control {
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
     popup: Option<Arc<Popup>>,
+    /// How often the tab did not go to another page, and why the last time.
+    /// The count tells the same failure twice apart.
+    navigation_failure: (u64, String),
     error: Option<String>,
     /// The error answers the person or says why control ended: a later
     /// dialog poll that succeeds does not clear it.
@@ -435,6 +450,24 @@ async fn drive(
                         {
                             open_popup.sending(&input);
                             match input {
+                                DriveInput::Back
+                                | DriveInput::Forward
+                                | DriveInput::Navigate { .. }
+                                | DriveInput::Reload
+                                | DriveInput::Stop => {
+                                    match client.drive(&session, &tab, input.clone()).await {
+                                        Err(error)
+                                            if error.code()
+                                                == Some(ErrorCode::NavigationFailed) =>
+                                        {
+                                            state.navigation_failure = (
+                                                state.navigation_failure.0 + 1,
+                                                address::failure(&input, &error),
+                                            );
+                                        }
+                                        sent => sent?,
+                                    }
+                                }
                                 DriveInput::RightClick { .. } if !state.right_click => {
                                     state.right_click_notice = true;
                                 }
@@ -540,6 +573,11 @@ async fn drive(
                         true,
                     )
                 }
+                // A service from before the address bar does not know its input.
+                Ok(Err(Error::Rejected(body))) if body.code == ErrorCode::BadRequest => (
+                    Some("Update the browser service to use the address bar.".into()),
+                    true,
+                ),
                 Ok(Err(_)) if answer => (Some("Could not answer the page dialog.".into()), true),
                 Ok(Err(error)) => (
                     Some(
@@ -646,6 +684,9 @@ struct WatchWindow {
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
+    address_bar: AddressBar,
+    /// Where `search.engine` is set.
+    state_dir: Option<PathBuf>,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
@@ -668,6 +709,11 @@ impl WatchWindow {
             && self.control.dialog.is_none()
             && self.pending.is_none()
             && self.ended.is_none()
+    }
+
+    /// Whether the person's input goes to the page.
+    fn can_reach_page(&self) -> bool {
+        self.can_drive() && !self.address_bar.is_opening()
     }
 
     fn can_answer(&self) -> bool {
@@ -736,9 +782,9 @@ impl WatchWindow {
             {
                 if let Some(prompt) = &mut self.prompt {
                     if action == DialogKey::SelectAll {
-                        prompt.select_all();
+                        prompt.line.select_all();
                     } else {
-                        prompt.edit(&stroke.key);
+                        prompt.line.edit(&stroke.key);
                     }
                     cx.notify();
                 }
@@ -776,12 +822,18 @@ impl WatchWindow {
             control.dialog.as_ref(),
             control.driving && self.ended.is_none(),
         );
+        if !control.driving || control.dialog.is_some() {
+            self.address_bar = AddressBar::default();
+        } else if control.navigation_failure.0 != self.control.navigation_failure.0 {
+            self.address_bar
+                .failed(control.navigation_failure.1.clone());
+        }
         self.track_popup(&control, window);
         self.control = control;
     }
 
     fn input(&self, input: DriveInput) {
-        if self.can_drive() {
+        if self.can_reach_page() {
             if matches!(input, DriveInput::Down { .. } | DriveInput::Key { .. })
                 && let Some(frame) = &self.frame
             {
@@ -811,6 +863,9 @@ impl WatchWindow {
                 y,
                 count: press.count,
             });
+            // Not on the press: the page moves when the notice goes, and the
+            // release would land elsewhere.
+            self.address_bar.clear_error();
         }
     }
 
@@ -828,18 +883,31 @@ impl WatchWindow {
         edit: impl FnOnce(&mut Composer) -> Option<DriveInput>,
         cx: &mut Context<Self>,
     ) {
-        if self.can_answer()
-            && let Some(prompt) = &mut self.prompt
-        {
+        let line = if self.can_answer() {
+            self.prompt.as_mut().map(|prompt| &mut prompt.line)
+        } else if self.can_drive() {
+            self.address_bar.edit_mut()
+        } else {
+            None
+        };
+        if let Some(line) = line {
             if let Some(DriveInput::Text { text }) = edit(&mut self.composer) {
-                prompt.insert(&text);
+                line.insert(&text);
             }
             cx.notify();
-        } else if self.can_drive()
+        } else if self.can_reach_page()
             && self.popup.is_none()
             && let Some(input) = edit(&mut self.composer)
         {
             self.input(input);
+        }
+    }
+
+    /// The window's own line of text being edited, which typing goes to.
+    fn line(&self) -> Option<&LineEdit> {
+        match &self.prompt {
+            Some(prompt) => Some(&prompt.line),
+            None => self.address_bar.edit(),
         }
     }
 
@@ -859,81 +927,10 @@ impl WatchWindow {
         let enabled = self.can_answer();
         let panel_width = (window.viewport_size().width - px(32.)).min(px(520.));
         let inset = px(8.);
-        let prompt = self.prompt.as_ref().map(|prompt| {
-            let (before, selected, after) = prompt.parts();
-            let selection = if self.composer.marked().is_empty() {
-                selected
-            } else {
-                self.composer.marked()
-            };
-            let before: String = before.chars().map(visible_char).collect();
-            let selection: String = selection.chars().map(visible_char).collect();
-            let after: String = after.chars().map(visible_char).collect();
-            let style = window.text_style();
-            let font_size = style.font_size.to_pixels(window.rem_size());
-            let text_width = |text: &str| {
-                window
-                    .text_system()
-                    .layout_line(text, font_size, &[style.to_run(text.len())], None)
-                    .width
-            };
-            let field_width = panel_width - inset * 4. - px(2.);
-            let caret_width = px(1.);
-            let caret = text_width(&before) + text_width(&selection) + caret_width;
-            let shift = (caret - field_width).max(px(0.));
-            let view = cx.entity();
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .px(inset)
-                .h(px(30.))
-                .border_1()
-                .border_color(rgb(0x7196c2))
-                .rounded_sm()
-                .cursor(CursorStyle::IBeam)
-                .child(
-                    div().w_full().min_w_0().overflow_hidden().child(
-                        div()
-                            .relative()
-                            .left(-shift)
-                            .flex()
-                            .items_center()
-                            .text_size(font_size)
-                            .whitespace_nowrap()
-                            .child(div().flex_none().child(before))
-                            .child(div().flex_none().bg(rgb(0x375d8c)).child(selection))
-                            .child(
-                                div()
-                                    .w(caret_width)
-                                    .h(px(16.))
-                                    .flex_none()
-                                    .bg(rgb(0xf1f5f9)),
-                            )
-                            .child(div().flex_none().child(after)),
-                    ),
-                )
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, (), window, cx| {
-                            let state = view.read(cx);
-                            if state.can_answer() {
-                                window.handle_input(
-                                    &state.focus,
-                                    ElementInputHandler::new(bounds, view.clone()),
-                                    cx,
-                                );
-                            }
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-                )
-        });
+        let prompt = self
+            .prompt
+            .as_ref()
+            .map(|prompt| line_field(self, &prompt.line, panel_width - inset * 2., window, cx));
         let button = |label: &'static str, accept, cx: &mut Context<Self>| {
             div()
                 .id((label, id))
@@ -1072,6 +1069,96 @@ impl WatchWindow {
     }
 }
 
+/// `line` as a field `width` wide, with what is being composed in it. Typing
+/// reaches it while the person may change it.
+fn line_field(
+    view: &WatchWindow,
+    line: &LineEdit,
+    width: Pixels,
+    window: &Window,
+    cx: &mut Context<WatchWindow>,
+) -> impl IntoElement + use<> {
+    let inset = px(8.);
+    let (before, selected, after) = line.parts();
+    let all_selected = !selected.is_empty() && before.is_empty() && after.is_empty();
+    let selection = if view.composer.marked().is_empty() {
+        selected
+    } else {
+        view.composer.marked()
+    };
+    let before: String = before.chars().map(visible_char).collect();
+    let selection: String = selection.chars().map(visible_char).collect();
+    let after: String = after.chars().map(visible_char).collect();
+    let style = window.text_style();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let text_width = |text: &str| {
+        window
+            .text_system()
+            .layout_line(text, font_size, &[style.to_run(text.len())], None)
+            .width
+    };
+    let caret_width = px(1.);
+    let caret = text_width(&before) + text_width(&selection) + caret_width;
+    // A line selected whole shows its start, any other its caret.
+    let shift = if all_selected {
+        px(0.)
+    } else {
+        (caret - (width - inset * 2. - px(2.))).max(px(0.))
+    };
+    let view = cx.entity();
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(inset)
+        .h(px(30.))
+        .border_1()
+        .border_color(rgb(0x7196c2))
+        .rounded_sm()
+        .cursor(CursorStyle::IBeam)
+        .child(
+            div().w_full().min_w_0().overflow_hidden().child(
+                div()
+                    .relative()
+                    .left(-shift)
+                    .flex()
+                    .items_center()
+                    .text_size(font_size)
+                    .whitespace_nowrap()
+                    .child(div().flex_none().child(before))
+                    .child(div().flex_none().bg(rgb(0x375d8c)).child(selection))
+                    .child(
+                        div()
+                            .w(caret_width)
+                            .h(px(16.))
+                            .flex_none()
+                            .bg(rgb(0xf1f5f9)),
+                    )
+                    .child(div().flex_none().child(after)),
+            ),
+        )
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, cx| {
+                    let state = view.read(cx);
+                    if state.can_answer() || state.can_drive() {
+                        window.handle_input(
+                            &state.focus,
+                            ElementInputHandler::new(bounds, view.clone()),
+                            cx,
+                        );
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
 fn message_scrollbar(scroll: ScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1101,8 +1188,8 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if let Some(prompt) = &self.prompt {
-            let (before, selected, after) = prompt.parts();
+        if let Some(line) = self.line() {
+            let (before, selected, after) = line.parts();
             let mark = self.composer.marked();
             let middle = if mark.is_empty() { selected } else { mark };
             let display: Vec<u16> = [before, middle, after].concat().encode_utf16().collect();
@@ -1122,10 +1209,10 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = match &self.prompt {
-            Some(prompt) if self.composer.marked().is_empty() => prompt.selection_utf16(),
-            Some(prompt) => {
-                let start = prompt.selection_utf16().start;
+        let range = match self.line() {
+            Some(line) if self.composer.marked().is_empty() => line.selection_utf16(),
+            Some(line) => {
+                let start = line.selection_utf16().start;
                 let active = self.composer.selected();
                 start + active.start..start + active.end
             }
@@ -1143,10 +1230,7 @@ impl EntityInputHandler for WatchWindow {
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         (!self.composer.marked().is_empty()).then(|| {
-            let start = self
-                .prompt
-                .as_ref()
-                .map_or(0, |prompt| prompt.selection_utf16().start);
+            let start = self.line().map_or(0, |line| line.selection_utf16().start);
             start..start + self.marked_len()
         })
     }
@@ -1213,18 +1297,22 @@ impl Render for WatchWindow {
         }
         let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
         let status = match &self.pending {
-            _ if ended => "Watch ended",
-            _ if !live => "Connecting…",
-            Some(Pending::Answer) => "Answering the page dialog…",
-            Some(Pending::HandBack) => "Handing back…",
-            Some(Pending::TakeControl) => "Taking control…",
-            None if driving => "Human control",
-            None => "Agent control",
+            _ if ended => "Watch ended".into(),
+            _ if !live => "Connecting…".into(),
+            Some(Pending::Answer) => "Answering the page dialog…".into(),
+            Some(Pending::HandBack) => "Handing back…".into(),
+            Some(Pending::TakeControl) => "Taking control…".into(),
+            None if driving => self
+                .address_bar
+                .opening()
+                .unwrap_or_else(|| "Human control".into()),
+            None => "Agent control".into(),
         };
         let notice = self
             .ended
             .as_deref()
             .or(self.control.error.as_deref())
+            .or(self.address_bar.error())
             .or(matches!(self.pending, Some(Pending::TakeControl))
                 .then_some("Waiting for the agent's current action to finish."))
             .or(
@@ -1263,6 +1351,7 @@ impl Render for WatchWindow {
                                 {
                                     view.pending = Some(pending);
                                     view.popup = None;
+                                    view.address_bar = AddressBar::default();
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
@@ -1274,6 +1363,7 @@ impl Render for WatchWindow {
                 div()
                     .min_w_0()
                     .flex_1()
+                    .truncate()
                     .text_sm()
                     .line_height(px(16.))
                     .child(status),
@@ -1292,6 +1382,7 @@ impl Render for WatchWindow {
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             .child(toolbar_row)
+            .child(self.address_row(window, cx))
             .children(notice.map(|message| {
                 div()
                     .id("notice")
@@ -1322,6 +1413,21 @@ impl Render for WatchWindow {
                     view.popup_key_down(event, cx);
                     return;
                 }
+                if view.can_drive()
+                    && let Some(shortcut) = address::shortcut(&event.keystroke)
+                {
+                    cx.stop_propagation();
+                    match shortcut {
+                        _ if event.is_held => {}
+                        Shortcut::EditAddress => view.edit_address(cx),
+                        Shortcut::Go(input) => view.go(input, cx),
+                    }
+                    return;
+                }
+                if view.address_bar.edit().is_some() {
+                    view.address_key_down(event, cx);
+                    return;
+                }
                 if view
                     .dialog_input
                     .blocks_page_key(&event.keystroke.key, event.is_held)
@@ -1329,7 +1435,12 @@ impl Render for WatchWindow {
                     cx.stop_propagation();
                     return;
                 }
-                if !view.can_drive() {
+                if view.address_bar.is_opening() && event.keystroke.key == "escape" {
+                    view.stop_loading(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if !view.can_reach_page() {
                     return;
                 }
                 match key_input(&event.keystroke) {
@@ -1365,9 +1476,10 @@ impl Render for WatchWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            if view.can_drive()
+                            if view.can_reach_page()
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
+                                view.stop_editing_address(cx);
                                 let count = event.click_count.clamp(1, 2) as u8;
                                 view.press = Some(LeftPress {
                                     count,
@@ -1381,10 +1493,11 @@ impl Render for WatchWindow {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            if view.can_drive()
+                            if view.can_reach_page()
                                 && view.press.is_none()
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
+                                view.stop_editing_address(cx);
                                 view.focus.focus(window, cx);
                                 view.input(DriveInput::RightClick { x, y });
                             }
@@ -1435,7 +1548,10 @@ impl Render for WatchWindow {
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
                                 state.page_bounds.set(bounds);
-                                if state.can_drive() && state.popup.is_none() {
+                                if state.can_reach_page()
+                                    && state.popup.is_none()
+                                    && state.address_bar.edit().is_none()
+                                {
                                     window.handle_input(
                                         &state.focus,
                                         ElementInputHandler::new(bounds, view.clone()),

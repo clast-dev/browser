@@ -3548,6 +3548,11 @@ impl ChromiumContext {
                 };
                 self.step_history(&tab, offset).await?;
             }
+            DriveInput::Navigate(url) => self.start_load(&tab, url).await?,
+            DriveInput::Reload => {
+                self.leave_page(&tab, "Page.reload", json!({})).await?;
+            }
+            DriveInput::Stop => self.stop_tab(Some(&tab), &tab.loading).await?,
             DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
             DriveInput::Copy { cut } => {
                 let context = self.isolated_world(&tab).await?;

@@ -439,9 +439,7 @@ pub(crate) mod dialogs {
                 .map_or("", |text| text.text.as_str());
             Some(Prompt {
                 id: dialog.id,
-                text: text.to_owned(),
-                selection: text.len()..text.len(),
-                edited: false,
+                line: LineEdit::new(text),
             })
         })
     }
@@ -449,15 +447,36 @@ pub(crate) mod dialogs {
     #[derive(Debug)]
     pub(crate) struct Prompt {
         id: u64,
-        text: String,
-        selection: Range<usize>,
-        edited: bool,
+        pub(crate) line: LineEdit,
     }
 
     impl Prompt {
         /// Omit an untouched default so the browser uses the page's full value.
         pub(crate) fn answer(&self) -> Option<String> {
-            self.edited.then(|| self.text.clone())
+            self.line.edited.then(|| self.line.text.clone())
+        }
+    }
+
+    /// One line of text being edited in the window.
+    #[derive(Debug)]
+    pub(crate) struct LineEdit {
+        text: String,
+        selection: Range<usize>,
+        edited: bool,
+    }
+
+    impl LineEdit {
+        /// `text` with the caret at its end.
+        pub(crate) fn new(text: &str) -> Self {
+            Self {
+                text: text.to_owned(),
+                selection: text.len()..text.len(),
+                edited: false,
+            }
+        }
+
+        pub(crate) fn text(&self) -> &str {
+            &self.text
         }
 
         pub(crate) fn parts(&self) -> (&str, &str, &str) {
@@ -475,7 +494,7 @@ pub(crate) mod dialogs {
         }
 
         pub(crate) fn insert(&mut self, text: &str) {
-            // A prompt is single-line. Keep Unicode input intact.
+            // Keep Unicode input intact.
             let text: String = text
                 .chars()
                 .filter(|ch| !matches!(ch, '\r' | '\n'))
@@ -555,19 +574,19 @@ pub(crate) mod dialogs {
             let first = prompt(1);
             assert!(prompt_for(None, Some(&first), false).is_none());
             let mut draft = prompt_for(None, Some(&first), true).unwrap();
-            assert_eq!(draft.parts().0, "Grüße");
+            assert_eq!(draft.line.parts().0, "Grüße");
             assert_eq!(draft.answer(), None);
-            draft.select_all();
-            assert_eq!(draft.selection_utf16(), 0..5);
-            draft.insert("Äpfel 🍏");
-            draft.edit("backspace");
-            draft.edit("left");
-            draft.insert("é");
+            draft.line.select_all();
+            assert_eq!(draft.line.selection_utf16(), 0..5);
+            draft.line.insert("Äpfel 🍏");
+            draft.line.edit("backspace");
+            draft.line.edit("left");
+            draft.line.insert("é");
             let draft = prompt_for(Some(draft), Some(&first), true).unwrap();
             assert_eq!(draft.answer().as_deref(), Some("Äpfelé "));
             let second = prompt(2);
             let draft = prompt_for(Some(draft), Some(&second), true).unwrap();
-            assert_eq!(draft.parts().0, "Grüße");
+            assert_eq!(draft.line.parts().0, "Grüße");
             assert!(prompt_for(Some(draft), None, true).is_none());
             assert!(
                 prompt_for(prompt_for(None, Some(&second), true), Some(&second), false).is_none()

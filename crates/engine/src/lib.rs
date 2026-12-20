@@ -709,6 +709,13 @@ pub enum DriveInput {
     Back,
     /// Goes to the next history entry, as [`DriveInput::Back`].
     Forward,
+    /// Loads the URL. Fails with `NavigationFailed` if that shows at once;
+    /// a slower load is not waited for.
+    Navigate(String),
+    /// Loads the page again without waiting for it.
+    Reload,
+    /// Stops the page's loading.
+    Stop,
 }
 
 /// What [`Context::drive`] answers besides landing.

@@ -236,6 +236,80 @@ async fn back_and_forward_move_through_the_history() {
     );
 }
 
+/// #455: an address loads and reloads without holding up the next input, also
+/// when the server never answers, and a load that fails at once says so.
+#[tokio::test]
+async fn an_address_loads_reloads_stops_and_reports_a_quick_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                if request[..read].starts_with(b"GET /page ") {
+                    PAGES.fetch_add(1, Ordering::SeqCst);
+                    let page = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi";
+                    let _ = socket.write_all(page.as_bytes()).await;
+                } else {
+                    // Any other address is accepted and never answered.
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+    };
+
+    let (_chromium, context, tab) = open().await;
+    let page = DriveInput::Navigate(format!("{origin}/page"));
+    assert_eq!(context.drive(&tab, &page).await.unwrap(), Driven::Done);
+    until("the page loads", &|| PAGES.load(Ordering::SeqCst) == 1).await;
+    let reload = context.drive(&tab, &DriveInput::Reload).await;
+    assert_eq!(reload.unwrap(), Driven::Done);
+    until("the page reloads", &|| PAGES.load(Ordering::SeqCst) == 2).await;
+
+    let began = Instant::now();
+    let silent = DriveInput::Navigate(format!("{origin}/silent"));
+    assert_eq!(context.drive(&tab, &silent).await.unwrap(), Driven::Done);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    // Stopped, the page before takes input again.
+    context.drive(&tab, &DriveInput::Stop).await.unwrap();
+    let moved = DriveInput::Move {
+        at: [5.0, 5.0],
+        pressed: false,
+    };
+    context.drive(&tab, &moved).await.unwrap();
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, format!("{origin}/page"));
+
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}/", unused.local_addr().unwrap());
+    drop(unused);
+    let failed = context.drive(&tab, &DriveInput::Navigate(closed)).await;
+    assert!(
+        matches!(&failed, Err(EngineError::NavigationFailed(m)) if m.ends_with("net::ERR_CONNECTION_REFUSED")),
+        "{failed:?}"
+    );
+}
+
 /// #408: a capture under way when a history step replaces the page gets no
 /// answer from Chromium. It must not hold up the input after it.
 #[tokio::test]

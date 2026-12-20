@@ -3584,6 +3584,17 @@ pub enum DriveInput {
     Back,
     /// Goes to the next history entry, as [`DriveInput::Back`].
     Forward,
+    /// Loads `url`, an HTTP or HTTPS address or `about:blank`, as an
+    /// address bar does. Takes the tab like a click. A load that fails at
+    /// once, for an unknown host say, is [`ErrorCode::NavigationFailed`]; a
+    /// slower one is not waited for, and the [`Op::Watch`] shows its end.
+    Navigate { url: String },
+    /// Loads the page again, without waiting for it. Takes the tab like a
+    /// click.
+    Reload,
+    /// Stops the page's loading, as a browser's stop button does. Like
+    /// `move`, it only continues a drive and never takes the tab.
+    Stop,
 }
 
 /// A native control the page would have opened for a person's press
@@ -3634,6 +3645,15 @@ pub struct PopupOption {
     /// The label of the `<optgroup>` it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+}
+
+/// Whether a person's address bar may open `url`: a page of the web, not a
+/// local file, a script or a page of the browser itself.
+fn is_page_address(url: &str) -> bool {
+    url == "about:blank"
+        || url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
 }
 
 /// Whether `value` is a color input's value, `#rrggbb`.
@@ -3743,13 +3763,19 @@ impl DriveInput {
             DriveInput::Color { value, .. } if !is_hex_color(value) => {
                 Err(format!("a color is #rrggbb, not {value:?}"))
             }
+            DriveInput::Navigate { url } if !is_page_address(url) => {
+                Err("a drive opens an http or https address or about:blank".to_owned())
+            }
             DriveInput::Compose { .. }
+            | DriveInput::Navigate { .. }
             | DriveInput::Paste { .. }
             | DriveInput::Copy { .. }
             | DriveInput::Choose { .. }
             | DriveInput::Color { .. }
             | DriveInput::Back
-            | DriveInput::Forward => Ok(()),
+            | DriveInput::Forward
+            | DriveInput::Reload
+            | DriveInput::Stop => Ok(()),
         }
     }
 }
@@ -5352,6 +5378,33 @@ mod tests {
         }
         for bad in [0.0, 0.5, 4.5, f64::NAN, f64::INFINITY] {
             assert!(DriveInput::Scale { scale: bad }.check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_drive_opens_only_pages_of_the_web() {
+        let open = |url: &str| -> DriveInput {
+            serde_json::from_value(serde_json::json!({ "kind": "navigate", "url": url })).unwrap()
+        };
+        for good in [
+            "http://localhost:3000/a",
+            "HTTPS://example.com",
+            "about:blank",
+        ] {
+            assert_eq!(open(good).check(), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "javascript://http://a/",
+            "data:text/html,x",
+            "chrome://settings",
+            "about:config",
+            "https:example.com",
+        ] {
+            assert!(open(bad).check().is_err(), "{bad}");
         }
     }
 

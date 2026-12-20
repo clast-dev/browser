@@ -1912,8 +1912,8 @@ the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
 `delta_y`, `down` at `x`, `y` (`count` 2 for a double-click's second press),
 `move` at `x`, `y` and `up` at `x`, `y` (`count` as `down`'s), `scale`,
 `text` (plain text where the page's focus is; it commits a
-composition), `key`, `compose`, `paste`, `copy`, `choose`, `color`, `back` or
-`forward`. A `down` leaves the left
+composition), `key`, `compose`, `paste`, `copy`, `choose`, `color`, `back`,
+`forward`, `navigate` to a `url`, `reload` or `stop`. A `down` leaves the left
 button pressed until `up`, and `move` with `pressed` drags it, so a press,
 moves and a release reach the page as one gesture: sliders, selections, HTML5
 drag and drop. The service releases a button still down when the tab is handed
@@ -1929,7 +1929,13 @@ continue a drive: from a connection that does not drive the tab (evicted by
 another driver, handed back) they are refused and never take it; a `down`, a
 `click` or a key takes it. `back` and `forward`, the history buttons of a
 mouse, take it too and do not wait for the page; with no history that way they
-are refused with `navigation_failed` and take nothing. Chromium's screencast stays at CSS size, so at a
+are refused with `navigation_failed` and take nothing. `navigate` and `reload`
+take the tab and do not wait for the page either. `navigate` opens only `http`
+and `https` addresses and `about:blank`, and waits up to a second, so that a
+load that fails at once (an unknown host, say) answers `navigation_failed`.
+`stop` stops the loading; like `move` it only continues a drive. Until a
+server answers, Chromium holds back input to the page before, so a client
+should send it none meanwhile. Chromium's screencast stays at CSS size, so at a
 scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
 2×, and a viewport over 1920 CSS px at 2× is scaled down to fit 3840 px. While
 the button is down the stream sends the screencast's 1× frames instead,

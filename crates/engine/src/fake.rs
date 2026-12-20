@@ -700,6 +700,9 @@ impl FakeContext {
             }
             DriveInput::Back => format!("drive_back {}", tab.0),
             DriveInput::Forward => format!("drive_forward {}", tab.0),
+            DriveInput::Navigate(url) => format!("drive_navigate {} {url}", tab.0),
+            DriveInput::Reload => format!("drive_reload {}", tab.0),
+            DriveInput::Stop => format!("drive_stop {}", tab.0),
         };
         self.log(line);
         if closes && matches!(input, DriveInput::Down { .. }) {

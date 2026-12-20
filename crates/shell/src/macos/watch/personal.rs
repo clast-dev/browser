@@ -473,6 +473,9 @@ fn engine_input(input: &DriveInput) -> Result<EngineInput, String> {
         },
         DriveInput::Back => EngineInput::Back,
         DriveInput::Forward => EngineInput::Forward,
+        DriveInput::Navigate { url } => EngineInput::Navigate(url.clone()),
+        DriveInput::Reload => EngineInput::Reload,
+        DriveInput::Stop => EngineInput::Stop,
     })
 }
 

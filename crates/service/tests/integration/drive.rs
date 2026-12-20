@@ -553,6 +553,45 @@ async fn a_history_button_takes_the_tab_only_when_there_is_history_that_way() {
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
 }
 
+// #455: the person's address bar.
+#[tokio::test]
+async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
+    let env = start().await;
+    let (mut agent, mut driver) = (env.agent().await, env.owner().await);
+    let open = |url: &str| DriveInput::Navigate { url: url.into() };
+    let refused = driver
+        .drive(&env.session, &env.tab, open("file:///etc/passwd"))
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    // Nor does a stop take a tab.
+    let refused = driver.drive(&env.session, &env.tab, DriveInput::Stop).await;
+    assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    agent
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+    assert!(env.lines("drive_").is_empty());
+
+    for input in [
+        open("http://fixture.test/c"),
+        DriveInput::Stop,
+        DriveInput::Reload,
+    ] {
+        driver.drive(&env.session, &env.tab, input).await.unwrap();
+    }
+    let tab = &env.tab.0;
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            format!("drive_navigate {tab} http://fixture.test/c"),
+            format!("drive_stop {tab}"),
+            format!("drive_reload {tab}")
+        ]
+    );
+    let refused = agent.navigate(&env.tab, "http://fixture.test/d").await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+}
+
 // #14: typing, shortcuts and the clipboard in a driven tab.
 
 #[tokio::test]
