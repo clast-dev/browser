@@ -9,6 +9,15 @@ something yourself, then hand it back.
 Macs. Agents can also work in headless Chromium on Linux and macOS. Features
 vary by engine, and the CLI, MCP tools, and SDK can still change.
 
+Pin a note to a button, send it to your agent, then compare the original and
+the updated button in the Notes panel.
+[Watch the 27-second recording](docs/captures/note-round-trip.mp4).
+
+[![The Mac app with a demo page on the left. The Notes panel on the right shows a note asking for a solid green button, the original pale button beside the returned green one, and the agent's answer.](docs/captures/note-answered.png)](docs/captures/note-round-trip.mp4)
+
+The Mac app after Claude Code changed the page and answered
+([how it was captured](docs/captures/README.md)).
+
 ## Try it on a Mac
 
 Download a macOS arm64 build from the [nightlies](https://github.com/clast-dev/browser/releases)
@@ -27,8 +36,9 @@ In the app, open **Settings → Agent apps** and choose **Connect** for Claude
 Code, Codex, or Antigravity. Start a new agent session with the browser open.
 Ask the agent to open your local app in Clast Browser and watch its tab for
 notes. If a join prompt appears, choose **Your window** and allow the request.
-Pick an element, queue a note, then send it from the Notes panel. When the
-agent answers, open either thumbnail in the panel to compare captures.
+Choose **Annotate**, pick an element and add a note, then send it from the
+Notes panel. When the agent answers, open either thumbnail in the panel to
+compare captures.
 The [walkthrough](docs/guide.md#pin-a-note-and-review-a-fix) has a local page
 you can use for a first try.
 

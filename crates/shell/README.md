@@ -352,17 +352,19 @@ binary would also need the `x86_64-apple-darwin` target.
 
 ## Pick an element and send a note
 
-1. Click **Pick element** (the pointer icon), then click an element on the page. Press Escape or
+1. Click **Annotate** (the pointer icon), then click an element on the page. Press Escape or
    click **Cancel pick** to exit the picker. If you switch tabs during a pick,
    the composer appears on the tab where you started.
-2. Write a note and choose **Queue note** or press **⌘Return**. The picked
-   element stays outlined while you write. The Notes panel shows the queued
+2. Write a note and choose **Add** or press **⌘Return**. The picked
+   element stays outlined while you write. The Notes panel shows the private
    note and its ID matches the badge on the page.
-3. Choose **Send** when the notes are ready for an agent. Notes save in the
+3. Choose **Send 1 from this tab** (the number counts the tab's private notes)
+   when the notes are ready for an agent. Notes save in the
    workspace and wait there while the agent is disconnected. Use the same
    workspace token to see them after reopening the shell.
 4. Read the answer and capture in the panel. Choose **Resolve** to clear its
-   badge or **Reopen** to return it to the agent. **Element missing** means the
+   badge, or **Reply** to ask for another pass. **Reopen** on a resolved note
+   returns the same request to the agent. **Element missing** means the
    shell could not find the element on the tab's current page.
 5. Click a note to open it: the shell switches to its tab, scrolls to its
    element and outlines it until you click the note again. When the element is

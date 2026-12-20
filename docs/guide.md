@@ -6,32 +6,41 @@ use a local page so you can try the browser without signing in to a site.
 ## Pin a note and review a fix
 
 On the Mac app, open a page your coding agent can edit. For a first run, make
-a disposable copy of the counter fixture. Run this from the repository root
-and leave the server running.
+a disposable copy of the demo page. Run this from the repository root and
+leave the server running. The [recording](captures/note-round-trip.mp4) runs
+from picking the button to the answered note with both thumbnails.
 
 ```sh
 demo_dir=$(mktemp -d)
-cp fixtures/counter.html "$demo_dir/counter.html"
-printf 'Editable demo: %s/counter.html\n' "$demo_dir"
+cp fixtures/app-demo.html "$demo_dir/index.html"
+printf 'Editable demo: %s/index.html\n' "$demo_dir"
 python3 -m http.server 8766 --bind 127.0.0.1 --directory "$demo_dir"
 ```
 
 1. In a fresh session with your connected agent, ask it to open
-   `http://127.0.0.1:8766/counter.html` in a new Clast Browser tab and watch it
+   `http://127.0.0.1:8766/` in a new Clast Browser tab and watch it
    for notes. Give the agent the printed file path so it knows which copy it
    can edit. With the installed skill, use
-   `/clast-browser http://127.0.0.1:8766/counter.html` in Claude Code or
-   `$clast-browser http://127.0.0.1:8766/counter.html` in Codex.
-2. In that tab, click **Pick element** and select the **Count: 0** heading.
-   Write “Make this heading blue,” click **Queue note**, then click **Send**
-   in the Notes panel. Drafts are private until sent.
+   `/clast-browser http://127.0.0.1:8766/` in Claude Code or
+   `$clast-browser http://127.0.0.1:8766/` in Codex. If a join prompt
+   appears, check that it names your agent and project before you allow it.
+   An agent that waits with `clast-browser notes watch` can ask a second time
+   for that command. **Your window** lets the agent use all of that window's
+   tabs.
+2. In that tab, click **Annotate** and select the pale **Join this walk**
+   button. Write “Too faint to read. Make this button solid green.” and click
+   **Add**. The note stays private until you click **Send 1 from this tab** in
+   the Notes panel.
+
+   ![The Notes panel with a private note on the pale button and the Send 1 from this tab button.](captures/note-ready.png)
+
 3. The agent picks up the note, edits the file, reloads the tab, and answers.
    Open either thumbnail to see the before and after. Use **Divider** when
    the framing matches, or **Side by side** to inspect captures with
    different framing. If the element disappears, the answer can show a
    viewport capture.
-4. Choose **Resolve** when the change looks right. Use **Reopen** to send the
-   same request back for another pass.
+4. Choose **Resolve** when the change looks right, or **Reply** to ask for
+   another pass. **Reopen** on a resolved note sends the same request again.
 
 Stop the server with Ctrl+C when you're done. See the [notes reference](reference.md#notes)
 for note rounds, missing elements, and what the agent sees.
