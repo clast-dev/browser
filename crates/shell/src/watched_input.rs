@@ -1,6 +1,21 @@
-//! View geometry and input coalescing for watched tabs.
+//! View geometry, input coalescing and the end of watched tabs.
 
-use clast_browser_sdk::DriveInput;
+use clast_browser_sdk::{DriveInput, Error, ErrorCode};
+
+/// Why the watch of a tab ended, for the person.
+pub(crate) fn ended_message(error: &Error) -> String {
+    match error {
+        Error::Service(body) => match body.code {
+            ErrorCode::UnknownTab | ErrorCode::TabClosed => "The watched tab closed.".into(),
+            // A closed session's grants are gone before its watch ends.
+            ErrorCode::UnknownSession | ErrorCode::Unauthorized => {
+                "The watched session ended.".into()
+            }
+            _ => format!("Watching stopped: {}", body.message),
+        },
+        _ => format!("Watching stopped: {error}"),
+    }
+}
 
 /// The page point, in CSS pixels, under `point` of a view `view` points
 /// large that shows a viewport of `css` CSS pixels scaled to fit and
@@ -132,5 +147,27 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
             None
         }
         (_, next) => Some(next),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clast_browser_sdk::ErrorBody;
+
+    #[test]
+    fn the_end_of_a_watch_is_told_in_plain_words() {
+        let ended = |code, message: &str| {
+            ended_message(&Error::Service(ErrorBody {
+                code,
+                message: message.into(),
+            }))
+        };
+        let session = "The watched session ended.";
+        assert_eq!(ended(ErrorCode::Unauthorized, "invalid token"), session);
+        assert_eq!(ended(ErrorCode::UnknownSession, "no w1"), session);
+        assert_eq!(ended(ErrorCode::TabClosed, "t1"), "The watched tab closed.");
+        let other = ended(ErrorCode::Engine, "no screencast");
+        assert_eq!(other, "Watching stopped: no screencast");
     }
 }

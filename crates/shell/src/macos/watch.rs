@@ -493,7 +493,7 @@ impl Stream {
             let ended = tokio::select! {
                 _ = stop => return,
                 () = driving => return,
-                ended = stream => ended.unwrap_or_else(|error| Some(ended_message(&error))),
+                ended = stream => ended.unwrap_or_else(|error| Some(crate::watched_input::ended_message(&error))),
             };
             if let Some(message) = ended {
                 let _ = updates
@@ -501,14 +501,6 @@ impl Stream {
                     .await;
             }
         }))
-    }
-}
-
-fn ended_message(error: &clast_browser_sdk::Error) -> String {
-    match error.code() {
-        Some(ErrorCode::UnknownTab | ErrorCode::TabClosed) => "The watched tab closed.".into(),
-        Some(ErrorCode::UnknownSession) => "The watched session ended.".into(),
-        _ => format!("Watching stopped: {error}"),
     }
 }
 

@@ -11,7 +11,7 @@ use gpui::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::watched_input::{PageCursor, merge, page_point, page_point_clamped};
+use crate::watched_input::{PageCursor, ended_message, merge, page_point, page_point_clamped};
 
 const BAR: Pixels = px(42.0);
 
@@ -152,9 +152,9 @@ async fn read_frames(
         let mut watch = endpoint
             .watch(&session, &tab)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ended_message(&error))?;
         let mut bad = 0;
-        while let Some(frame) = watch.next().await.map_err(|error| error.to_string())? {
+        while let Some(frame) = watch.next().await.map_err(|error| ended_message(&error))? {
             let format = match frame.format {
                 FrameFormat::Jpeg => ImageFormat::Jpeg,
                 FrameFormat::Png => ImageFormat::Png,
@@ -173,7 +173,7 @@ async fn read_frames(
                 Err(error) => {
                     bad += 1;
                     if bad == MAX_BAD_FRAMES {
-                        return Err(format!("Could not show the tab: {error}"));
+                        return Err(format!("Watching stopped: {error}"));
                     }
                 }
             }
@@ -181,7 +181,9 @@ async fn read_frames(
         Ok::<(), String>(())
     }
     .await;
-    let message = result.err().unwrap_or_else(|| "The watch ended.".into());
+    let message = result
+        .err()
+        .unwrap_or_else(|| "The browser service stopped.".into());
     updates.send(Feed::Ended(message)).ok();
 }
 
@@ -333,7 +335,7 @@ impl Render for WatchWindow {
         let ended = self.ended.is_some();
         let live = self.frame.is_some() && !ended;
         let status = match &self.ended {
-            Some(message) => format!("{message} Close this window and open the tab again."),
+            Some(message) => message.clone(),
             None if self.frame.is_none() => "Connecting…".into(),
             None if self.pending && driving => "Handing back…".into(),
             None if self.pending => "Taking control after the agent's current action…".into(),
@@ -351,7 +353,7 @@ impl Render for WatchWindow {
             .items_center()
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
-            .child(
+            .children((!ended).then(|| {
                 div()
                     .id("control")
                     .px_3()
@@ -374,11 +376,11 @@ impl Render for WatchWindow {
                                 }
                             }))
                     })
-                    .child(label),
-            )
+                    .child(label)
+            }))
             .child(status)
             .child(format!("Tab {}", self.tab.0))
-            .children(self.control.error.clone());
+            .children(self.control.error.clone().filter(|_| !ended));
         div()
             .size_full()
             .flex()
