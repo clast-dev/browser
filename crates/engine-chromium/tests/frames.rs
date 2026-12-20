@@ -383,3 +383,61 @@ async fn a_blank_page_is_shown_at_its_view_size() {
         missed.len()
     );
 }
+
+/// The count once it stayed the same for half a second.
+async fn settled(changes: &mut clast_browser_engine::Changes) -> u64 {
+    let quiet = Duration::from_millis(500);
+    while tokio::time::timeout(quiet, changes.changed()).await.is_ok() {}
+    *changes.borrow_and_update()
+}
+
+/// What a watch relies on to leave a still page alone: its own screenshots
+/// and anyone else's are no change, and the tab's one screencast stays free.
+#[tokio::test]
+async fn changes_rise_with_the_page_and_not_with_a_screenshot_or_a_recording() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = |text: &str| {
+        let style = "<style>::-webkit-scrollbar{display:none}</style>";
+        format!(
+            "data:text/html,{style}<body style='height:5000px'>{text}<p style='margin-top:900px'>below"
+        )
+    };
+    let tab = context.open_tab(Some(&page("one"))).await.unwrap();
+    let mut changes = context.changes(&tab).await.unwrap();
+    let rises = async |changes: &mut clast_browser_engine::Changes, what: &str| {
+        tokio::time::timeout(Duration::from_secs(2), changes.changed())
+            .await
+            .unwrap_or_else(|_| panic!("{what} is a change"))
+            .unwrap();
+    };
+    rises(&mut changes, "the first picture").await;
+    let still = settled(&mut changes).await;
+    for _ in 0..5 {
+        let area = clast_browser_engine::Area::Viewport;
+        context.screenshot(&tab, &area).await.unwrap();
+    }
+    assert_eq!(settled(&mut changes).await, still, "only screenshots");
+
+    let wheel = DriveInput::Wheel([100.0, 100.0], [0.0, 900.0]);
+    context.drive(&tab, &wheel).await.unwrap();
+    rises(&mut changes, "a scroll").await;
+    settled(&mut changes).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("tab.mp4");
+    context.record_start(&tab, &movie).await.unwrap();
+    context.navigate(&tab, &page("two")).await.unwrap();
+    rises(&mut changes, "a new page during a recording").await;
+    settled(&mut changes).await;
+    context.record_stop(&tab).await.unwrap();
+    context.navigate(&tab, &page("three")).await.unwrap();
+    rises(&mut changes, "a new page after the recording").await;
+    drop(context.frames(&tab).await.unwrap());
+
+    context.close_tab(&tab).await.unwrap();
+    let ended = async { while changes.changed().await.is_ok() {} };
+    tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .expect("the count ends with the tab");
+}

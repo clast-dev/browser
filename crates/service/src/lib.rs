@@ -1806,6 +1806,12 @@ impl<E: Engine> Service<E> {
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Held while the page is still: until the engine counts a change,
+            // the watch takes no screenshot, which costs the browser a paint.
+            // A page that keeps changing is captured at each tick without it.
+            let mut changes: Option<clast_browser_engine::Changes> = None;
+            let mut counts_changes = true;
+            let mut captured = tokio::time::Instant::now();
             loop {
                 drive.mark_unchanged();
                 // An engine that cannot stream the tab (a recording holds
@@ -1820,6 +1826,7 @@ impl<E: Engine> Service<E> {
                 if let Some(mut stream) = stream {
                     // The first frame after the hand back is new.
                     last.clear();
+                    changes = None;
                     stream.mark_changed();
                     loop {
                         tokio::select! {
@@ -1863,7 +1870,42 @@ impl<E: Engine> Service<E> {
                     _ = tick.tick() => {}
                     _ = drive.changed() => continue,
                 }
-                match self.watch_frame(&watching, conn).await {
+                let still = changes
+                    .as_ref()
+                    .is_some_and(|seen| matches!(seen.has_changed(), Ok(false)));
+                if still && captured.elapsed() < WATCH_RECHECK {
+                    match self.watch_url(&watching, conn).await {
+                        // A new address comes with a frame.
+                        Ok(now) if url.as_ref() != Some(&now) => {}
+                        Err(e) if ends_watch(e.code) => {
+                            frames.send_modify(|next| *next = Err(e));
+                            return std::future::pending().await;
+                        }
+                        _ => continue,
+                    }
+                }
+                // Before the capture: what changes during it counts.
+                changes = changes.filter(|seen| seen.has_changed().is_ok());
+                if let Some(seen) = &mut changes {
+                    seen.mark_unchanged();
+                }
+                let frame = self.watch_frame(&watching, conn).await;
+                captured = tokio::time::Instant::now();
+                if !matches!(&frame, Ok(frame) if frame.image == last) {
+                    changes = None;
+                } else if changes.is_none()
+                    && counts_changes
+                    && let Some((ws, tab)) = watched_tab(&watching).await
+                {
+                    // Its first count, for how the page looks by then, brings
+                    // one more capture: nothing is lost between the two.
+                    match ws.changes(&tab).await {
+                        Ok(seen) => changes = Some(seen),
+                        Err(EngineError::Unsupported(_)) => counts_changes = false,
+                        Err(_) => {}
+                    }
+                }
+                match frame {
                     Ok(frame) if frame.image != last || frame.url != url => {
                         last.clone_from(&frame.image);
                         url.clone_from(&frame.url);
@@ -7280,6 +7322,10 @@ async fn send(
 
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
 const WATCH_FPS: usize = 5;
+
+/// How long a watch relies on the engine's word that the page looks the same
+/// ([`Context::changes`]) before it takes a screenshot anyway.
+const WATCH_RECHECK: Duration = Duration::from_secs(2);
 
 /// Frames a second of a driven tab's watch when `view.drive_fps` cannot be
 /// read.

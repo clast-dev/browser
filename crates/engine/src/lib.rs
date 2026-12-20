@@ -779,6 +779,10 @@ pub struct StreamFrame {
 /// dropping the receiver stops it.
 pub type FrameStream = tokio::sync::watch::Receiver<Option<StreamFrame>>;
 
+/// Counts what a tab paints anew ([`Context::changes`]). It ends (the
+/// sender is gone) with the tab, and dropping the receiver stops it.
+pub type Changes = tokio::sync::watch::Receiver<u64>;
+
 /// How a [`Pointer`]'s numbers place a point in the element: from its
 /// border box's corner instead of its content box's, and as fractions of
 /// the box instead of CSS pixels.
@@ -1799,6 +1803,17 @@ pub trait Context: Send + Sync + 'static {
     /// [`EngineError::Busy`] while something else streams the tab. Frames
     /// follow the tab's density ([`DriveInput::Scale`]).
     fn frames(&self, tab: &TabId) -> impl Future<Output = Result<FrameStream>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Drive)) }
+    }
+
+    /// A count that rises each time the tab looks different, once for how it
+    /// looks at the start: a watcher of a still page needs no screenshots
+    /// meanwhile, and one it takes does not raise the count. It can miss a
+    /// change too slight for a JPEG. Each rise costs an encoded frame, so drop
+    /// it while the page keeps changing. It leaves the tab free for
+    /// [`Context::frames`] and a recording.
+    fn changes(&self, tab: &TabId) -> impl Future<Output = Result<Changes>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Drive)) }
     }
