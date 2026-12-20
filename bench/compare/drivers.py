@@ -60,12 +60,12 @@ class Pipe:
             except queue.Empty:
                 raise TimeoutError(f"{method} timed out") from None
             if reply is None:
-                raise RuntimeError(f"controller exited calling {method}")
+                raise ToolError(f"controller exited calling {method}")
             if "parse_error" in reply:
-                raise RuntimeError(f"invalid controller response: {reply['parse_error']}")
+                raise ToolError(f"invalid controller response: {reply['parse_error']}")
             if reply.get("id") == self.counter:
                 if "error" in reply:
-                    raise RuntimeError(str(reply["error"]))
+                    raise ToolError(str(reply["error"]))
                 return reply["result"]
 
     def start_mcp(self):
@@ -93,7 +93,11 @@ class Clast:
         return content_text(self.pipe.tool(tool, **args))
 
     def open(self, url):
-        return re.search(r"opened tab (\S+)", self.text("open", url=url))[1]
+        reply = self.text("open", url=url)
+        match = re.search(r"opened tab (\S+)", reply)
+        if not match:
+            raise ToolError(f"missing tab in open response: {reply}")
+        return match[1]
 
     def close(self, tab):
         self.text("close", tab=tab)
@@ -108,7 +112,9 @@ class Clast:
         self.text("click", tab=tab, ref=ref(snapshot, name))
 
     def screenshot(self, tab, path):
-        image = next(part for part in self.pipe.tool("screenshot", tab=tab) if part["type"] == "image")
+        image = next((part for part in self.pipe.tool("screenshot", tab=tab) if part["type"] == "image"), None)
+        if image is None:
+            raise ToolError("screenshot response has no image")
         path.write_bytes(base64.b64decode(image["data"], validate=True))
 
 
@@ -162,7 +168,7 @@ class AgentBrowser:
                                   stdout=subprocess.PIPE, stderr=log, text=True, timeout=self.timeout)
         result = json.loads(proc.stdout)
         if proc.returncode or not result.get("success"):
-            raise RuntimeError(f"{args[0]}: {result}")
+            raise ToolError(f"{args[0]}: {result}")
         return result["data"]
 
     def open(self, url):
@@ -228,7 +234,7 @@ def start_clast(config, state, env):
     deadline = time.monotonic() + config["timeout"]
     while not ((state / "b.sock").exists() and (state / "owner-token").exists()):
         if proc.poll() is not None:
-            raise RuntimeError("clast-browserd exited, see service.log")
+            raise ToolError("clast-browserd exited, see service.log")
         if time.monotonic() >= deadline:
             raise TimeoutError("clast-browserd readiness timed out")
         time.sleep(0.03)
@@ -267,15 +273,19 @@ def driver(config, folder, env):
     return adapter
 
 
-def isolated_env(state):
+def clast_cache():
+    return Path(os.environ.get("CLAST_BROWSER_CACHE", Path(os.environ.get(
+        "XDG_CACHE_HOME", Path.home() / ".cache")) / "clast-browser")).resolve()
+
+
+def isolated_env(state, cache):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("AGENT_BROWSER_", "CLAST_BROWSER_", "PLAYWRIGHT_", "PW_"))}
-    for name in ("runtime", "tmp", "config", "data"):
+    for name in ("home", "runtime", "tmp", "config", "data", "cache", "state"):
         (state / name).mkdir(mode=0o700)
-    env.update(XDG_RUNTIME_DIR=str(state / "runtime"), TMPDIR=str(state / "tmp"),
+    env.update(HOME=str(state / "home"), XDG_RUNTIME_DIR=str(state / "runtime"), TMPDIR=str(state / "tmp"),
                XDG_CONFIG_HOME=str(state / "config"), XDG_DATA_HOME=str(state / "data"),
+               XDG_CACHE_HOME=str(state / "cache"), XDG_STATE_HOME=str(state / "state"),
                AGENT_BROWSER_SOCKET_DIR=str(state / "runtime"),
-               CLAST_BROWSER_CACHE=str(Path(os.environ.get(
-                   "CLAST_BROWSER_CACHE", Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-                   / "clast-browser")).resolve()))
+               CLAST_BROWSER_CACHE=str(cache))
     return env

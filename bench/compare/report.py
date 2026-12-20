@@ -9,7 +9,8 @@ def summary(values, minimum_p95):
     if not values:
         return None
     return {"n": len(values), "median": statistics.median(values), "min": values[0], "max": values[-1],
-            "p95": values[math.ceil(0.95 * len(values)) - 1] if len(values) >= minimum_p95 else None}
+            "p95": values[math.ceil(0.95 * len(values)) - 1]
+            if minimum_p95 is not None and len(values) >= minimum_p95 else None}
 
 
 def describe(stat):
@@ -53,8 +54,10 @@ def render(data):
     minimum = matrix["sampling"]["minimum_p95_samples"]
     count = matrix["sampling"]["repetitions"]
     allowed = data.get("publishable") is True
-    lines = [f"# Headless comparison ({data['revision'][:12]})", "",
-             f"Memory method: {data['memory_method']}. Median [min–max], with p95 at n≥{minimum}.",
+    platform = {"linux": "Linux", "macos": "macOS"}.get(data["platform"], data["platform"])
+    mode, workload = data["view_mode"], data["workload_kind"]
+    lines = [f"# {platform} {mode} {workload} comparison ({data['revision'][:12]})", "",
+             f"Memory method: {data['memory_method']}. Median [min–max]. p95 at n≥{minimum} except for throughput.",
              f"VM image: {data['machine']['vm_image'] or 'unspecified'}. Viewport: {matrix['viewport']}.", ""]
     machine = data["machine"]
     if "affinity" in machine:
@@ -66,30 +69,30 @@ def render(data):
         lines += ["Relative comparisons withheld.",
                   "Reasons: " + "; ".join(data["publishable_reasons"]), ""]
     metrics = [("peak_memory_bytes", 2**20), ("settled_memory_bytes", 2**20), ("cpu_seconds", 1),
-               ("startup_ms", 1), ("workflows_per_minute", 1)]
-    for label, engines in (("Agentic peers", ("chromium", "firefox")), ("Playwright reference", ("chromium",))):
+               ("settle_cpu_seconds", 1), ("startup_ms", 1), ("workflows_per_minute", 1)]
+    for group, label in (("agentic", "Agentic peers"), ("reference", "Reference")):
+        engines = dict.fromkeys(c["engine"] for c in matrix["contenders"] if c["table"] == group)
         for engine in engines:
-            group = "agentic" if label == "Agentic peers" else "reference"
             baseline_id = matrix["baselines"].get(f"{group}/{engine}")
             contenders = [c for c in matrix["contenders"] if c["engine"] == engine and c["table"] == group]
             if group == "reference":
-                contenders += [c for c in matrix["contenders"] if c["id"] == "clast-chromium"]
-            if not contenders:
-                continue
+                contenders += [c for c in matrix["contenders"]
+                               if c["engine"] == engine and c["table"] == "agentic" and c["tool"] == "clast"]
             versions = ", ".join(f"{c['id']} {c['version']} ({engine} {c['build']})" for c in contenders)
-            lines += [f"## {label} · {engine} · headless", "",
+            lines += [f"## {label} · {engine} · {mode}", "",
                       f"Tools: {versions}. Baseline: {baseline_id or 'none'}.",
-                      "Resource changes require completed work with matched renderers and, where measured, "
+                      "Relative changes require completed work with matched renderers and, where measured, "
                       "median throughput within 10%.", "",
-                      "| Scenario | Tool | Trials passed | Workflows passed | Errors | Timeouts | Peak MiB | Settled MiB | CPU s | Startup ms | Workflows/min |",
-                      "|---|---|---:|---:|---:|---:|---|---|---|---|---|"]
-            latency = []
+                      "| Scenario | Tool | Trials passed | Workflows passed | Errors | Timeouts | Peak MiB | Settled MiB | Total CPU s | Settle CPU s | Startup ms | Workflows/min |",
+                      "|---|---|---|---:|---:|---:|---|---|---|---|---|---|"]
+            steps, workflows = [], []
             for scenario in matrix["scenarios"]:
                 name = scenario["id"]
                 cell = [r for r in repetitions if r["scenario"]["id"] == name]
                 base_rows = [r for r in cell if r["contender"] == baseline_id]
+                base_passed = [r for r in base_rows if r["status"] == "passed"]
                 for tool in contenders:
-                    rows = [r for r in cell if r["contender"] == tool["id"] and r["status"] != "not tested"]
+                    rows = [r for r in cell if r["contender"] == tool["id"]]
                     if not rows:
                         continue
                     passed = [r for r in rows if r["status"] == "passed"]
@@ -97,33 +100,41 @@ def render(data):
                     expected = len(rows) * scenario["workflows"] * scenario["sessions"]
                     errors = sum(r.get("errors", 0) for r in rows)
                     timeouts = sum(r.get("timeouts", 0) for r in rows)
-                    paired = (allowed and tool["id"] != baseline_id and equivalent(rows, base_rows, count)
+                    rate = metric(passed, "workflows_per_minute", 1, None)
+                    base_rate = metric(base_passed, "workflows_per_minute", 1, None)
+                    comparable_work = ((rate is None and base_rate is None)
+                                       or (rate and base_rate and base_rate["median"] > 0
+                                           and abs(rate["median"] - base_rate["median"]) <= 0.10 * base_rate["median"]))
+                    paired = (allowed and tool["id"] != baseline_id and comparable_work
+                              and equivalent(rows, base_rows, count)
                               and tool["build"] == next(c["build"] for c in contenders if c["id"] == baseline_id))
-                    rate = metric(passed, "workflows_per_minute", 1, minimum)
-                    base_rate = metric(base_rows, "workflows_per_minute", 1, minimum)
-                    comparable_work = not rate or (base_rate and
-                                                   abs(rate["median"] / base_rate["median"] - 1) <= 0.10)
                     values = []
                     for key, scale in metrics:
-                        delta = paired and (key not in {"peak_memory_bytes", "settled_memory_bytes", "cpu_seconds"}
-                                            or comparable_work)
-                        values.append(format_metric(metric(rows, key, scale, minimum),
-                                                    metric(base_rows, key, scale, minimum) if delta else None))
-                    lines.append(f"| {name} | {tool['id']} | {len(passed)}/{len(rows)} | {done}/{expected} "
+                        p95 = None if key == "workflows_per_minute" else minimum
+                        values.append(format_metric(metric(passed, key, scale, p95),
+                                                    metric(base_passed, key, scale, p95) if paired else None))
+                    trials = f"{len(passed)}/{len(rows)}" + (" **Incomplete**" if len(passed) != len(rows) else "")
+                    lines.append(f"| {name} | {tool['id']} | {trials} | {done}/{expected} "
                                  f"| {errors} | {timeouts} | " + " | ".join(values) + " |")
-                    samples = step_samples(rows)
-                    baseline_samples = step_samples(base_rows) if paired else {}
+                    samples = step_samples(passed)
+                    if whole := samples.pop("whole workflow", []):
+                        baseline_whole = step_samples(base_passed).get("whole workflow", []) if paired else []
+                        stat = format_metric(summary(whole, minimum), summary(baseline_whole, minimum))
+                        workflows.append(f"| {name} | {tool['id']} | {stat} |")
                     for step, values in sorted(samples.items()):
-                        stat = format_metric(summary(values, minimum),
-                                             summary(baseline_samples.get(step, []), minimum))
-                        latency.append(f"| {name} | {tool['id']} | {step} | {stat} |")
-            if latency:
-                lines += ["", "| Scenario | Tool | Step | Successful response ms |", "|---|---|---|---|", *latency]
+                        steps.append(f"| {name} | {tool['id']} | {step} | {describe(summary(values, minimum))} |")
+            if engine == "firefox" and group == "agentic" and not baseline_id:
+                lines += ["", "No matched agentic peer for Firefox. This comparison is incomplete."]
+            if workflows:
+                lines += ["", "| Scenario | Tool | Whole workflow ms |", "|---|---|---|", *workflows]
+            if steps:
+                lines += ["", "Informational step timings", "",
+                          "| Scenario | Tool | Step | Successful response ms |", "|---|---|---|---|", *steps]
             lines.append("")
     lines += ["## Failed trials", ""]
     for row in repetitions:
         if row["status"] not in ("passed", "not tested"):
-            reasons = [row.get("reason"), row.get("build_error"), *row.get("budget_violations", []),
+            reasons = [row.get("reason"), row.get("cleanup_error"), row.get("build_error"), *row.get("budget_violations", []),
                        *(s.get("reason") for s in row.get("sessions", []))]
             lines.append(f"- {row['scenario']['id']} / {row['contender']} / repetition {row['repetition']}: "
                          + "; ".join(dict.fromkeys(reason for reason in reasons if reason)))

@@ -36,20 +36,31 @@ mkdir -p "$CLAST_BROWSER_CACHE/firefox-161.0-linux-x86_64" &&
 tar -xJf "$bench_dir/firefox.tar.xz" -C "$CLAST_BROWSER_CACHE/firefox-161.0-linux-x86_64"
 
 python3 bench/compare/run.py --tools "$bench_dir/tools" --chrome "$chrome" \
-  --smoke --out "$bench_dir/smoke.json"
+  --repetitions 1 --out "$bench_dir/check.json"
 python3 bench/compare/run.py --tools "$bench_dir/tools" --chrome "$chrome" \
   --dedicated --vm-image 'replace with the exact VM image ID' \
   --out "$bench_dir/headless.json"
 python3 bench/compare/run.py --report "$bench_dir/headless.json"
 ```
 
-Smoke runs one repetition each at 1 and 5 sessions and stops all further
-trials at the first whole-stack PSS sample at or above 5 GiB. Lower the VM's
-other load before a dedicated run. The report withholds relative differences
-from smoke runs, busy baselines, incomplete matrices and dirty checkouts.
-Both launch commands write a fresh results file and return nonzero when a
-trial failed or stopped. Keep the npm lockfile beside the raw results so
-another runner can use the same transitive versions with `npm ci`.
+The one-repetition full-matrix run is the functional check. It should pass
+40 trials and 95 workflows. `--smoke` selects only the 1- and 5-session
+scenarios and lowers the whole-stack PSS limit to 5 GiB. `--repetitions N`
+overrides the repetition count and always withholds relative differences.
+The report also withholds those differences for smoke runs, busy VMs,
+incomplete matrices and dirty checkouts. Both commands write a fresh results
+file and return nonzero when a trial failed or stopped. Keep the npm lockfile
+beside the raw results so another runner can use the same transitive versions
+with `npm ci`.
+
+The whole-stack PSS limit and available-memory guard stop the matrix. The
+available-memory guard also requires room for the ceiling plus reserve before
+launch. A deadline or measurement error fails that trial and the matrix
+continues after cleanup. If cleanup cannot confirm the worker and its children
+are gone, the runner records the failure and marks remaining trials untested.
+Ctrl-C, SIGTERM and SIGHUP trigger cleanup of the worker, service and browsers.
+SIGKILL gives the runner no cleanup opportunity. Live descendants, their
+temporary state and sockets, and partial artifacts can remain.
 
 ## What is timed
 
@@ -58,20 +69,36 @@ another runner can use the same transitive versions with `npm ci`.
   after-close cell opens five fixture tabs, then closes and releases those
   five before settling. The active cell does three consecutive QA flows
   in one session and leaves the final completed tab open.
-- Each repetition starts fresh processes and profiles. The OS page cache is
-  warm or uncontrolled. One contender runs at a time, and its position
-  rotates between repetitions and scenarios. Throughput includes tool
+- Each repetition starts fresh processes and profiles and gives the tools a
+  private HOME and XDG directories. The runner resolves the shared
+  `CLAST_BROWSER_CACHE` from its launch environment before isolating HOME.
+  The OS page cache is warm or uncontrolled. One contender runs at a time.
+  Its position rotates between repetitions and scenarios. Throughput includes tool
   response time, evidence writes and receipt confirmation, with zero
-  inference. Tool step latency runs from dispatch through the response
-  and parsing. After a navigation, Clast can ask to retry a snapshot if the
+  inference. Step timings are informational. A Playwright click waits for
+  navigation that other adapters may pay for in `verify_ui`, and `open`
+  can return at different load states. Only the Clast adapter decodes a
+  base64 screenshot inside the measured controller. The latency comparison
+  uses the whole workflow, including receipt and screenshot validation.
+  After a navigation, Clast can ask to retry a snapshot if the
   document changed before the tree was read. The driver records the reply
   and includes the retry in the snapshot's latency. The polling window is
   two seconds, with a separate per-call timeout.
 - Linux sums process PSS from `smaps_rollup` and user/system ticks, including
   reaped child ticks, from `stat`. The process tree includes the Python trial
   driver, service, CLI or Node controllers and browser descendants. The
-  fixture server and sampler are outside the tree for every contender.
-  Peaks are sampled. Brief spikes between samples and CPU from descendants
+  runner measures the fixture server and sampler CPU separately from the
+  process tree. Total CPU includes startup and work. Settled memory is the
+  median PSS of sweeps wholly inside the idle settle window, and settle CPU
+  is the tree's CPU increase between the first and last of those samples.
+  The report gives absolute summaries using passed trials. Throughput uses
+  the median and range.
+- The default CPU limit is 10% of aggregate machine CPU capacity. A run is
+  unpublishable if any pre-trial baseline exceeds 10% busy or any trial
+  exceeds 10% busy after subtracting the measured process tree, sampler and
+  fixture server. The remaining ticks include unrelated work and kernel
+  activity that process accounting cannot attribute. Peaks are sampled.
+  Brief spikes between samples and CPU from descendants
   that exit before they can be sampled or reaped may be missed. The stop
   limit is a sampled guard, so use a VM allocation with headroom.
 - Chromium uses the same executable for all four Chromium stacks. Launch
@@ -94,7 +121,8 @@ another runner can use the same transitive versions with `npm ci`.
 ## Raw results schema v1
 
 The JSON object includes the exact `matrix` and its SHA-256, fixture version
-and digest, UTC timestamp, checkout revision, `mode`, `model`, machine and VM
+and digest, UTC timestamp, checkout revision, `platform`, `view_mode`,
+`workload_kind`, `model`, machine and VM
 image, tool versions and binary identities, cache state, effective budgets
 and sampling intervals, memory and CPU methods, and `publishable` with
 `publishable_reasons`. The self-contained report reads this embedded matrix.
@@ -102,20 +130,24 @@ Each attempted trial has a zero-based repetition, execution order (array
 position), scenario object, contender ID, status and optional reason,
 baseline index, timestamped resource samples, browser executable/build
 and launch arguments as exposed by the OS, startup and batch wall time,
-workflow/error/timeout counts and budget violations. Resource units are bytes and CPU seconds. Latency
+settle window boundaries and the CPU sample span within that window,
+whole-machine CPU accounting, workflow/error/timeout counts and budget
+violations. Resource units are bytes and CPU seconds. Latency
 uses milliseconds. The baseline records system CPU and available memory.
 Nested sessions contain steps, fixture observations including the graphics
 renderer, workflow receipts and paths relative to each trial directory.
 Artifacts and logs sit in the sibling `.artifacts` directory. Review raw logs
 and replace local paths before sharing them publicly.
 
-For #460, set the OS and `memory_method` to the platform's accounting method
-and use the same byte-valued sample fields. Report one platform and mode at a
-time. For #459, use a distinct `mode` and a populated `model` object with the
-exact client, provider, model, reasoning settings and budget. Add usage and
+For #460, set `platform` to `macos`, set `view_mode` to `headed` or
+`headless` as measured, and use the platform's `memory_method` with the same
+byte-valued sample fields. Report one platform and view mode at a time.
+For #459, set `workload_kind` to `agent`. Populate `model` with the exact
+client, provider, model, reasoning settings and budget. Add usage and
 trace fields to each workflow and reuse the fixture receipts. Deterministic
-records have `model: null`. A reader can ignore additive fields; a change in
-the meaning of an existing field requires a new schema version.
+records use `workload_kind: deterministic` and `model: null`. A reader can
+ignore additive fields. A change in the meaning of an existing field requires
+a new schema version.
 
 ```sh
 python3 -m unittest discover -s bench/compare

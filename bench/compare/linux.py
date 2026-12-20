@@ -80,6 +80,7 @@ def browser_process(pid, builds):
 
 
 def sample(root, seen, time_zero, browsers, builds):
+    start = time.monotonic() - time_zero
     pss = ticks = 0
     processes = descendants(root)
     for pid, fields in processes.items():
@@ -103,7 +104,7 @@ def sample(root, seen, time_zero, browsers, builds):
             browser = browser_process(pid, builds)
             if browser:
                 browsers[pid] = browser
-    return {"seconds": time.monotonic() - time_zero, "memory_bytes": pss,
+    return {"start_seconds": start, "seconds": time.monotonic() - time_zero, "memory_bytes": pss,
             "cpu_seconds": ticks / os.sysconf("SC_CLK_TCK"), "processes": len(processes)}
 
 
@@ -157,6 +158,25 @@ def cpu():
     # Exclude guest fields (already counted in user/nice).
     ticks = list(map(int, (PROC / "stat").read_text().splitlines()[0].split()[1:9]))
     return sum(ticks), ticks[3]
+
+
+def cpu_snapshot():
+    total, idle = cpu()
+    return total, idle, time.process_time(), time.thread_time()
+
+
+def trial_cpu(before, after, tree_seconds):
+    tick_rate = os.sysconf("SC_CLK_TCK")
+    total = (after[0] - before[0]) / tick_rate
+    busy = total - (after[1] - before[1]) / tick_rate
+    harness = after[2] - before[2]
+    sampler = after[3] - before[3]
+    unexplained = max(0, busy - tree_seconds - harness)
+    if total <= 0:
+        raise ValueError("no elapsed machine CPU ticks")
+    return {"machine_cpu_capacity_seconds": total, "machine_busy_cpu_seconds": busy,
+            "sampler_cpu_seconds": sampler, "fixture_cpu_seconds": harness - sampler,
+            "unexplained_cpu_seconds": unexplained, "unexplained_busy_fraction": unexplained / total}
 
 
 def baseline(seconds):

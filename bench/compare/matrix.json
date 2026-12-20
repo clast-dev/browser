@@ -11,7 +11,8 @@
     "confirmation": "Seat reserved"
   },
   "platform": "linux",
-  "mode": "headless",
+  "view_mode": "headless",
+  "workload_kind": "deterministic",
   "viewport": [1280, 720, 1],
   "chromium": "157.0.8103.78",
   "contenders": [
@@ -55,6 +56,7 @@
     "memory_stop_bytes": 10737418240,
     "machine_reserve_bytes": 2147483648,
     "baseline_busy_fraction": 0.10,
+    "trial_unexplained_busy_fraction": 0.10,
     "startup_ms": 30000,
     "step_ms": 5000,
     "workflow_ms": 20000,

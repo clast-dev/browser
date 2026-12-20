@@ -3,12 +3,15 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -17,7 +20,7 @@ import time
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler
 
-from drivers import driver, isolated_env, start_clast, ToolError
+from drivers import clast_cache, driver, isolated_env, start_clast, ToolError
 from fixture import Fixture, verify
 import linux
 from report import render
@@ -29,8 +32,25 @@ MATRIX = HERE / "matrix.json"
 SCHEMA_VERSION = 1
 HTTP = build_opener(ProxyHandler({}))
 RETRYABLE_SNAPSHOTS = ("page navigated during snapshot; retry", "page changed during snapshot; retry")
-ERRORS = (OSError, ValueError, RuntimeError, LookupError, TypeError, StopIteration,
-          subprocess.TimeoutExpired)
+ERRORS = (OSError, ValueError, ToolError, subprocess.TimeoutExpired)
+
+
+@contextmanager
+def interrupt_on_signal():
+    received = None
+
+    def remember(signum, _):
+        nonlocal received
+        if received is None:
+            received = signum
+
+    # Defer interruption until the supervisor can stop and reap the whole tree.
+    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield lambda: received
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def millis(start):
@@ -162,7 +182,7 @@ def work(config):
     output = Path(config["folder"])
     row = {"status": "passed", "sessions": []}
     state = Path(config["state"])
-    env = isolated_env(state)
+    env = isolated_env(state, config["clast_cache"])
     try:
         if config["contender"]["tool"] == "clast":
             env.update(start_clast(config, state, env))
@@ -177,21 +197,21 @@ def work(config):
                        for i, adapter in enumerate(adapters)]
             row["sessions"] = [future.result() for future in futures]
             row["workload_ms"] = millis(ready)
+        settle_start = time.monotonic() - config["started"]
         time.sleep(config["settle"])
+        row["settle_window"] = {"start_seconds": settle_start, "end_seconds": settle_start + config["settle"]}
     except ERRORS as error:
         record_error(row, error)
     write_json(output / "worker.json", row)
-    # Keep controllers alive until the sampler reads the final settled value.
+    # Keep controllers alive through the runner's final sample.
     sys.stdin.read()
 
 
-def stop_reason(budgets, elapsed, pss, available):
+def stop_reason(budgets, pss, available):
     if pss >= budgets["memory_stop_bytes"]:
         return "memory stop limit"
     if available < budgets["machine_reserve_bytes"]:
         return "VM available-memory stop limit"
-    if elapsed >= budgets["trial_stop_seconds"]:
-        return "trial deadline"
     return None
 
 
@@ -226,56 +246,79 @@ def budget_reasons(row, budgets):
     return violations
 
 
-def trial(config, budgets, interval, builds):
+def settled_metrics(samples, window):
+    settled = [point for point in samples
+               if window["start_seconds"] <= point["start_seconds"] and point["seconds"] < window["end_seconds"]]
+    if len(settled) < 2:
+        raise ValueError("fewer than two samples in the settle window")
+    first, last = settled[0], settled[-1]
+    return {"settled_memory_bytes": statistics.median(point["memory_bytes"] for point in settled),
+            "settle_cpu_seconds": max(0, last["cpu_seconds"] - first["cpu_seconds"]),
+            "settle_cpu_sampled_seconds": last["start_seconds"] - first["start_seconds"]}
+
+
+def trial(config, budgets, interval, builds, interrupted):
     folder = Path(config["folder"])
     folder.mkdir()
     request = folder / "request.json"
     receipt_file = folder / "worker.json"
     samples, seen, browsers = [], {}, {}
-    stop = None
+    row = {"status": "failed", "sessions": [], "scenario": config["scenario"],
+           "contender": config["contender"]["id"], "repetition": config["repetition"],
+           "artifact_dir": folder.name, "samples": samples}
+    stop = failure = cleanup_error = None
     worker = {}
     with tempfile.TemporaryDirectory(prefix="cb-", dir="/tmp") as state, (folder / "worker.log").open("w") as log:
         config["state"] = state
         started = config["started"] = time.monotonic()
         write_json(request, config)
-        proc = subprocess.Popen([sys.executable, __file__, "--worker", str(request)],
-                                stdin=subprocess.PIPE, stdout=log, stderr=log)
+        proc = None
         try:
-            while True:
+            cpu_before = linux.cpu_snapshot()
+            proc = subprocess.Popen([sys.executable, __file__, "--worker", str(request)],
+                                    stdin=subprocess.PIPE, stdout=log, stderr=log)
+            while not interrupted():
                 point = linux.sample(proc.pid, seen, started, browsers, builds)
                 samples.append(point)
-                stop = stop_reason(budgets, point["seconds"], point["memory_bytes"],
-                                   linux.memory()["MemAvailable"])
-                if receipt_file.exists():
-                    # The final sample must follow the worker's completed settle window.
-                    settled = linux.sample(proc.pid, seen, started, browsers, builds)
-                    samples.append(settled)
-                    stop = stop or stop_reason(budgets, settled["seconds"], settled["memory_bytes"],
-                                               linux.memory()["MemAvailable"])
-                    worker = json.loads(receipt_file.read_text())
+                stop = stop_reason(budgets, point["memory_bytes"], linux.memory()["MemAvailable"])
+                if stop:
                     break
-                if stop or proc.poll() is not None:
+                if point["seconds"] >= budgets["trial_stop_seconds"]:
+                    failure = "trial deadline"
+                    break
+                if receipt_file.exists():
+                    worker = json.loads(receipt_file.read_text())
+                    if "settle_window" in worker:
+                        row.update(settled_metrics(samples, worker["settle_window"]))
+                    break
+                if proc.poll() is not None:
                     break
                 time.sleep(interval)
-        except (OSError, RuntimeError) as error:
-            stop = f"measurement failed: {error}"
+            if samples:
+                row.update(linux.trial_cpu(cpu_before, linux.cpu_snapshot(), samples[-1]["cpu_seconds"]))
+        except Exception as error:
+            failure = f"measurement failed: {type(error).__name__}: {error}"
         finally:
-            proc.stdin.close()
-            linux.stop_owned(proc, seen)
-    row = {"status": "failed", "sessions": [], "scenario": config["scenario"],
-           "contender": config["contender"]["id"], "repetition": config["repetition"],
-           "artifact_dir": folder.name, "samples": samples,
-           "browsers": list(browsers.values()), "owned_pids": list(seen)}
+            if proc is not None:
+                try:
+                    with proc.stdin:
+                        linux.stop_owned(proc, seen)
+                except Exception as error:
+                    cleanup_error = f"owned child cleanup failed: {type(error).__name__}: {error}"
+    row.update(browsers=list(browsers.values()), owned_pids=list(seen))
     row.update(worker)
-    if stop or not worker:
-        row.update(status="timeout" if stop == "trial deadline" else "failed",
-                   reason=stop or f"worker exited {proc.returncode}, see worker.log", stop=stop)
+    if interrupted():
+        failure = f"interrupted by {signal.Signals(interrupted()).name}"
+    if stop or failure or not worker:
+        row.update(status="timeout" if failure == "trial deadline" and not stop else "failed",
+                   reason=stop or failure or f"worker exited {proc.returncode}, see worker.log")
+    if cleanup_error:
+        row.update(status="failed", cleanup_error=cleanup_error)
+    if stop or cleanup_error:
+        row["stop"] = cleanup_error or stop
     if samples:
-        sample = samples[-1]
         row["peak_memory_bytes"] = max(point["memory_bytes"] for point in samples)
-        row["cpu_seconds"] = sample["cpu_seconds"]
-        if worker.get("status") == "passed" and not stop:
-            row["settled_memory_bytes"] = sample["memory_bytes"]
+        row["cpu_seconds"] = samples[-1]["cpu_seconds"]
     if row["status"] == "passed":
         expected = config["contender"]["build"]
         observed = {browser["build"].get("Version") for browser in browsers.values()}
@@ -287,14 +330,19 @@ def trial(config, budgets, interval, builds):
     return row
 
 
-def publishability(dedicated, image, baselines, matrix, smoke, dirty, complete):
+def publishability(dedicated, image, baselines, rows, matrix, smoke, repetitions, dirty, complete):
     reasons = []
     if not dedicated or not image:
         reasons.append("dedicated VM and image must be declared")
     if any(b["busy_fraction"] > matrix["budgets"]["baseline_busy_fraction"] for b in baselines):
         reasons.append("VM CPU exceeded the idle threshold before a trial")
+    if any(row.get("unexplained_busy_fraction", 0) > matrix["budgets"]["trial_unexplained_busy_fraction"]
+           for row in rows):
+        reasons.append("unexplained VM CPU exceeded the threshold during a trial")
     if smoke:
         reasons.append("smoke configuration")
+    if repetitions is not None:
+        reasons.append("repetition count overridden")
     if dirty:
         reasons.append("harness or product source tree had uncommitted changes")
     if not complete:
@@ -357,11 +405,13 @@ def installed(args, matrix):
                                                   "sha256": sha256(args.chrome)}}
 
 
-def plan(matrix, smoke):
+def plan(matrix, smoke, repetitions=None):
     excluded = set()
     if smoke:
         excluded = {item["id"] for item in matrix["scenarios"]} - set(matrix["smoke"]["scenarios"])
     count = matrix["smoke"]["repetitions"] if smoke else matrix["sampling"]["repetitions"]
+    if repetitions is not None:
+        count = repetitions
     contenders = matrix["contenders"]
     for repeat in range(count):
         for scenario_idx, scenario in enumerate(matrix["scenarios"]):
@@ -372,23 +422,27 @@ def plan(matrix, smoke):
                 yield repeat, scenario, contender
 
 
-def run(args, matrix):
+def run(args, matrix, interrupted):
     linux.subreaper()
     tools, builds = installed(args, matrix)
+    cache = str(clast_cache())
     dirty = bool(command("git", "status", "--porcelain"))
     budget = dict(matrix["budgets"])
     sampling = dict(matrix["sampling"])
     if args.smoke:
         budget["memory_stop_bytes"] = matrix["smoke"]["memory_stop_bytes"]
-        sampling.update({k: matrix["smoke"][k] for k in ("settle_seconds", "baseline_seconds")})
+        sampling.update({k: matrix["smoke"][k] for k in ("repetitions", "settle_seconds", "baseline_seconds")})
+    if args.repetitions is not None:
+        sampling["repetitions"] = args.repetitions
     results = args.out.with_suffix(".artifacts")
     if args.out.exists():
         raise FileExistsError(args.out)
     results.mkdir(parents=True)
-    trials = list(plan(matrix, args.smoke))
+    trials = list(plan(matrix, args.smoke, args.repetitions))
     data = {"schema_version": SCHEMA_VERSION, "matrix": matrix, "matrix_sha256": sha256(MATRIX),
             "fixture": {"version": matrix["fixture"]["version"], "sha256": sha256(HERE / "qa.html")},
-            "mode": "deterministic", "model": None, "revision": command("git", "rev-parse", "HEAD"),
+            "platform": matrix["platform"], "view_mode": matrix["view_mode"],
+            "workload_kind": matrix["workload_kind"], "model": None, "revision": command("git", "rev-parse", "HEAD"),
             "created_utc": datetime.now(timezone.utc).isoformat(), "machine": machine(args.vm_image),
             "cache": "fresh profiles and processes, warm or uncontrolled OS file cache",
             "dedicated": args.dedicated, "tools": tools, "memory_method": "linux-proc-smaps-rollup-pss",
@@ -396,11 +450,14 @@ def run(args, matrix):
             "npm_lock_sha256": sha256(args.tools / "package-lock.json"),
             "effective_budgets": budget, "effective_sampling": sampling,
             "artifact_directory": results.name, "repetitions": [], "baselines": []}
+    settings = {"timeout": budget["rpc_stop_seconds"], "settle": sampling["settle_seconds"],
+                "viewport": matrix["viewport"], "fixture": matrix["fixture"], "bin_dir": str(args.bin_dir),
+                "tools": str(args.tools), "chrome": str(args.chrome), "clast_cache": cache}
     failed_stop = None
 
     def save(complete):
-        reasons = publishability(args.dedicated, args.vm_image, data["baselines"], matrix,
-                                 args.smoke, dirty, complete)
+        reasons = publishability(args.dedicated, args.vm_image, data["baselines"], data["repetitions"], matrix,
+                                 args.smoke, args.repetitions, dirty, complete)
         data.update(publishable=not reasons, publishable_reasons=reasons)
         write_json(args.out, data)
 
@@ -410,33 +467,39 @@ def run(args, matrix):
         try:
             for position, (repeat, scenario, contender) in enumerate(trials):
                 name = f"{position:03}-{scenario['id']}-{contender['id']}"
+                if interrupted():
+                    failed_stop = failed_stop or f"interrupted by {signal.Signals(interrupted()).name}"
+                row = {"contender": contender["id"], "scenario": scenario, "repetition": repeat}
                 if failed_stop:
-                    row = {"contender": contender["id"], "scenario": scenario, "repetition": repeat,
-                           "status": "not tested", "reason": f"run stopped: {failed_stop}"}
+                    row.update(status="not tested", reason=f"run stopped: {failed_stop}")
                 else:
-                    baseline = linux.baseline(sampling["baseline_seconds"])
-                    data["baselines"].append(baseline)
-                    if baseline["after"]["MemAvailable"] < (budget["memory_stop_bytes"]
-                                                             + budget["machine_reserve_bytes"]):
-                        failed_stop = "VM available memory below ceiling plus reserve"
-                        row = {"contender": contender["id"], "scenario": scenario, "repetition": repeat,
-                               "status": "not tested", "reason": failed_stop}
+                    try:
+                        baseline = linux.baseline(sampling["baseline_seconds"])
+                    except Exception as error:
+                        row.update(status="failed", errors=1,
+                                   reason=f"baseline measurement failed: {type(error).__name__}: {error}")
                     else:
-                        config = {"base": fixture.url, "folder": str(results / name), "id": str(position),
-                                  "timeout": budget["rpc_stop_seconds"], "settle": sampling["settle_seconds"],
-                                  "viewport": matrix["viewport"], "fixture": matrix["fixture"],
-                                  "scenario": scenario, "contender": contender, "repetition": repeat,
-                                  "bin_dir": str(args.bin_dir), "tools": str(args.tools),
-                                  "chrome": str(args.chrome)}
-                        row = trial(config, budget, sampling["pss_interval_seconds"], builds)
+                        data["baselines"].append(baseline)
+                        if baseline["after"]["MemAvailable"] < (budget["memory_stop_bytes"]
+                                                                 + budget["machine_reserve_bytes"]):
+                            failed_stop = "VM available memory below ceiling plus reserve"
+                            row.update(status="not tested", reason=failed_stop)
+                        elif interrupted():
+                            row.update(status="not tested", reason=f"interrupted by {signal.Signals(interrupted()).name}")
+                        else:
+                            config = dict(settings, base=fixture.url, folder=str(results / name), id=str(position),
+                                          scenario=scenario, contender=contender, repetition=repeat)
+                            row = trial(config, budget, sampling["pss_interval_seconds"], builds, interrupted)
+                            failed_stop = row.get("stop")
                         row["baseline_index"] = len(data["baselines"]) - 1
-                        failed_stop = row.get("stop")
                 data["repetitions"].append(row)
                 print(f"{name}: {row['status']}", flush=True)
                 save(False)
         finally:
             fixture.shutdown()
-    save(not failed_stop)
+    save(not failed_stop and not interrupted())
+    if interrupted():
+        return 128 + interrupted()
     return int(any(row["status"] != "passed" for row in data["repetitions"]))
 
 
@@ -452,6 +515,7 @@ def main():
     parser.add_argument("--dedicated", action="store_true")
     parser.add_argument("--vm-image")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--repetitions", type=int, help="override repetitions (withholds relative comparisons)")
     args = parser.parse_args()
     if args.worker:
         work(json.loads(args.worker.read_text()))
@@ -466,9 +530,12 @@ def main():
         parser.error("running requires Linux, --tools and --chrome")
     if args.out.suffix != ".json":
         parser.error("--out must end in .json")
+    if args.repetitions is not None and args.repetitions < 1:
+        parser.error("--repetitions must be positive")
     for name in ("out", "tools", "chrome", "bin_dir"):
         setattr(args, name, getattr(args, name).resolve())
-    return run(args, json.loads(MATRIX.read_text()))
+    with interrupt_on_signal() as interrupted:
+        return run(args, json.loads(MATRIX.read_text()), interrupted)
 
 
 if __name__ == "__main__":
