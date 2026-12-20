@@ -6,8 +6,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    Client, DRIVE_KEYS, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab, WatchedDialog,
-    WatchedDialogState,
+    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
+    WatchedDialog, WatchedDialogState,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
@@ -106,7 +106,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         view.copied(text, cx);
                                     }
                                     if view.control.transition != control.transition {
-                                        view.pending = false;
+                                        view.pending = None;
                                     }
                                     view.update_control(control);
                                     cx.notify();
@@ -148,7 +148,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     frame: None,
                     ended: None,
                     control: Control::default(),
-                    pending: false,
+                    pending: None,
                     press: None,
                     composer: Composer::default(),
                     prompt: None,
@@ -301,6 +301,7 @@ struct Control {
     cursor: PageCursor,
     dialog: Option<WatchedDialog>,
     error: Option<String>,
+    control_lost: bool,
     transition: u64,
 }
 
@@ -310,6 +311,13 @@ impl Control {
         self.dialog = next.dialog;
         if !self.driving || self.dialog.is_some() {
             self.cursor = PageCursor::Arrow;
+        }
+    }
+
+    fn update_error(&mut self, error: Option<String>, refresh: bool, was_driving: bool) {
+        if !refresh || !self.control_lost || self.driving {
+            self.control_lost = was_driving && !self.driving && error.is_some();
+            self.error = error;
         }
     }
 }
@@ -510,9 +518,7 @@ async fn drive(
             if !state.driving {
                 last_copy = None;
             }
-            if !refresh || error.is_some() || previous.driving != state.driving {
-                state.error = error;
-            }
+            state.update_error(error, refresh, previous.driving);
             if limit.is_some() && !refresh {
                 state.transition += 1;
             }
@@ -543,6 +549,12 @@ fn page_driver<'a>(client: &'a mut Option<Client>, state: &Control) -> Option<&'
         .filter(|_| state.driving && state.dialog.is_none())
 }
 
+enum Pending {
+    TakeControl,
+    HandBack,
+    Answer,
+}
+
 struct WatchWindow {
     focus: FocusHandle,
     tab: Tab,
@@ -550,7 +562,7 @@ struct WatchWindow {
     frame: Option<Frame>,
     ended: Option<String>,
     control: Control,
-    pending: bool,
+    pending: Option<Pending>,
     press: Option<u8>,
     composer: Composer,
     prompt: Option<Prompt>,
@@ -575,14 +587,14 @@ impl WatchWindow {
     fn can_drive(&self) -> bool {
         self.control.driving
             && self.control.dialog.is_none()
-            && !self.pending
+            && self.pending.is_none()
             && self.ended.is_none()
     }
 
     fn can_answer(&self) -> bool {
         self.control.driving
             && self.control.dialog.is_some()
-            && !self.pending
+            && self.pending.is_none()
             && self.ended.is_none()
     }
 
@@ -605,7 +617,7 @@ impl WatchWindow {
             None
         };
         if self.send.send(Command::Answer { id, accept, text }).is_ok() {
-            self.pending = true;
+            self.pending = Some(Pending::Answer);
             cx.notify();
         }
     }
@@ -716,14 +728,15 @@ impl WatchWindow {
         self.composer.marked().encode_utf16().count()
     }
 
-    fn dialog_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn dialog_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let opened = self
             .control
             .dialog
             .as_ref()
             .filter(|_| self.ended.is_none())?;
         let id = opened.id;
-        let (title, accept, dismiss) = dialog_labels(opened.dialog.kind);
+        let kind = opened.dialog.kind;
+        let (title, accept, dismiss) = dialog_labels(kind);
         let prompt = self.prompt.as_ref().map(|prompt| {
             let (before, selected, after) = prompt.parts();
             // Keep the text beside the caret visible in the small window.
@@ -801,29 +814,39 @@ impl WatchWindow {
                 .children(dismiss.map(|label| button(label, false, cx)))
                 .child(button(accept, true, cx))
         });
-        let message = dialog_message(&opened.dialog.message.text);
+        let (message, truncated) = dialog_message(&opened.dialog.message.text);
+        // Leave room for the prompt, buttons and truncation notice at the minimum size.
+        let message_height =
+            (window.viewport_size().height - BAR - px(170.)).clamp(px(36.), px(280.));
         Some(
             div()
+                .id(("dialog", id))
                 .absolute()
                 .inset_0()
                 .bg(gpui::rgba(0x10151dbf))
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .max_w(px(520.))
                         .mx_4()
-                        .p_3()
+                        .p_2()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_1()
                         .bg(rgb(0x263346))
                         .text_color(rgb(0xf1f5f9))
                         .rounded_md()
                         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                        .child(
+                        .children(
+                            (kind == DialogKind::BeforeUnload)
+                                .then_some("Changes you made may not be saved."),
+                        )
+                        .children((!message.is_empty()).then(|| {
                             div()
                                 .px_2()
                                 .py_1()
@@ -834,12 +857,19 @@ impl WatchWindow {
                                         .text_color(rgb(0xb9c9dd))
                                         .child("Message from the page"),
                                 )
-                                .children(
-                                    message
-                                        .lines()
-                                        .map(|line| div().truncate().child(line.to_owned())),
-                                ),
-                        )
+                                .child(
+                                    div()
+                                        .id("message")
+                                        .w_full()
+                                        .max_h(message_height)
+                                        .overflow_y_scroll()
+                                        .restrict_scroll_to_axis()
+                                        .whitespace_normal()
+                                        .child(message),
+                                )
+                        }))
+                        .children(truncated.then_some("The page message was shortened."))
+                        .children((!self.control.driving).then_some("Take control to answer."))
                         .children(prompt)
                         .children(buttons),
                 ),
@@ -951,21 +981,22 @@ impl EntityInputHandler for WatchWindow {
 }
 
 impl Render for WatchWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
         let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
-        let status = match &self.ended {
-            Some(message) => message.clone(),
-            None if !live => "Connecting…".into(),
-            None if self.pending && driving => "Handing back…".into(),
-            None if self.pending => "Taking control after the agent's current action…".into(),
-            None if driving => "Human control".into(),
-            None => "Agent control".into(),
+        let status = match (&self.ended, &self.pending) {
+            (Some(message), _) => message.as_str(),
+            (_, _) if !live => "Connecting…",
+            (_, Some(Pending::Answer)) => "Answering the page dialog…",
+            (_, Some(Pending::HandBack)) => "Handing back…",
+            (_, Some(Pending::TakeControl)) => "Taking control after the agent's current action…",
+            (_, None) if driving => "Human control",
+            (_, None) => "Agent control",
         };
         let view = cx.entity();
-        let enabled = live && !self.pending;
+        let enabled = live && self.pending.is_none();
         let toolbar = div()
             .h(BAR)
             .flex_none()
@@ -986,16 +1017,16 @@ impl Render for WatchWindow {
                         button
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, window, cx| {
-                                let command = if view.control.driving {
-                                    Command::HandBack
+                                let (command, pending) = if view.control.driving {
+                                    (Command::HandBack, Pending::HandBack)
                                 } else {
-                                    Command::TakeControl
+                                    (Command::TakeControl, Pending::TakeControl)
                                 };
                                 if view.ended.is_none()
-                                    && !view.pending
+                                    && view.pending.is_none()
                                     && view.send.send(command).is_ok()
                                 {
-                                    view.pending = true;
+                                    view.pending = Some(pending);
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
@@ -1003,7 +1034,7 @@ impl Render for WatchWindow {
                     })
                     .child(label)
             }))
-            .child(status)
+            .child(status.to_owned())
             .child(format!("Tab {}", self.tab.0))
             .children(self.control.error.clone().filter(|_| !ended));
         div()
@@ -1159,7 +1190,7 @@ impl Render for WatchWindow {
                         .left_0()
                         .size_full(),
                     )
-                    .children(self.dialog_panel(cx)),
+                    .children(self.dialog_panel(window, cx)),
             )
     }
 }
@@ -1299,6 +1330,21 @@ mod tests {
             stroke.modifiers.platform = true;
             assert_eq!(key_input(&stroke), None);
         }
+    }
+
+    #[test]
+    fn successful_dialog_polls_clear_refresh_errors_and_keep_the_control_loss_reason() {
+        let mut control = Control::default();
+        control.update_error(Some("Transient failure".into()), true, false);
+        control.update_error(None, true, false);
+        assert_eq!(control.error, None);
+
+        control.update_error(Some("Control lost".into()), true, true);
+        control.update_error(None, true, false);
+        assert_eq!(control.error.as_deref(), Some("Control lost"));
+        control.driving = true;
+        control.update_error(None, false, false);
+        assert_eq!(control.error, None);
     }
 
     #[test]

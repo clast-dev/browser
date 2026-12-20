@@ -311,6 +311,9 @@ impl Redactor {
             Ok(Reply::Workflow(report)) => self.report(report),
             // A dialog the page opened may echo a value.
             Ok(Reply::DialogOpen { dialog }) => self.dialog(dialog),
+            Ok(Reply::WatchedDialog {
+                dialog: Some(open), ..
+            }) => self.dialog(&mut open.dialog),
             Ok(reply) => self.diagnostics(reply),
             Err(e) => self.error(e),
         }

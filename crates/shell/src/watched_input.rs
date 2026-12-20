@@ -280,23 +280,20 @@ pub(crate) mod dialogs {
         }
     }
 
-    /// Keep page text inside its own small region, including long unbroken lines.
-    pub(crate) fn dialog_message(text: &str) -> String {
+    /// Limit the text the window lays out and preserve the page's line breaks.
+    pub(crate) fn dialog_message(text: &str) -> (String, bool) {
+        const MAX_CHARS: usize = 2048;
         let mut clean = String::new();
-        let mut lines = 1;
-        for (index, ch) in text.chars().enumerate() {
-            if index == 320 || (ch == '\n' && lines == 3) {
-                clean.push('…');
-                break;
-            }
-            if ch == '\n' {
-                lines += 1;
-                clean.push(ch);
-            } else if ch != '\r' {
-                clean.push(visible_char(ch));
+        let mut chars = text.chars().peekable();
+        for _ in 0..MAX_CHARS {
+            match chars.next() {
+                Some('\r') if chars.peek() == Some(&'\n') => continue,
+                Some('\r' | '\n') => clean.push('\n'),
+                Some(ch) => clean.push(visible_char(ch)),
+                None => return (clean, false),
             }
         }
-        clean
+        (clean, chars.peek().is_some())
     }
 
     pub(crate) fn visible_char(ch: char) -> char {
@@ -489,13 +486,14 @@ pub(crate) mod dialogs {
         }
 
         #[test]
-        fn watched_dialog_page_message_is_bounded_and_cannot_add_more_lines() {
-            let text = dialog_message(&format!("one\ntwo\nthree\nfour\n{}", "ü".repeat(900)));
-            assert_eq!(text.lines().count(), 3);
-            assert!(!text.contains("four"));
-            let text = dialog_message(&format!("\u{202e}{}", "ä".repeat(900)));
-            assert!(!text.contains('\u{202e}'));
-            assert!(text.chars().count() <= 321);
+        fn watched_dialog_message_keeps_line_breaks_and_reports_truncation() {
+            assert_eq!(
+                dialog_message("one\r\ntwo\n\nthree\rfour\u{202e}\u{001b}"),
+                ("one\ntwo\n\nthree\nfour  ".into(), false)
+            );
+            let long = "ä".repeat(2048);
+            assert_eq!(dialog_message(&long), (long.clone(), false));
+            assert_eq!(dialog_message(&format!("{long}tail")), (long, true));
         }
     }
 }

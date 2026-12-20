@@ -1920,8 +1920,8 @@ impl Shared {
         if let Some(text) = text.or(default) {
             params["promptText"] = json!(text);
         }
-        // CDP takes no dialog ID. Refuse a replacement already reported
-        // before sending the command.
+        // CDP takes no dialog ID. This can only refuse a replacement
+        // already reported before the command is sent.
         if expected.is_some_and(|id| {
             shown
                 .borrow()
@@ -3461,7 +3461,7 @@ impl ChromiumContext {
                 // Under a dialog the release is sent once it closes, never
                 // dropped: the button would stay down in the page.
                 let released = self.release_input(&tab, mouse, release).await;
-                if released.is_ok() {
+                if matches!(released, Ok(()) | Err(EngineError::DialogOpened(_))) {
                     tab.pressed.store(false, Ordering::Relaxed);
                     tab.restyled.notify_one();
                 }

@@ -85,6 +85,44 @@ fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<Erro
 }
 
 #[tokio::test]
+async fn watching_and_answering_a_dialog_preserves_density_until_hand_back() {
+    let env = start().await;
+    let (session, tab) = (&env.session, &env.tab);
+    let mut agent = env.agent().await;
+    agent
+        .navigate(tab, "http://fixture.test/dialog")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(agent.press(tab, None, "Enter").await),
+        Some(ErrorCode::DialogOpen)
+    );
+    let mut driver = env.owner().await;
+    driver.drive(session, tab, click(1.0, 2.0)).await.unwrap();
+    driver
+        .drive(session, tab, DriveInput::Scale { scale: 2.0 })
+        .await
+        .unwrap();
+    let open = driver
+        .watched_dialog(session, tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    assert_eq!(env.lines("drive_scale"), ["drive_scale t1 2"]);
+    driver
+        .answer_watched_dialog(session, tab, open.id, true, None)
+        .await
+        .unwrap();
+    assert_eq!(env.lines("drive_scale"), ["drive_scale t1 2"]);
+    driver.drive_end(session, tab).await.unwrap();
+    assert_eq!(
+        env.lines("drive_scale"),
+        ["drive_scale t1 2", "drive_scale t1 1"]
+    );
+}
+
+#[tokio::test]
 async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dialog() {
     let env = start().await;
     let (session, tab) = (&env.session, &env.tab);

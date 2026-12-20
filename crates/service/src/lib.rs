@@ -296,13 +296,13 @@ pub struct Service<E: Engine> {
     /// any other input reaches that tab.
     /// A tab's entry stays, and its lock is held, while its recovery runs:
     /// input to the tab waits for all of it.
-    stranded: std::sync::Mutex<HashMap<(String, String), Stranded>>,
+    stranded: Stranded,
 }
 
 /// What a person left open in a driven page. A hand back closes each part
 /// before the agents get the tab back, and clears a part only once it is
 /// closed or its tab is gone.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 struct Open {
     /// A composition the person has not committed: an empty one, sent
     /// with none open, would delete the selection instead.
@@ -317,6 +317,12 @@ struct Open {
 }
 
 impl Open {
+    fn merge(&mut self, newer: Self) {
+        self.composing |= newer.composing;
+        self.pressed = newer.pressed.or(self.pressed);
+        self.scaled |= newer.scaled;
+    }
+
     fn needs_viewport_snapshot(&self, clipping: bool) -> bool {
         // A held button pauses crop sampling. Chromium refuses screenshots
         // during a drag, so only the live stream can show drop feedback.
@@ -324,8 +330,17 @@ impl Open {
     }
 }
 
-/// What one tab's recovery still owes, locked while it runs.
-type Stranded = Arc<tokio::sync::Mutex<Open>>;
+type StrandedKey = (String, String);
+type Stranded = Arc<std::sync::Mutex<HashMap<StrandedKey, Arc<StrandedInput>>>>;
+
+#[derive(Default)]
+struct StrandedInput {
+    draining: tokio::sync::Mutex<()>,
+    pending: std::sync::Mutex<Open>,
+}
+
+/// Keep dialog reads and answers inside the watched window's request deadlines.
+const WATCHED_DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// Where a cleanup moves a held button before releasing it: outside the
 /// viewport, so the page sees neither a click on the pressed element nor a
@@ -2980,7 +2995,7 @@ impl<E: Engine> Service<E> {
                     Err(e) => return (Err(e), None),
                 };
                 let grant = Grant::Workspace(entry, Access::Owner);
-                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+                return Box::pin(self.run(&grant, conn, op, dispatched)).await;
             }
             (
                 Grant::Owner,
@@ -3352,8 +3367,7 @@ impl<E: Engine> Service<E> {
                     // steps included.
                     if mutates || input || runs_steps {
                         let raw = TabId(id.clone());
-                        self.drain_stranded(&ws.id, &client, context.as_ref(), &raw)
-                            .await;
+                        self.drain_stranded(&ws.id, &client, &context, &raw).await;
                     }
                     if closes && *access == Access::Host {
                         person_closes = Some(client);
@@ -4734,6 +4748,8 @@ impl<E: Engine> Service<E> {
         input: &DriveInput,
         popups: bool,
     ) -> Result<Reply, Failure> {
+        use clast_browser_engine::DriveInput as D;
+
         let input = drive_input(input)?;
         let client = client_tab(tab.clone(), epoch);
         let driven = Driven {
@@ -4757,6 +4773,10 @@ impl<E: Engine> Service<E> {
             )
             .into());
         }
+        // A dialog poll can already have taken over this gesture's cleanup.
+        if matches!(input, D::Up { .. }) && lock(&self.open).pressed.is_none() {
+            return Ok(Reply::Done);
+        }
         self.drain_stranded(&entry.id, &client, ws, &TabId(tab.clone()))
             .await;
         if !driving {
@@ -4764,7 +4784,6 @@ impl<E: Engine> Service<E> {
             // anything is handed back.
             entry.leases.check(conn, &client)?;
             // Nor does a history button with nowhere to go take the tab.
-            use clast_browser_engine::DriveInput as D;
             if matches!(input, D::Back | D::Forward) {
                 let info = ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
                 let leads = match input {
@@ -4792,7 +4811,6 @@ impl<E: Engine> Service<E> {
             }
         }
         let _gate = entry.input_gate(conn, &client).await?;
-        use clast_browser_engine::DriveInput as D;
         // Text commits a composition. A paste may not (the page can cancel
         // it), so it leaves the mark: a cancel with nothing composed is
         // harmless, an inherited composition is not.
@@ -4833,8 +4851,9 @@ impl<E: Engine> Service<E> {
         if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {
             lock(&self.open).popup = Some(popup.id());
         }
-        // Only a release that landed leaves nothing to release.
-        if matches!(input, D::Up { .. }) && reply.is_ok() {
+        // Opening a dialog during dispatch still applies the input.
+        let applied = matches!(reply, Ok(_) | Err(EngineError::DialogOpened(_)));
+        if matches!(input, D::Up { .. }) && applied {
             lock(&self.open).pressed = None;
         }
         // Wake a watch waiting on the snapshot timer or a quiet stream.
@@ -4846,7 +4865,6 @@ impl<E: Engine> Service<E> {
         }
         // An input whose page opened a dialog was still applied: the
         // composition it showed is the person's to cancel at Hand back.
-        let applied = matches!(reply, Ok(_) | Err(EngineError::DialogOpened(_)));
         if let (Some(composing), true) = (composing, applied) {
             lock(&self.open).composing = composing;
         }
@@ -4868,7 +4886,7 @@ impl<E: Engine> Service<E> {
     async fn watched_dialog(
         &self,
         entry: &WorkspaceEntry<Ctx<E::Context>>,
-        ws: &Ctx<E::Context>,
+        ws: &Arc<Ctx<E::Context>>,
         driven: &Driven,
         tab: &TabId,
         answer: Option<WatchedDialogAnswer>,
@@ -4892,6 +4910,7 @@ impl<E: Engine> Service<E> {
             });
         }
         let _driving = self.driving.lock().await;
+        let answered = answer.is_some();
         if let Some(answer) = answer {
             let _gate = entry.input_gate(driven.conn, &driven.tab).await?;
             if !ours() {
@@ -4903,19 +4922,31 @@ impl<E: Engine> Service<E> {
             ws.answer_identified_dialog(tab, answer.id, answer.accept, answer.text.as_deref())
                 .await
                 .map_err(fail)?;
-            self.settle_driven(&driven.session, &driven.tab, ws, tab)
-                .await;
         }
         let dialog = current().await?;
         let driving = ours();
         if driving {
-            if dialog.is_some() {
-                // Cancel input interrupted by an open dialog.
-                self.settle_driven(&driven.session, &driven.tab, ws, tab)
-                    .await;
-            } else {
-                self.drain_stranded(&driven.session, &driven.tab, ws, tab)
-                    .await;
+            if answered || dialog.is_some() {
+                // The dialog interrupts the gesture and composition. The
+                // display density still belongs to this driver.
+                let input = {
+                    let mut open = lock(&self.open);
+                    open.popup = None;
+                    Open {
+                        composing: std::mem::take(&mut open.composing),
+                        pressed: open.pressed.take(),
+                        ..Open::default()
+                    }
+                };
+                self.strand(&driven.session, &driven.tab, input);
+            }
+            let deadline = tokio::time::Instant::now() + WATCHED_DRAIN_WAIT;
+            if dialog.is_none()
+                && let Some(drain) =
+                    self.start_stranded_drain(&driven.session, &driven.tab, ws, tab, Some(deadline))
+                && let Ok(Ok(((), Some(url)))) = tokio::time::timeout_at(deadline, drain).await
+            {
+                clast_browser_engine::report_reload(url);
             }
         }
         Ok(Reply::WatchedDialog { dialog, driving })
@@ -4950,34 +4981,81 @@ impl<E: Engine> Service<E> {
     /// Closes what the person left open in the driven tab `id` (`client`
     /// to clients). What cannot be closed now (not because the tab is gone)
     /// is kept for the tab, and closed before any other input reaches it.
-    async fn settle_driven(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
-        if !settle(ws, id, &self.open).await {
-            let left = std::mem::take(&mut *lock(&self.open));
-            let key = (session.to_owned(), client.to_owned());
-            lock(&self.stranded).insert(key, Arc::new(tokio::sync::Mutex::new(left)));
+    async fn settle_driven(
+        &self,
+        session: &str,
+        client: &str,
+        ws: &Arc<Ctx<E::Context>>,
+        id: &TabId,
+    ) {
+        let mut open = std::mem::take(&mut *lock(&self.open));
+        open.popup = None;
+        self.strand(session, client, open);
+        self.drain_stranded(session, client, ws, id).await;
+    }
+
+    fn strand(&self, session: &str, client: &str, open: Open) {
+        if open != Open::default() {
+            let mut stranded = lock(&self.stranded);
+            let cell = stranded
+                .entry((session.to_owned(), client.to_owned()))
+                .or_default();
+            lock(&cell.pending).merge(open);
         }
     }
 
     /// Closes what an earlier hand back of `client` could not.
-    async fn drain_stranded(&self, session: &str, client: &str, ws: &Ctx<E::Context>, id: &TabId) {
-        let key = (session.to_owned(), client.to_owned());
-        let Some(cell) = lock(&self.stranded).get(&key).cloned() else {
-            return;
-        };
-        // Whoever comes while it runs waits here, and then finds it done.
-        let mut left = cell.lock().await;
-        let record = std::sync::Mutex::new(left.clone());
-        let done = settle(ws, id, &record).await;
-        *left = record.into_inner().unwrap_or_else(|e| e.into_inner());
-        if done {
-            let mut stranded = lock(&self.stranded);
-            if stranded
-                .get(&key)
-                .is_some_and(|now| Arc::ptr_eq(now, &cell))
-            {
-                stranded.remove(&key);
-            }
+    async fn drain_stranded(
+        &self,
+        session: &str,
+        client: &str,
+        ws: &Arc<Ctx<E::Context>>,
+        id: &TabId,
+    ) {
+        if let Some(drain) = self.start_stranded_drain(session, client, ws, id, None)
+            && let Ok(((), Some(url))) = drain.await
+        {
+            clast_browser_engine::report_reload(url);
         }
+    }
+
+    fn start_stranded_drain(
+        &self,
+        session: &str,
+        client: &str,
+        ws: &Arc<Ctx<E::Context>>,
+        id: &TabId,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<tokio::task::JoinHandle<((), Option<String>)>> {
+        let key = (session.to_owned(), client.to_owned());
+        let cell = lock(&self.stranded).get(&key).cloned()?;
+        let (stranded, ws, id) = (self.stranded.clone(), ws.clone(), id.clone());
+        // A timed-out caller drops its join handle, so an input already
+        // sent can finish and record its result before anyone retries it.
+        Some(tokio::spawn(clast_browser_engine::reporting_reload(
+            async move {
+                // Page input waits for cleanup. A dialog poll can reply while
+                // another drain owns it, without queuing a duplicate release.
+                let _drain = if deadline.is_none() {
+                    cell.draining.lock().await
+                } else if let Ok(guard) = cell.draining.try_lock() {
+                    guard
+                } else {
+                    return;
+                };
+                let mut record = std::mem::take(&mut *lock(&cell.pending));
+                settle(ws.as_ref(), &id, &mut record, deadline).await;
+                let mut stranded = lock(&stranded);
+                let mut pending = lock(&cell.pending);
+                record.merge(std::mem::take(&mut *pending));
+                *pending = record;
+                // A caller already queued on this cell may still need any
+                // cleanup added before it gets the lock.
+                if *pending == Open::default() && Arc::strong_count(&cell) == 2 {
+                    stranded.remove(&key);
+                }
+            },
+        )))
     }
 
     /// Forgets the drive `driven` once it is handed back: its watches go
@@ -7404,17 +7482,18 @@ fn continues(input: &clast_browser_engine::DriveInput) -> bool {
     )
 }
 
-/// Closes, in the tab `id`, what `open` records, clearing each part once it
-/// is closed. False when one could not be, other than because the tab is
-/// gone (then nothing is left to close).
-async fn settle<C: Context>(ws: &C, id: &TabId, open: &std::sync::Mutex<Open>) -> bool {
+/// Clears each part of the record once its cleanup lands. Leave any work
+/// still owed if a command fails or there is no time to start the next one.
+async fn settle<C: Context>(
+    ws: &C,
+    id: &TabId,
+    open: &mut Open,
+    deadline: Option<tokio::time::Instant>,
+) {
     use clast_browser_engine::DriveInput as D;
     let gone = |e: &EngineError| matches!(e, EngineError::UnknownTab(_) | EngineError::Crashed(_));
-    // The page keeps no popup open ([`Context::drive_popups`]): forgetting
-    // it is all it takes.
-    lock(open).popup = None;
-    let record = lock(open).clone();
-    if record.composing {
+    let time_left = || deadline.is_none_or(|end| tokio::time::Instant::now() < end);
+    if open.composing && time_left() {
         match ws
             .drive(
                 id,
@@ -7425,42 +7504,54 @@ async fn settle<C: Context>(ws: &C, id: &TabId, open: &std::sync::Mutex<Open>) -
             )
             .await
         {
-            Ok(_) => lock(open).composing = false,
-            Err(e) if gone(&e) => return clear(open),
-            Err(_) => return false,
+            Ok(_) | Err(EngineError::DialogOpened(_)) => open.composing = false,
+            Err(e) if gone(&e) => {
+                *open = Open::default();
+                return;
+            }
+            Err(_) => return,
         }
     }
-    if record.pressed.is_some() {
-        let away = D::Move {
-            at: RELEASE_AT,
-            pressed: true,
-        };
+    if let Some(at) = open.pressed
+        && time_left()
+    {
+        if at != RELEASE_AT {
+            let away = D::Move {
+                at: RELEASE_AT,
+                pressed: true,
+            };
+            match ws.drive(id, &away).await {
+                Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = Some(RELEASE_AT),
+                Err(e) if gone(&e) => {
+                    *open = Open::default();
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        if !time_left() {
+            return;
+        }
         let up = D::Up {
             at: RELEASE_AT,
             count: 0,
         };
-        for input in [away, up] {
-            match ws.drive(id, &input).await {
-                Ok(_) => {}
-                Err(e) if gone(&e) => return clear(open),
-                Err(_) => return false,
+        match ws.drive(id, &up).await {
+            Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = None,
+            Err(e) if gone(&e) => {
+                *open = Open::default();
+                return;
             }
+            Err(_) => return,
         }
-        lock(open).pressed = None;
     }
-    if record.scaled {
+    if open.scaled && time_left() {
         match ws.drive(id, &D::Scale(1.0)).await {
-            Ok(_) => lock(open).scaled = false,
-            Err(e) if gone(&e) => return clear(open),
-            Err(_) => return false,
+            Ok(_) => open.scaled = false,
+            Err(e) if gone(&e) => *open = Open::default(),
+            Err(_) => {}
         }
     }
-    true
-}
-
-fn clear(open: &std::sync::Mutex<Open>) -> bool {
-    *lock(open) = Open::default();
-    true
 }
 
 /// Releases the keys held in `client`'s tab and drops its hold, when `only`

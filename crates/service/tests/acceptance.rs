@@ -7147,6 +7147,192 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
 }
 
 #[tokio::test]
+async fn watched_dialogs_redact_typed_secrets_for_the_window_owner() {
+    let service = Service::start().await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut driver, &service).await;
+    let tab = agent
+        .open_tab(Some(
+            "data:text/html,<input oninput=\"prompt('Echo: '+this.value, this.value)\">",
+        ))
+        .await
+        .unwrap();
+    let report = agent
+        .workflow_with_secrets(
+            &tab,
+            [Step::Fill {
+                target: Target::Selector("input".into()),
+                text: Text::Secret("value".into()),
+            }],
+            [(
+                "value".into(),
+                SecretValue("fictional-private-value".into()),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.failed.unwrap().error.code, ErrorCode::DialogOpen);
+    let watched = driver.watched_dialog(&session, &tab).await.unwrap();
+    let dialog = watched.dialog.unwrap().dialog;
+    assert_eq!(dialog.message.text, "Echo: [secret]");
+    assert_eq!(dialog.default_prompt.unwrap().text, "[secret]");
+}
+
+#[tokio::test]
+async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
+    use clast_browser_sdk::DriveInput;
+
+    let service = Service::start().await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut driver, &service).await;
+    let tab = agent
+        .open_tab(Some(
+            "data:text/html,<body style='margin:0'>\
+             <button style='width:120px;height:40px' onmousedown=\"alert('held');\
+             const until=performance.now()+4000;while(performance.now()<until){}\">Hold</button>\
+             <p id='log'></p><script>document.onmouseup=()=>log.append('released; ')</script>",
+        ))
+        .await
+        .unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    let pressed = driver
+        .drive(
+            &session,
+            &tab,
+            DriveInput::Down {
+                x: 60.0,
+                y: 20.0,
+                count: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(pressed.code(), Some(ErrorCode::DialogOpen));
+    let open = driver
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        driver.answer_watched_dialog(&session, &tab, open.id, true, None),
+    )
+    .await
+    .expect("answer waited for busy page input")
+    .unwrap();
+    assert!(answer.driving && answer.dialog.is_none());
+    // Poll again while cleanup owns the release, then hand the tab back.
+    let polled = tokio::time::timeout(
+        Duration::from_secs(2),
+        driver.watched_dialog(&session, &tab),
+    )
+    .await
+    .expect("poll waited for busy page input")
+    .unwrap();
+    assert!(polled.driving);
+    driver.drive_end(&session, &tab).await.unwrap();
+    let page = snapshot_with(&mut agent, &tab, "released;").await;
+    assert_eq!(page.matches("released;").count(), 1, "{page}");
+}
+
+#[tokio::test]
+async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
+    use clast_browser_sdk::DriveInput;
+
+    let service = Service::start().await;
+    let mut driver = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut driver, &service).await;
+    let tab = agent
+        .open_tab(Some(
+            "data:text/html,<body style='margin:0;width:100vw;height:100vh'>\
+             <button style='width:120px;height:40px' onclick=\"alert('on click')\">Click</button>\
+             <button style='width:120px;height:40px' onmousedown=\"alert('on down')\">Down</button>\
+             <p id='log'></p><script>\
+             document.onmouseup=e=>log.append('up at '+e.clientX+'; ');\
+             document.onmousemove=e=>{if(e.clientX===-1)log.append('move away; ')};\
+             </script>",
+        ))
+        .await
+        .unwrap();
+    agent.snapshot(&tab).await.unwrap();
+
+    let down = |x| DriveInput::Down {
+        x,
+        y: 20.0,
+        count: 1,
+    };
+    let up = |x| DriveInput::Up {
+        x,
+        y: 20.0,
+        count: 1,
+    };
+    driver.drive(&session, &tab, down(60.0)).await.unwrap();
+    let opened = driver.drive(&session, &tab, up(60.0)).await.unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
+    let open = driver
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    assert_eq!(open.dialog.message.text, "on click");
+    driver
+        .answer_watched_dialog(&session, &tab, open.id, true, None)
+        .await
+        .unwrap();
+    let page = snapshot_with(&mut agent, &tab, "up at 60").await;
+    assert_eq!(page.matches("up at ").count(), 1, "{page}");
+    assert!(!page.contains("move away"), "{page}");
+    agent.screenshot(&tab).await.expect("no button stays held");
+
+    let opened = driver.drive(&session, &tab, down(180.0)).await.unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
+    // The release is requested while Chromium is blocked by the dialog.
+    driver.drive(&session, &tab, up(180.0)).await.unwrap();
+    let open = driver
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    assert_eq!(open.dialog.message.text, "on down");
+    driver
+        .answer_watched_dialog(&session, &tab, open.id, true, None)
+        .await
+        .unwrap();
+    let page = snapshot_with(&mut agent, &tab, "up at 180").await;
+    assert!(page.contains("up at 180"), "{page}");
+    assert_eq!(page.matches("up at ").count(), 2, "{page}");
+    assert!(!page.contains("move away"), "{page}");
+
+    let opened = driver.drive(&session, &tab, down(180.0)).await.unwrap_err();
+    assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
+    let open = driver
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap()
+        .dialog
+        .unwrap();
+    // This time the poll already took responsibility for the release.
+    driver.drive(&session, &tab, up(180.0)).await.unwrap();
+    driver
+        .answer_watched_dialog(&session, &tab, open.id, true, None)
+        .await
+        .unwrap();
+    let page = snapshot_with(&mut agent, &tab, "up at -1").await;
+    assert!(page.contains("up at -1"), "{page}");
+    assert_eq!(page.matches("up at ").count(), 3, "{page}");
+}
+
+#[tokio::test]
 async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
     use clast_browser_sdk::{DriveInput, WatchedDialog};
 
