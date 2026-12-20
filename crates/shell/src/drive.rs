@@ -125,8 +125,8 @@ impl OpenPopup {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn is(&self, popup: &Popup) -> bool {
-        self.0 == Some(popup.id())
+    pub(crate) fn id(&self) -> Option<u64> {
+        self.0
     }
 }
 

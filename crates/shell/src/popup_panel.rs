@@ -2,7 +2,7 @@
 //! pointer, and where they open (#488). Pure, so it is tested without a
 //! window.
 
-use clast_browser_sdk::PopupOption;
+use clast_browser_sdk::{DriveInput, PopupOption};
 
 use crate::drive::{MenuRow, color_components, color_value, menu_rows};
 use crate::watched_input::dialogs::visible_char;
@@ -11,6 +11,20 @@ use crate::watched_input::dialogs::visible_char;
 const MARGIN: f64 = 4.;
 /// A page can make a label of any length; more than this is never readable.
 const MAX_LABEL_CHARS: usize = 200;
+
+/// Whether `input` may go to the page while a popup is open there. Keys,
+/// text, moves and scrolls queued before the window showed the popup were
+/// not meant for the page: a key could even open the popup anew.
+pub(crate) fn passes_open_popup(input: &DriveInput) -> bool {
+    matches!(
+        input,
+        DriveInput::Down { .. }
+            | DriveInput::Up { .. }
+            | DriveInput::RightClick { .. }
+            | DriveInput::Choose { .. }
+            | DriveInput::Color { .. }
+    )
+}
 
 /// Where a panel of `content` size opens for the control at `anchor` in a
 /// page area of `area`: `[x, y, width, height]`. Below the control, else
@@ -287,8 +301,42 @@ mod tests {
 
     #[test]
     fn menu_labels_cannot_rearrange_the_window() {
-        let menu = Menu::new(&[option(0, "a\u{202e}b\nc", false, None)], None);
-        assert!(matches!(&menu.rows[0], MenuRow::Option { title, .. } if title == "a b c"));
+        let options = [
+            option(0, "a\u{202e}b\nc", false, Some("d\u{2066}e\nf")),
+            option(1, &"ä".repeat(10_000), false, None),
+        ];
+        let menu = Menu::new(&options, None);
+        assert_eq!(menu.rows[0], MenuRow::Group("d e f".into()));
+        assert!(matches!(&menu.rows[1], MenuRow::Option { title, .. } if title == "a b c"));
+        assert!(
+            matches!(&menu.rows[2], MenuRow::Option { title, .. } if title.chars().count() == 200)
+        );
+    }
+
+    #[test]
+    fn an_open_popup_holds_back_everything_but_presses_and_its_pick() {
+        let at = |x| DriveInput::Down { x, y: 0., count: 1 };
+        let key = DriveInput::Key {
+            key: "ArrowDown".into(),
+        };
+        let pressed = DriveInput::Move {
+            x: 1.,
+            y: 1.,
+            pressed: true,
+        };
+        let up = DriveInput::Up {
+            x: 1.,
+            y: 1.,
+            count: 1,
+        };
+        assert!(!passes_open_popup(&key) && !passes_open_popup(&pressed));
+        assert!(!passes_open_popup(&DriveInput::Text { text: "a".into() }));
+        assert!(passes_open_popup(&up), "the press it opened on ends");
+        assert!(passes_open_popup(&at(1.)), "a press elsewhere closes it");
+        assert!(passes_open_popup(&DriveInput::Choose {
+            popup: 1,
+            index: 0
+        }));
     }
 
     #[test]

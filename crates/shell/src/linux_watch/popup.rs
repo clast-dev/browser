@@ -9,7 +9,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
 };
 
-use super::{Control, WatchWindow, message_scrollbar};
+use super::{Command, Control, WatchWindow, message_scrollbar};
 use crate::drive::{MenuRow, color_components, view_rect};
 use crate::popup_panel::{ColorPicker, Menu, place};
 
@@ -34,8 +34,8 @@ pub(super) struct OpenPanel {
     id: u64,
     /// The control, in the page's CSS pixels.
     bounds: [f64; 4],
-    /// The page it belongs to: another address closes it.
-    url: Option<String>,
+    /// The document it belongs to: the next one closes it.
+    revision: u64,
     kind: Kind,
 }
 
@@ -58,7 +58,7 @@ enum Part {
 }
 
 impl OpenPanel {
-    fn new(popup: &Popup, url: Option<String>, window: &Window) -> Self {
+    fn new(popup: &Popup, revision: u64, window: &Window) -> Self {
         let (Popup::Select { bounds, .. } | Popup::Color { bounds, .. }) = popup;
         let kind = match popup {
             Popup::Select {
@@ -83,7 +83,7 @@ impl OpenPanel {
         Self {
             id: popup.id(),
             bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
-            url,
+            revision,
             kind,
         }
     }
@@ -122,29 +122,37 @@ impl WatchWindow {
         }
         if let Some(popup) = popup.filter(|_| id != self.last_popup) {
             self.last_popup = id;
-            if self.pending.is_none() && self.ended.is_none() {
-                self.composer.cancel();
-                let url = self.frame.as_ref().and_then(|frame| frame.url.clone());
-                self.popup = Some(OpenPanel::new(popup, url, window));
+            let empty = matches!(popup, Popup::Select { options, .. } if options.is_empty());
+            match &self.frame {
+                Some(frame) if !empty && self.pending.is_none() && self.ended.is_none() => {
+                    self.composer.cancel();
+                    self.popup = Some(OpenPanel::new(popup, frame.revision, window));
+                }
+                _ => self.release_popup(popup.id()),
             }
         }
     }
 
-    /// The page went to another address: its popup is gone with it.
-    pub(super) fn close_popup_of_another_page(&mut self) {
-        let url = self.frame.as_ref().and_then(|frame| frame.url.as_ref());
-        if self
-            .popup
-            .as_ref()
-            .is_some_and(|open| open.url.as_ref() != url)
-        {
-            self.popup = None;
+    /// The tab shows another document, or this one anew: the popup's control
+    /// is gone.
+    pub(super) fn close_popup_of_another_document(&mut self) {
+        let revision = self.frame.as_ref().map(|frame| frame.revision);
+        if let Some(open) = self.popup.take_if(|open| Some(open.revision) != revision) {
+            self.release_popup(open.id);
         }
     }
 
     fn close_popup(&mut self, cx: &mut Context<Self>) {
-        self.popup = None;
-        cx.notify();
+        if let Some(open) = self.popup.take() {
+            self.release_popup(open.id);
+            cx.notify();
+        }
+    }
+
+    /// Until this arrives, input queued before the window showed the popup
+    /// does not reach the page.
+    fn release_popup(&self, id: u64) {
+        self.send.send(Command::ClosePopup(id)).ok();
     }
 
     fn pick_row(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -185,7 +193,7 @@ impl WatchWindow {
         let modifiers = stroke.modifiers;
         let chord = modifiers.control || modifiers.alt || modifiers.platform;
         match (&mut open.kind, stroke.key.as_str()) {
-            (_, "escape") => self.popup = None,
+            (_, "escape") => self.close_popup(cx),
             (Kind::Menu { menu, .. }, "enter" | "space") if !chord => {
                 if let Some(row) = menu.active {
                     self.pick_row(row, cx);
@@ -362,9 +370,15 @@ fn color_body(picker: &ColorPicker, cx: &mut Context<WatchWindow>) -> impl IntoE
             .top(y - px(5.))
             .size(px(10.))
             .rounded_full()
-            .border_2()
-            .border_color(rgb(0xffffff))
-            .shadow_sm()
+            .border_1()
+            .border_color(rgb(0x10151d))
+            .child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(0xffffff)),
+            )
     };
     let fade = |angle, from: Hsla, to: Hsla| {
         div().absolute().inset_0().bg(linear_gradient(

@@ -26,6 +26,7 @@ use tokio::time::timeout;
 mod popup;
 
 use crate::drive::OpenPopup;
+use crate::popup_panel::passes_open_popup;
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, Prompt, dialog_key, dialog_labels, dialog_message, dialog_origin,
     prompt_for, visible_char,
@@ -132,7 +133,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             if let Some(previous) = view.frame.replace(frame) {
                                                 cx.drop_image(previous.image, Some(window));
                                             }
-                                            view.close_popup_of_another_page();
+                                            view.close_popup_of_another_document();
                                         }
                                         Feed::Ended(message) => {
                                             view.send.send(Command::Stop).ok();
@@ -206,7 +207,8 @@ fn watch_ended(error: &Error) -> String {
 struct Frame {
     image: Arc<RenderImage>,
     css: [f64; 2],
-    url: Option<String>,
+    /// Counts the tab's documents.
+    revision: u64,
 }
 
 #[derive(Clone)]
@@ -246,11 +248,12 @@ async fn read_frames(
                     let css = frame
                         .css_size
                         .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
-                    let url = frame.url;
-                    if updates
-                        .send(Feed::Frame(Frame { image, css, url }))
-                        .is_err()
-                    {
+                    let frame = Frame {
+                        image,
+                        css,
+                        revision: frame.revision,
+                    };
+                    if updates.send(Feed::Frame(frame)).is_err() {
                         return Ok(());
                     }
                 }
@@ -281,6 +284,8 @@ enum Command {
         text: Option<String>,
     },
     Input(DriveInput),
+    /// The window closed this popup: input is the page's again.
+    ClosePopup(u64),
     /// `after_copy`, here and on a paste: an earlier copy was still running.
     Copy {
         cut: bool,
@@ -360,6 +365,9 @@ async fn drive(
     let mut client = None;
     let mut state = Control::default();
     let mut open_popup = OpenPopup::default();
+    // A popup a press answered shows once its button is up, so the rest of
+    // the press goes to the page and not to the popup.
+    let mut pressed_popup = None;
     let mut last_copy = None;
     let mut legacy = false;
     let mut poll = tokio::time::interval(DIALOG_POLL);
@@ -442,6 +450,7 @@ async fn drive(
                     Command::Input(input) => {
                         if let Some(client) = page_driver(&mut client, &state)
                             && open_popup.admits(&input)
+                            && (open_popup.id().is_none() || passes_open_popup(&input))
                         {
                             open_popup.sending(&input);
                             match input {
@@ -466,18 +475,34 @@ async fn drive(
                                     }
                                 }
                                 _ => {
-                                    let answered =
+                                    let down = matches!(input, DriveInput::Down { .. });
+                                    let up = matches!(input, DriveInput::Up { .. });
+                                    let mut popup =
                                         client.drive_popups(&session, &tab, input).await?;
-                                    if let Some(popup) = answered {
-                                        open_popup.answered(&popup);
+                                    if let Some(popup) = &popup {
+                                        open_popup.answered(popup);
+                                    }
+                                    if down {
+                                        pressed_popup = popup.take();
+                                    } else if up {
+                                        popup = popup.or(pressed_popup.take());
+                                    }
+                                    if let Some(popup) = popup {
                                         state.popup = Some(Arc::new(popup));
                                     }
                                 }
                             }
                         }
                     }
+                    Command::ClosePopup(id) => {
+                        if open_popup.id() == Some(id) {
+                            open_popup.close();
+                        }
+                    }
                     Command::Copy { cut, after_copy } => {
-                        let result = match page_driver(&mut client, &state) {
+                        let page =
+                            page_driver(&mut client, &state).filter(|_| open_popup.id().is_none());
+                        let result = match page {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
                         };
@@ -493,6 +518,7 @@ async fn drive(
                         after_copy,
                     } => {
                         if let Some(client) = page_driver(&mut client, &state)
+                            && open_popup.id().is_none()
                             && let Some(text) =
                                 paste_text(fallback, after_copy, last_copy.as_deref())
                         {
@@ -571,7 +597,10 @@ async fn drive(
             if !state.driving || state.dialog.is_some() {
                 open_popup.close();
             }
-            state.popup = state.popup.take().filter(|popup| open_popup.is(popup));
+            state.popup = state
+                .popup
+                .take()
+                .filter(|popup| open_popup.id() == Some(popup.id()));
             state.update_error(error, refresh, previous.driving);
             if limit.is_some() && !refresh {
                 state.transition += 1;
