@@ -19,6 +19,8 @@
     background: #fff; border: 1px solid #264a78; }
   #context-menu { position: fixed; z-index: 2; background: #fff; border: 1px solid #264a78; }
   #menu-choice { display: inline; margin-left: 8px; }
+  select { font: inherit; margin: 4px; }
+  #city { float: right; }
 </style>
 <header>
   <h1>Watched tab fixture</h1>
@@ -41,6 +43,24 @@
     <div id="menu-target">Right-click here</div>
     <output id="menu-choice" aria-live="polite"></output>
     <div id="context-menu" hidden><button type="button">Mark as reviewed</button></div>
+  </section>
+  <section>
+    <h2>Menus and colors</h2>
+    <select id="city" aria-label="City"></select>
+    <label>Size <select id="size">
+      <option disabled selected>Choose a size</option>
+      <option>Small</option>
+      <option>Medium</option>
+      <optgroup label="On request">
+        <option>Large</option>
+        <option disabled>Huge (sold out)</option>
+      </optgroup>
+    </select></label>
+    <label>Color <input id="color" type="color" value="#336699"></label>
+    <label>Date <input id="date" type="date"></label>
+    <button id="go-later">Go to another page in 2 seconds</button>
+    <button id="alert-later">Alert in 2 seconds</button>
+    <output id="picked" aria-live="polite">Picked: —</output>
   </section>
 </main>
 <script>
@@ -82,6 +102,22 @@
     animated = !animated;
     if (animated) requestAnimationFrame(animate);
   });
+
+  const city = document.querySelector('#city');
+  for (let index = 1; index <= 60; index++) city.add(new Option(`City ${index}`));
+  const picks = [];
+  for (const id of ['city', 'size', 'color', 'date']) {
+    for (const type of ['input', 'change']) {
+      document.querySelector(`#${id}`).addEventListener(type, event => {
+        picks.push(`${id} ${type} ${event.target.value}`);
+        document.querySelector('#picked').textContent = `Picked: ${picks.slice(-2).join(', ')}`;
+      });
+    }
+  }
+  document.querySelector('#go-later').addEventListener('click', () => {
+    setTimeout(() => location.assign(`?left=1&at=${Date.now()}`), 2000);
+  });
+  document.querySelector('#alert-later').addEventListener('click', () => setTimeout(acknowledge, 2000));
 
   function showAnswer(value) {
     answer.textContent = `Answer: ${value}`;
