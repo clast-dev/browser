@@ -2811,6 +2811,11 @@ impl<E: Engine> Service<E> {
 
     fn workspace_identity(&self, workspace: &WorkspaceEntry<Ctx<E::Context>>) -> ReplyIdentity {
         let (engine, mode) = match &workspace.hosted {
+            // Of the hosts the service starts, only Firefox's has no window:
+            // WebKit's is the Mac app.
+            Some(hosted) if workspace.service_host && workspace.webkit_store.is_none() => {
+                (hosted.engine(), BrowserMode::Headless)
+            }
             Some(hosted) => (hosted.engine(), BrowserMode::Visible),
             None => (Some(self.engine_name.to_owned()), BrowserMode::Headless),
         };
