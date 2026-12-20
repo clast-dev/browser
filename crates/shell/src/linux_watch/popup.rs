@@ -5,8 +5,8 @@
 use clast_browser_sdk::{DriveInput, Popup};
 use gpui::{
     Context, CursorStyle, DispatchPhase, Entity, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, ScrollStrategy, UniformListScrollHandle, Window, canvas, div, hsla,
-    linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
+    MouseUpEvent, Pixels, Point, ScrollStrategy, UniformListScrollHandle, Window, canvas, div,
+    hsla, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
 };
 
 use super::{Command, Control, WatchWindow, message_scrollbar};
@@ -36,6 +36,9 @@ pub(super) struct OpenPanel {
     bounds: [f64; 4],
     /// The document it belongs to: the next one closes it.
     revision: u64,
+    /// Where the pointer was last: it takes the highlight from the keys
+    /// only by moving, not by resting where the menu opened.
+    pointer: Point<Pixels>,
     kind: Kind,
 }
 
@@ -84,6 +87,7 @@ impl OpenPanel {
             id: popup.id(),
             bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
             revision,
+            pointer: window.mouse_position(),
             kind,
         }
     }
@@ -346,11 +350,11 @@ fn menu_row(
             .child(div().min_w_0().truncate().child(title.clone()))
             .when(*enabled, |row| {
                 row.cursor_pointer()
-                    .on_mouse_move(cx.listener(move |view, _, _, cx| {
-                        if let Some(OpenPanel {
-                            kind: Kind::Menu { menu, .. },
-                            ..
-                        }) = &mut view.popup
+                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                        if let Some(open) = &mut view.popup
+                            && std::mem::replace(&mut open.pointer, event.position)
+                                != event.position
+                            && let Kind::Menu { menu, .. } = &mut open.kind
                             && menu.active.replace(index) != Some(index)
                         {
                             cx.notify();
@@ -484,7 +488,7 @@ fn pointer_area(view: Entity<WatchWindow>, part: Part) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
-            let pick = move |view: &mut WatchWindow, at: gpui::Point<Pixels>| {
+            let pick = move |view: &mut WatchWindow, at: Point<Pixels>| {
                 let Some(OpenPanel {
                     kind: Kind::Color { picker, .. },
                     ..
