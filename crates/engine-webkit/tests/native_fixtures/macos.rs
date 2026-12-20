@@ -177,7 +177,14 @@ fn exercise_host(mtm: MainThreadMarker, runtime: &Runtime, run_loop: &NSRunLoop)
         (context, tab)
     });
 
-    let cover = test_window(mtm, window.frame());
+    // Larger than the host: under a cover of its own size, macOS 27.3 reports
+    // the host visible again for about 70 ms after the cover comes forward.
+    let host = window.frame();
+    let cover = NSRect::new(
+        NSPoint::new(host.origin.x - 40.0, host.origin.y - 40.0),
+        NSSize::new(host.size.width + 80.0, host.size.height + 80.0),
+    );
+    let cover = test_window(mtm, cover);
     cover.setBackgroundColor(Some(&NSColor::blackColor()));
     // AppKit can intermittently report Visible under a same-level opaque
     // cover even while the cover stays above the host in WindowServer order.
