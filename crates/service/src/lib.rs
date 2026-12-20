@@ -332,6 +332,8 @@ impl Open {
 
 type StrandedKey = (String, String);
 type Stranded = Arc<std::sync::Mutex<HashMap<StrandedKey, Arc<StrandedInput>>>>;
+/// Why the button is still down, and the URL of a tab the drain reloaded.
+type Drained = (Result<(), EngineError>, Option<String>);
 
 #[derive(Default)]
 struct StrandedInput {
@@ -5057,7 +5059,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         id: &TabId,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<tokio::task::JoinHandle<(Result<(), EngineError>, Option<String>)>> {
+    ) -> Option<tokio::task::JoinHandle<Drained>> {
         let key = (session.to_owned(), client.to_owned());
         let cell = lock(&self.stranded).get(&key).cloned()?;
         let (stranded, ws, id) = (self.stranded.clone(), ws.clone(), id.clone());
