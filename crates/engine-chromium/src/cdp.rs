@@ -3,13 +3,13 @@
 //! The service holds the only connection; no debugging port is opened.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::Duration;
 
 use clast_browser_engine::passwords::{self, Passwords};
@@ -104,6 +104,8 @@ pub struct Shown {
 
 pub struct Cdp {
     next_id: AtomicU64,
+    /// Why the browser exited while it started; unset once it has started.
+    launch_failure: Arc<OnceLock<String>>,
     /// Longest wait for one reply. A page stuck in script never answers
     /// session calls; without a deadline its client would wait forever.
     timeout: Duration,
@@ -173,7 +175,12 @@ impl Cdp {
                     waiter: Waiter::Caller(tx),
                 },
             ),
-            None => return Err(CdpError::exited("browser exited")),
+            None => {
+                let why = self.launch_failure.get();
+                return Err(CdpError::exited(
+                    why.map_or("browser exited", String::as_str),
+                ));
+            }
         };
         let mut waiting = Waiting {
             pending: &self.pending,
@@ -382,6 +389,13 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// How much of the browser's stderr is kept: what it says while it starts.
+const MAX_STDERR: u64 = 8 << 10;
+
+/// How long a browser that exited gets to close its stderr, which a process
+/// it started can still hold.
+const STDERR_WITHIN: Duration = Duration::from_secs(1);
+
 /// The browser process and the one CDP connection to it. Dropping it kills
 /// the process.
 pub struct Browser {
@@ -433,7 +447,7 @@ impl Browser {
         cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let (r, w) = (to_chrome_r.as_raw_fd(), from_chrome_w.as_raw_fd());
         // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
@@ -449,7 +463,7 @@ impl Browser {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         drop(to_chrome_r);
         drop(from_chrome_w);
 
@@ -458,6 +472,18 @@ impl Browser {
         let routes: Routes = Arc::default();
         let revisions: Revisions = Arc::default();
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let mut from_stderr = child.stderr.take().expect("piped");
+        let (stderr_closed, stderr) = std_mpsc::channel();
+        std::thread::Builder::new()
+            .name("chromium-stderr".into())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let _ = (&mut from_stderr).take(MAX_STDERR).read_to_end(&mut kept);
+                // Keep reading so a full pipe never blocks the browser.
+                let _ = io::copy(&mut from_stderr, &mut io::sink());
+                let _ = stderr_closed.send(String::from_utf8_lossy(&kept).into_owned());
+            })?;
 
         let mut writer = to_chrome_w;
         std::thread::Builder::new()
@@ -475,11 +501,19 @@ impl Browser {
         let reader_events = events;
         let reader_routes = routes.clone();
         let reader_revisions = revisions.clone();
+        let failure = Arc::new(OnceLock::new());
+        let reader_failure = failure.clone();
         std::thread::Builder::new()
             .name("cdp-reader".into())
             .spawn(move || {
+                let mut reader = BufReader::new(from_chrome_r);
+                if reader.fill_buf().is_ok_and(<[u8]>::is_empty) {
+                    let stderr = stderr.recv_timeout(STDERR_WITHIN).unwrap_or_default();
+                    let why = reader_failure.get_or_init(|| launch_failure(&stderr));
+                    fail_pending(&reader_pending, why);
+                }
                 read_loop(
-                    BufReader::new(from_chrome_r),
+                    reader,
                     reader_pending,
                     reader_events,
                     reader_routes,
@@ -491,6 +525,7 @@ impl Browser {
             child: Mutex::new(child),
             cdp: Arc::new(Cdp {
                 next_id: AtomicU64::new(1),
+                launch_failure: failure,
                 timeout: opts.call_timeout,
                 pending,
                 out,
@@ -528,6 +563,37 @@ impl Drop for Browser {
         let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// What a browser that exited while it started needs, from its `stderr`.
+fn launch_failure(stderr: &str) -> String {
+    const HELP: &str =
+        "https://github.com/clast-dev/browser/blob/main/docs/releases.md#linux-prerequisites";
+    if let Some((_, rest)) = stderr.split_once("error while loading shared libraries: ") {
+        let library = rest.split(':').next().unwrap_or(rest);
+        return format!(
+            "Chromium cannot start without the system library {library}. \
+             Install the packages listed at {HELP}"
+        );
+    }
+    if stderr.contains("No usable sandbox") {
+        return format!(
+            "Chromium cannot start because this system blocks its sandbox. \
+             Allow the sandbox as described at {HELP}"
+        );
+    }
+    let mut lines = stderr.lines().filter(|l| !l.trim().is_empty());
+    let reason = lines
+        .clone()
+        .find(|l| l.contains(":FATAL:"))
+        .or_else(|| lines.next_back());
+    match reason {
+        Some(line) => {
+            let line: String = line.trim().chars().take(300).collect();
+            format!("browser exited while starting: {line}")
+        }
+        None => "browser exited while starting".into(),
     }
 }
 
@@ -684,11 +750,15 @@ fn read_loop(
             }
         }
     }
-    // Browser gone: fail every in-flight call instead of hanging it.
-    let gone = lock(&pending).take().unwrap_or_default();
+    fail_pending(&pending, "browser exited");
+}
+
+/// Browser gone: fail every in-flight call instead of hanging it.
+fn fail_pending(pending: &Pending, why: &str) {
+    let gone = lock(pending).take().unwrap_or_default();
     for (_, entry) in gone {
         if let Waiter::Caller(tx) = entry.waiter {
-            let _ = tx.send(Err(CdpError::exited("browser exited")));
+            let _ = tx.send(Err(CdpError::exited(why)));
         }
     }
 }
@@ -780,6 +850,7 @@ mod tests {
         let events = broadcast::channel(8).0;
         let cdp = Cdp {
             next_id: AtomicU64::new(1),
+            launch_failure: Arc::default(),
             timeout,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
             out,
@@ -788,6 +859,36 @@ mod tests {
             revisions: Arc::default(),
         };
         (cdp, sent, events)
+    }
+
+    #[test]
+    fn a_failed_launch_names_what_chromium_needs() {
+        let library = launch_failure(
+            "/c/chrome-headless-shell: error while loading shared libraries: \
+             libatk-1.0.so.0: cannot open shared object file: No such file or directory\n",
+        );
+        assert!(library.contains("library libatk-1.0.so.0."), "{library}");
+        let sandbox = launch_failure(
+            "[1:FATAL:zygote_host_impl_linux.cc:144] No usable sandbox! If you are running on\n",
+        );
+        assert!(sandbox.contains("blocks its sandbox"), "{sandbox}");
+        let other = launch_failure("noise\n[1:FATAL:main.cc:1] Check failed\n#0 0x55\n\n");
+        assert!(
+            other.ends_with("[1:FATAL:main.cc:1] Check failed"),
+            "{other}"
+        );
+        assert_eq!(launch_failure(""), "browser exited while starting");
+    }
+
+    /// `sh` rejects Chromium's arguments on stderr and exits.
+    #[tokio::test]
+    async fn a_browser_that_exits_while_starting_says_why() {
+        let opts = crate::LaunchOptions::default();
+        let launched = crate::Chromium::launch(Path::new("/bin/sh"), &opts).await;
+        let Err(clast_browser_engine::EngineError::Crashed(why)) = launched else {
+            panic!("sh is no browser");
+        };
+        assert!(why.contains("option"), "{why}");
     }
 
     /// An event waiter learns of a closed pipe at once, not at its own

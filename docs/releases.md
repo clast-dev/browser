@@ -44,10 +44,41 @@ Read the nightly's first-open instructions before deciding whether to run
 an ad-hoc signed build. Use the app's updater for subsequent nightlies.
 To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
 
-### Bash on Linux
+### Linux prerequisites
 
 All three Linux methods require x86_64 and glibc 2.39 or newer. The Bash
 installer and npm packer use GNU coreutils and tar.
+
+The service downloads its own Chromium but uses the system's libraries. A
+desktop usually has them. On a server, install them first. For Ubuntu 24.04:
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends libasound2t64 libatk1.0-0t64 \
+  libatk-bridge2.0-0t64 libatspi2.0-0t64 libgbm1 libnss3 libxcomposite1 \
+  libxdamage1 libxfixes3 libxrandr2
+```
+
+Ubuntu 24.04 also blocks the user namespaces that Chromium's sandbox needs.
+Allow them for this Chromium with an AppArmor profile. Change the path if you
+set `CLAST_BROWSER_CACHE` or `XDG_CACHE_HOME`.
+
+```sh
+sudo tee /etc/apparmor.d/clast-browser-chromium <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile clast-browser-chromium @{HOME}/.cache/clast-browser/**/chrome-headless-shell flags=(unconfined) {
+  userns,
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/clast-browser-chromium
+```
+
+Without root access, you can set `CLAST_BROWSER_NO_SANDBOX=1` for your MCP
+client before the service starts. A malicious page that exploits Chromium can
+then act as your user, so use it only for pages you trust.
+
+### Bash on Linux
 
 ```sh
 bash scripts/install.sh "$tag"
