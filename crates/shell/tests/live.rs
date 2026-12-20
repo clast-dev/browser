@@ -120,8 +120,11 @@ async fn clicking_a_dev_server_navigates_the_new_tab() {
     session.act(Action::Open).await.unwrap();
     assert!(session.frame().shows_new_tab());
     let blank = session.frame().active().unwrap().tab.clone();
-    until(&mut session, |_, event| {
-        matches!(event, SessionEvent::DevServersChanged)
+    // The scan can finish while the tab still reports that it loads.
+    let mut scanned = false;
+    until(&mut session, |frame, event| {
+        scanned |= matches!(event, SessionEvent::DevServersChanged);
+        scanned && frame.shows_new_tab()
     })
     .await;
     assert!(matches!(
