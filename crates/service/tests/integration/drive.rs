@@ -618,8 +618,10 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
         (DriveInput::Stop, false),
     ] {
         driver.drive(&env.session, &env.tab, input).await.unwrap();
-        let state = driver.watched_dialog(&env.session, &env.tab).await;
-        assert_eq!(state.unwrap().opening, opening);
+        let state = driver.watched_dialog(&env.session, &env.tab).await.unwrap();
+        assert_eq!(state.opening, opening);
+        // The page loads while another is on its way.
+        assert_eq!(state.loading, opening);
     }
 
     // A reload takes the tab as well.

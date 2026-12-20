@@ -1845,6 +1845,13 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(false) }
     }
 
+    /// Whether the tab loads: another document, as [`Context::opening`], or
+    /// the one it shows until that has finished. An engine that does not
+    /// know says what [`Context::opening`] says.
+    fn loading(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
+        self.opening(tab)
+    }
+
     /// The open dialog and its identity for a watched-tab driver.
     fn identified_dialog(
         &self,

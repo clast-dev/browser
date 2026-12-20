@@ -4978,6 +4978,7 @@ impl<E: Engine> Service<E> {
                 driving: false,
                 right_click: true,
                 opening: ws.opening(tab).await.map_err(fail)?,
+                loading: ws.loading(tab).await.map_err(fail)?,
             });
         }
         let _driving = self.driving.lock().await;
@@ -5025,6 +5026,7 @@ impl<E: Engine> Service<E> {
             driving,
             right_click: true,
             opening: ws.opening(tab).await.map_err(fail)?,
+            loading: ws.loading(tab).await.map_err(fail)?,
         })
     }
 

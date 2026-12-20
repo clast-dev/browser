@@ -266,6 +266,43 @@ impl Composer {
     }
 }
 
+/// A field of the window that typing goes to.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Field {
+    /// The prompt of the page dialog with this id.
+    Prompt(u64),
+    /// The address, in the edit with this number.
+    Address(u64),
+    Page,
+}
+
+/// The field an input method composes in. It does not know when the person
+/// moves to another field mid-composition, and may commit there later: what
+/// it sends goes to the field it started in, or nowhere.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Composition(Option<Field>);
+
+#[cfg(any(test, target_os = "linux"))]
+impl Composition {
+    /// Whether an edit of the input method may go to `now`, the field
+    /// typing goes to. `ends`: the edit commits or cancels; an edit refused
+    /// so ends the composition all the same.
+    pub(crate) fn admits(&mut self, now: Option<Field>, ends: bool) -> bool {
+        let left = self.0.is_some_and(|started| Some(started) != now);
+        if left && ends {
+            self.0 = None;
+        }
+        !left
+    }
+
+    /// The edit went to `now`, and leaves a composition there or none.
+    pub(crate) fn composed(&mut self, now: Option<Field>, composing: bool) {
+        self.0 = now.filter(|_| composing);
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
@@ -720,6 +757,32 @@ pub(crate) mod dialogs {
 mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
+
+    /// #496: a commit the input method sends after the person moved from
+    /// the address to a prompt goes nowhere, and the next composition
+    /// starts in the prompt.
+    #[test]
+    fn an_input_method_edit_reaches_only_the_field_it_started_in() {
+        let (address, prompt) = (Some(Field::Address(1)), Some(Field::Prompt(7)));
+        let mut composition = Composition::default();
+        assert!(composition.admits(address, false));
+        composition.composed(address, true);
+        assert!(composition.admits(address, false), "it goes on there");
+        // The person moved on: the marks for the address go nowhere, and
+        // so does the commit, which ends that composition.
+        assert!(!composition.admits(prompt, false));
+        assert!(!composition.admits(prompt, true));
+        assert!(composition.admits(prompt, false));
+        composition.composed(prompt, true);
+        assert!(!composition.admits(Some(Field::Page), true));
+        // A new edit of the address is another field.
+        composition.composed(address, true);
+        assert!(!composition.admits(Some(Field::Address(2)), true));
+        // A commit without a composition goes where typing goes.
+        assert!(composition.admits(Some(Field::Page), true));
+        composition.composed(Some(Field::Page), false);
+        assert!(composition.admits(None, true));
+    }
 
     /// The German layout's "Grüße ^ä" as macOS's input method reports it:
     /// ü and ß are keys of their own; ^ is a dead key, shown as a

@@ -26,6 +26,8 @@ pub(super) struct AddressBar {
     error: Option<String>,
     /// How many loads the person asked for, to tell which of them failed.
     loads: u64,
+    /// How many edits of the address the person began, to tell them apart.
+    pub(super) edits: u64,
 }
 
 impl AddressBar {
@@ -145,6 +147,7 @@ impl WatchWindow {
             });
             edit.select_all();
             self.address_bar.edit = Some(edit);
+            self.address_bar.edits += 1;
         } else if let Some(edit) = &mut self.address_bar.edit {
             edit.select_all();
         }
@@ -174,7 +177,7 @@ impl WatchWindow {
     }
 
     pub(super) fn stop_loading(&mut self) {
-        if self.can_drive() && self.control.opening {
+        if self.can_drive() && self.control.loading {
             self.send_load(DriveInput::Stop);
         }
     }
@@ -259,7 +262,7 @@ impl WatchWindow {
         let buttons = [
             ("back", "←", DriveInput::Back),
             ("forward", "→", DriveInput::Forward),
-            if self.control.opening {
+            if self.control.loading {
                 ("stop", "✕", DriveInput::Stop)
             } else {
                 ("reload", "↻", DriveInput::Reload)

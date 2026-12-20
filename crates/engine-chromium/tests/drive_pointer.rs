@@ -338,6 +338,127 @@ async fn an_address_loads_reloads_stops_and_reports_a_quick_failure() {
     );
 }
 
+/// #496: a load the page starts itself, here by a link to a server that
+/// never answers, holds no input sent after it, whether it came before or
+/// after Chromium reported the load.
+#[tokio::test]
+async fn input_after_a_link_to_a_silent_server_is_not_held() {
+    use std::time::{Duration, Instant};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let (_chromium, context, tab) = open().await;
+    let page = format!(
+        "data:text/html,<a href='{origin}/silent' style='display:block;height:100vh'>go</a>"
+    );
+    context.navigate(&tab, &page).await.unwrap();
+    for wait_for_the_report in [false, true] {
+        let click = DriveInput::Click {
+            at: [50.0, 50.0],
+            count: 1,
+        };
+        context.drive(&tab, &click).await.unwrap();
+        if wait_for_the_report {
+            until_opening(&context, &tab, true).await;
+        }
+        for (step, input) in [
+            DriveInput::Move {
+                at: [60.0, 60.0],
+                pressed: false,
+            },
+            DriveInput::Down {
+                at: [60.0, 60.0],
+                count: 1,
+            },
+            DriveInput::Up {
+                at: [60.0, 60.0],
+                count: 1,
+            },
+            DriveInput::Key("a".parse().unwrap()),
+            DriveInput::Text("b".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let began = Instant::now();
+            let sent = tokio::time::timeout(Duration::from_secs(5), context.drive(&tab, &input));
+            let sent = sent.await;
+            assert!(
+                matches!(sent, Ok(Ok(_))),
+                "{wait_for_the_report} {step}: {sent:?}"
+            );
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "{wait_for_the_report} {step}: {:?}",
+                began.elapsed()
+            );
+        }
+        assert!(context.opening(&tab).await.unwrap());
+        context.drive(&tab, &DriveInput::Stop).await.unwrap();
+        until_opening(&context, &tab, false).await;
+    }
+}
+
+/// #496: an address that answers no page (204) while the page before still
+/// streams ends the wait for another page, and the page's own loading
+/// shows until its stream ends.
+#[tokio::test]
+async fn a_no_content_answer_during_a_streaming_page_ends_the_wait() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (end_stream, ended) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut ended = ended.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                if request[..read].starts_with(b"GET /stream ") {
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncache-control: no-store\r\nconnection: close\r\n\r\n<p>streaming</p>";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&[b' '; 2048]).await;
+                    let _ = ended.wait_for(|e| *e).await;
+                    let _ = socket.write_all(b"<p>done</p>").await;
+                } else {
+                    let none =
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(none.as_bytes()).await;
+                }
+            });
+        }
+    });
+    let (_chromium, context, tab) = open().await;
+    let stream = DriveInput::Navigate(format!("{origin}/stream"));
+    context.drive(&tab, &stream).await.unwrap();
+    until_opening(&context, &tab, false).await;
+    assert!(context.loading(&tab).await.unwrap(), "the page streams");
+    // No page is no failure, as in a browser.
+    let none = DriveInput::Navigate(format!("{origin}/none"));
+    assert_eq!(context.drive(&tab, &none).await.unwrap(), Driven::Done);
+    until_opening(&context, &tab, false).await;
+    assert!(
+        context.loading(&tab).await.unwrap(),
+        "the page still streams"
+    );
+    end_stream.send_replace(true);
+    let finished = async {
+        while context.loading(&tab).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+        .await
+        .expect("the stream ends the loading");
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, format!("{origin}/stream"));
+}
+
 /// #408: a capture under way when a history step replaces the page gets no
 /// answer from Chromium. It must not hold up the input after it.
 #[tokio::test]

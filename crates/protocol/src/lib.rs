@@ -4182,6 +4182,10 @@ pub enum Reply {
         /// this one yet. Chromium holds back input to this one meanwhile.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         opening: bool,
+        /// Whether the tab loads: as `opening`, or the page it shows has not
+        /// finished loading, as a browser shows its stop button.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        loading: bool,
     },
     Screenshot {
         png_base64: String,
@@ -5461,6 +5465,7 @@ mod tests {
                 driving: true,
                 right_click: false,
                 opening: false,
+                loading: false,
                 ..
             }
         ));

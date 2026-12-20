@@ -37,8 +37,8 @@ use crate::watched_input::dialogs::{
     dialog_origin, prompt_for, visible_char,
 };
 use crate::watched_input::{
-    Composer, PageCursor, SERVICE_STOPPED, connection_message, ended_message, merge, page_point,
-    page_point_clamped,
+    Composer, Composition, Field, PageCursor, SERVICE_STOPPED, connection_message, ended_message,
+    merge, page_point, page_point_clamped,
 };
 
 const BAR: Pixels = px(42.0);
@@ -107,6 +107,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     pending: None,
                     press: None,
                     composer: Composer::default(),
+                    composing_in: Composition::default(),
                     prompt: None,
                     dialog_input: DialogInput::default(),
                     message_scroll: ScrollHandle::new(),
@@ -373,6 +374,9 @@ struct Control {
     /// too. So the page gets none, which leaves Hand back, Stop and another
     /// address free to go out.
     opening: bool,
+    /// The tab loads: as `opening`, or the page it shows has not finished.
+    /// Stop shows meanwhile.
+    loading: bool,
     /// The load that failed last, and why.
     load_failure: Option<(u64, String)>,
     error: Option<String>,
@@ -388,6 +392,7 @@ impl Control {
         self.right_click = next.right_click;
         // A page asking whether to leave is not left yet.
         self.opening = next.driving && next.opening && next.dialog.is_none();
+        self.loading = next.driving && next.loading && next.dialog.is_none();
         self.dialog = next.dialog;
         if !self.driving || self.dialog.is_some() {
             self.cursor = PageCursor::Arrow;
@@ -677,6 +682,7 @@ async fn drive(
             if !state.driving {
                 last_copy = None;
                 state.opening = false;
+                state.loading = false;
                 // The hand back releases a button still down.
                 owed_release = None;
             }
@@ -749,6 +755,7 @@ struct WatchWindow {
     pending: Option<Pending>,
     press: Option<LeftPress>,
     composer: Composer,
+    composing_in: Composition,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     message_scroll: ScrollHandle,
@@ -1187,6 +1194,23 @@ impl WatchWindow {
         }
     }
 
+    /// An edit of the input method; `ends`: it commits or cancels the
+    /// composition. It may come after the person moved to another field,
+    /// where it does not belong.
+    fn input_method(
+        &mut self,
+        edit: impl FnOnce(&mut Composer) -> Option<DriveInput>,
+        ends: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let field = self.field();
+        if self.composing_in.admits(field, ends) {
+            self.compose(edit, cx);
+            self.composing_in
+                .composed(field, !self.composer.marked().is_empty());
+        }
+    }
+
     fn compose(
         &mut self,
         edit: impl FnOnce(&mut Composer) -> Option<DriveInput>,
@@ -1209,6 +1233,21 @@ impl WatchWindow {
             && let Some(input) = edit(&mut self.composer)
         {
             self.input(input);
+        }
+    }
+
+    /// The field typing goes to now: a page prompt, the address or the page.
+    fn field(&self) -> Option<Field> {
+        if self.can_answer() {
+            let dialog = self.control.dialog.as_ref()?;
+            self.prompt.as_ref().map(|_| Field::Prompt(dialog.id))
+        } else if self.can_drive() {
+            Some(match self.address_bar.edit() {
+                Some(_) => Field::Address(self.address_bar.edits),
+                None => Field::Page,
+            })
+        } else {
+            None
         }
     }
 
@@ -1585,7 +1624,7 @@ impl EntityInputHandler for WatchWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.compose(Composer::unmark, cx);
+        self.input_method(Composer::unmark, true, cx);
     }
 
     fn replace_text_in_range(
@@ -1595,7 +1634,7 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.compose(|composer| composer.commit(text), cx);
+        self.input_method(|composer| composer.commit(text), true, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1606,7 +1645,8 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.compose(|composer| composer.mark(text, selection), cx);
+        let ends = text.is_empty();
+        self.input_method(|composer| composer.mark(text, selection), ends, cx);
     }
 
     fn bounds_for_range(

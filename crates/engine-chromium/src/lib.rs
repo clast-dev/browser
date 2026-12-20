@@ -3364,7 +3364,72 @@ impl ChromiumContext {
     }
 
     /// [`Context::drive`], or with `popups` [`Context::drive_popups`].
+    ///
+    /// While the main frame waits for another document, Chromium holds back
+    /// input to the page until the server answers, and its reply with it:
+    /// the tab's turn, and every input or hand back after, would wait as
+    /// long. So input to the page is dropped then, a release is sent without
+    /// waiting, and input already on its way stops waiting once the load
+    /// starts.
     async fn drive_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+        use DriveInput as D;
+        if matches!(
+            input,
+            D::Back | D::Forward | D::Navigate(_) | D::Reload | D::Stop | D::Scale(_)
+        ) {
+            return self.send_input(tab, input, popups).await;
+        }
+        let live = self.tab(tab).await?;
+        // Without waiting, a hover answers the plain arrow.
+        let unanswered = || match input {
+            D::Move { pressed: false, .. } => Driven::Text("default".into()),
+            D::Copy { .. } => Driven::Text(String::new()),
+            _ => Driven::Done,
+        };
+        // A release, unlike other input, must reach the page: its button or
+        // composition would stay down there.
+        let release = match input {
+            D::Up { at: [x, y], count } => Some((
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased", "x": x, "y": y,
+                    "button": "left", "buttons": 0, "clickCount": count,
+                }),
+            )),
+            // Cancelling with none open would delete the selection.
+            D::Compose { text, .. }
+                if text.is_empty() && live.composing.load(Ordering::Relaxed) =>
+            {
+                Some((
+                    "Input.imeSetComposition",
+                    json!({ "text": "", "selectionStart": 0, "selectionEnd": 0 }),
+                ))
+            }
+            _ => None,
+        };
+        if !live.revision.opening() {
+            let opened = live.revision.opened();
+            tokio::select! {
+                driven = self.send_input(tab, input, popups) => return driven,
+                () = opened => {}
+            }
+        }
+        if let Some((method, params)) = release {
+            // Behind any input before it, which Chromium delivers in order.
+            // Sent again if the one on its way had gone out: a second
+            // release of a button that is up does nothing.
+            let _busy = live.busy.lock().await;
+            self.cdp
+                .send_and_forget(Some(&live.session), method, params);
+            match input {
+                D::Up { .. } => live.pressed.store(false, Ordering::Relaxed),
+                _ => live.composing.store(false, Ordering::Relaxed),
+            }
+        }
+        Ok(unanswered())
+    }
+
+    async fn send_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
             // It takes the tab's turn itself.
             return self.paste(tab, None, text).await.map(|()| Driven::Done);
@@ -4647,6 +4712,14 @@ impl Context for ChromiumContext {
     async fn opening(&self, tab: &TabId) -> Result<bool> {
         self.slot(tab, |slot| match slot {
             Slot::Live(t) => t.revision.opening(),
+            Slot::Unloaded(_) => false,
+        })
+        .await
+    }
+
+    async fn loading(&self, tab: &TabId) -> Result<bool> {
+        self.slot(tab, |slot| match slot {
+            Slot::Live(t) => t.revision.loading(),
             Slot::Unloaded(_) => false,
         })
         .await

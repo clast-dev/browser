@@ -1935,11 +1935,16 @@ mouse, take it too and do not wait for the page; with no history that way they
 are refused with `navigation_failed` and take nothing. `navigate` and `reload`
 take the tab and do not wait for the page either. `navigate` opens only `http`
 and `https` addresses and `about:blank`, and waits up to a second, so that a
-load that fails at once (an unknown host, say) answers `navigation_failed`.
-`stop` stops the loading; like `move` it only continues a drive. Until a
-server answers, Chromium holds back input to the page before, and what is
-sent after that input waits with it. `watched_dialog` answers `opening` during
-that time: send the page no input then. Chromium's screencast stays at CSS size, so at a
+load that fails at once (an unknown host, say) answers `navigation_failed`;
+an address that answers no page (a 204, a download) leaves the page as it was
+and is no failure. `stop` stops the loading; like `move` it only continues a
+drive. Until a server answers, Chromium holds back input to the page before.
+`watched_dialog` answers `opening` during that time: send the page no input
+then. Input that comes anyway, also from a page that starts a load itself
+before `opening` shows it, is dropped and does not wait, so a hand back is
+never held up; a release is still sent. `watched_dialog` also answers
+`loading` until the page has finished loading, as a browser shows its stop
+button. Chromium's screencast stays at CSS size, so at a
 scale above 1 each frame is a screenshot, at most about 15 to 25 a second at
 2×, and a viewport over 1920 CSS px at 2× is scaled down to fit 3840 px. While
 the button is down the stream sends the screencast's 1× frames instead,
