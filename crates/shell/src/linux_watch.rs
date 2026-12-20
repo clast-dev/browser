@@ -17,8 +17,8 @@ use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
-    SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
-    WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
+    SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
+    WindowOptions, WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -58,7 +58,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let endpoint = Endpoint::from_env()?;
     let state_dir = endpoint.state_dir.clone();
-    let tab = Tab(tab);
+    let tab = Tab(strip::canonical(&tab));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -221,6 +221,11 @@ async fn poll_tabs(
                 if updates.is_closed() {
                     return;
                 }
+            }
+            Ok(Err(error)) if error.code() == Some(ErrorCode::UnknownSession) => {
+                // The session is gone: no stale buttons, no more polling.
+                updates.send_if_modified(|current| current.take().is_some());
+                return;
             }
             _ => client = None,
         }
@@ -839,12 +844,6 @@ impl WatchWindow {
                 let tabs = updates.borrow_and_update().clone();
                 if this
                     .update_in(window, |view, _, cx| {
-                        if view.ended.is_none()
-                            && let Some(tabs) = &tabs
-                            && strip::is_gone(tabs, &view.tab.0)
-                        {
-                            view.end(strip::CLOSED.into());
-                        }
                         view.tabs = tabs;
                         cx.notify();
                     })
@@ -1152,11 +1151,11 @@ impl WatchWindow {
                 .flex()
                 .items_center()
                 .overflow_x_scroll()
-                .children(tabs.iter().enumerate().map(|(index, tab)| {
+                .children(tabs.iter().map(|tab| {
                     let watched = tab.id == self.tab.0;
                     let target = tab.clone();
                     div()
-                        .id(("tab", index))
+                        .id(SharedString::from(tab.element_id()))
                         .flex_none()
                         .px_2()
                         .py_0p5()

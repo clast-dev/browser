@@ -1,6 +1,8 @@
 //! The session's open tabs, shown in a strip above the address bar so the
 //! person can choose which one the window watches.
 
+use crate::watched_input::dialogs::visible_char;
+
 /// Longer labels end in an ellipsis.
 const MAX_LABEL: usize = 28;
 
@@ -13,26 +15,39 @@ pub(super) struct StripTab {
 }
 
 impl StripTab {
+    /// Names the button by its tab, not its place in the list, so a press
+    /// stays with the tab it began on when the list changes under it.
+    pub fn element_id(&self) -> String {
+        format!("tab:{}", self.id)
+    }
+
     pub fn new(id: &str, title: &str, url: &str) -> Self {
+        let id = canonical(id);
         Self {
-            id: id.to_owned(),
-            label: label(id, title, url),
+            label: label(&id, title, url),
+            id,
         }
     }
 }
 
+/// The id the tab list uses: the service also accepts `t1@0` for `t1`.
+pub(super) fn canonical(tab: &str) -> String {
+    match tab.rsplit_once('@') {
+        Some((id, epoch)) => match epoch.parse::<u32>() {
+            Ok(0) => id.to_owned(),
+            Ok(n) => format!("{id}@{n}"),
+            Err(_) => tab.to_owned(),
+        },
+        None => tab.to_owned(),
+    }
+}
+
 /// The page's title, else its address, else the tab's id. The title is page
-/// text: control and direction-changing characters go, runs of white space
-/// become one space.
+/// text: control and direction-changing characters become white space, runs
+/// of white space become one space.
 fn label(id: &str, title: &str, url: &str) -> String {
     let clean = |text: &str| {
-        let text: String = text
-            .chars()
-            .filter(|c| {
-                !(c.is_control() && !c.is_whitespace()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-            })
-            .collect();
+        let text: String = text.chars().map(visible_char).collect();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let text = [clean(title), clean(url)]
@@ -49,6 +64,7 @@ fn label(id: &str, title: &str, url: &str) -> String {
 
 /// Whether a tab list the service gave leaves out the watched tab.
 pub(super) fn is_gone(tabs: &[StripTab], watched: &str) -> bool {
+    let watched = canonical(watched);
     !tabs.iter().any(|tab| tab.id == watched)
 }
 
@@ -99,7 +115,11 @@ mod tests {
         let long = label("t1", &"w".repeat(100), "");
         assert_eq!(long.chars().count(), MAX_LABEL);
         assert!(long.ends_with('…'));
-        assert_eq!(label("t1", "a\n\tb\u{0}  c\u{202e}d", ""), "a b cd");
+        assert_eq!(label("t1", "a\n\tb\u{0}  c\u{202e}d", ""), "a b c d");
+        assert_eq!(
+            label("t1", "\u{200f}\u{202e}", "https://a.test/"),
+            "https://a.test/"
+        );
         assert_eq!(
             label("t1", &"é".repeat(MAX_LABEL), ""),
             "é".repeat(MAX_LABEL)
@@ -123,6 +143,29 @@ mod tests {
         assert!(!is_gone(&tabs, "a"));
         assert!(is_gone(&tabs, "b"));
         assert!(is_gone(&[], "a"));
+    }
+
+    #[test]
+    fn an_alias_names_the_same_tab_as_its_id() {
+        assert_eq!(canonical("t1@0"), "t1");
+        assert_eq!(canonical("t1@01"), "t1@1");
+        assert_eq!(canonical("t1@x"), "t1@x");
+        let tabs = vec![StripTab::new("t1@0", "One", "")];
+        assert_eq!(tabs[0].id, "t1");
+        assert!(!is_gone(&tabs, "t1@0"));
+        assert!(!is_gone(&tabs, "t1"));
+    }
+
+    #[test]
+    fn a_button_keeps_its_identity_when_the_list_changes() {
+        let list = |ids: &[&str]| -> Vec<StripTab> {
+            ids.iter().map(|id| StripTab::new(id, id, "")).collect()
+        };
+        let before = list(&["a", "b", "c"]);
+        let after = list(&["b", "c"]);
+        assert_eq!(before[1].element_id(), after[0].element_id());
+        assert_ne!(before[1].element_id(), after[1].element_id());
+        assert_ne!(before[0].element_id(), before[1].element_id());
     }
 
     #[test]
