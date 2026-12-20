@@ -1,31 +1,11 @@
 //! View geometry, text composition, input coalescing and the end of watched tabs.
 
-use std::{io::ErrorKind, ops::Range};
+use std::ops::Range;
 
 use clast_browser_sdk::{DriveInput, Error, ErrorCode};
 
-pub(crate) const SERVICE_STOPPED: &str = "The browser service stopped.";
-
-pub(crate) fn connection_message(error: &Error) -> Option<&'static str> {
-    match error {
-        Error::Rejected(_) => Some("The browser service refused the window's connection."),
-        Error::Io(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            ) =>
-        {
-            Some("Could not connect to the browser service.")
-        }
-        _ => None,
-    }
-}
-
 /// Why the watch of a tab ended, for the person.
 pub(crate) fn ended_message(error: &Error) -> String {
-    if let Some(message) = connection_message(error) {
-        return message.into();
-    }
     match error {
         Error::Service(body) => match body.code {
             ErrorCode::UnknownTab | ErrorCode::TabClosed => "The watched tab closed.".into(),
@@ -338,28 +318,6 @@ mod tests {
         assert_eq!(composer.selected(), 2..2, "the caret at the end");
         composer.commit("日本");
         assert_eq!(composer.selected(), 0..0);
-    }
-
-    #[test]
-    fn a_refused_owner_connection_has_a_plain_message() {
-        let rejected = Error::Rejected(ErrorBody {
-            code: ErrorCode::Unauthorized,
-            message: "invalid token".into(),
-        });
-        for (error, message) in [
-            (
-                rejected,
-                "The browser service refused the window's connection.",
-            ),
-            (
-                Error::Io(ErrorKind::ConnectionRefused.into()),
-                "Could not connect to the browser service.",
-            ),
-        ] {
-            assert_eq!(connection_message(&error), Some(message));
-            assert_eq!(ended_message(&error), message);
-        }
-        assert_eq!(SERVICE_STOPPED, "The browser service stopped.");
     }
 
     #[test]

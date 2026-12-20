@@ -43,7 +43,7 @@ use crate::drive::{
     DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
     page_point, page_point_clamped,
 };
-use crate::watched_input::{Composer, SERVICE_STOPPED, connection_message, ended_message};
+use crate::watched_input::Composer;
 
 /// A frame to draw: the encoded image (PNG or JPEG), the viewport it
 /// shows, in CSS pixels, and the tab's address, when the service said.
@@ -258,7 +258,9 @@ impl Stream {
                         return Ok(None);
                     }
                 }
-                Ok::<_, clast_browser_sdk::Error>(Some(SERVICE_STOPPED.into()))
+                Ok::<_, clast_browser_sdk::Error>(Some(
+                    "The browser service closed the watch.".into(),
+                ))
             };
             // Its own owner connection: closing it hands the tab back.
             let driving = async {
@@ -492,7 +494,7 @@ impl Stream {
             let ended = tokio::select! {
                 _ = stop => return,
                 () = driving => return,
-                ended = stream => ended.unwrap_or_else(|error| Some(ended_message(&error))),
+                ended = stream => ended.unwrap_or_else(|error| Some(crate::watched_input::ended_message(&error))),
             };
             if let Some(message) = ended {
                 let _ = updates
@@ -515,9 +517,6 @@ fn dialog_notice(kind: clast_browser_sdk::DialogKind) -> String {
 }
 
 pub(super) fn drive_failed(error: &clast_browser_sdk::Error) -> String {
-    if let Some(message) = connection_message(error) {
-        return message.into();
-    }
     match error.code() {
         Some(ErrorCode::UnderHumanControl) => "Someone else controls this tab.".into(),
         Some(ErrorCode::Unsupported) => "This tab's browser cannot be driven from here.".into(),
