@@ -3326,6 +3326,7 @@ impl<E: Engine> Service<E> {
         let mut person_closes = None;
         let input = holds::is_input(&op);
         let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
+        let presses = matches!(op, Op::Click { .. } | Op::Pointer { .. });
         if let Some(tab) = tab_of(&mut op) {
             match engine_tab(tab, epoch) {
                 Some(id) => {
@@ -3367,7 +3368,10 @@ impl<E: Engine> Service<E> {
                     // steps included.
                     if mutates || input || runs_steps {
                         let raw = TabId(id.clone());
-                        self.drain_stranded(&ws.id, &client, &context, &raw).await;
+                        let drained = self.drain_stranded(&ws.id, &client, &context, &raw).await;
+                        if presses && let Err(e) = drained {
+                            return (Err(self.failed(fail(e))), restarted);
+                        }
                     }
                     if closes && *access == Access::Host {
                         person_closes = Some(client);
@@ -4038,7 +4042,7 @@ impl<E: Engine> Service<E> {
                     .map_err(fail)?;
                 // Hand back may have happened while the dialog was blocking
                 // a release. The page can take that release now.
-                self.drain_stranded(&entry.id, &client, ws, &tab).await;
+                let _ = self.drain_stranded(&entry.id, &client, ws, &tab).await;
                 Ok(Reply::Done)
             }
             Op::Pointer {
@@ -4778,8 +4782,16 @@ impl<E: Engine> Service<E> {
         if gesture && lock(&self.open).pressed.is_none() {
             return Ok(Reply::Done);
         }
-        self.drain_stranded(&entry.id, &client, ws, &TabId(tab.clone()))
+        let drained = self
+            .drain_stranded(&entry.id, &client, ws, &TabId(tab.clone()))
             .await;
+        let presses = matches!(
+            input,
+            D::Down { .. } | D::Click { .. } | D::RightClick { .. }
+        );
+        if presses {
+            drained.map_err(fail)?;
+        }
         if !driving {
             // Another connection's hold on this tab refuses the drive before
             // anything is handed back.
@@ -4844,10 +4856,7 @@ impl<E: Engine> Service<E> {
             _ => {}
         }
         // A press closes the popup of the one before.
-        if matches!(
-            input,
-            D::Down { .. } | D::Click { .. } | D::RightClick { .. }
-        ) {
+        if presses {
             lock(&self.open).popup = None;
         }
         let hover = matches!(input, D::Move { pressed: false, .. });
@@ -4952,7 +4961,7 @@ impl<E: Engine> Service<E> {
             if dialog.is_none()
                 && let Some(drain) =
                     self.start_stranded_drain(&driven.session, &driven.tab, ws, tab, Some(deadline))
-                && let Ok(Ok(((), Some(url)))) = tokio::time::timeout_at(deadline, drain).await
+                && let Ok(Ok((_, Some(url)))) = tokio::time::timeout_at(deadline, drain).await
             {
                 clast_browser_engine::report_reload(url);
             }
@@ -5006,7 +5015,7 @@ impl<E: Engine> Service<E> {
         let mut open = std::mem::take(&mut *lock(&self.open));
         open.popup = None;
         self.strand(session, client, open);
-        self.drain_stranded(session, client, ws, id).await;
+        let _ = self.drain_stranded(session, client, ws, id).await;
     }
 
     fn strand(&self, session: &str, client: &str, open: Open) {
@@ -5019,19 +5028,26 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// Closes what an earlier hand back of `client` could not.
+    /// Closes what an earlier hand back of `client` could not. Fails while
+    /// the button is still down in the page: a press sent now would be ended
+    /// by the owed release, or drop what the earlier one dragged.
     async fn drain_stranded(
         &self,
         session: &str,
         client: &str,
         ws: &Arc<Ctx<E::Context>>,
         id: &TabId,
-    ) {
-        if let Some(drain) = self.start_stranded_drain(session, client, ws, id, None)
-            && let Ok(((), Some(url))) = drain.await
-        {
+    ) -> Result<(), EngineError> {
+        let Some(drain) = self.start_stranded_drain(session, client, ws, id, None) else {
+            return Ok(());
+        };
+        let Ok((drained, reloaded)) = drain.await else {
+            return Ok(());
+        };
+        if let Some(url) = reloaded {
             clast_browser_engine::report_reload(url);
         }
+        drained
     }
 
     fn start_stranded_drain(
@@ -5041,7 +5057,7 @@ impl<E: Engine> Service<E> {
         ws: &Arc<Ctx<E::Context>>,
         id: &TabId,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<tokio::task::JoinHandle<((), Option<String>)>> {
+    ) -> Option<tokio::task::JoinHandle<(Result<(), EngineError>, Option<String>)>> {
         let key = (session.to_owned(), client.to_owned());
         let cell = lock(&self.stranded).get(&key).cloned()?;
         let (stranded, ws, id) = (self.stranded.clone(), ws.clone(), id.clone());
@@ -5056,10 +5072,11 @@ impl<E: Engine> Service<E> {
                 } else if let Ok(guard) = cell.draining.try_lock() {
                     guard
                 } else {
-                    return;
+                    return Ok(());
                 };
                 let mut record = std::mem::take(&mut *lock(&cell.pending));
-                settle(ws.as_ref(), &id, &mut record, deadline).await;
+                let settled = settle(ws.as_ref(), &id, &mut record, deadline).await;
+                let held = record.pressed.is_some();
                 let mut stranded = lock(&stranded);
                 let mut pending = lock(&cell.pending);
                 record.merge(std::mem::take(&mut *pending));
@@ -5069,6 +5086,7 @@ impl<E: Engine> Service<E> {
                 if *pending == Open::default() && Arc::strong_count(&cell) == 2 {
                     stranded.remove(&key);
                 }
+                if held { settled } else { Ok(()) }
             },
         )))
     }
@@ -7498,13 +7516,14 @@ fn continues(input: &clast_browser_engine::DriveInput) -> bool {
 }
 
 /// Clears each part of the record once its cleanup lands. Leave any work
-/// still owed if a command fails or there is no time to start the next one.
+/// still owed if a command fails, which it returns, or there is no time to
+/// start the next one.
 async fn settle<C: Context>(
     ws: &C,
     id: &TabId,
     open: &mut Open,
     deadline: Option<tokio::time::Instant>,
-) {
+) -> Result<(), EngineError> {
     use clast_browser_engine::DriveInput as D;
     let gone = |e: &EngineError| matches!(e, EngineError::UnknownTab(_) | EngineError::Crashed(_));
     let time_left = || deadline.is_none_or(|end| tokio::time::Instant::now() < end);
@@ -7522,9 +7541,9 @@ async fn settle<C: Context>(
             Ok(_) | Err(EngineError::DialogOpened(_)) => open.composing = false,
             Err(e) if gone(&e) => {
                 *open = Open::default();
-                return;
+                return Ok(());
             }
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
     }
     if let Some(at) = open.pressed
@@ -7539,13 +7558,13 @@ async fn settle<C: Context>(
                 Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = Some(RELEASE_AT),
                 Err(e) if gone(&e) => {
                     *open = Open::default();
-                    return;
+                    return Ok(());
                 }
-                Err(_) => return,
+                Err(e) => return Err(e),
             }
         }
         if !time_left() {
-            return;
+            return Ok(());
         }
         let up = D::Up {
             at: RELEASE_AT,
@@ -7555,18 +7574,19 @@ async fn settle<C: Context>(
             Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = None,
             Err(e) if gone(&e) => {
                 *open = Open::default();
-                return;
+                return Ok(());
             }
-            Err(_) => return,
+            Err(e) => return Err(e),
         }
     }
     if open.scaled && time_left() {
         match ws.drive(id, &D::Scale(1.0)).await {
             Ok(_) => open.scaled = false,
             Err(e) if gone(&e) => *open = Open::default(),
-            Err(_) => {}
+            Err(e) => return Err(e),
         }
     }
+    Ok(())
 }
 
 /// Releases the keys held in `client`'s tab and drops its hold, when `only`

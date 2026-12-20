@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
 use clast_browser_sdk::{
-    Client, DriveInput, ErrorCode, Event, FrameFormat, Popup, Subscription, Tab, Watch, WatchFrame,
+    Client, DriveInput, ErrorCode, Event, FrameFormat, Gesture, Origin, Popup, Subscription, Tab,
+    Unit, Watch, WatchFrame,
 };
 use clast_browser_service::Service;
 
@@ -1035,6 +1036,74 @@ async fn a_disconnect_does_not_drop_a_cleanup_the_page_refused() {
         "{:?}",
         env.log()
     );
+}
+
+/// A person's press in a tab that refuses its release twice, handed back: the
+/// release is still owed, and the next try at it fails too.
+async fn owing_tab(env: &Env) -> Tab {
+    let tab = env
+        .agent()
+        .await
+        .open_tab(Some("http://fixture.test/refuse-twice"))
+        .await
+        .unwrap();
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &tab, down(1.0, 2.0))
+        .await
+        .unwrap();
+    driver.drive_end(&env.session, &tab).await.unwrap();
+    tab
+}
+
+/// Sent anyway, the press would lose its button to the owed release, which
+/// goes out before the drag's next move.
+#[tokio::test]
+async fn a_press_is_refused_while_an_earlier_release_is_still_owed() {
+    let env = start().await;
+    let tab = owing_tab(&env).await;
+    let mut driver = env.owner().await;
+    let refused = driver.drive(&env.session, &tab, down(3.0, 4.0)).await;
+    assert_eq!(code(refused), Some(ErrorCode::Engine), "{:?}", env.log());
+
+    // The page takes the owed release now, so the next drag stays whole.
+    driver
+        .drive(&env.session, &tab, down(5.0, 6.0))
+        .await
+        .unwrap();
+    driver
+        .drive(&env.session, &tab, pressed_move(7.0, 8.0))
+        .await
+        .unwrap();
+    let id = &tab.0;
+    let log = env.lines("drive_");
+    assert_eq!(
+        log[log.len() - 3..],
+        [
+            format!("drive_up {id} -1,-1 0"),
+            format!("drive_down {id} 5,6 1"),
+            format!("drive_move {id} 7,8 true"),
+        ],
+        "{log:?}"
+    );
+    assert!(!log.contains(&format!("drive_down {id} 3,4 1")), "{log:?}");
+}
+
+#[tokio::test]
+async fn an_agents_press_is_refused_while_a_persons_release_is_still_owed() {
+    let env = start().await;
+    let tab = owing_tab(&env).await;
+    let mut agent = env.agent().await;
+    let press = Gesture::Down { x: 3.0, y: 4.0 };
+    let refused = agent
+        .pointer(&tab, "e1", press, Origin::default(), Unit::default())
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::Engine), "{:?}", env.log());
+    // Leaving the page is not a press: the agent is never stuck on it.
+    agent
+        .navigate(&tab, "http://fixture.test/next")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -410,8 +410,8 @@ pub struct FakeContext {
     log: Option<KeyLog>,
     /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
     shows: bool,
-    /// Whether the one refusal of a release ([`FakeContext::drive`]) is used.
-    refused: std::sync::atomic::AtomicBool,
+    /// How many cleanups were refused ([`FakeContext::drive`]).
+    refused: std::sync::atomic::AtomicU8,
     /// The id of the last popup a press answered.
     popups: std::sync::atomic::AtomicU64,
     /// A [`CookieEngine`]'s: its cookies, and its engine's jars.
@@ -601,7 +601,8 @@ impl FakeContext {
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
     /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
     /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
-    /// `scale` 1 it gets. A page whose URL contains `closes-itself` closes
+    /// `scale` 1 it gets, and one with `refuse-twice` the first two. A page
+    /// whose URL contains `closes-itself` closes
     /// once it has the press. With `popups`, a press on a tab whose URL
     /// contains `select` answers [`fake_select`] with the next id;
     /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
@@ -611,26 +612,29 @@ impl FakeContext {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
-        let (refuses, select, closes) = self.with_page(tab, |page| {
+        let (refusals, select, closes) = self.with_page(tab, |page| {
             let url = &page.history[page.index].0;
             let has = |marker| url.contains(marker);
-            (has("refuse-once"), has("select"), has("closes-itself"))
+            let refusals = match () {
+                () if has("refuse-once") => 1,
+                () if has("refuse-twice") => 2,
+                () => 0,
+            };
+            (refusals, has("select"), has("closes-itself"))
         })?;
-        // A tab whose URL contains `refuse-once` refuses the first cleanup
-        // release or density restore it is sent, as a page behind a dialog
-        // does.
-        if refuses
-            && (matches!(input, DriveInput::Up { count: 0, .. })
-                || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
-            && !self
-                .refused
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        // Such a tab refuses the first cleanup releases or density restores
+        // it is sent, as a page behind a dialog does.
+        if (matches!(input, DriveInput::Up { count: 0, .. })
+            || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
+            && self.refused.load(std::sync::atomic::Ordering::Relaxed) < refusals
         {
-            return Err(EngineError::Engine("refused once".into()));
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(EngineError::Engine("cleanup refused".into()));
         }
         // That tab's cleanup release takes its time, so a test can tell
         // whether other input waits for it.
-        if refuses && matches!(input, DriveInput::Up { count: 0, .. }) {
+        if refusals > 0 && matches!(input, DriveInput::Up { count: 0, .. }) {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         if let DriveInput::Choose {
