@@ -97,7 +97,10 @@ pub(crate) struct OpenPopup(Option<u64>);
 impl OpenPopup {
     /// Before `input` goes to the page: a press closes the popup.
     pub(crate) fn sending(&mut self, input: &DriveInput) {
-        if matches!(input, DriveInput::Click { .. } | DriveInput::Down { .. }) {
+        if matches!(
+            input,
+            DriveInput::Click { .. } | DriveInput::Down { .. } | DriveInput::RightClick { .. }
+        ) {
             self.0 = None;
         }
     }

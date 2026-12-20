@@ -718,6 +718,33 @@ async fn right_click_reaches_only_the_driver_and_leaves_no_button_to_release() {
 }
 
 #[tokio::test]
+async fn a_press_in_a_tab_that_closed_itself_does_not_block_the_next_tabs_right_click() {
+    let env = start().await;
+    let mut agent = env.agent().await;
+    let closing = agent
+        .open_tab(Some("http://fixture.test/closes-itself"))
+        .await
+        .unwrap();
+    let mut driver = env.owner().await;
+    driver
+        .drive(&env.session, &closing, down(10.0, 20.0))
+        .await
+        .unwrap();
+    let gone = driver.watched_dialog(&env.session, &closing).await;
+    assert_eq!(code(gone), Some(ErrorCode::UnknownTab));
+    driver.drive_end(&env.session, &closing).await.ok();
+    drop(driver);
+
+    let click = DriveInput::RightClick { x: 30.0, y: 40.0 };
+    env.owner()
+        .await
+        .drive(&env.session, &env.tab, click)
+        .await
+        .unwrap();
+    assert_eq!(env.lines("drive_right_click").len(), 1, "{:?}", env.log());
+}
+
+#[tokio::test]
 async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers_a_cursor() {
     let env = start().await;
     let (mut driver, mut events) = (env.owner().await, env.events().await);
