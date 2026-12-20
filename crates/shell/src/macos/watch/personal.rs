@@ -435,6 +435,7 @@ fn engine_input(input: &DriveInput) -> Result<EngineInput, String> {
             at: [*x, *y],
             count: *count,
         },
+        DriveInput::RightClick { x, y } => EngineInput::RightClick { at: [*x, *y] },
         DriveInput::Down { x, y, count } => EngineInput::Down {
             at: [*x, *y],
             count: *count,

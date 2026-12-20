@@ -4820,6 +4820,9 @@ impl<E: Engine> Service<E> {
             D::Text(_) => Some(false),
             _ => None,
         };
+        if matches!(input, D::RightClick { .. }) && lock(&self.open).pressed.is_some() {
+            return Ok(Reply::Done);
+        }
         // A pick reaches only the popup this drive's last press opened: not
         // one an earlier driver left, nor one a newer press replaced.
         if let D::Choose { popup, .. } | D::Color { popup, .. } = &input
@@ -4841,7 +4844,10 @@ impl<E: Engine> Service<E> {
             _ => {}
         }
         // A press closes the popup of the one before.
-        if matches!(input, D::Down { .. } | D::Click { .. }) {
+        if matches!(
+            input,
+            D::Down { .. } | D::Click { .. } | D::RightClick { .. }
+        ) {
             lock(&self.open).popup = None;
         }
         let hover = matches!(input, D::Move { pressed: false, .. });
@@ -4908,6 +4914,7 @@ impl<E: Engine> Service<E> {
             return Ok(Reply::WatchedDialog {
                 dialog: current().await?,
                 driving: false,
+                right_click: true,
             });
         }
         let _driving = self.driving.lock().await;
@@ -4950,7 +4957,11 @@ impl<E: Engine> Service<E> {
                 clast_browser_engine::report_reload(url);
             }
         }
-        Ok(Reply::WatchedDialog { dialog, driving })
+        Ok(Reply::WatchedDialog {
+            dialog,
+            driving,
+            right_click: true,
+        })
     }
 
     /// Hands back the tab `driven` names, when its connection still holds
@@ -4975,6 +4986,9 @@ impl<E: Engine> Service<E> {
             let owner = Some((driven.conn, held));
             hand_back(&entry, live, driven.tab.clone(), disconnected, owner).await?;
         }
+        // Settled above, or gone with its tab or browser. The next drive
+        // must not read what is left of the record as its own.
+        *lock(&self.open) = Open::default();
         self.forget_drive(driven);
         Ok(())
     }
@@ -7733,6 +7747,7 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
             at: [*x, *y],
             count: *count,
         },
+        DriveInput::RightClick { x, y } => D::RightClick { at: [*x, *y] },
         DriveInput::Wheel {
             x,
             y,

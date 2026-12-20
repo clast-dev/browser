@@ -502,6 +502,15 @@ impl Page {
 }
 
 impl FakeContext {
+    fn remove_tab(&self, tab: &TabId, reason: CloseReason) -> Result<()> {
+        self.with_tab(tab, |tabs, i| {
+            tabs.remove(i);
+            self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
+        })?;
+        self.emit(tab, TabEventKind::Closed);
+        Ok(())
+    }
+
     fn emit(&self, tab: &TabId, kind: TabEventKind) {
         let tab = tab.clone();
         let _ = self.events.send(TabEvent { tab, kind });
@@ -592,7 +601,8 @@ impl FakeContext {
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
     /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
     /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
-    /// `scale` 1 it gets. With `popups`, a press on a tab whose URL
+    /// `scale` 1 it gets. A page whose URL contains `closes-itself` closes
+    /// once it has the press. With `popups`, a press on a tab whose URL
     /// contains `select` answers [`fake_select`] with the next id;
     /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
     /// <value>` log a pick, and a choose of index 2 or beyond is not
@@ -601,9 +611,10 @@ impl FakeContext {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
         }
-        let (refuses, select) = self.with_page(tab, |page| {
+        let (refuses, select, closes) = self.with_page(tab, |page| {
             let url = &page.history[page.index].0;
-            (url.contains("refuse-once"), url.contains("select"))
+            let has = |marker| url.contains(marker);
+            (has("refuse-once"), has("select"), has("closes-itself"))
         })?;
         // A tab whose URL contains `refuse-once` refuses the first cleanup
         // release or density restore it is sent, as a page behind a dialog
@@ -635,6 +646,9 @@ impl FakeContext {
         let line = match input {
             DriveInput::Click { at, count } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
+            }
+            DriveInput::RightClick { at } => {
+                format!("drive_right_click {} {},{}", tab.0, at[0], at[1])
             }
             DriveInput::Wheel(at, delta) => format!(
                 "drive_wheel {} {},{} {},{}",
@@ -684,6 +698,9 @@ impl FakeContext {
             DriveInput::Forward => format!("drive_forward {}", tab.0),
         };
         self.log(line);
+        if closes && matches!(input, DriveInput::Down { .. }) {
+            self.remove_tab(tab, CloseReason::Page)?;
+        }
         Ok(driven)
     }
 }
@@ -809,13 +826,7 @@ impl Context for FakeContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
-        self.with_tab(tab, |tabs, i| {
-            tabs.remove(i);
-            self.lifecycle
-                .emit(tab, TabLifecycleEvent::Closed(CloseReason::Client));
-        })?;
-        self.emit(tab, TabEventKind::Closed);
-        Ok(())
+        self.remove_tab(tab, CloseReason::Client)
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {

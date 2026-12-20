@@ -3479,6 +3479,9 @@ pub enum DriveInput {
         #[serde(default = "one_click")]
         count: u8,
     },
+    /// Presses and releases the right button there. Ignored during a
+    /// left-button gesture.
+    RightClick { x: f64, y: f64 },
     /// Scrolls the wheel there by the deltas, in CSS pixels.
     Wheel {
         x: f64,
@@ -3717,6 +3720,7 @@ impl DriveInput {
             ),
             DriveInput::Scale { .. } => Ok(()),
             DriveInput::Click { x, y, .. }
+            | DriveInput::RightClick { x, y }
             | DriveInput::Down { x, y, .. }
             | DriveInput::Move { x, y, .. }
             | DriveInput::Up { x, y, .. } => point(*x, *y),
@@ -4138,6 +4142,9 @@ pub enum Reply {
         dialog: Option<WatchedDialog>,
         /// Whether this connection currently drives the tab.
         driving: bool,
+        /// Whether the service understands the `right_click` drive input.
+        #[serde(default)]
+        right_click: bool,
     },
     Screenshot {
         png_base64: String,
@@ -5346,6 +5353,48 @@ mod tests {
         for bad in [0.0, 0.5, 4.5, f64::NAN, f64::INFINITY] {
             assert!(DriveInput::Scale { scale: bad }.check().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn right_click_has_its_own_kind_and_needs_a_finite_point() {
+        let json = serde_json::json!({ "kind": "right_click", "x": 1.0, "y": 2.0 });
+        let click = DriveInput::RightClick { x: 1.0, y: 2.0 };
+        assert_eq!(
+            serde_json::from_value::<DriveInput>(json.clone()).unwrap(),
+            click
+        );
+        assert_eq!(serde_json::to_value(&click).unwrap(), json);
+        assert_eq!(click.check(), Ok(()));
+        assert!(
+            DriveInput::RightClick {
+                x: 1.0,
+                y: f64::INFINITY
+            }
+            .check()
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<DriveInput>(
+                serde_json::json!({ "kind": "right_click", "x": 1.0 })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<DriveInput>(
+                serde_json::json!({ "kind": "right_click", "x": 1.0, "y": 2.0, "count": 2 })
+            )
+            .is_err()
+        );
+        let old_reply =
+            serde_json::json!({ "kind": "watched_dialog", "dialog": null, "driving": true });
+        assert!(matches!(
+            serde_json::from_value::<Reply>(old_reply).unwrap(),
+            Reply::WatchedDialog {
+                driving: true,
+                right_click: false,
+                ..
+            }
+        ));
     }
 
     #[test]

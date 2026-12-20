@@ -644,6 +644,10 @@ pub enum DriveInput {
         at: [f64; 2],
         count: u8,
     },
+    /// Presses and releases the right button once.
+    RightClick {
+        at: [f64; 2],
+    },
     /// The point, then the wheel's `[x, y]` deltas in CSS pixels.
     Wheel([f64; 2], [f64; 2]),
     /// Presses the left button and leaves it down until [`DriveInput::Up`]
