@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland"] }
+
 [target.'cfg(unix)'.dependencies]
 clast-browser-avatar.workspace = true
 clast-browser-cursor.workspace = true

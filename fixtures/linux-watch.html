@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="UTF-8">
+<title>Watched tab fixture</title>
+<style>
+  body { margin: 0; color: #172d4c; background: #e8f0fc; font: 20px system-ui, sans-serif; }
+  header { box-sizing: border-box; position: sticky; top: 0; height: 190px; padding: 18px 24px;
+    background: #ffffff; border-bottom: 2px solid #264a78; z-index: 1; }
+  h1 { font-size: 24px; margin: 0 0 12px; }
+  input, button { font: inherit; margin: 4px; padding: 4px; }
+  input { width: 240px; }
+  button { cursor: pointer; }
+  output { display: block; margin-top: 12px; }
+  #marker { position: absolute; top: 20px; right: 24px; width: 48px; height: 48px; background: #e93025; }
+  section { height: 440px; padding: 16px 24px; box-sizing: border-box; }
+  section:nth-child(even) { background: #c4d9f9; }
+  #rows { background: repeating-linear-gradient(#ebf4ff 0 34px, #b7d5ff 34px 68px); }
+</style>
+<header>
+  <h1>Watched tab fixture</h1>
+  <label>Message <input id="message" autocomplete="off"></label>
+  <button id="save">Save message</button>
+  <button id="animate">Animate marker</button>
+  <div id="marker"></div>
+  <output id="saved">Saved: —</output>
+  <output id="geometry"></output>
+</header>
+<main id="rows"></main>
+<script>
+  const marker = document.querySelector('#marker');
+  const message = document.querySelector('#message');
+  const saved = document.querySelector('#saved');
+  const geometry = document.querySelector('#geometry');
+  const rows = document.querySelector('#rows');
+  let animated = false;
+  let typed = 0;
+  let frame = 0;
+
+  for (let index = 1; index <= 36; index++) {
+    const row = document.createElement('section');
+    row.textContent = `Section ${index}`;
+    rows.append(row);
+  }
+
+  function showGeometry() {
+    geometry.textContent = `Viewport ${innerWidth} × ${innerHeight} · scroll ${Math.round(scrollY)}`;
+  }
+
+  function markerColor(value) {
+    const red = 45 + value % 10 * 20;
+    const green = 45 + Math.floor(value / 10) % 10 * 20;
+    const blue = 45 + Math.floor(value / 100) % 10 * 20;
+    marker.style.backgroundColor = `rgb(${red}, ${green}, ${blue})`;
+  }
+
+  message.addEventListener('input', () => {
+    typed += 1;
+    marker.style.backgroundColor = typed % 2 ? '#1563e9' : '#e93025';
+  });
+  document.querySelector('#save').addEventListener('click', () => {
+    saved.textContent = `Saved: ${message.value}`;
+  });
+  document.querySelector('#animate').addEventListener('click', () => {
+    animated = !animated;
+    if (animated) requestAnimationFrame(animate);
+  });
+
+  function animate() {
+    if (!animated) return;
+    markerColor(frame++);
+    requestAnimationFrame(animate);
+  }
+
+  addEventListener('resize', showGeometry);
+  addEventListener('scroll', () => {
+    showGeometry();
+    if (!animated) markerColor(Math.round(scrollY));
+  });
+  showGeometry();
+</script>
+</html>

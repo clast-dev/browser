@@ -26,3 +26,16 @@ merging, including changes from dependency updates.
 | Choose what starts at login | Open Settings → Service in `Clast Browser.app` | The chosen button stays selected after a logout and login, and only that choice runs | `login::tests` | On a Mac (a VM works), pick each choice, log out and in, and check the processes, the menu bar and Settings | `crates/shell/src/login.rs`, `crates/shell/src/macos/login.rs`, `scripts/mac-app.sh` |
 | Resize the browser's own controls | Settings → Appearance, or ⌃⌘+ and ⌃⌘− | Sidebar, tabs, toolbar and Settings are legible and unclipped at 80% and 150%, pages keep their size, and the choice survives a restart | `interface_size_scales_the_chrome_and_survives_a_relaunch`, `interface_size_survives_a_relaunch` | On a Mac, capture the tabs, the address suggestions and every Settings section at 80% and 150%, then restart the app | `crates/shell/src/macos/theme.rs`, `crates/shell/src/macos/sidebar.rs`, `crates/shell/src/macos/settings.rs`, `crates/shell/src/macos/address_suggestions.rs`, `crates/shell/src/macos/sidebar_hint.rs`, `crates/shell/src/macos/annotation.rs` |
 | Judge the agent cursor's look | Open Settings → Agent cursor | Four sample pages each repeat an action, and moving a slider shows its effect at once | `cursor_preview::tests` | Use `-- window settings_view` to see the pages play, park a cursor with a click, pause and resume. Check the narrowest window, the largest cursor and Reduce Motion | `crates/shell/src/cursor_preview.rs`, `crates/shell/src/macos/settings/preview.rs`, `crates/shell/assets/cursor-preview/` |
+
+## Linux watched-tab spike
+
+Serve `fixtures/` on loopback. Open `linux-watch.html` in a Chromium workspace
+using an agent client. Get the session ID from `clast-browser sessions list`
+and keep the tab ID returned by the agent. From a Wayland session, run
+`cargo run --locked -p clast-browser-shell --bin linux-watch -- SESSION TAB`.
+The window uses the same service and state directory as the agent.
+
+| Journey | Success signal | Paths |
+| --- | --- | --- |
+| Watch and resize | The frame fits both window sizes. The tab keeps its CSS viewport, and clicking the scaled field and button works at each size. | `crates/shell/src/linux_watch.rs`, `crates/shell/src/watched_input.rs`, `fixtures/linux-watch.html` |
+| Take control and hand back | The agent can edit before takeover. After Take control, a fresh agent edit gets `under_human_control`. Type, click Save message and scroll in the window. After Hand back, the same agent sees the saved message and edits the same tab again. | `crates/shell/src/linux_watch.rs`, `fixtures/linux-watch.html` |
