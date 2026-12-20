@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::Duration;
 
@@ -86,11 +86,14 @@ type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>
 /// another document is on its way.
 type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 
+/// The loader of the document the main frame waits for, if it waits.
+type Opening = Arc<Mutex<Option<String>>>;
+
 struct Tracked {
     /// The main frame's id: the target's.
     main: String,
     revision: Arc<AtomicU64>,
-    opening: Arc<AtomicBool>,
+    opening: Opening,
     dialog: watch::Sender<Option<Shown>>,
     passwords: Arc<Mutex<Passwords>>,
 }
@@ -253,7 +256,7 @@ impl Cdp {
     ) -> Revision {
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
-        let opening = Arc::new(AtomicBool::new(false));
+        let opening = Opening::default();
         let tracked = Tracked {
             main: main.to_owned(),
             revision: value.clone(),
@@ -291,7 +294,7 @@ impl Cdp {
 
 pub struct Revision {
     value: Arc<AtomicU64>,
-    opening: Arc<AtomicBool>,
+    opening: Opening,
     shown: watch::Receiver<Option<Shown>>,
     session: String,
     revisions: Revisions,
@@ -305,7 +308,7 @@ impl Revision {
     /// Whether the main frame is loading another document that has not
     /// replaced this one yet.
     pub fn opening(&self) -> bool {
-        self.opening.load(Ordering::Relaxed)
+        lock(&self.opening).is_some()
     }
 
     /// The session's open dialog now, and every change of it. Set when
@@ -715,7 +718,12 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(session)
             {
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
-                tracked.opening.store(false, Ordering::Relaxed);
+                // An earlier load that commits now ends no later one.
+                let loader = frame.get("loaderId").and_then(Value::as_str);
+                let mut opening = lock(&tracked.opening);
+                if loader.is_none() || opening.as_deref() == loader {
+                    *opening = None;
+                }
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
             }
@@ -731,7 +739,7 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(ended)
             {
                 tracked.dialog.send_replace(None);
-                tracked.opening.store(false, Ordering::Relaxed);
+                *lock(&tracked.opening) = None;
             }
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
@@ -741,12 +749,13 @@ fn read_loop(
                     "Page.frameStartedNavigating" if in_main => {
                         let kind = params["navigationType"].as_str();
                         if !matches!(kind, Some("sameDocument" | "historySameDocument")) {
-                            tracked.opening.store(true, Ordering::Relaxed);
+                            let loader = params["loaderId"].as_str().unwrap_or_default();
+                            *lock(&tracked.opening) = Some(loader.to_owned());
                         }
                     }
                     // Stopped, or the answer was no page.
                     "Page.frameStoppedLoading" if in_main => {
-                        tracked.opening.store(false, Ordering::Relaxed);
+                        *lock(&tracked.opening) = None;
                     }
                     "Page.javascriptDialogOpening" => {
                         next_dialog += 1;
@@ -1195,7 +1204,7 @@ mod tests {
         let start = |frame: &str, kind: &str| {
             after(
                 "Page.frameStartedNavigating",
-                json!({"frameId": frame, "navigationType": kind}),
+                json!({"frameId": frame, "navigationType": kind, "loaderId": "L2"}),
             )
         };
         let stop = |frame: &str| after("Page.frameStoppedLoading", json!({"frameId": frame}));
@@ -1210,7 +1219,11 @@ mod tests {
         start("T", "differentDocument");
         let child = json!({"frame": {"parentId": "T"}});
         assert!(after("Page.frameNavigated", child));
-        assert!(!after("Page.frameNavigated", json!({"frame": {"id": "T"}})));
+        // A reload sent just before commits after this load started.
+        let earlier = json!({"frame": {"id": "T", "loaderId": "L1"}});
+        assert!(after("Page.frameNavigated", earlier));
+        let this = json!({"frame": {"id": "T", "loaderId": "L2"}});
+        assert!(!after("Page.frameNavigated", this));
         start("T", "reload");
         assert!(!after("Inspector.targetCrashed", json!({})));
     }
