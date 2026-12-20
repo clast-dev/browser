@@ -95,6 +95,7 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
 use crate::sleep::IdleTabs;
+use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
     PickerState, Session, SessionEvent, interface_size, sidebar_collapsed, sidebar_width,
@@ -751,7 +752,11 @@ async fn drive(
         }
         Ok(None) => None,
         Err(error) => {
-            let _ = updates.send(Update::Disconnected(error.to_string())).await;
+            let message = match error {
+                ActionError::Sdk(error) => disconnect_message(&error),
+                error => error.to_string(),
+            };
+            let _ = updates.send(Update::Disconnected(message)).await;
             None
         }
     }

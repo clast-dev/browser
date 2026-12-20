@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    io::ErrorKind,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -32,7 +31,8 @@ use crate::watched_input::dialogs::{
     prompt_for, visible_char,
 };
 use crate::watched_input::{
-    Composer, PageCursor, ended_message, merge, page_point, page_point_clamped,
+    Composer, PageCursor, SERVICE_STOPPED, connection_message, ended_message, merge, page_point,
+    page_point_clamped,
 };
 
 const BAR: Pixels = px(42.0);
@@ -183,27 +183,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     result.replace(Ok(()))
 }
 
-const SERVICE_STOPPED: &str = "The browser service stopped.";
-
-fn connection_message(error: &Error) -> Option<&'static str> {
-    match error {
-        Error::Rejected(_) => Some("The browser service refused the window's connection."),
-        Error::Io(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            ) =>
-        {
-            Some("Could not connect to the browser service.")
-        }
-        _ => None,
-    }
-}
-
-fn watch_ended(error: &Error) -> String {
-    connection_message(error).map_or_else(|| ended_message(error), str::to_owned)
-}
-
 #[derive(Clone)]
 struct Frame {
     image: Arc<RenderImage>,
@@ -233,11 +212,11 @@ async fn read_frames(
                 // Chromium cannot take a first frame while a dialog blocks
                 // the page. The control connection can show and answer it.
                 Err(error) if is_dialog_open(&error) => tokio::time::sleep(DIALOG_POLL).await,
-                Err(error) => return Err(watch_ended(&error)),
+                Err(error) => return Err(ended_message(&error)),
             }
         };
         let mut bad = 0;
-        while let Some(frame) = watch.next().await.map_err(|error| watch_ended(&error))? {
+        while let Some(frame) = watch.next().await.map_err(|error| ended_message(&error))? {
             let format = match frame.format {
                 FrameFormat::Jpeg => ImageFormat::Jpeg,
                 FrameFormat::Png => ImageFormat::Png,
@@ -1607,7 +1586,6 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clast_browser_sdk::ErrorBody;
 
     #[test]
     fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {
@@ -1759,26 +1737,5 @@ mod tests {
             Some("neu")
         );
         assert_eq!(copied_text(cut, false, ""), None, "an older copy");
-    }
-
-    #[test]
-    fn a_refused_owner_connection_has_a_plain_message() {
-        let rejected = Error::Rejected(ErrorBody {
-            code: ErrorCode::Unauthorized,
-            message: "invalid token".into(),
-        });
-        for (error, message) in [
-            (
-                rejected,
-                "The browser service refused the window's connection.",
-            ),
-            (
-                Error::Io(ErrorKind::ConnectionRefused.into()),
-                "Could not connect to the browser service.",
-            ),
-        ] {
-            assert_eq!(connection_message(&error), Some(message));
-            assert_eq!(watch_ended(&error), message);
-        }
     }
 }

@@ -3,9 +3,41 @@
 use std::ops::Range;
 
 use clast_browser_sdk::{DriveInput, Error, ErrorCode};
+use std::io::ErrorKind;
+
+/// The service went away under a window connected to it.
+pub(crate) const SERVICE_STOPPED: &str = "The browser service stopped.";
+
+/// Why there is no owner connection to the service, for the person.
+pub(crate) fn connection_message(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Rejected(_) => Some("The browser service refused the window's connection."),
+        Error::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound
+            ) =>
+        {
+            Some("Could not connect to the browser service.")
+        }
+        _ => None,
+    }
+}
+
+/// Why the window lost its own connection to the service, for the person.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn disconnect_message(error: &Error) -> String {
+    match error {
+        Error::Protocol(message) => message.clone(),
+        _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
+    }
+}
 
 /// Why the watch of a tab ended, for the person.
 pub(crate) fn ended_message(error: &Error) -> String {
+    if let Some(message) = connection_message(error) {
+        return message.into();
+    }
     match error {
         Error::Service(body) => match body.code {
             ErrorCode::UnknownTab | ErrorCode::TabClosed => "The watched tab closed.".into(),
@@ -748,6 +780,30 @@ mod tests {
         assert_eq!(composer.selected(), 2..2, "the caret at the end");
         composer.commit("日本");
         assert_eq!(composer.selected(), 0..0);
+    }
+
+    #[test]
+    fn a_refused_owner_connection_has_a_plain_message() {
+        let rejected = Error::Rejected(ErrorBody {
+            code: ErrorCode::Unauthorized,
+            message: "invalid token".into(),
+        });
+        for (error, message) in [
+            (
+                rejected,
+                "The browser service refused the window's connection.",
+            ),
+            (
+                Error::Io(ErrorKind::ConnectionRefused.into()),
+                "Could not connect to the browser service.",
+            ),
+        ] {
+            assert_eq!(connection_message(&error), Some(message));
+            assert_eq!(ended_message(&error), message);
+            assert_eq!(disconnect_message(&error), message);
+        }
+        let stopped = Error::Protocol(SERVICE_STOPPED.into());
+        assert_eq!(disconnect_message(&stopped), "The browser service stopped.");
     }
 
     #[test]
