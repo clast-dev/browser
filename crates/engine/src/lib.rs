@@ -709,6 +709,13 @@ pub enum DriveInput {
     Back,
     /// Goes to the next history entry, as [`DriveInput::Back`].
     Forward,
+    /// Loads the URL. Fails with `NavigationFailed` if that shows at once;
+    /// a slower load is not waited for.
+    Navigate(String),
+    /// Loads the page again without waiting for it.
+    Reload,
+    /// Stops the page's loading.
+    Stop,
 }
 
 /// What [`Context::drive`] answers besides landing.
@@ -1814,6 +1821,13 @@ pub trait Context: Send + Sync + 'static {
     fn dialog(&self, tab: &TabId) -> impl Future<Output = Result<Option<Dialog>>> + Send {
         let _ = tab;
         async { Ok(None) }
+    }
+
+    /// Whether the tab is loading another document that has not replaced its
+    /// page yet. An engine that does not know says it is not.
+    fn opening(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = tab;
+        async { Ok(false) }
     }
 
     /// The open dialog and its identity for a watched-tab driver.

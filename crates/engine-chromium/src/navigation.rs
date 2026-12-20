@@ -8,6 +8,10 @@ use tokio::sync::broadcast::error::RecvError;
 use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo, str_field};
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long a person's address bar waits to hear that a load failed.
+/// Chromium answers `Page.navigate` only once the server has, so waiting
+/// longer would hold back their next input.
+const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 const LOAD_STOPPED: &str = "load stopped";
 
 /// The error of a load that [`Shared::stop_tab`] ended.
@@ -157,6 +161,34 @@ impl Shared {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 gone => return gone.map(drop),
+            }
+        }
+    }
+
+    /// Starts a person's load of `url`, as [`Shared::step_history`] starts
+    /// their move through the history.
+    pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
+        let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
+        let Ok(reply) = tokio::time::timeout(QUICK_FAILURE, go).await else {
+            return Ok(());
+        };
+        match reply?.get("errorText").and_then(Value::as_str) {
+            None => Ok(()),
+            Some(error) => Err(EngineError::NavigationFailed(format!("{url}: {error}"))),
+        }
+    }
+
+    /// Sends a command that replaces the page, again while an earlier one
+    /// is still swapping it, as in [`Shared::history`].
+    pub(super) async fn leave_page(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
+        let mut tries = 0;
+        loop {
+            match self.call(tab, method, params.clone()).await {
+                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                reply => return reply,
             }
         }
     }

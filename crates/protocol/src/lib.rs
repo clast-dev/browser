@@ -3584,6 +3584,17 @@ pub enum DriveInput {
     Back,
     /// Goes to the next history entry, as [`DriveInput::Back`].
     Forward,
+    /// Loads `url`, an HTTP or HTTPS address or `about:blank`, as an
+    /// address bar does. Takes the tab like a click. A load that fails at
+    /// once, for an unknown host say, is [`ErrorCode::NavigationFailed`]; a
+    /// slower one is not waited for, and the [`Op::Watch`] shows its end.
+    Navigate { url: String },
+    /// Loads the page again, without waiting for it. Takes the tab like a
+    /// click.
+    Reload,
+    /// Stops the page's loading, as a browser's stop button does. Like
+    /// `move`, it only continues a drive and never takes the tab.
+    Stop,
 }
 
 /// A native control the page would have opened for a person's press
@@ -3634,6 +3645,17 @@ pub struct PopupOption {
     /// The label of the `<optgroup>` it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+}
+
+/// Whether a person's address bar may open `url`: a page of the web, not a
+/// local file, a script or a page of the browser itself.
+fn is_page_address(url: &str) -> bool {
+    url == "about:blank"
+        || url.split_once("://").is_some_and(|(scheme, rest)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.is_empty()
+                && !rest.starts_with(['/', '?', '#', ':', '@'])
+        })
 }
 
 /// Whether `value` is a color input's value, `#rrggbb`.
@@ -3743,13 +3765,19 @@ impl DriveInput {
             DriveInput::Color { value, .. } if !is_hex_color(value) => {
                 Err(format!("a color is #rrggbb, not {value:?}"))
             }
+            DriveInput::Navigate { url } if !is_page_address(url) => {
+                Err("a drive opens an http or https address or about:blank".to_owned())
+            }
             DriveInput::Compose { .. }
+            | DriveInput::Navigate { .. }
             | DriveInput::Paste { .. }
             | DriveInput::Copy { .. }
             | DriveInput::Choose { .. }
             | DriveInput::Color { .. }
             | DriveInput::Back
-            | DriveInput::Forward => Ok(()),
+            | DriveInput::Forward
+            | DriveInput::Reload
+            | DriveInput::Stop => Ok(()),
         }
     }
 }
@@ -4145,6 +4173,10 @@ pub enum Reply {
         /// Whether the service understands the `right_click` drive input.
         #[serde(default)]
         right_click: bool,
+        /// Whether the tab is loading another page that has not replaced
+        /// this one yet. Chromium holds back input to this one meanwhile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        opening: bool,
     },
     Screenshot {
         png_base64: String,
@@ -5356,6 +5388,37 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_opens_only_pages_of_the_web() {
+        let open = |url: &str| -> DriveInput {
+            serde_json::from_value(serde_json::json!({ "kind": "navigate", "url": url })).unwrap()
+        };
+        for good in [
+            "http://localhost:3000/a",
+            "HTTPS://example.com",
+            "about:blank",
+        ] {
+            assert_eq!(open(good).check(), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "javascript://http://a/",
+            "data:text/html,x",
+            "chrome://settings",
+            "about:config",
+            "https:example.com",
+            "https://",
+            "http:///path",
+            "https://:443/",
+            "https://@/",
+        ] {
+            assert!(open(bad).check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn right_click_has_its_own_kind_and_needs_a_finite_point() {
         let json = serde_json::json!({ "kind": "right_click", "x": 1.0, "y": 2.0 });
         let click = DriveInput::RightClick { x: 1.0, y: 2.0 };
@@ -5392,6 +5455,7 @@ mod tests {
             Reply::WatchedDialog {
                 driving: true,
                 right_click: false,
+                opening: false,
                 ..
             }
         ));

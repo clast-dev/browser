@@ -700,6 +700,9 @@ impl FakeContext {
             }
             DriveInput::Back => format!("drive_back {}", tab.0),
             DriveInput::Forward => format!("drive_forward {}", tab.0),
+            DriveInput::Navigate(url) => format!("drive_navigate {} {url}", tab.0),
+            DriveInput::Reload => format!("drive_reload {}", tab.0),
+            DriveInput::Stop => format!("drive_stop {}", tab.0),
         };
         self.log(line);
         if closes && matches!(input, DriveInput::Down { .. }) {
@@ -1127,6 +1130,20 @@ impl Context for FakeContext {
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
         self.with_page(tab, |page| page.dialog.clone())
+    }
+
+    /// A tab sent to an address that contains `never` waits for it until it
+    /// is sent elsewhere or stopped.
+    async fn opening(&self, tab: &TabId) -> Result<bool> {
+        let Some(log) = &self.log else {
+            return Ok(false);
+        };
+        let lines = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prefixes = ["drive_navigate", "drive_stop"].map(|op| format!("{op} {}", tab.0));
+        let last = lines
+            .iter()
+            .rfind(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)));
+        Ok(last.is_some_and(|line| line.contains("never")))
     }
 
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {

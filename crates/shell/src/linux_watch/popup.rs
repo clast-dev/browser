@@ -132,6 +132,7 @@ impl WatchWindow {
                     if !empty
                         && frame.revision == self.input_revision.get()
                         && self.pending.is_none()
+                        && self.address_bar.edit().is_none()
                         && self.ended.is_none() =>
                 {
                     self.composer.cancel();
@@ -151,7 +152,7 @@ impl WatchWindow {
         }
     }
 
-    fn close_popup(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_popup(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.popup.take() {
             self.release_popup(open.id);
             cx.notify();

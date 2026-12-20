@@ -2043,7 +2043,7 @@ impl Shared {
             .clone();
         let revision = self
             .cdp
-            .track_revision(&session, initial_revision, passwords);
+            .track_revision(&session, target, initial_revision, passwords);
         // Subscribed before the domains are enabled, so no early event is lost.
         let recorder = tokio::spawn(evidence::record(
             self.cdp.subscribe(),
@@ -3548,6 +3548,11 @@ impl ChromiumContext {
                 };
                 self.step_history(&tab, offset).await?;
             }
+            DriveInput::Navigate(url) => self.start_load(&tab, url).await?,
+            DriveInput::Reload => {
+                self.leave_page(&tab, "Page.reload", json!({})).await?;
+            }
+            DriveInput::Stop => self.stop_tab(Some(&tab), &tab.loading).await?,
             DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
             DriveInput::Copy { cut } => {
                 let context = self.isolated_world(&tab).await?;
@@ -4637,6 +4642,14 @@ impl Context for ChromiumContext {
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
         Ok(self.identified_dialog(tab).await?.map(|(_, dialog)| dialog))
+    }
+
+    async fn opening(&self, tab: &TabId) -> Result<bool> {
+        self.slot(tab, |slot| match slot {
+            Slot::Live(t) => t.revision.opening(),
+            Slot::Unloaded(_) => false,
+        })
+        .await
     }
 
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
