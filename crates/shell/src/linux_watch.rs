@@ -220,13 +220,25 @@ enum Command {
     TakeControl,
     HandBack,
     Input(DriveInput),
+    /// `after_copy`, here and on a paste: an earlier copy was still running.
     Copy {
         cut: bool,
+        after_copy: bool,
     },
     Paste {
         fallback: Option<String>,
         after_copy: bool,
     },
+}
+
+/// The text a paste queued behind this copy gets: an empty copy leaves the
+/// clipboard to the copy still running ahead of it, never to an older one.
+fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<String> {
+    if text.is_empty() {
+        earlier.filter(|_| after_copy)
+    } else {
+        Some(text.to_owned())
+    }
 }
 
 fn paste_text(
@@ -317,17 +329,16 @@ async fn drive(
                             }
                         }
                     }
-                    Command::Copy { cut } => {
+                    Command::Copy { cut, after_copy } => {
                         let result = match driver.as_mut() {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
                         };
-                        last_copy = result
-                            .as_ref()
-                            .ok()
-                            .filter(|text| !text.is_empty())
-                            .cloned();
-                        copied.send(last_copy.clone()).ok();
+                        let text = result.as_deref().unwrap_or_default();
+                        last_copy = copied_text(last_copy.take(), after_copy, text);
+                        copied
+                            .send((!text.is_empty()).then(|| text.to_owned()))
+                            .ok();
                         result?;
                     }
                     Command::Paste {
@@ -601,7 +612,8 @@ impl Render for WatchWindow {
                 match key_input(&event.keystroke) {
                     Some(KeyInput::Drive(input)) => view.input(input),
                     Some(KeyInput::Copy { cut }) => {
-                        if view.send.send(Command::Copy { cut }).is_ok() {
+                        let after_copy = view.copies_pending != 0;
+                        if view.send.send(Command::Copy { cut, after_copy }).is_ok() {
                             view.copies_pending += 1;
                         }
                     }
@@ -873,5 +885,17 @@ mod tests {
         assert_eq!(paste_text(None, true, copied).as_deref(), copied);
         assert_eq!(paste_text(fallback(), true, None), fallback());
         assert_eq!(paste_text(fallback(), false, copied), fallback());
+    }
+
+    #[test]
+    fn an_empty_copy_keeps_the_text_of_the_copy_still_running_ahead_of_it() {
+        let cut = copied_text(None, false, "Grüße");
+        assert_eq!(cut.as_deref(), Some("Grüße"));
+        assert_eq!(copied_text(cut.clone(), true, ""), cut);
+        assert_eq!(
+            copied_text(cut.clone(), true, "neu").as_deref(),
+            Some("neu")
+        );
+        assert_eq!(copied_text(cut, false, ""), None, "an older copy");
     }
 }
