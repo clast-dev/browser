@@ -168,6 +168,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     message_scroll: ScrollHandle::new(),
                     popup: None,
                     last_popup: None,
+                    input_revision: Cell::default(),
                     page_bounds: Cell::default(),
                     copies_pending: 0,
                     send,
@@ -366,7 +367,8 @@ async fn drive(
     let mut state = Control::default();
     let mut open_popup = OpenPopup::default();
     // A popup a press answered shows once its button is up, so the rest of
-    // the press goes to the page and not to the popup.
+    // the press goes to the page and not to the popup. Until then it holds
+    // back no input: the release may never come.
     let mut pressed_popup = None;
     let mut last_copy = None;
     let mut legacy = false;
@@ -450,7 +452,7 @@ async fn drive(
                     Command::Input(input) => {
                         if let Some(client) = page_driver(&mut client, &state)
                             && open_popup.admits(&input)
-                            && (open_popup.id().is_none() || passes_open_popup(&input))
+                            && (state.popup.is_none() || passes_open_popup(&input))
                         {
                             open_popup.sending(&input);
                             match input {
@@ -501,7 +503,7 @@ async fn drive(
                     }
                     Command::Copy { cut, after_copy } => {
                         let page =
-                            page_driver(&mut client, &state).filter(|_| open_popup.id().is_none());
+                            page_driver(&mut client, &state).filter(|_| state.popup.is_none());
                         let result = match page {
                             Some(client) => client.drive_copy(&session, &tab, cut).await,
                             None => Ok(String::new()),
@@ -518,7 +520,7 @@ async fn drive(
                         after_copy,
                     } => {
                         if let Some(client) = page_driver(&mut client, &state)
-                            && open_popup.id().is_none()
+                            && state.popup.is_none()
                             && let Some(text) =
                                 paste_text(fallback, after_copy, last_copy.as_deref())
                         {
@@ -665,6 +667,8 @@ struct WatchWindow {
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
+    /// The document the last press or key was for, and a popup it opens.
+    input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
     send: mpsc::UnboundedSender<Command>,
@@ -799,6 +803,11 @@ impl WatchWindow {
 
     fn input(&self, input: DriveInput) {
         if self.can_drive() {
+            if matches!(input, DriveInput::Down { .. } | DriveInput::Key { .. })
+                && let Some(frame) = &self.frame
+            {
+                self.input_revision.set(frame.revision);
+            }
             self.send.send(Command::Input(input)).ok();
         }
     }

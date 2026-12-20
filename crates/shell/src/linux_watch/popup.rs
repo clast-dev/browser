@@ -128,7 +128,12 @@ impl WatchWindow {
             self.last_popup = id;
             let empty = matches!(popup, Popup::Select { options, .. } if options.is_empty());
             match &self.frame {
-                Some(frame) if !empty && self.pending.is_none() && self.ended.is_none() => {
+                Some(frame)
+                    if !empty
+                        && frame.revision == self.input_revision.get()
+                        && self.pending.is_none()
+                        && self.ended.is_none() =>
+                {
                     self.composer.cancel();
                     self.popup = Some(OpenPanel::new(popup, frame.revision, window));
                 }
