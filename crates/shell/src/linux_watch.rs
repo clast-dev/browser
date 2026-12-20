@@ -17,7 +17,7 @@ use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
-    SvgRenderer, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
+    SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
     WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
@@ -25,8 +25,10 @@ use tokio::time::timeout;
 
 mod address;
 mod popup;
+mod strip;
 
 use address::{AddressBar, Shortcut};
+use strip::StripTab;
 
 use crate::drive::OpenPopup;
 use crate::popup_panel::passes_open_popup;
@@ -65,25 +67,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let startup = result.clone();
     let tasks = runtime.handle().clone();
     gpui_platform::linux(WindowingModes::WAYLAND).run(move |cx| {
-        let (frames, mut frame_updates) = watch::channel(Feed::Waiting);
-        let (control, mut control_updates) = watch::channel(Control::default());
-        let (send, receive) = mpsc::unbounded_channel();
-        let (copied, mut copy_results) = mpsc::unbounded_channel();
-        let svg = cx.svg_renderer();
-        tasks.spawn(read_frames(
-            endpoint.clone(),
-            session.clone(),
-            tab.clone(),
-            svg,
-            frames,
-        ));
-        tasks.spawn(drive(
+        let link = Link {
             endpoint,
             session,
-            tab.clone(),
-            receive,
-            control,
-            copied,
+            tasks,
+            svg: cx.svg_renderer(),
+        };
+        let (listed, tab_updates) = watch::channel(None);
+        link.tasks.spawn(poll_tabs(
+            link.endpoint.clone(),
+            link.session.clone(),
+            listed,
         ));
         let options = WindowOptions {
             app_id: Some("clast-linux-watch".into()),
@@ -101,68 +95,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             cx.new(|cx: &mut Context<WatchWindow>| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.spawn_in(window, async move |this, window| {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(text) = copy_results.recv() => {
-                                if this.update_in(window, |view, _, cx| {
-                                    view.copied(text, cx);
-                                }).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(()) = control_updates.changed() => {
-                                let control = control_updates.borrow_and_update().clone();
-                                if this.update_in(window, |view, window, cx| {
-                                    // A result can arrive after select polled the clipboard
-                                    // receiver but before it saw the new control state.
-                                    while let Ok(text) = copy_results.try_recv() {
-                                        view.copied(text, cx);
-                                    }
-                                    if view.control.transition != control.transition {
-                                        view.pending = None;
-                                    }
-                                    view.update_control(control, window);
-                                    cx.notify();
-                                }).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(()) = frame_updates.changed() => {
-                                let frame = frame_updates.borrow_and_update().clone();
-                                if this.update_in(window, |view, window, cx| {
-                                    match frame {
-                                        Feed::Waiting => {}
-                                        Feed::Frame(frame) => {
-                                            if let Some(previous) = view.frame.replace(frame) {
-                                                cx.drop_image(previous.image, Some(window));
-                                            }
-                                            view.close_popup_of_another_document();
-                                        }
-                                        Feed::Ended(message) => {
-                                            view.send.send(Command::Stop).ok();
-                                            view.composer.cancel();
-                                            view.press = None;
-                                            view.prompt = None;
-                                            view.popup = None;
-                                            view.address_bar.reset();
-                                            view.ended = Some(message);
-                                        }
-                                    }
-                                    cx.notify();
-                                }).is_err() {
-                                    break;
-                                }
-                            }
-                            else => break,
-                        }
-                    }
-                })
-                .detach();
-                WatchWindow {
+                let connection = link.open(&tab);
+                let mut view = WatchWindow {
                     focus,
                     tab,
+                    tabs: None,
+                    link,
                     frame: None,
                     ended: None,
                     control: Control::default(),
@@ -179,8 +117,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     input_revision: Cell::default(),
                     page_bounds: Cell::default(),
                     copies_pending: 0,
-                    send,
-                }
+                    strip_notice: None,
+                    send: connection.send.clone(),
+                    tasks: Vec::new(),
+                    listener: None,
+                    tab_listener: None,
+                };
+                view.listen_for_tabs(tab_updates, window, cx);
+                view.attach(connection, window, cx);
+                view
             })
         });
         if let Err(error) = opened {
@@ -189,6 +134,97 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     result.replace(Ok(()))
+}
+
+/// What reaches the tabs of one session.
+struct Link {
+    endpoint: Endpoint,
+    session: String,
+    tasks: tokio::runtime::Handle,
+    svg: SvgRenderer,
+}
+
+/// The tasks and channels that watch and drive one tab.
+struct Connection {
+    send: mpsc::UnboundedSender<Command>,
+    frames: watch::Receiver<Feed>,
+    control: watch::Receiver<Control>,
+    copies: mpsc::UnboundedReceiver<Option<String>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Link {
+    fn open(&self, tab: &Tab) -> Connection {
+        let (frames, frame_updates) = watch::channel(Feed::Waiting);
+        let (control, control_updates) = watch::channel(Control::default());
+        let (send, receive) = mpsc::unbounded_channel();
+        let (copied, copies) = mpsc::unbounded_channel();
+        let tasks = vec![
+            self.tasks.spawn(read_frames(
+                self.endpoint.clone(),
+                self.session.clone(),
+                tab.clone(),
+                self.svg.clone(),
+                frames,
+            )),
+            self.tasks.spawn(drive(
+                self.endpoint.clone(),
+                self.session.clone(),
+                tab.clone(),
+                receive,
+                control,
+                copied,
+            )),
+        ];
+        Connection {
+            send,
+            frames: frame_updates,
+            control: control_updates,
+            copies,
+            tasks,
+        }
+    }
+}
+
+/// Reads the session's tabs while the window is open. The listing never
+/// wakes or starts the browser. `None` until the first answer.
+async fn poll_tabs(
+    endpoint: Endpoint,
+    session: String,
+    updates: watch::Sender<Option<Vec<StripTab>>>,
+) {
+    let mut client = None;
+    let mut tick = tokio::time::interval(TAB_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let listed = timeout(Duration::from_secs(3), async {
+            connect_driver(&mut client, &endpoint)
+                .await?
+                .session_tabs(&session)
+                .await
+        })
+        .await;
+        match listed {
+            Ok(Ok(tabs)) => {
+                let tabs: Vec<_> = tabs
+                    .iter()
+                    .map(|tab| StripTab::new(&tab.tab.0, &tab.title.text, &tab.url))
+                    .collect();
+                updates.send_if_modified(|current| {
+                    let changed = current.as_ref() != Some(&tabs);
+                    if changed {
+                        *current = Some(tabs);
+                    }
+                    changed
+                });
+                if updates.is_closed() {
+                    return;
+                }
+            }
+            _ => client = None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -304,6 +340,7 @@ fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<
 }
 
 const DIALOG_POLL: Duration = Duration::from_millis(150);
+const TAB_POLL: Duration = Duration::from_secs(1);
 
 fn paste_text(
     fallback: Option<String>,
@@ -693,7 +730,11 @@ impl LeftPress {
 
 struct WatchWindow {
     focus: FocusHandle,
+    /// The tab the window watches.
     tab: Tab,
+    /// The session's tabs in open order, once the service has listed them.
+    tabs: Option<Vec<StripTab>>,
+    link: Link,
     /// The newest frame. It stays, dimmed, after the watch ended.
     frame: Option<Frame>,
     ended: Option<String>,
@@ -714,10 +755,166 @@ struct WatchWindow {
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
+    /// Why the last choice in the tab strip did nothing.
+    strip_notice: Option<&'static str>,
     send: mpsc::UnboundedSender<Command>,
+    /// The watch and drive tasks of `tab`.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Feeds `tab`'s updates in. Dropping it stops them.
+    listener: Option<Task<()>>,
+    tab_listener: Option<Task<()>>,
 }
 
 impl WatchWindow {
+    fn attach(&mut self, connection: Connection, window: &mut Window, cx: &mut Context<Self>) {
+        let Connection {
+            send,
+            mut frames,
+            mut control,
+            mut copies,
+            tasks,
+        } = connection;
+        self.send = send;
+        self.tasks = tasks;
+        self.listener = Some(cx.spawn_in(window, async move |this, window| {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(text) = copies.recv() => {
+                        if this.update_in(window, |view, _, cx| {
+                            view.copied(text, cx);
+                        }).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(()) = control.changed() => {
+                        let control = control.borrow_and_update().clone();
+                        if this.update_in(window, |view, window, cx| {
+                            // A result can arrive after select polled the clipboard
+                            // receiver but before it saw the new control state.
+                            while let Ok(text) = copies.try_recv() {
+                                view.copied(text, cx);
+                            }
+                            if view.control.transition != control.transition {
+                                view.pending = None;
+                            }
+                            view.update_control(control, window);
+                            cx.notify();
+                        }).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(()) = frames.changed() => {
+                        let frame = frames.borrow_and_update().clone();
+                        if this.update_in(window, |view, window, cx| {
+                            match frame {
+                                Feed::Waiting => {}
+                                Feed::Frame(frame) => {
+                                    if let Some(previous) = view.frame.replace(frame) {
+                                        cx.drop_image(previous.image, Some(window));
+                                    }
+                                    view.close_popup_of_another_document();
+                                }
+                                Feed::Ended(message) => view.end(message),
+                            }
+                            cx.notify();
+                        }).is_err() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        }));
+    }
+
+    fn listen_for_tabs(
+        &mut self,
+        mut updates: watch::Receiver<Option<Vec<StripTab>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_listener = Some(cx.spawn_in(window, async move |this, window| {
+            while updates.changed().await.is_ok() {
+                let tabs = updates.borrow_and_update().clone();
+                if this
+                    .update_in(window, |view, _, cx| {
+                        if view.ended.is_none()
+                            && let Some(tabs) = &tabs
+                            && strip::is_gone(tabs, &view.tab.0)
+                        {
+                            view.end(strip::CLOSED.into());
+                        }
+                        view.tabs = tabs;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The watch is over: the last frame stays, dimmed.
+    fn end(&mut self, message: String) {
+        self.send.send(Command::Stop).ok();
+        self.composer.cancel();
+        self.press = None;
+        self.prompt = None;
+        self.popup = None;
+        self.address_bar.reset();
+        self.ended = Some(message);
+    }
+
+    /// Watches `tab` instead. Nothing of the old tab stays: not its frame,
+    /// its dialog, popup, address edit, press or composition, and its tasks
+    /// stop, so nothing more goes to it.
+    fn switch_to(&mut self, tab: &StripTab, window: &mut Window, cx: &mut Context<Self>) {
+        match strip::switch(
+            &self.tab.0,
+            &tab.id,
+            self.control.driving,
+            self.pending.is_some(),
+            self.ended.is_some(),
+        ) {
+            strip::Switch::Stay => return,
+            strip::Switch::Refused(notice) => {
+                self.strip_notice = Some(notice);
+                cx.notify();
+                return;
+            }
+            strip::Switch::To => {}
+        }
+        self.send.send(Command::Stop).ok();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        self.listener = None;
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame.image, Some(window));
+        }
+        self.tab = Tab(tab.id.clone());
+        self.ended = None;
+        self.control = Control::default();
+        self.pending = None;
+        self.press = None;
+        self.composer.cancel();
+        self.prompt = None;
+        self.dialog_input = DialogInput::default();
+        self.message_scroll = ScrollHandle::new();
+        self.popup = None;
+        self.last_popup = None;
+        self.address_bar.reset();
+        self.input_revision.set(0);
+        self.copies_pending = 0;
+        self.strip_notice = None;
+        let connection = self.link.open(&self.tab);
+        self.attach(connection, window, cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn at(&self, point: Point<Pixels>, clamp: bool) -> Option<[f64; 2]> {
         point_on_frame(
             point,
@@ -836,6 +1033,9 @@ impl WatchWindow {
         if new_dialog {
             self.message_scroll = ScrollHandle::new();
         }
+        if !control.driving {
+            self.strip_notice = None;
+        }
         if !control.driving || changed {
             self.press = None;
             self.composer.cancel();
@@ -935,6 +1135,45 @@ impl WatchWindow {
             Some(prompt) => Some(&prompt.line),
             None => self.address_bar.edit(),
         }
+    }
+
+    /// One button per open tab, the watched one marked.
+    fn strip_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tabs = self.tabs.as_ref().filter(|tabs| !tabs.is_empty())?;
+        let gone = self.ended.is_some() && strip::is_gone(tabs, &self.tab.0);
+        Some(
+            div()
+                .id("strip")
+                .h(px(30.))
+                .flex_none()
+                .px_3()
+                .pb_1()
+                .gap_1()
+                .flex()
+                .items_center()
+                .overflow_x_scroll()
+                .children(tabs.iter().enumerate().map(|(index, tab)| {
+                    let watched = tab.id == self.tab.0;
+                    let target = tab.clone();
+                    div()
+                        .id(("tab", index))
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_sm()
+                        .whitespace_nowrap()
+                        .bg(rgb(if watched && !gone { 0x375d8c } else { 0x2f3d52 }))
+                        .when(watched && !gone, |button| {
+                            button.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.switch_to(&target, window, cx);
+                        }))
+                        .child(tab.label.clone())
+                })),
+        )
     }
 
     fn marked_len(&self) -> usize {
@@ -1332,11 +1571,17 @@ impl Render for WatchWindow {
             None if driving => "Human control",
             None => "Agent control",
         };
+        let closed = self
+            .tabs
+            .as_deref()
+            .is_some_and(|tabs| strip::is_gone(tabs, &self.tab.0));
         let notice = self
             .ended
             .as_deref()
+            .map(|message| if closed { strip::CLOSED } else { message })
             .or(self.control.error.as_deref())
             .or(self.address_bar.error())
+            .or(self.strip_notice)
             .or(matches!(self.pending, Some(Pending::TakeControl))
                 .then_some("Waiting for the agent's current action to finish."))
             .or(
@@ -1406,6 +1651,7 @@ impl Render for WatchWindow {
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             .child(toolbar_row)
+            .children(self.strip_row(cx))
             .child(self.address_row(window, cx))
             .children(notice.map(|message| {
                 div()
