@@ -2958,6 +2958,13 @@ impl<E: Engine> Service<E> {
                 return (started(startup).await.map(|()| reply), None);
             }
             (Grant::Owner, Op::ListSessions) => return (Ok(self.list_sessions().await), None),
+            (Grant::Owner, Op::ListSessionTabs { session }) => {
+                let reply = match self.find_session(&session).await {
+                    Ok(entry) => self.session_tabs(&entry).await,
+                    Err(e) => Err(e),
+                };
+                return (reply, None);
+            }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
@@ -3143,6 +3150,7 @@ impl<E: Engine> Service<E> {
             (
                 Grant::Workspace(..),
                 Op::ListSessions
+                | Op::ListSessionTabs { .. }
                 | Op::EndSession { .. }
                 | Op::CancelEnd { .. }
                 | Op::ReviveSession { .. }
@@ -3814,6 +3822,7 @@ impl<E: Engine> Service<E> {
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
+            | Op::ListSessionTabs { .. }
             | Op::Watch { .. }
             | Op::WatchClip { .. }
             | Op::AttachProfile
@@ -5459,6 +5468,35 @@ impl<E: Engine> Service<E> {
             can_go_forward: info.can_go_forward,
             agent: None,
         }
+    }
+
+    /// One session's open tabs for the owner ([`Op::ListSessionTabs`]).
+    /// Reads only what is there, like [`session_stats`]: it never starts,
+    /// wakes or rehosts a browser, so the session's agent still meets a
+    /// crash or restart on its own next call.
+    async fn session_tabs(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Result<Reply, ErrorBody> {
+        let (tabs, epoch) = if let Some(h) = &ws.hosted {
+            (h.list_tabs().await.map_err(error)?, 0)
+        } else {
+            let b = ws.binding.lock().await;
+            let epoch = b.epoch;
+            match b.context.as_ref().map(|(_, c)| c.clone()) {
+                Some(c) => {
+                    drop(b);
+                    (c.list_tabs().await.map_err(error)?, epoch)
+                }
+                None => {
+                    let asleep = b.asleep.iter().flat_map(|c| &c.tabs);
+                    let tabs = asleep.map(|(t, info, _)| (t.clone(), info.clone()));
+                    (tabs.collect(), epoch)
+                }
+            }
+        };
+        let tabs = tabs
+            .into_iter()
+            .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
+            .collect();
+        Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
     }
 
     fn untrusted(&self, url: &str, text: String) -> Untrusted {
@@ -8587,6 +8625,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
@@ -8693,6 +8732,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
@@ -8776,6 +8816,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListSessionTabs { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile

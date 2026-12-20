@@ -341,6 +341,11 @@ impl Endpoint {
         self.owner().await?.list_sessions().await
     }
 
+    /// One session's open tabs, read with the owner token.
+    pub async fn session_tabs(&self, session: &str) -> Result<Vec<crate::TabSummary>> {
+        self.owner().await?.session_tabs(session).await
+    }
+
     /// What the browser and each session cost, with the owner token.
     pub async fn stats(&self) -> Result<crate::Stats> {
         self.owner().await?.stats().await

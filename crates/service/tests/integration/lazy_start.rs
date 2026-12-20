@@ -179,7 +179,15 @@ async fn calls_that_need_no_browser_never_start_one() {
     // Usage needs `Budget`, which the fake lacks; the daemon test covers it.
     assert!(ws.list_tabs().await.unwrap().is_empty());
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    assert_eq!(owner.list_sessions().await.unwrap().len(), 1);
+    let sessions = owner.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        owner
+            .session_tabs(&sessions[0].id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     owner.settings().await.unwrap();
 
     assert_eq!(download.runs.load(Ordering::SeqCst), 0);
