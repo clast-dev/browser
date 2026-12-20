@@ -222,13 +222,41 @@ async fn messages(c: &mut Client, tab: &Tab, id: &str, f: MessageFilter<'_>) -> 
     c.network_messages(tab, id, f).await.unwrap()
 }
 
+/// The messages once there are `count`. The page can act on a message
+/// before the service has recorded it.
+async fn until_messages(
+    c: &mut Client,
+    tab: &Tab,
+    id: &str,
+    filter: MessageFilter<'_>,
+    count: usize,
+) -> NetworkMessages {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let stream = messages(c, tab, id, filter).await;
+        if stream.messages.len() >= count {
+            return stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not {count} messages: {stream:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn messages_are_readable_both_ways_without_credentials() {
     let (mut service, url) = (Service::start().await, site().await);
     let c = &mut service.client;
     let tab = c.open_tab(Some(&url)).await.unwrap();
     until_title(c, &tab, "Heard 2").await;
+    let all = MessageFilter::default();
     let log = until(c, &tab, NetworkFilter::default(), &["/chat", "/events"]).await;
+    for url in ["/chat", "/events"] {
+        until_messages(c, &tab, &find(&log, url).unwrap().id, all, 1).await;
+    }
+    let log = c.network(&tab, NetworkFilter::default()).await.unwrap();
     let chat = find(&log, "/chat").unwrap();
     assert_eq!(
         (&*chat.resource_type, chat.status, chat.messages),
@@ -237,7 +265,6 @@ async fn messages_are_readable_both_ways_without_credentials() {
     let events = find(&log, "/events").unwrap();
     assert_eq!(events.messages, Some(1), "{events:?}");
 
-    let all = MessageFilter::default();
     let stream = messages(c, &tab, &events.id, all).await;
     let event = &stream.messages[0];
     assert!(stream.open && !event.sent);
@@ -260,7 +287,7 @@ async fn messages_are_readable_both_ways_without_credentials() {
         since: Some(&said),
         ..all
     };
-    let talk = messages(c, &tab, &chat.id, after).await;
+    let talk = until_messages(c, &tab, &chat.id, after, 3).await;
     let sent = r#"{"say":"hello","access_token":"[redacted]","word":"[secret]"}"#;
     let shown: Vec<_> = talk
         .messages
