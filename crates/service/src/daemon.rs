@@ -647,20 +647,60 @@ async fn run(
     result
 }
 
+/// How long the helper processes of a browser that is gone get to stop
+/// writing to its profile.
+const PROFILE_WRITERS_GONE: Duration = Duration::from_secs(2);
+
 /// Deletes every session's Chromium profile; no browser of this state
 /// directory may run.
 fn remove_profiles(dir: &std::path::Path) -> Result<(), String> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("removing {}: {e}", dir.display()))
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    let deadline = std::time::Instant::now() + PROFILE_WRITERS_GONE;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == DirectoryNotEmpty && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.kind() != NotFound => {
+                return Err(format!("removing {}: {e}", dir.display()));
+            }
+            _ => return Ok(()),
         }
-        _ => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A killed Chromium's helper processes can outlive it for a moment and
+    /// still write to the profile.
+    #[test]
+    fn a_profile_still_being_written_to_is_removed() {
+        let state = tempfile::tempdir().unwrap();
+        let profile = state.path().join("w1");
+        std::fs::create_dir(&profile).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let profile = profile.clone();
+                std::thread::spawn(move || {
+                    let until = std::time::Instant::now() + Duration::from_millis(300);
+                    let mut file = 0;
+                    while std::time::Instant::now() < until
+                        && std::fs::write(profile.join(format!("{writer}-{file}")), "x").is_ok()
+                    {
+                        file += 1;
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(remove_profiles(&profile), Ok(()));
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(!profile.exists());
+    }
 
     #[test]
     fn a_window_size_takes_an_optional_scale() {
