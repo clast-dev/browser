@@ -31,6 +31,7 @@ use crate::agents::{self, Action, Agent, Report, Status};
 use crate::login::AtLogin;
 use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
+use crate::{INTERFACE_SIZES, save_interface_size};
 
 mod agent_updates;
 mod engines;
@@ -201,6 +202,8 @@ const TINT: &str = "colour.tint";
 const PRESETS: &str = "presets";
 /// The Start at login setting's id and error key.
 const LOGIN: &str = "start-at-login";
+/// The Interface size buttons' id.
+const SIZE: &str = "interface-size";
 
 /// Sets a field's text; `set_value` emits no `Change`, so this does not
 /// count as typing.
@@ -226,9 +229,15 @@ fn saves(ui: &mut SettingsUi, id: &str, event: &InputEvent) -> bool {
     }
 }
 
+/// Never narrower than at 100%, which the cursor's sample pages need.
+fn page_width() -> gpui::Pixels {
+    theme::ui(640.).max(px(640.))
+}
+
 fn section_icon(section: Section) -> IconName {
     match section {
         Section::Tabs => IconName::PanelsTopLeft,
+        Section::Appearance => IconName::ALargeSmall,
         Section::Sessions => IconName::Users,
         Section::Agents => IconName::Bot,
         Section::Journal => IconName::ScrollText,
@@ -720,6 +729,30 @@ impl Shell {
         self.settings.as_ref()?.preview.read(cx).drawn(index)
     }
 
+    pub(super) fn set_interface_size(&mut self, percent: u32, cx: &mut Context<Self>) {
+        theme::set_interface_size(percent, cx);
+        let Some(dir) = &self.preferences else {
+            return;
+        };
+        if let Err(error) = save_interface_size(dir, percent) {
+            self.error = Some(format!("Could not save the interface size: {error}"));
+        }
+        cx.notify();
+    }
+
+    /// The next offered size above (`larger`) or below the current one.
+    pub(super) fn step_interface_size(&mut self, larger: bool, cx: &mut Context<Self>) {
+        let now = theme::interface_size();
+        let next = if larger {
+            INTERFACE_SIZES.into_iter().find(|size| *size > now)
+        } else {
+            INTERFACE_SIZES.into_iter().rev().find(|size| *size < now)
+        };
+        if let Some(next) = next {
+            self.set_interface_size(next, cx);
+        }
+    }
+
     fn set_login(&mut self, choice: AtLogin, cx: &mut Context<Self>) {
         let Some(ui) = &mut self.settings else {
             return;
@@ -774,7 +807,7 @@ impl Shell {
         }
     }
 
-    fn open_settings_section(
+    pub(super) fn open_settings_section(
         &mut self,
         section: Section,
         window: &mut Window,
@@ -799,21 +832,21 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .px(px(6.))
+            .gap(theme::ui(2.))
+            .px(theme::ui(6.))
             .overflow_y_scroll()
             .children(Section::ALL.into_iter().map(|section| {
                 let active = current == Some(section);
                 let label = section.label();
                 div()
                     .id(SharedString::from(format!("settings-{label}")))
-                    .h(px(ROW_HEIGHT))
+                    .h(theme::ui(ROW_HEIGHT))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .rounded(theme::RADIUS_SM)
-                    .text_size(theme::TEXT_SM)
+                    .text_size(theme::ui(theme::TEXT_SM))
                     .text_color(if active { theme::FG } else { theme::FG_2 })
                     .when(active, |row| row.bg(theme::SURFACE_2))
                     .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
@@ -822,12 +855,12 @@ impl Shell {
                             row.justify_center()
                                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                         } else {
-                            row.pl(px(8.))
+                            row.pl(theme::ui(8.))
                         }
                     })
                     .child(
                         Icon::new(section_icon(section))
-                            .size(px(14.))
+                            .size(theme::ui(14.))
                             .text_color(if active { theme::FG } else { theme::FG_3 }),
                     )
                     .when(!collapsed, |row| row.child(label))
@@ -841,7 +874,7 @@ impl Shell {
         Button::new(id)
             .ghost()
             .w_full()
-            .h(px(32.))
+            .h(theme::ui(32.))
             .rounded(theme::RADIUS_SM)
             .accessibility_label(label)
             .when(!self.sidebar_collapsed, |button| {
@@ -871,9 +904,9 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(6.))
-            .py(px(2.))
+            .gap(theme::ui(4.))
+            .px(theme::ui(6.))
+            .py(theme::ui(2.))
             .border_t_1()
             .border_color(theme::LINE)
             .children(self.update_button(cx))
@@ -885,14 +918,14 @@ impl Shell {
     pub(super) fn settings_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let section = self.settings.as_ref().map_or("", |ui| ui.section.label());
         self.window_drag_area("settings-toolbar", cx)
-            .h(px(sidebar::TOOLBAR_HEIGHT))
+            .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(theme::ui(8.))
             .pl(px(10.
                 + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
                     .max(0.)))
-            .pr(px(12.))
+            .pr(theme::ui(12.))
             .border_b_1()
             .border_color(theme::LINE)
             .child(self.sidebar_button(cx))
@@ -901,7 +934,7 @@ impl Shell {
             .child(section)
             .when_some(self.settings.as_ref(), |header, ui| {
                 header.child(div().flex_1()).child(
-                    div().w(px(224.)).min_w_0().child(
+                    div().w(theme::ui(224.)).min_w_0().child(
                         Input::new(&ui.search)
                             .small()
                             .bg(theme::BG)
@@ -923,19 +956,19 @@ impl Shell {
         // leaves them enough room.
         let preview = (section == Section::AgentCursor
             && query.trim().is_empty()
-            && height >= px(PINNED_PREVIEW))
+            && height >= theme::ui(PINNED_PREVIEW))
         .then(|| ui.cursor.as_ref().ok())
         .flatten();
         let pinned = preview.map(|cursor| {
             div()
                 .flex_shrink_0()
-                .max_w(px(640.))
+                .max_w(page_width())
                 .flex()
                 .flex_col()
-                .gap(px(10.))
-                .px(px(28.))
-                .pt(px(16.))
-                .pb(px(4.))
+                .gap(theme::ui(10.))
+                .px(theme::ui(28.))
+                .pt(theme::ui(16.))
+                .pb(theme::ui(4.))
                 .child(Self::cursor_heading(ui, cx))
                 .child(preview::panel(ui, *cursor, cx))
         });
@@ -953,12 +986,12 @@ impl Shell {
             .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clear_settings_mark(cx)))
             .child(
                 div()
-                    .max_w(px(640.))
+                    .max_w(page_width())
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .px(px(28.))
-                    .py(px(24.))
+                    .px(theme::ui(28.))
+                    .py(theme::ui(24.))
                     .map(|page| {
                         if !query.trim().is_empty() {
                             return page.child(self.settings_search_results(&query, cx));
@@ -991,6 +1024,8 @@ impl Shell {
                         .map(|page| {
                             if section == Section::Profile {
                                 page
+                            } else if section == Section::Appearance {
+                                page.child(card().child(Self::size_row(ui, cx)))
                             } else if section == Section::Import {
                                 page.child(self.cookie_import_controls(ui, cx))
                             } else if section == Section::Updates {
@@ -1002,7 +1037,7 @@ impl Shell {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(10.))
+                                        .gap(theme::ui(10.))
                                         .child(
                                             div()
                                                 .flex()
@@ -1050,7 +1085,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(28.))
+                .h(theme::ui(28.))
                 .child(
                     div()
                         .flex_1()
@@ -1069,8 +1104,8 @@ impl Shell {
                 ui.mark_row(
                     Target::Prefixes,
                     div()
-                        .px(px(14.))
-                        .py(px(10.))
+                        .px(theme::ui(14.))
+                        .py(theme::ui(10.))
                         .text_color(theme::FG)
                         .child(address_prefix::LIST_TITLE),
                 ),
@@ -1121,7 +1156,7 @@ impl Shell {
 
     fn engine_choices(row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
         let key = row.key;
-        let mut choices = div().flex().gap_1();
+        let mut choices = div().flex().flex_wrap().gap_1();
         for (value, label) in [
             ("automatic", "Automatic"),
             ("webkit", "WebKit"),
@@ -1171,7 +1206,7 @@ impl Shell {
                             Self::engine_choices(row, cx)
                         } else if key == Key::SearchEngine {
                             div()
-                                .max_w(px(2. * CONTROL_WIDTH))
+                                .max_w(theme::ui(2. * CONTROL_WIDTH))
                                 .truncate()
                                 .text_color(theme::FG_2)
                                 .child(Self::default_engine_label(ui, &row.value))
@@ -1179,6 +1214,7 @@ impl Shell {
                         } else if let Some((on, off)) = model::switch_values(key) {
                             let shell = cx.entity().downgrade();
                             Switch::new(SharedString::from(key.name()))
+                                .with_size(theme::switch_size())
                                 .checked(row.value == on)
                                 .accessibility_label(model::key_label(key))
                                 .on_click(move |checked, window, cx| {
@@ -1191,7 +1227,7 @@ impl Shell {
                         } else {
                             let input = &ui.inputs[key.name()];
                             div()
-                                .w(px(CONTROL_WIDTH))
+                                .w(theme::ui(CONTROL_WIDTH))
                                 .child(
                                     Input::new(input)
                                         .small()
@@ -1226,9 +1262,9 @@ impl Shell {
             .children(self.restart_row(ui, rows, cx))
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .text_size(theme::TEXT_XS)
+                    .px(theme::ui(14.))
+                    .py(theme::ui(10.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(format!(
                         "Saved in {}, the file clast-browser config edits. The browser service reads it when it starts.",
@@ -1293,12 +1329,45 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .px(px(14.))
-            .py(px(8.))
+            .px(theme::ui(14.))
+            .py(theme::ui(8.))
             .border_b_1()
             .border_color(theme::LINE)
             .children(rows)
             .children(reset)
+    }
+
+    fn size_row(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
+        let sizes = INTERFACE_SIZES.into_iter().map(|percent| {
+            let chosen = theme::interface_size() == percent;
+            let button = Button::new((SIZE, percent as usize))
+                .small()
+                .label(format!("{percent}%"))
+                .accessibility_label(format!("{}: {percent}%", model::SIZE_LABEL))
+                .selected(chosen)
+                .toggled(chosen)
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.set_interface_size(percent, cx);
+                }));
+            div()
+                .debug_selector(move || format!("{SIZE}-{percent}"))
+                .child(button)
+        });
+        ui.mark_row(
+            Target::InterfaceSize,
+            setting_row(
+                model::SIZE_LABEL,
+                Some(model::SIZE_HINT.to_owned()),
+                None,
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(sizes)
+                    .into_any_element(),
+            ),
+        )
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -1319,7 +1388,7 @@ impl Shell {
                 .disabled(chosen.is_none())
                 .on_click(cx.listener(move |shell, _, _, cx| shell.set_login(choice, cx)))
         });
-        let control = div().flex().gap_1().children(choices);
+        let control = div().flex().flex_wrap().gap_1().children(choices);
         let hint = chosen.map_or("Available when you run Clast Browser.app", AtLogin::hint);
         let pending = needs_approval
             .then(|| "Allow Clast Browser in System Settings → General → Login Items".to_owned());
@@ -1404,21 +1473,21 @@ impl Shell {
             .gap_2()
             .child(
                 div()
-                    .text_size(theme::TEXT_XS)
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child("AGENT APPS"),
             )
             .child(card().children(rows).children(apps.error.clone().map(|error| {
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .text_size(theme::TEXT_XS)
+                    .px(theme::ui(14.))
+                    .py(theme::ui(10.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::NEGATIVE)
                     .child(error)
             })))
             .child(
                 div()
-                    .text_size(theme::TEXT_XS)
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(
                         "Connect registers this app's clast-browser mcp with the agent through its own CLI and installs the /clast-browser skill.",
@@ -1500,7 +1569,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w(px(CONTROL_WIDTH))
+                    .w(theme::ui(CONTROL_WIDTH))
                     .child(
                         Input::new(&ui.tint)
                             .small()
@@ -1558,7 +1627,7 @@ impl Shell {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(theme::TEXT_XS)
+                                    .text_size(theme::ui(theme::TEXT_XS))
                                     .text_color(theme::FG_3)
                                     .child(heading.to_uppercase()),
                             )
@@ -1579,7 +1648,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(theme::TEXT_XS)
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(format!(
                         "Saved in {}.",
@@ -1703,7 +1772,7 @@ impl Shell {
                 {
                     label = label.child(
                         div()
-                            .text_size(theme::TEXT_XS)
+                            .text_size(theme::ui(theme::TEXT_XS))
                             .text_color(theme::FG_3)
                             .child(tag),
                     );
@@ -1713,8 +1782,8 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .px(px(14.))
-                    .py(px(6.))
+                    .px(theme::ui(14.))
+                    .py(theme::ui(6.))
                     .border_b_1()
                     .border_color(theme::LINE)
                     .child(
@@ -1724,7 +1793,7 @@ impl Shell {
                             .aria_label(format!("Use {}", entry.name))
                             .tab_stop(true)
                             .flex_1()
-                            .py(px(4.))
+                            .py(theme::ui(4.))
                             .rounded(theme::RADIUS_SM)
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::SURFACE_2))
@@ -1749,10 +1818,10 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .px(px(14.))
-            .py(px(10.))
+            .px(theme::ui(14.))
+            .py(theme::ui(10.))
             .child(
-                div().flex_1().min_w(px(160.)).child(
+                div().flex_1().min_w(theme::ui(160.)).child(
                     Input::new(&ui.preset_name)
                         .small()
                         .bg(theme::BG)
@@ -1820,19 +1889,19 @@ impl Shell {
             }));
         let note = |text: String, color: theme::Oklch| {
             div()
-                .px(px(14.))
-                .pb(px(8.))
-                .text_size(theme::TEXT_XS)
+                .px(theme::ui(14.))
+                .pb(theme::ui(8.))
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(color)
                 .child(text)
         };
         card()
             .child(
                 div()
-                    .px(px(14.))
-                    .pt(px(10.))
-                    .pb(px(4.))
-                    .text_size(theme::TEXT_XS)
+                    .px(theme::ui(14.))
+                    .pt(theme::ui(10.))
+                    .pb(theme::ui(4.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child("PRESETS"),
             )
@@ -1875,17 +1944,17 @@ impl Shell {
             .gap_2()
             .child(
                 div()
-                    .w(px(CONTROL_WIDTH))
+                    .w(theme::ui(CONTROL_WIDTH))
                     .child(Slider::new(slider).accessibility_label(model::knob_label(knob))),
             )
             .child(
                 div()
-                    .w(px(80.))
+                    .w(theme::ui(80.))
                     .text_right()
                     .text_color(theme::FG_2)
                     .child(format!("{shown:.2}{unit}")),
             )
-            .child(div().w(px(22.)).when(changed, |slot| {
+            .child(div().w(theme::ui(22.)).when(changed, |slot| {
                 slot.child(
                     Button::new(SharedString::from(format!("reset-{}", knob_id(knob))))
                         .ghost()
@@ -1966,8 +2035,8 @@ fn card() -> gpui::Div {
 
 fn problem(message: String) -> AnyElement {
     card()
-        .px(px(14.))
-        .py(px(12.))
+        .px(theme::ui(14.))
+        .py(theme::ui(12.))
         .text_color(theme::NEGATIVE)
         .child(message)
         .into_any_element()
@@ -1983,31 +2052,34 @@ fn setting_row(
 ) -> AnyElement {
     let note = |text: String, color: theme::Oklch| {
         div()
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(color)
             .child(text)
     };
     div()
         .flex()
+        // A control that leaves the label too little room goes under it.
+        .flex_wrap()
         .items_center()
-        .gap_4()
-        .px(px(14.))
-        .py(px(10.))
+        .gap_x_4()
+        .gap_y_2()
+        .px(theme::ui(14.))
+        .py(theme::ui(10.))
         .border_b_1()
         .border_color(theme::LINE)
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(theme::ui(130.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(theme::ui(2.))
                 .child(div().text_color(theme::FG).child(label.into()))
                 .children(hint.map(|hint| note(hint, theme::FG_3)))
                 .children(pending.map(|pending| note(pending, theme::INFO)))
                 .children(error.map(|error| note(error, theme::NEGATIVE))),
         )
-        .child(div().flex_shrink_0().child(control))
+        .child(div().flex_shrink_0().max_w_full().child(control))
         .into_any_element()
 }
 

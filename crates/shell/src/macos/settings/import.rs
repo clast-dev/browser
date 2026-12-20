@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clast_browser_import::{Browser, BrowserProfiles, KeySource, Profile, discover, logins};
-use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
 use gpui_component::{
     Disableable as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -191,7 +191,7 @@ impl Shell {
         };
         if import.sources.is_empty() {
             return card()
-                .p(px(14.))
+                .p(theme::ui(14.))
                 .text_color(theme::FG_2)
                 .child("No Chrome, Arc, Brave or Edge profiles with cookies or saved passwords were found.")
                 .into_any_element();
@@ -215,7 +215,7 @@ impl Shell {
                 None,
                 Select::new(&import.browser)
                     .small()
-                    .w(px(CONTROL_WIDTH))
+                    .w(theme::ui(CONTROL_WIDTH))
                     .accessibility_label("Browser")
                     .disabled(busy)
                     .into_any_element(),
@@ -227,7 +227,7 @@ impl Shell {
                 None,
                 Select::new(&import.profile)
                     .small()
-                    .w(px(CONTROL_WIDTH))
+                    .w(theme::ui(CONTROL_WIDTH))
                     .accessibility_label("Profile")
                     .disabled(busy)
                     .into_any_element(),

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use clast_browser_view::AgentAction;
-use gpui::{Context, Div, Stateful, Task, div, prelude::*, px};
+use gpui::{Context, Div, Stateful, Task, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Selectable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -12,6 +12,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::sidebar_hint::{Place, hinted};
+use super::theme;
 use super::{Shell, sidebar};
 
 /// How often the open log looks for new actions. The host sends no event
@@ -43,7 +44,7 @@ impl Shell {
         };
         let button = Button::new("toggle-activity")
             .ghost()
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::Activity)
             .selected(self.activity.visible)
             .accessibility_label(label)
@@ -100,7 +101,7 @@ impl Shell {
         div()
             .id("activity-panel")
             .debug_selector(|| "activity-panel".to_owned())
-            .w(px(280.))
+            .w(theme::ui(280.))
             .max_w(gpui::relative(0.36))
             .flex_shrink_0()
             .flex()
@@ -147,7 +148,7 @@ impl Shell {
                             .id(("activity-row", row))
                             .debug_selector(move || format!("activity-row-{row}"))
                             .px_1()
-                            .py(px(3.))
+                            .py(theme::ui(3.))
                             .flex()
                             .flex_col()
                             .child(div().child(text))

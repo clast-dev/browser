@@ -84,19 +84,24 @@ pub(super) fn build(
     set_layer_color(&card, theme::SURFACE_2, false);
     set_layer_color(&card, theme::LINE_STRONG, true);
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    let font = NSFont::systemFontOfSize(13.);
+    let scale = f64::from(theme::scale());
+    let font = NSFont::systemFontOfSize(13. * scale);
     label.setFont(Some(&font));
     label.setTextColor(Some(&native_color(theme::FG)));
     label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     label.setMaximumNumberOfLines(0);
-    let inset = if avatar.is_some() { 56. } else { 8. };
+    let inset = if avatar.is_some() {
+        40. * scale + 16.
+    } else {
+        8.
+    };
     let viewport = window.viewport_size();
     let edge = match place {
         Place::Sidebar(edge) => edge,
         Place::Toolbar | Place::Pointer => 0.,
     };
     let remaining = f64::from(f32::from(viewport.width) - edge) - inset - 26.;
-    let max_width = remaining.clamp(100., 340.);
+    let max_width = remaining.clamp(100., 340. * scale);
     label.setPreferredMaxLayoutWidth(max_width);
     let size = label.sizeThatFits(NSSize::new(max_width, f64::MAX));
     let available = (f64::from(f32::from(viewport.height)) - 20.).max(40.);
@@ -108,7 +113,7 @@ pub(super) fn build(
     let height = size
         .height
         .ceil()
-        .max(if avatar.is_some() { 40. } else { 0. })
+        .max(if avatar.is_some() { 40. * scale } else { 0. })
         .min(available)
         + 16.;
     // Leave room for NSTextField's line fragment padding on both edges.
@@ -120,7 +125,7 @@ pub(super) fn build(
     ));
     card.addSubview(&label);
     if let Some((shapes, color)) = avatar {
-        let unit = 40. / f64::from(GRID);
+        let unit = 40. * scale / f64::from(GRID);
         for shape in shapes {
             let frame = NSRect::new(
                 NSPoint::new(
@@ -178,7 +183,7 @@ impl Render for Hint {
                     };
                     bounds.origin.x = x.max(px(0.));
                     if matches!(place, Place::Toolbar) {
-                        bounds.origin.y = px(super::sidebar::TOOLBAR_HEIGHT + 4.);
+                        bounds.origin.y = theme::ui(super::sidebar::TOOLBAR_HEIGHT) + px(4.);
                     }
                     card.setFrame(slot_frame(bounds, chrome.bounds(), chrome.isFlipped()));
                     if chrome.subviews().lastObject().as_deref() != Some(&*card) {

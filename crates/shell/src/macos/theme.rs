@@ -2,8 +2,10 @@
 //! vendored in `fixtures/ui-tokens.css` (`[data-theme='dark']`). A test keeps
 //! them equal.
 
+use std::cell::Cell;
+
 use gpui::{App, Fill, Hsla, Pixels, Rgba, px};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{Size, Theme, ThemeMode};
 use objc2::{msg_send, rc::Retained};
 use objc2_app_kit::{NSColor, NSView};
 
@@ -71,9 +73,45 @@ const INFO_SOFT: Oklch = translucent(INFO, 0.16);
 pub(super) const RADIUS_XS: Pixels = px(4.);
 pub(super) const RADIUS_SM: Pixels = px(8.);
 pub(super) const RADIUS_MD: Pixels = px(10.);
-pub(super) const TEXT_XS: Pixels = px(11.);
-pub(super) const TEXT_SM: Pixels = px(12.);
-const TEXT_MD: Pixels = px(13.);
+pub(super) const TEXT_XS: f32 = 11.;
+pub(super) const TEXT_SM: f32 = 12.;
+const TEXT_MD: f32 = 13.;
+
+thread_local! {
+    /// The shell's UI is built on one thread, in places without an `App`.
+    static INTERFACE_SIZE: Cell<u32> = const { Cell::new(100) };
+}
+
+/// The size of the shell's own UI, in percent.
+pub(super) fn interface_size() -> u32 {
+    INTERFACE_SIZE.get()
+}
+
+pub(super) fn scale() -> f32 {
+    interface_size() as f32 / 100.
+}
+
+/// A length of the shell's own UI, given for an interface size of 100%.
+pub(super) fn ui(points: f32) -> Pixels {
+    px(points * scale())
+}
+
+/// gpui-component's switches come in fixed sizes only.
+pub(super) fn switch_size() -> Size {
+    match interface_size() {
+        ..=80 => Size::Small,
+        125.. => Size::Large,
+        _ => Size::Medium,
+    }
+}
+
+/// Resizes every window's UI. gpui-component takes the size of its controls
+/// from the theme's font size.
+pub(super) fn set_interface_size(percent: u32, cx: &mut App) {
+    INTERFACE_SIZE.set(percent);
+    Theme::update(cx, |theme| theme.font_size = ui(TEXT_MD));
+    cx.refresh_windows();
+}
 
 impl From<Oklch> for Rgba {
     /// Björn Ottosson's OKLab to linear sRGB matrices, then the sRGB curve.
@@ -117,7 +155,7 @@ impl From<Oklch> for Fill {
 pub(super) fn install(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.font_size = TEXT_MD;
+        theme.font_size = ui(TEXT_MD);
         theme.radius = RADIUS_SM;
         theme.background = BG.into();
         theme.foreground = FG.into();
@@ -228,9 +266,9 @@ mod tests {
             ("radius-xs", RADIUS_XS),
             ("radius-sm", RADIUS_SM),
             ("radius-md", RADIUS_MD),
-            ("text-xs", TEXT_XS),
-            ("text-sm", TEXT_SM),
-            ("text-md", TEXT_MD),
+            ("text-xs", px(TEXT_XS)),
+            ("text-sm", px(TEXT_SM)),
+            ("text-md", px(TEXT_MD)),
         ] {
             let value = declaration(TOKENS, name);
             assert_eq!(format!("{}px", f32::from(size)), value, "--{name}");

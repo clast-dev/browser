@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Window, div, prelude::*};
 use gpui_component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -99,7 +99,7 @@ impl Shell {
         };
         let list = if logins.is_empty() {
             card()
-                .p(px(14.))
+                .p(theme::ui(14.))
                 .text_color(theme::FG_2)
                 .child("No saved logins.")
         } else {
@@ -141,8 +141,8 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_4()
-                .px(px(14.))
-                .py(px(10.))
+                .px(theme::ui(14.))
+                .py(theme::ui(10.))
                 .border_b_1()
                 .border_color(theme::LINE)
                 .child(
@@ -163,7 +163,7 @@ impl Shell {
                 .child(div().text_color(theme::FG).child("Never saved"))
                 .child(
                     div()
-                        .text_size(theme::TEXT_XS)
+                        .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::FG_2)
                         .child("The browser does not offer to save passwords on these sites."),
                 )
@@ -228,8 +228,8 @@ impl Shell {
             .flex()
             .items_center()
             .gap_4()
-            .px(px(14.))
-            .py(px(10.))
+            .px(theme::ui(14.))
+            .py(theme::ui(10.))
             .border_b_1()
             .border_color(theme::LINE)
             .child(
@@ -238,17 +238,17 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(theme::ui(2.))
                     .child(div().text_color(theme::FG).child(login.site.to_string()))
                     .child(
                         div()
-                            .text_size(theme::TEXT_XS)
+                            .text_size(theme::ui(theme::TEXT_XS))
                             .text_color(theme::FG_2)
                             .child(login.username.clone()),
                     )
                     .children(shown.map(|password| {
                         div()
-                            .text_size(theme::TEXT_SM)
+                            .text_size(theme::ui(theme::TEXT_SM))
                             .text_color(theme::FG)
                             .child(password.clone())
                     })),
@@ -448,7 +448,7 @@ fn edit_row(index: usize, editing: &Editing, cx: &mut Context<Shell>) -> AnyElem
     let field = |input: &Entity<InputState>| {
         Input::new(input)
             .small()
-            .w(px(CONTROL_WIDTH))
+            .w(theme::ui(CONTROL_WIDTH))
             .bg(theme::BG)
             .border_color(theme::LINE)
             .rounded(theme::RADIUS_SM)
@@ -457,8 +457,8 @@ fn edit_row(index: usize, editing: &Editing, cx: &mut Context<Shell>) -> AnyElem
         .flex()
         .flex_col()
         .gap_2()
-        .px(px(14.))
-        .py(px(10.))
+        .px(theme::ui(14.))
+        .py(theme::ui(10.))
         .border_b_1()
         .border_color(theme::LINE)
         .child(

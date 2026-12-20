@@ -1,5 +1,5 @@
 use super::{Command, DevServers, Shell, theme};
-use gpui::{App, Context, Window, div, prelude::*, px};
+use gpui::{App, Context, Window, div, prelude::*};
 use gpui_component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -249,7 +249,7 @@ impl Shell {
                         .flex()
                         .flex_none()
                         .when(list, |row| row.w_full().items_center().px_3().py_1())
-                        .when(!list, |card| card.w(px(250.)).flex_col().p_3())
+                        .when(!list, |card| card.w(theme::ui(250.)).flex_col().p_3())
                         .gap_2()
                         .rounded(theme::RADIUS_MD)
                         .border_1()
@@ -270,7 +270,7 @@ impl Shell {
                                 .when(list, |url| url.flex_1())
                                 .debug_selector(move || format!("home-url-{i}"))
                                 .truncate()
-                                .text_size(theme::TEXT_SM)
+                                .text_size(theme::ui(theme::TEXT_SM))
                                 .text_color(theme::FG_2)
                                 .child(tile.url.clone()),
                         )
@@ -279,7 +279,7 @@ impl Shell {
                                 div()
                                     .when(list, |path| path.flex_1())
                                     .truncate()
-                                    .text_size(theme::TEXT_XS)
+                                    .text_size(theme::ui(theme::TEXT_XS))
                                     .text_color(theme::FG_3)
                                     .children(
                                         tile.worktree
@@ -290,8 +290,8 @@ impl Shell {
                         .child(
                             div()
                                 .flex_none()
-                                .when(list, |status| status.w(px(64.)).text_right())
-                                .text_size(theme::TEXT_XS)
+                                .when(list, |status| status.w(theme::ui(64.)).text_right())
+                                .text_size(theme::ui(theme::TEXT_XS))
                                 .text_color(if tile.up {
                                     theme::POSITIVE
                                 } else {

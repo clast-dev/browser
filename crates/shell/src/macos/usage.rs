@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{Endpoint, ProcessStats, Stats};
-use gpui::{Context, div, prelude::*, px, relative};
+use gpui::{Context, div, prelude::*, relative};
 use gpui_component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -408,22 +408,22 @@ impl Shell {
                 .w_full()
                 .flex()
                 .justify_between()
-                .text_size(theme::TEXT_XS)
-                .line_height(px(12.))
+                .text_size(theme::ui(theme::TEXT_XS))
+                .line_height(theme::ui(12.))
                 .child(name)
                 .child(label(share))
         };
         let track = |name: &'static str, share: Option<f64>| {
             div()
-                .w(px(62.))
+                .w(theme::ui(62.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(theme::ui(3.))
                 .child(line(name, share))
                 .child(
                     div()
                         .w_full()
-                        .h(px(3.))
+                        .h(theme::ui(3.))
                         .rounded(theme::RADIUS_XS)
                         .bg(theme::SURFACE_3)
                         .when_some(share, |bar, value| {
@@ -468,8 +468,8 @@ impl Shell {
                 Button::new("toggle-usage")
                     .ghost()
                     .selected(self.usage.open)
-                    .w(px(76.))
-                    .h(px(28.))
+                    .w(theme::ui(76.))
+                    .h(theme::ui(28.))
                     .px_1()
                     .tab_stop(true)
                     .accessibility_label(format!(
@@ -479,7 +479,7 @@ impl Shell {
                         Mode::Cpu => track("CPU", cpu),
                         Mode::Memory => track("RAM", ram),
                         Mode::Both => div()
-                            .w(px(62.))
+                            .w(theme::ui(62.))
                             .flex()
                             .flex_col()
                             .child(line("CPU", cpu))
@@ -555,11 +555,11 @@ impl Shell {
                 .flex()
                 .items_end()
                 .gap_1()
-                .child(div().w(px(38.)).child(title))
+                .child(div().w(theme::ui(38.)).child(title))
                 .children(slots.iter().map(|slot| {
                     let mut cell = div()
-                        .w(px(26.))
-                        .h(px(20.))
+                        .w(theme::ui(26.))
+                        .h(theme::ui(20.))
                         .flex()
                         .items_end()
                         .justify_center();
@@ -567,7 +567,7 @@ impl Shell {
                         cell = cell.child(
                             div()
                                 .w_full()
-                                .h(px((value as f32 * 0.2).clamp(1., 20.)))
+                                .h(theme::ui((value as f32 * 0.2).clamp(1., 20.)))
                                 .bg(theme::INFO),
                         );
                     } else {
@@ -581,7 +581,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .child("App and service · Last minute · 5s intervals · 0–100% · — unavailable")
             .when(self.usage.options.mode != Mode::Memory, |chart| {
                 chart.child(row(0, "CPU"))
@@ -589,6 +589,23 @@ impl Shell {
             .when(self.usage.options.mode != Mode::Cpu, |chart| {
                 chart.child(row(1, "RAM"))
             })
+    }
+
+    /// Whether the toolbar is at least this wide at an interface size of 100%.
+    fn toolbar_spans(&self, points: f32) -> bool {
+        self.viewport.is_none_or(|viewport| {
+            f32::from(viewport.width) - self.sidebar_width() >= points * theme::scale()
+        })
+    }
+
+    /// Whether the toolbar has room for more than the address and its buttons.
+    pub(super) fn toolbar_has_room(&self) -> bool {
+        self.toolbar_spans(480.)
+    }
+
+    /// Whether the toolbar also has room for a button with a text.
+    pub(super) fn toolbar_fits_text(&self) -> bool {
+        self.toolbar_spans(540.)
     }
 
     pub(super) fn usage_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -641,8 +658,23 @@ impl Shell {
             .bg(theme::SURFACE)
             .border_b_1()
             .border_color(theme::LINE)
-            .text_size(theme::TEXT_SM)
+            .text_size(theme::ui(theme::TEXT_SM))
             .text_color(theme::FG)
+            .when(!self.toolbar_has_room(), |panel| {
+                panel.child(
+                    div().flex().justify_end().child(
+                        div().debug_selector(|| "close-usage".to_owned()).child(
+                            Button::new("close-usage")
+                                .small()
+                                .label("Close")
+                                .accessibility_label("Close resource usage")
+                                .on_click(cx.listener(|shell, _, window, cx| {
+                                    shell.toggle_usage(window, cx);
+                                })),
+                        ),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()

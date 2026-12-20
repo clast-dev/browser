@@ -197,9 +197,19 @@ impl Shell {
     }
 
     pub(super) fn record_button(&self, tab: Tab, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = self.toolbar_fits_text();
         let button = Button::new("record-element")
-            .small()
-            .label("Record element")
+            .map(|button| {
+                if text {
+                    button.small().label("Record element")
+                } else {
+                    button
+                        .ghost()
+                        .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+                        .icon(IconName::Video)
+                        .accessibility_label("Record element")
+                }
+            })
             .disabled(
                 !self.can_act() || !self.recording.status.is_empty() || self.watched().is_some(),
             )
@@ -216,7 +226,11 @@ impl Shell {
             }));
         hinted(
             "record-element-hint",
-            "Private MOV or animated PNG · no audio · up to 60 seconds",
+            if text {
+                "Private MOV or animated PNG · no audio · up to 60 seconds"
+            } else {
+                "Record element: private MOV or animated PNG · no audio · up to 60 seconds"
+            },
             Place::Toolbar,
             button,
         )
@@ -230,7 +244,7 @@ impl Shell {
         };
         let button = Button::new("pick-clip")
             .ghost()
-            .size(px(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
             .icon(IconName::SquareMousePointer)
             .accessibility_label("Pick element to record")
             .disabled(watch.driving || !self.recording.status.is_empty())
@@ -369,8 +383,8 @@ impl Shell {
         if let Some(preview) = &ui.preview {
             bar = bar.child(
                 img(preview.clone())
-                    .w(px(88.))
-                    .h(px(24.))
+                    .w(theme::ui(88.))
+                    .h(theme::ui(24.))
                     .object_fit(gpui::ObjectFit::Contain),
             );
         }
@@ -392,8 +406,8 @@ impl Shell {
         if let Some(texture) = &ui.texture {
             bar = bar.child(
                 img(texture.clone())
-                    .w(px(224.))
-                    .h(px(128.))
+                    .w(theme::ui(224.))
+                    .h(theme::ui(128.))
                     .object_fit(gpui::ObjectFit::Contain),
             );
         }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, Stateful, Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, Stateful, Window, div, prelude::*,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
@@ -332,9 +332,9 @@ impl Shell {
             .children(available)
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .text_size(theme::TEXT_XS)
+                    .px(theme::ui(14.))
+                    .py(theme::ui(10.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(format!(
                         "Checks the {} channel when the browser opens and every 6 hours.",

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clast_browser_sdk::Tab;
 use clast_browser_view::LoginForm;
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -16,6 +16,7 @@ use objc2_foundation::NSPoint;
 use tokio::sync::oneshot;
 
 use super::page_slot::chrome_view;
+use super::theme;
 use super::{Shell, popup};
 use crate::logins::FillOffer;
 
@@ -141,7 +142,7 @@ impl Shell {
             Button::new((id.clone(), index))
                 .primary()
                 .xsmall()
-                .max_w(px(PICK_MAX_WIDTH))
+                .max_w(theme::ui(PICK_MAX_WIDTH))
                 .label(label)
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.answer_fill_offer(serial, Some(&username), cx);
@@ -158,8 +159,9 @@ impl Shell {
                     let Some(view) = chrome_view(window) else {
                         return;
                     };
-                    // Below the click, ending at the bar's trailing edge.
-                    let right = view.bounds().size.width - BAR_INSET;
+                    // Below the click, ending at the bar's trailing edge:
+                    // its `px_4` is one rem.
+                    let right = view.bounds().size.width - f64::from(window.rem_size());
                     let at = NSPoint::new(right, f64::from(click.position().y));
                     let (picked, chosen) = oneshot::channel();
                     let items = rest.iter().map(|name| (name.clone(), true)).collect();
@@ -179,7 +181,9 @@ impl Shell {
         Some(
             div()
                 .id("fill-login")
+                .debug_selector(|| "fill-bar".to_owned())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -194,7 +198,7 @@ impl Shell {
                     div()
                         .flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(theme::ui(QUESTION_MIN_WIDTH))
                         .gap_1()
                         .child(
                             div()
@@ -204,10 +208,17 @@ impl Shell {
                         )
                         .child(div().min_w_0().truncate().child(offer.prompt())),
                 )
+                // Under the site, the buttons still end where the More… menu
+                // opens.
                 .child(
                     div()
+                        .debug_selector(|| "fill-picks".to_owned())
                         .flex()
                         .flex_shrink_0()
+                        .flex_wrap()
+                        .justify_end()
+                        .max_w_full()
+                        .ml_auto()
                         .gap_1()
                         .child(
                             Button::new(SharedString::from(format!("{id}-not-now")))
@@ -229,8 +240,9 @@ impl Shell {
 /// How many usernames get their own button; more go behind "More…".
 const SHOWN_PICKS: usize = 2;
 
-/// The bar's horizontal padding (`px_4`), where its More… menu ends.
-const BAR_INSET: f64 = 16.;
+/// The room the site and question keep before the buttons go under them. Two
+/// usernames and More… stay beside it in a 740-point window at 100%.
+const QUESTION_MIN_WIDTH: f32 = 200.;
 
 /// The widest a username button gets; a longer name ends in an ellipsis.
 const PICK_MAX_WIDTH: f32 = 180.;
@@ -249,6 +261,8 @@ fn next_serial() -> u64 {
 mod tests {
     use clast_browser_sdk::Event;
     use tokio::sync::mpsc;
+
+    use gpui::px;
 
     use super::*;
     use crate::Frame;
@@ -363,5 +377,52 @@ mod tests {
                 assert!(tabs(shell).is_empty());
             })
             .unwrap();
+    }
+
+    /// The buttons share the site's line while they fit, and end at the
+    /// trailing edge, where the More… menu opens, when they go under it.
+    #[gpui::test]
+    fn the_picks_end_at_the_bars_trailing_edge(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::install);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.simulate_resize(gpui::size(px(740.), px(520.)));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                let mut frame = Frame::default();
+                frame.apply(&Event::TabOpened {
+                    tab: "t1".into(),
+                    identity: None,
+                });
+                shell.update(Update::Changed(frame), window, cx);
+                let mut offer = pending("t1");
+                offer.offer.usernames = ["ada", "grace", "lemon"]
+                    .map(|name| format!("{name}@example.com"))
+                    .to_vec();
+                shell.fill_offers = vec![offer];
+            });
+        });
+        let mut heights = Vec::new();
+        for size in [100, 150] {
+            cx.update(|window, cx| {
+                theme::set_interface_size(size, cx);
+                window.set_rem_size(cx.theme().font_size);
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let picks = cx.debug_bounds("fill-picks").expect("the offer shows");
+            let bar = cx.debug_bounds("fill-bar").expect("the offer shows");
+            let edge = bar.right() - cx.update(|window, _| window.rem_size());
+            assert!((picks.right() - edge).abs() < px(1.), "{size}%: {picks:?}");
+            heights.push((bar.size.height / picks.size.height, bar, picks));
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+        assert!(heights[0].0 < 2., "one line at 100%: {heights:?}");
+        assert!(heights[1].0 > 2., "two lines at 150%: {heights:?}");
     }
 }

@@ -81,7 +81,7 @@ fn small_button(id: &str, label: &'static str, name: &str) -> Button {
 fn engine_row(name: String, tags: Vec<String>, url: &str, buttons: gpui::Div) -> gpui::Div {
     let note = |text: String| {
         div()
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_3)
             .child(text)
     };
@@ -89,8 +89,8 @@ fn engine_row(name: String, tags: Vec<String>, url: &str, buttons: gpui::Div) ->
         .flex()
         .items_center()
         .gap_4()
-        .px(px(14.))
-        .py(px(8.))
+        .px(theme::ui(14.))
+        .py(theme::ui(8.))
         .border_b_1()
         .border_color(theme::LINE)
         .child(
@@ -118,11 +118,11 @@ fn heading(title: &'static str, hint: &'static str) -> gpui::Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(theme::ui(2.))
         .child(div().text_color(theme::FG).child(title))
         .child(
             div()
-                .text_size(theme::TEXT_XS)
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_3)
                 .child(hint),
         )
@@ -273,9 +273,9 @@ impl Shell {
             .collect();
         let error = ui.errors.get(ENGINES).map(|error| {
             div()
-                .px(px(14.))
-                .py(px(8.))
-                .text_size(theme::TEXT_XS)
+                .px(theme::ui(14.))
+                .py(theme::ui(8.))
+                .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::NEGATIVE)
                 .child(error.clone())
         });
@@ -283,8 +283,8 @@ impl Shell {
             .flex()
             .items_center()
             .gap_4()
-            .px(px(14.))
-            .py(px(10.))
+            .px(theme::ui(14.))
+            .py(theme::ui(10.))
             .child(heading(
                 settings_search::ENGINES_TITLE,
                 settings_search::ENGINES_HINT,
@@ -312,8 +312,8 @@ impl Shell {
                 card.child(
                     div()
                         .flex()
-                        .px(px(14.))
-                        .py(px(10.))
+                        .px(theme::ui(14.))
+                        .py(theme::ui(10.))
                         .border_b_1()
                         .border_color(theme::LINE)
                         .child(heading(
@@ -357,8 +357,8 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .px(px(14.))
-            .py(px(10.))
+            .px(theme::ui(14.))
+            .py(theme::ui(10.))
             .border_y_1()
             .border_color(theme::LINE)
             .bg(theme::SURFACE_2)

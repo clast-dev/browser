@@ -12,6 +12,7 @@ use crate::settings::{self, Section};
 pub enum Target {
     Key(Key),
     Login,
+    InterfaceSize,
     Tint,
     Knob(&'static str, &'static str),
     Prefixes,
@@ -66,6 +67,13 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 settings::LOGIN_HINT,
                 "start-at-login",
                 "launch startup autostart off service only menu bar open window",
+            ),
+            Section::Appearance => (
+                Target::InterfaceSize,
+                settings::SIZE_LABEL,
+                settings::SIZE_HINT,
+                "interface-size",
+                "appearance ui scale zoom larger smaller bigger text font",
             ),
             Section::AgentCursor => (
                 Target::Tint,
@@ -168,7 +176,7 @@ mod tests {
     #[test]
     fn every_settings_row_can_be_found_by_its_full_title() {
         let keys = Section::ALL.iter().map(|s| s.keys().len()).sum::<usize>();
-        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 8);
+        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 9);
         for entry in INDEX.iter() {
             let results = find(&entry.title);
             assert!(

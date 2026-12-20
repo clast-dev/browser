@@ -23,6 +23,10 @@ use clast_browser_sdk::Tab;
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
 const MAX_WIDTH: f32 = 420.;
+/// The width a wide sidebar leaves for the toolbar and the page.
+const CONTENT_WIDTH: f32 = 400.;
+/// The least it leaves them, even when that makes the sidebar narrow.
+const LEAST_CONTENT_WIDTH: f32 = 360.;
 /// The band at the sidebar's edge that resizes it.
 const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
@@ -30,19 +34,25 @@ pub(super) const RAIL_WIDTH: f32 = 52.;
 pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 /// Where the traffic lights end, measured from the window's leading edge.
 pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
-/// Toolbar buttons have fixed point sizes, whatever the theme's base size.
 pub(super) const TOOLBAR_BUTTON: f32 = 28.;
 const ROW_HEIGHT: f32 = 30.;
 const NEW_TAB_BUTTON: f32 = 20.;
 const ENGINE_CHEVRON: f32 = 16.;
 
 impl Shell {
+    /// The sidebar's width on screen. The field and the saved width are for
+    /// an interface size of 100% and a window with room for them.
     pub(super) fn sidebar_width(&self) -> f32 {
-        if self.sidebar_collapsed {
+        let width = if self.sidebar_collapsed {
             RAIL_WIDTH
         } else {
-            self.sidebar_width
-        }
+            let limit = self.viewport.map_or(f32::INFINITY, |viewport| {
+                let room = f32::from(viewport.width) / theme::scale();
+                (room - CONTENT_WIDTH).max(MIN_WIDTH.min(room - LEAST_CONTENT_WIDTH))
+            });
+            self.sidebar_width.min(limit).max(RAIL_WIDTH)
+        };
+        width * theme::scale()
     }
 
     pub(super) fn resize_sidebar(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
@@ -54,7 +64,7 @@ impl Shell {
             self.finish_sidebar_resize(cx);
             return;
         }
-        let width = clamp_width(width + f32::from(event.position.x - start));
+        let width = clamp_width(width + f32::from(event.position.x - start) / theme::scale());
         if width != self.sidebar_width {
             self.sidebar_width = width;
             cx.notify();
@@ -81,8 +91,8 @@ impl Shell {
             .absolute()
             .top_0()
             .bottom_0()
-            .right(px(-RESIZE_HANDLE / 2.))
-            .w(px(RESIZE_HANDLE))
+            .right(-theme::ui(RESIZE_HANDLE / 2.))
+            .w(theme::ui(RESIZE_HANDLE))
             .cursor_col_resize()
             .when(self.sidebar_resize.is_some(), |handle| {
                 handle.bg(theme::LINE)
@@ -92,7 +102,8 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(|shell, event: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    shell.sidebar_resize = Some((event.position.x, shell.sidebar_width));
+                    shell.sidebar_resize =
+                        Some((event.position.x, shell.sidebar_width() / theme::scale()));
                 }),
             )
     }
@@ -115,7 +126,7 @@ impl Shell {
         };
         let button = Button::new("toggle-sidebar")
             .ghost()
-            .size(px(TOOLBAR_BUTTON))
+            .size(theme::ui(TOOLBAR_BUTTON))
             .icon(if self.sidebar_collapsed {
                 IconName::PanelLeftOpen
             } else {
@@ -136,7 +147,7 @@ impl Shell {
         let tab = tab.map(|tab| tab.tab.clone());
         let button = Button::new("tab-control")
             .ghost()
-            .size(px(TOOLBAR_BUTTON))
+            .size(theme::ui(TOOLBAR_BUTTON))
             .icon(IconName::Hand)
             .selected(held)
             .accessibility_label(label)
@@ -167,7 +178,7 @@ impl Shell {
             // The traffic lights sit in this strip; it also moves the window.
             .child(
                 self.window_drag_area("sidebar-titlebar", cx)
-                    .h(px(TOOLBAR_HEIGHT)),
+                    .h(theme::ui(TOOLBAR_HEIGHT)),
             )
             .when(self.settings_open(), |sidebar| {
                 sidebar
@@ -216,8 +227,8 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(6.))
+                    .gap(theme::ui(2.))
+                    .px(theme::ui(6.))
                     .overflow_y_scroll()
                     .track_scroll(&self.tab_scroll)
                     .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx)))
@@ -234,7 +245,7 @@ impl Shell {
                         div()
                             .flex()
                             .items_center()
-                            .h(px(ROW_HEIGHT))
+                            .h(theme::ui(ROW_HEIGHT))
                             .flex_shrink_0()
                             .rounded(theme::RADIUS_SM)
                             .when(active, |row| row.bg(theme::SURFACE_2))
@@ -244,7 +255,7 @@ impl Shell {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(theme::TEXT_SM)
+                                    .text_size(theme::ui(theme::TEXT_SM))
                                     .cursor_pointer()
                                     .child(if self.sidebar_collapsed {
                                         if page.webkit.is_some() { "Wk" } else { "Cr" }.to_owned()
@@ -264,7 +275,7 @@ impl Shell {
                                         close.0
                                     )))
                                     .ghost()
-                                    .size(px(22.))
+                                    .size(theme::ui(22.))
                                     .icon(IconName::Close)
                                     .accessibility_label(if page.webkit.is_some() {
                                         "Close WebKit tab"
@@ -282,13 +293,13 @@ impl Shell {
                         tabs.child(
                             div()
                                 .id("chromium-starting")
-                                .h(px(ROW_HEIGHT))
+                                .h(theme::ui(ROW_HEIGHT))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .px(px(8.))
-                                .text_size(theme::TEXT_SM)
+                                .px(theme::ui(8.))
+                                .text_size(theme::ui(theme::TEXT_SM))
                                 .text_color(theme::FG_3)
                                 .child(activity_dot())
                                 .when(!self.sidebar_collapsed, |row| {
@@ -316,7 +327,7 @@ impl Shell {
                     Button::new("new-tab")
                         .ghost()
                         .xsmall()
-                        .size(px(NEW_TAB_BUTTON))
+                        .size(theme::ui(NEW_TAB_BUTTON))
                         .icon(IconName::Plus)
                         .accessibility_label("New tab")
                         .disabled(!self.can_act())
@@ -337,10 +348,10 @@ impl Shell {
                 Button::new("new-tab-engine")
                     .ghost()
                     .xsmall()
-                    .w(px(ENGINE_CHEVRON))
-                    .h(px(NEW_TAB_BUTTON))
+                    .w(theme::ui(ENGINE_CHEVRON))
+                    .h(theme::ui(NEW_TAB_BUTTON))
                     .px_0()
-                    .icon(Icon::new(IconName::ChevronDown).size(px(10.)))
+                    .icon(Icon::new(IconName::ChevronDown).size(theme::ui(10.)))
                     .accessibility_label("New tab in another engine")
                     .disabled(!self.can_act())
                     .on_click(cx.listener(move |shell, _, window, cx| {
@@ -384,13 +395,13 @@ impl Shell {
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
             .group("tab-row")
             .relative()
-            .h(px(ROW_HEIGHT))
+            .h(theme::ui(ROW_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap_2()
             .rounded(theme::RADIUS_SM)
-            .text_size(theme::TEXT_SM)
+            .text_size(theme::ui(theme::TEXT_SM))
             .text_color(if active { theme::FG } else { theme::FG_2 })
             .when(active, |row| row.bg(theme::SURFACE_2))
             .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
@@ -409,19 +420,29 @@ impl Shell {
                 .child(favicon(tab, &label))
                 // Into the list's padding: further right, the chip or a badge
                 // covers the favicon's letter.
-                .children(chip.map(|chip| chip.w(px(18.)).absolute().top_0().left(px(-4.))))
+                .children(chip.map(|chip| {
+                    chip.w(theme::ui(18.))
+                        .absolute()
+                        .top_0()
+                        .left(-theme::ui(4.))
+                }))
                 .when(tab.loading, |row| {
-                    row.child(activity_dot().absolute().top(px(5.)).right(px(7.)))
+                    row.child(
+                        activity_dot()
+                            .absolute()
+                            .top(theme::ui(5.))
+                            .right(theme::ui(7.)),
+                    )
                 })
                 .when(held, |row| {
-                    row.child(held_marker().absolute().bottom_0().right(px(-4.)))
+                    row.child(held_marker().absolute().bottom_0().right(-theme::ui(4.)))
                 })
                 .when(claimant.is_some(), |row| {
-                    row.child(claim_marker().absolute().bottom_0().left(px(-4.)))
+                    row.child(claim_marker().absolute().bottom_0().left(-theme::ui(4.)))
                 })
         } else {
-            row.pl(px(8.))
-                .pr(px(3.))
+            row.pl(theme::ui(8.))
+                .pr(theme::ui(3.))
                 .child(
                     div()
                         .id("title")
@@ -437,7 +458,7 @@ impl Shell {
                         .when(asleep, |row| {
                             row.child(
                                 Icon::new(IconName::Moon)
-                                    .size(px(12.))
+                                    .size(theme::ui(12.))
                                     .text_color(theme::FG_3),
                             )
                         })
@@ -464,7 +485,7 @@ impl Shell {
                             Button::new(SharedString::from(format!("close-{}", tab.tab.0)))
                                 .ghost()
                                 .small()
-                                .size(px(22.))
+                                .size(theme::ui(22.))
                                 .icon(IconName::Close)
                                 .accessibility_label(format!("Close {label}"))
                                 .disabled(!self.can_act())
@@ -538,11 +559,11 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(32.))
-            .px(px(10.))
+            .h(theme::ui(32.))
+            .px(theme::ui(10.))
             .border_t_1()
             .border_color(theme::LINE)
-            .text_size(theme::TEXT_XS)
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_3)
             .whitespace_nowrap()
             .overflow_hidden()
@@ -551,7 +572,7 @@ impl Shell {
                 footer
                     .child(
                         div()
-                            .size(px(6.))
+                            .size(theme::ui(6.))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(theme::POSITIVE),
@@ -608,7 +629,7 @@ impl Shell {
 /// The small caps label over the sidebar's list; the rail shows none.
 fn section_header(label: &'static str, collapsed: bool) -> gpui::Div {
     div()
-        .h(px(28.))
+        .h(theme::ui(28.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -618,9 +639,9 @@ fn section_header(label: &'static str, collapsed: bool) -> gpui::Div {
             } else {
                 header
                     .justify_between()
-                    .pl(px(14.))
-                    .pr(px(9.))
-                    .text_size(theme::TEXT_XS)
+                    .pl(theme::ui(14.))
+                    .pr(theme::ui(9.))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
                     .child(label)
             }
@@ -676,7 +697,7 @@ fn favicon(tab: &FrameTab, label: &str) -> impl IntoElement {
         .find(|c| c.is_alphanumeric())
         .map_or_else(String::new, |c| c.to_uppercase().collect());
     div()
-        .size(px(16.))
+        .size(theme::ui(16.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -684,7 +705,7 @@ fn favicon(tab: &FrameTab, label: &str) -> impl IntoElement {
         .rounded(theme::RADIUS_XS)
         .bg(theme::SURFACE_3)
         .text_color(theme::FG)
-        .text_size(px(9.))
+        .text_size(theme::ui(9.))
         .line_height(relative(1.))
         .font_weight(gpui::FontWeight::BOLD)
         .child(initial)
@@ -692,7 +713,7 @@ fn favicon(tab: &FrameTab, label: &str) -> impl IntoElement {
 
 fn activity_dot() -> gpui::Div {
     div()
-        .size(px(6.))
+        .size(theme::ui(6.))
         .flex_shrink_0()
         .rounded_full()
         .bg(theme::INFO)
@@ -717,12 +738,12 @@ fn held_marker() -> gpui::Div {
 
 fn row_marker(icon: IconName, color: theme::Oklch) -> gpui::Div {
     div()
-        .size(px(16.))
+        .size(theme::ui(16.))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .rounded(theme::RADIUS_XS)
         .bg(theme::SURFACE_3)
-        .child(Icon::new(icon).size(px(12.)).text_color(color))
+        .child(Icon::new(icon).size(theme::ui(12.)).text_color(color))
 }

@@ -23,8 +23,15 @@ use crate::{Action, NotesAction, notes::TargetBox};
 const WIDTH: f64 = 280.;
 const HEIGHT: f64 = 114.;
 
+/// The card's size on screen; its contents are laid out in `WIDTH` by `HEIGHT`.
+fn card_size() -> (f64, f64) {
+    let scale = f64::from(theme::scale());
+    (WIDTH * scale, HEIGHT * scale)
+}
+
 fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
-    let (right, bottom) = (w - WIDTH - 8., h - HEIGHT - 8.);
+    let (width, height) = card_size();
+    let (right, bottom) = (w - width - 8., h - height - 8.);
     if right < 8. || bottom < 8. {
         return None;
     }
@@ -32,9 +39,9 @@ fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
     let y = b.y.clamp(8., bottom);
     [
         (b.x + b.width + 10., y),
-        (b.x - WIDTH - 10., y),
+        (b.x - width - 10., y),
         (x, b.y + b.height + 10.),
-        (x, b.y - HEIGHT - 10.),
+        (x, b.y - height - 10.),
     ]
     .into_iter()
     .find(|(x, y)| (8. ..=right).contains(x) && (8. ..=bottom).contains(y))
@@ -248,7 +255,7 @@ impl Shell {
             .and_then(|entry| self.notes.editors.get(&entry.tab.0))
             .is_some_and(|editor| editor.docked)
         {
-            let strip = gpui::px((HEIGHT + 16.) as f32);
+            let strip = gpui::px((card_size().1 + 16.) as f32);
             slot.origin.y += strip;
             slot.size.height = (slot.size.height - strip).max(gpui::px(1.));
         }
@@ -322,16 +329,19 @@ impl Shell {
             editor.docked = docked;
             cx.notify();
         }
+        let (width, height) = card_size();
         let (x, y) = placement
             .filter(|_| !docked)
-            .unwrap_or(((w - WIDTH - 8.).max(0.), 8.));
+            .unwrap_or(((w - width - 8.).max(0.), 8.));
         let mut rect = slot;
         rect.origin.x += gpui::px(x as f32);
         rect.origin.y += gpui::px(y as f32);
-        rect.size = gpui::size(gpui::px(WIDTH as f32), gpui::px(HEIGHT as f32));
+        rect.size = gpui::size(gpui::px(width as f32), gpui::px(height as f32));
         editor
             .card
             .setFrame(slot_frame(rect, chrome.bounds(), chrome.isFlipped()));
+        // AppKit scales the field and buttons to the frame.
+        editor.card.setBoundsSize(NSSize::new(WIDTH, HEIGHT));
         editor.card.setHidden(false);
         if focus && let Some(native) = chrome.window() {
             self.page_should_have_focus = false;
