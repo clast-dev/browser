@@ -71,8 +71,14 @@ click or fill controls, and return screenshots. Snapshots give the agent
 element references for the current tab. After a navigation or hand-back, it
 should take a fresh snapshot.
 
-With the [quickstart's fixture server](../README.md#try-it-headless) running,
-try this task after the counter.
+Leave this running from the root of a checkout in another terminal. It needs
+Python 3.
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures
+```
+
+Then give the agent this task.
 
 > Open http://127.0.0.1:8765/workflow.html in Clast Browser. Type Ada into
 > **Name**, click **Save**, wait for **Saved Ada**, and show me a screenshot.

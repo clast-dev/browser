@@ -34,15 +34,19 @@ you can use for a first try.
 
 ## Try it headless
 
-With Rust installed through rustup, run the following on Linux or macOS.
+On x86-64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04, install the
+newest build. A server also needs a few
+[system packages and a sandbox step](docs/releases.md#linux-prerequisites).
 
 ```sh
-git clone https://github.com/clast-dev/browser
-cd browser
-cargo install --locked --path crates/cli
+curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
 ```
 
-With `clast-browser` on your `PATH`, run the command for your agent.
+On a Mac, the app includes the command. Other systems can
+[build it from source](docs/reference.md#quickstart).
+
+With `clast-browser` on your `PATH` (the installer puts it in `~/.local/bin`),
+run the command for your agent.
 
 ```sh
 claude mcp add clast-browser -- clast-browser mcp --engine chromium
@@ -50,18 +54,11 @@ codex mcp add clast-browser -- clast-browser mcp --engine chromium
 agy mcp add clast-browser -- clast-browser mcp --engine chromium
 ```
 
-Leave this running from the repository root in another terminal. It needs Python 3.
-
-```sh
-python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures
-```
-
 Start a fresh agent session and give it this first task.
 
-> In Clast Browser, open http://127.0.0.1:8765/counter.html, click **Add one**
-> once, and tell me what the heading says.
+> In Clast Browser, open https://example.com and tell me what the heading says.
 
-Expect **Count: 1**. The first call that needs a page can report that Chromium
+Expect **Example Domain**. The first call that needs a page can report that Chromium
 is still downloading. Retry once it finishes.
 
 ## Go further
