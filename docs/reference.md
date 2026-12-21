@@ -94,6 +94,9 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   agent's cgroup.
 - On macOS it runs as a launchd user agent from
   `<state-dir>/launchd.plist`, logging to `<state-dir>/service.log`.
+- On Windows it runs as a process without a console, logging to
+  `<state-dir>/service.log`. It leaves the agent's job object where the job
+  allows it, and otherwise ends with that job.
 - Two clients starting at once start one service (`<state-dir>/start.lock`).
   A socket file a dead service left behind is replaced.
 - The daemon is `CLAST_BROWSERD`, else the client's own binary when it is
@@ -135,6 +138,7 @@ again. No client has to start it, and clients find it already answering.
 - Linux: `~/.config/systemd/user/clast-browser-<hash>.socket` and
   `.service` (`Accept=no`), enabled with `sockets.target`. Logs:
   `journalctl --user -u clast-browser-<hash>`.
+- Windows: not available. Clients start the service there.
 - The units start the binary `install-service` resolved (the same one a
   client would start), with the state dir and socket of the environment it
   ran in, and the `CLAST_BROWSER_*` variables a started service gets.
@@ -635,11 +639,22 @@ The MCP server and the CLI find the daemon through the same settings:
 
 | Variable                  | Default                                                                      |
 | ------------------------- | ---------------------------------------------------------------------------- |
-| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`         |
+| `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`, on Windows `%LOCALAPPDATA%\clast-browser\state` |
 | `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`                                                   |
 | `CLAST_BROWSER_TOKEN`     | Unset. MCP and the CLI ask to [join the visible shell](#joining-by-approval) |
 
 With `CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_TOKEN` both set, no state dir is needed.
+
+On Windows `CLAST_BROWSER_SOCKET` is a path too, but the service creates no file
+there: it listens on a named pipe whose name is made from the path. Only your
+account can connect, never from another machine, and a client refuses a pipe
+another account made. The service creates its state directory for your account,
+administrators and the system, and refuses to use one that another account can
+open.
+
+The service, CLI and MCP server run on x86-64 Windows. `clast-browser stats`
+shows no processor time or memory there, and Firefox workspaces and
+`install-service` are not available.
 
 Start the daemon on those paths, then build the clients:
 

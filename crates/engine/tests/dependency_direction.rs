@@ -5,7 +5,8 @@
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
 //! The engine side knows nothing about the socket protocol, the service or
-//! the SDK, and the SDK reaches the browser only through the protocol.
+//! the SDK, and the SDK reaches the browser only through the protocol. Any of
+//! them may use `os`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -17,13 +18,22 @@ use serde_json::Value;
 const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
     ("clast-browser-engine", &[]),
-    ("clast-browser-movie", &[]),
+    // The operating system's parts (#515) know no other crate.
+    ("clast-browser-os", &[]),
+    ("clast-browser-movie", &["clast-browser-os"]),
     (
         "clast-browser-engine-chromium",
-        &["clast-browser-engine", "clast-browser-movie"],
+        &[
+            "clast-browser-engine",
+            "clast-browser-movie",
+            "clast-browser-os",
+        ],
     ),
     ("clast-browser-engine-webkit", &["clast-browser-engine"]),
-    ("clast-browser-engine-firefox", &["clast-browser-engine"]),
+    (
+        "clast-browser-engine-firefox",
+        &["clast-browser-engine", "clast-browser-os"],
+    ),
     (
         "clast-browser-engine-hosted",
         &["clast-browser-engine", "clast-browser-protocol"],
@@ -39,10 +49,14 @@ const ALLOWED: &[(&str, &[&str])] = &[
             // service's own binary: it runs the engine and speaks the host
             // role of the SDK.
             "clast-browser-engine-firefox",
+            "clast-browser-os",
             "clast-browser-sdk",
         ],
     ),
-    ("clast-browser-sdk", &["clast-browser-protocol"]),
+    (
+        "clast-browser-sdk",
+        &["clast-browser-protocol", "clast-browser-os"],
+    ),
     // The agent cursor (#818) knows no other crate and no platform.
     ("clast-browser-cursor", &[]),
     // The avatar generator (#20) likewise knows no other crate.
@@ -68,6 +82,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-sdk",
             "clast-browser-service",
             "clast-browser-mcp",
+            "clast-browser-os",
         ],
     ),
     // The settings view (#27) edits the cursor's settings file directly.
@@ -100,6 +115,7 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
             "clast-browser-service",
             "clast-browser-engine",
             "clast-browser-engine-chromium",
+            "clast-browser-os",
         ],
     ),
     ("clast-browser-cli", &["clast-browser-engine"]),

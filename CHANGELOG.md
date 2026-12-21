@@ -10,6 +10,7 @@ this repository existed; its full history is in `git log`.
 - One `clast-browser` command runs the service (`serve`), the MCP server
   (`mcp`) and the CLI. The old `clast-browserd` and `clast-browser-mcp` names
   still work for one release.
+- The service, CLI and MCP server run on x86-64 Windows, built from source.
 - The Linux archive holds the window, and `scripts/install.sh` adds it to
   the desktop menu.
 - One process per machine owns one pinned `chrome-headless-shell`, with SHA-256

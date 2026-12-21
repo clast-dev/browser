@@ -89,6 +89,7 @@ Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 | Crate | Role |
 | --- | --- |
 | `crates/protocol` | Socket messages, authentication, and events. |
+| `crates/os` | Local socket, private files and processes on Linux, macOS and Windows. |
 | `crates/engine` | Portable engine trait, capabilities, and test fake. |
 | `crates/engine-chromium` | Pinned headless Chromium, private CDP transport, snapshots, and refs. |
 | `crates/engine-firefox` | [Pinned Firefox on Linux](docs/firefox.md) over WebDriver BiDi. |
