@@ -274,6 +274,7 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
         let changed = tab.clone();
         let call = tokio::spawn(async move {
             let tab = changed;
+            agent.set_action(change);
             match change {
                 "navigate" => agent.navigate(&tab, "http://fixture.test/b").await,
                 "back" => agent.back(&tab).await,
@@ -299,6 +300,7 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
                 },
                 |()| panic!("{change} ran on a taken-over tab"),
             );
+            assert!(agent.receipt(change).await.unwrap().before_dispatch);
             tab
         });
         tokio::time::sleep(Duration::from_millis(200)).await;

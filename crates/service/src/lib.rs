@@ -3515,9 +3515,18 @@ impl<E: Engine> Service<E> {
             let executing = self.executing(ws, &context, epoch, conn, access, op);
             let result = match changes {
                 Some(tab) => {
-                    let entry = ws.clone();
-                    let check = move || entry.leases.check(conn, &tab).map_err(taken);
-                    clast_browser_engine::checking_start(check, executing).await
+                    let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
+                    let refuses = refused.clone();
+                    let check = move || {
+                        let checked = entry.leases.check(conn, &tab).map_err(taken);
+                        refuses.store(checked.is_err(), Ordering::Relaxed);
+                        checked
+                    };
+                    let result = clast_browser_engine::checking_start(check, executing).await;
+                    if refused.load(Ordering::Relaxed) {
+                        dispatched.reached.store(false, Ordering::Relaxed);
+                    }
+                    result
                 }
                 None => executing.await,
             };
