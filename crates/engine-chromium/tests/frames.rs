@@ -126,14 +126,15 @@ fn jpeg_size(jpeg: &[u8]) -> [f64; 2] {
     panic!("no frame header in the JPEG");
 }
 
-/// The page's `devicePixelRatio`, as its own script last wrote it.
-async fn density(context: &impl Context, tab: &clast_browser_engine::TabId) -> String {
+/// The page's `devicePixelRatio`, as its own script last wrote it, or `None`
+/// before the script's first tick.
+async fn density(context: &impl Context, tab: &clast_browser_engine::TabId) -> Option<String> {
     let text = context.snapshot(tab).await.unwrap().text;
-    let at = text.find("dpr ").expect("the page writes its density");
-    text[at + 4..]
+    let (_, written) = text.split_once("dpr ")?;
+    let digits = written
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect()
+        .take_while(|c| c.is_ascii_digit() || *c == '.');
+    Some(digits.collect())
 }
 
 /// The stream's next change, or a failure at `deadline`.
@@ -147,7 +148,7 @@ async fn changed(stream: &mut clast_browser_engine::FrameStream, deadline: Insta
 
 async fn until_density(context: &impl Context, tab: &clast_browser_engine::TabId, want: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while density(context, tab).await != want {
+    while density(context, tab).await.as_deref() != Some(want) {
         assert!(Instant::now() < deadline, "the page never saw {want}x");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
