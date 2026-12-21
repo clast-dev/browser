@@ -124,7 +124,7 @@ impl OpenPopup {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn id(&self) -> Option<u64> {
         self.0
     }

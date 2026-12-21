@@ -12,10 +12,17 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland"] }
 ksni = { version = "=0.3.9", default-features = false, features = ["async-io"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(windows)'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+tray-icon = { version = "=0.28.0", default-features = false }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[dependencies]
 clast-browser-avatar.workspace = true
 clast-browser-cursor.workspace = true
 clast-browser-import.workspace = true
+clast-browser-os.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-movie.workspace = true
 png.workspace = true
@@ -27,7 +34,7 @@ tokio.workspace = true
 ureq.workspace = true
 url = "=2.5.9"
 
-[target.'cfg(unix)'.dev-dependencies]
+[dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

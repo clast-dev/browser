@@ -1,0 +1,229 @@
+# Drives the built Windows window with the system's own mouse and keyboard
+# input while an agent uses the same tab. It takes over the desktop, so it is
+# meant for a CI runner:
+#
+#   cargo build --bin clast-browser --bin clast-browser-shell; ./scripts/windows-window.ps1
+#
+# Captures and the measured times go to target/windows-window.
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot
+$exe = Join-Path $repo 'target/debug/clast-browser.exe'
+$shell = Join-Path $repo 'target/debug/clast-browser-shell.exe'
+$out = New-Item -ItemType Directory -Force (Join-Path $repo 'target/windows-window')
+$state = Join-Path $env:TEMP "clast-window-$PID"
+$port = 8731
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -ReferencedAssemblies System.Drawing.Primitives, System.Drawing.Common, System.Runtime.InteropServices, System.Threading.Thread, System.Collections, System.Private.Windows.GdiPlus, System.Private.Windows.Core @'
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing;
+using System.Runtime.InteropServices; using System.Threading;
+public struct IconId { public uint Size; public IntPtr Window; public uint Id; public Guid Guid; }
+public struct Box { public int L, T, R, B; }
+public static class Desk {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Box r);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint f);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+  [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref IconId i, out Box r);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
+  [DllImport("user32.dll")] static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr d);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint k, uint t);
+  [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr d, int x, int y);
+  public static void Move(int x, int y) { SetCursorPos(x, y); Thread.Sleep(60); }
+  public static void Click(int x, int y) { Move(x, y); mouse_event(2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(30); mouse_event(4, 0, 0, 0, IntPtr.Zero); Thread.Sleep(150); }
+  public static void Wheel(int notches) { mouse_event(0x800, 0, 0, notches * 120, IntPtr.Zero); }
+  static void Key(byte key, bool up) {
+    uint extended = key == 0xA5 ? 1u : 0u;
+    keybd_event(key, (byte)MapVirtualKey(key, 0), extended | (up ? 2u : 0u), IntPtr.Zero);
+  }
+  // Holds all but the last key while that one is pressed.
+  public static void Press(params int[] keys) {
+    foreach (var k in keys) { Key((byte)k, false); Thread.Sleep(15); }
+    for (var i = keys.Length - 1; i >= 0; i--) { Key((byte)keys[i], true); Thread.Sleep(15); }
+    Thread.Sleep(60);
+  }
+  public static uint Pixel(int x, int y) { var d = GetDC(IntPtr.Zero); var c = GetPixel(d, x, y); ReleaseDC(IntPtr.Zero, d); return c; }
+  // The milliseconds from each key press until the pixel changes.
+  public static double[] Times(int key, int count, int x, int y) {
+    var times = new List<double>();
+    for (var i = 0; i < count; i++) {
+      var before = Pixel(x, y); var watch = Stopwatch.StartNew(); var seen = false;
+      Key((byte)key, false); Key((byte)key, true);
+      while (!(seen = Pixel(x, y) != before) && watch.ElapsedMilliseconds < 2000) Thread.Sleep(1);
+      if (seen) times.Add(watch.Elapsed.TotalMilliseconds);
+      Thread.Sleep(120 + i * 7 % 30);
+    }
+    times.Sort(); return times.ToArray();
+  }
+}
+'@
+
+function Check($what, $ok, $seen) {
+  if (-not $ok) { Capture 'failed'; throw "FAILED: ${what}: $seen" }
+  Write-Host "ok: $what"
+}
+
+function Capture($name) {
+  $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $picture = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
+  $graphics = [System.Drawing.Graphics]::FromImage($picture)
+  $graphics.CopyFromScreen(0, 0, 0, 0, $picture.Size)
+  $picture.Save("$out/$name.png"); $graphics.Dispose(); $picture.Dispose()
+}
+
+function Browser {
+  $answer = & $exe @args 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { throw "clast-browser $args exited ${LASTEXITCODE}: $answer" }
+  $answer.Trim()
+}
+
+# Repeats `$see` until it is true.
+function Await($what, [scriptblock]$see, $seconds = 15) {
+  $until = (Get-Date).AddSeconds($seconds)
+  while (-not ($seen = & $see)) {
+    if ((Get-Date) -gt $until) { Check $what $false 'timed out' }
+    Start-Sleep -Milliseconds 100
+  }
+  Write-Host "ok: $what"
+  $seen
+}
+
+function Origin { $at = [System.Drawing.Point]::new(0, 0); [void][Desk]::ClientToScreen($script:window, [ref]$at); $at }
+
+function ClickAt($x, $y) { $at = Origin; [Desk]::Click($at.X + $x, $at.Y + $y) }
+
+# Where the page is on the screen, from the fixture's marker: 48 by 48 CSS
+# pixels, 20 from the top and 24 from the right.
+function FindPage {
+  $at = Origin; $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size)
+  $picture = [System.Drawing.Bitmap]::new($size.R, $size.B)
+  $graphics = [System.Drawing.Graphics]::FromImage($picture)
+  $graphics.CopyFromScreen($at.X, $at.Y, 0, 0, $picture.Size)
+  $xs = @(); $ys = @()
+  for ($y = 60; $y -lt $size.B; $y += 2) { for ($x = [int]($size.R / 2); $x -lt $size.R; $x += 2) {
+      $c = $picture.GetPixel($x, $y)
+      $red = $c.R -gt 200 -and $c.G -lt 90 -and $c.B -lt 90
+      $blue = $c.B -gt 200 -and $c.R -lt 60 -and $c.G -lt 130
+      if ($red -or $blue) { $xs += $x; $ys += $y }
+    } }
+  $graphics.Dispose(); $picture.Dispose()
+  if ($xs.Count -lt 20) { return $null }
+  $x = $xs | Measure-Object -Minimum -Maximum; $y = $ys | Measure-Object -Minimum -Maximum
+  $scale = ($x.Maximum - $x.Minimum + 2) / 48
+  @{ Scale = $scale; Right = $at.X + $x.Maximum + 1 + 24 * $scale; Top = $at.Y + $y.Minimum - 20 * $scale }
+}
+
+# Clicks the page's point: `$x` CSS pixels from its left, `$y` from its top.
+function ClickPage($x, $y) {
+  $page = FindPage
+  [Desk]::Click([int]($page.Right - ($script:width - $x) * $page.Scale), [int]($page.Top + $y * $page.Scale))
+}
+
+$server = $app = $null
+try {
+  [void][Desk]::SetProcessDPIAware()
+  $env:CLAST_BROWSER_STATE_DIR = $state
+  $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$(Join-Path $repo 'fixtures')`""
+  $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
+  $tab = Browser open "http://127.0.0.1:$port/linux-watch.html"
+  $page = Browser snapshot $tab
+  $field = [regex]::Match($page, 'textbox[^\n]*?\b(e\d+)\b').Groups[1].Value
+  $script:width = [int][regex]::Match($page, 'Viewport (\d+)').Groups[1].Value
+  Check 'an agent opened the page' ($field -and $script:width) $page
+  Browser type $tab $field 'agent' | Out-Null
+
+  $app = Start-Process $shell -PassThru -RedirectStandardError "$out/shell.log"
+  $script:window = Await 'the window opens' { $app.Refresh(); if ($app.HasExited) { throw "it exited $($app.ExitCode): $(Get-Content "$out/shell.log" -Raw)" }; $h = $app.MainWindowHandle; if ($h -ne 0) { $h } }
+  [void][Desk]::SetForegroundWindow($script:window)
+  Start-Sleep 2
+  Capture '1-sessions'
+  [Desk]::Press(0x28); [Desk]::Press(0x0D)
+  Await 'the chosen session shows its tab' { FindPage } | Out-Null
+  Capture '2-agent-control'
+
+  ClickAt 160 21
+  Start-Sleep 1
+  $refused = & $exe type $tab $field 'x' 2>&1 | Out-String
+  Check 'the agent is refused while the person drives' ($refused -match 'under_human_control|person') $refused
+
+  # The field, then all of it.
+  ClickPage 220 78
+  [Desk]::Press(0x11, 0x41)
+  $german = [Desk]::LoadKeyboardLayout('00000407', 1)
+  [void][Desk]::PostMessage($script:window, 0x50, [IntPtr]::Zero, $german)
+  Start-Sleep -Milliseconds 500
+  [Desk]::Press(0x48); [Desk]::Press(0x49); [Desk]::Press(0x20)   # hi and a space
+  [Desk]::Press(0xA5, 0x51); [Desk]::Press(0xA5, 0x45)            # AltGr: @ and €
+  [Desk]::Press(0xA5, 0x37); [Desk]::Press(0xA5, 0x30)            # AltGr: { and }
+  [Desk]::Press(0xDE); [Desk]::Press(0xBA)                        # ä and ü
+  [Desk]::Press(0xDD); [Desk]::Press(0x45)                        # dead acute, then e
+  Start-Sleep -Milliseconds 500
+  Capture '3-typed'
+  # A moment later the page has it, however the button is reached.
+  [Desk]::Press(0x09); [Desk]::Press(0x0D)
+  Start-Sleep -Milliseconds 500
+  Capture '4-saved'
+
+  # The marker changes its color with each character. Its middle:
+  $at = FindPage
+  $x = [int]($at.Right - 48 * $at.Scale); $y = [int]($at.Top + 44 * $at.Scale)
+  ClickPage 220 78
+  $times = [Desk]::Times(0x4E, 40, $x, $y)
+  $middle = $times[[int][math]::Floor(($times.Count - 1) * 0.5)]
+  $slow = $times[[int][math]::Ceiling(($times.Count - 1) * 0.95)]
+  $line = 'key press to visible change: n={0} median={1:N0} ms p95={2:N0} ms max={3:N0} ms' -f $times.Count, $middle, $slow, $times[-1]
+  $line | Tee-Object "$out/times.txt" | Write-Host
+  Check 'each key press shows' ($times.Count -ge 38) $line
+
+  [void][Desk]::SetWindowPos($script:window, 0, 40, 40, 720, 520, 4)
+  Start-Sleep 1
+  [Desk]::Move([int]((Origin).X + 300), [int]((Origin).Y + 350))
+  [Desk]::Wheel(-3)
+  Start-Sleep 1
+  Capture '5-resized-and-scrolled'
+
+  ClickAt 150 21
+  Start-Sleep 1
+  $page = Browser snapshot $tab
+  Set-Content "$out/page.txt" $page
+  Check 'the page has what was typed, AltGr and dead key included' ($page.Contains('Saved: hi @€{}äüé')) $page
+  Check 'the wheel scrolled the page' ($page -match 'scroll [1-9]') $page
+  Browser type $tab $field 'agent again' | Out-Null
+  Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
+
+  # With its icon in the taskbar the app outlives the window.
+  $icon = Await 'the taskbar has the icon' {
+    $id = [IconId]@{ Size = [System.Runtime.InteropServices.Marshal]::SizeOf([type][IconId]); Window = [Desk]::FindWindow('tray_icon_app', $null); Id = 1 }
+    $box = [Box]::new()
+    if ([Desk]::Shell_NotifyIconGetRect([ref]$id, [ref]$box) -eq 0) { $box }
+  }
+  Browser request-human $tab login 'Sign in' | Out-Null
+  Start-Sleep 7
+  Capture '6-request'
+  [void][Desk]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+  Start-Sleep 2
+  $app.Refresh()
+  Check 'closing the window keeps the app' (-not $app.HasExited) "exit $($app.ExitCode)"
+  Capture '7-window-closed'
+  $second = Start-Process $shell -PassThru -Wait
+  Check 'a second start hands over' ($second.ExitCode -eq 0) $second.ExitCode
+  $script:window = Await 'the running app opens its window again' { $app.Refresh(); $h = $app.MainWindowHandle; if ($h -ne 0) { $h } }
+  Start-Sleep 1
+  Capture '8-window-again'
+} finally {
+  if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
+  foreach ($process in $app, $server) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
+  Get-Process clast-browser -ErrorAction SilentlyContinue | Where-Object Path -EQ (Resolve-Path $exe).Path | Stop-Process -Force
+  Start-Sleep 1
+  Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
+}
+# The refused call above left its own exit code.
+exit 0

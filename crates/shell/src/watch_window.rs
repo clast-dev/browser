@@ -1,5 +1,6 @@
-//! The Linux window: the agents' sessions, and one watched Chromium or
-//! Firefox tab.
+//! The window on Linux and Windows: the agents' sessions, and one watched
+//! Chromium or Firefox tab. Only its start and the item in the desktop's
+//! status area differ between the two.
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,7 +20,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
     SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
+    WindowOptions, canvas, div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -60,6 +61,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         (Some(session), Some(tab), None) => Some((session, Tab(strip::canonical(&tab)))),
         _ => return Err("Usage: clast-browser-shell [SESSION TAB]".into()),
     };
+    #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("Clast Browser's window requires a native Wayland session.".into());
     }
@@ -92,7 +94,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let result = Rc::new(RefCell::new(Ok(())));
     let startup = result.clone();
     let tasks = runtime.handle().clone();
-    gpui_platform::linux(WindowingModes::WAYLAND).run(move |cx| {
+    #[cfg(target_os = "linux")]
+    let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND);
+    #[cfg(windows)]
+    let app = gpui_platform::application();
+    app.run(move |cx| {
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);
@@ -1189,7 +1195,7 @@ impl WatchWindow {
         let allowed = self
             .dialog_input
             .key_down(&stroke.key, event.is_held, allowed);
-        // Printable keys still go to the local input handler on Wayland.
+        // Printable keys still go to the local input handler.
         match dialog_key(kind, &stroke.key, modifiers.control, plain) {
             Some(DialogKey::ScrollLine(lines)) => {
                 self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
@@ -2001,6 +2007,11 @@ impl Render for WatchWindow {
                 if !view.can_reach_page() {
                     return;
                 }
+                // Windows reports AltGr as Ctrl and Alt, so its characters
+                // look like chords.
+                if event.prefer_character_input {
+                    return;
+                }
                 match key_input(&event.keystroke) {
                     Some(KeyInput::Drive(input)) => view.input(input),
                     Some(KeyInput::Copy { cut }) => {
@@ -2233,7 +2244,7 @@ fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
             key: format!("{control}{alt}{shift}{name}"),
         }));
     }
-    // Let Wayland hand printable keys to the input handler, including
+    // Let the system hand printable keys to the input handler, including
     // a finished dead-key composition or an input method's ASCII commit.
     None
 }
@@ -2291,7 +2302,7 @@ mod tests {
     }
 
     #[test]
-    fn wayland_keys_send_page_chords_and_leave_text_to_the_input_handler() {
+    fn keys_send_page_chords_and_leave_text_to_the_input_handler() {
         let shifted_left = Keystroke {
             key: "left".into(),
             key_char: None,
