@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clast_browser_sdk::SessionInfo;
 use gpui::App;
@@ -21,6 +21,9 @@ const OPEN: &str = "open";
 const QUIT: &str = "quit";
 /// Before a request's [`crate::alerts::Alert::id`].
 const REQUEST: &str = "request:";
+
+/// How soon after the menu closes what it held back shows.
+const MENU_CHECK: Duration = Duration::from_millis(100);
 
 type Contents = (String, Vec<(String, String)>);
 
@@ -66,10 +69,15 @@ pub(super) fn offer(
         async {}
     })
     .detach();
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let mut shown = false;
         let mut seen = Instant::now();
         while sessions.changed().await.is_ok() {
+            // A new menu would close the one the person has open.
+            while menu_open() {
+                seen = Instant::now();
+                cx.background_executor().timer(MENU_CHECK).await;
+            }
             let new = contents(sessions.borrow_and_update().as_deref());
             let item = item.borrow();
             let Some(item) = item.as_ref() else { return };
@@ -85,8 +93,7 @@ pub(super) fn offer(
                 shown = false;
                 events.send(Event::Item(false)).ok();
             }
-            // A new menu would close the one the person has open.
-            if new != filled && !menu_open() {
+            if new != filled {
                 match fill(item, &new) {
                     Ok(()) => filled = new,
                     Err(error) => eprintln!("could not update the taskbar icon: {error}"),
