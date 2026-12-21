@@ -4,7 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -69,7 +69,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // exits. A launch on one tab is a window of its own.
     let instance = match watched {
         Some(_) => None,
-        None => match claim(&endpoint.socket, Request::Open { activate: true }) {
+        None => match claim(&claimed(&endpoint.socket), Request::Open { activate: true }) {
             Ok(Claim::Handed) => return Ok(()),
             Ok(Claim::First(instance)) => Some(instance),
             Err(error) => {
@@ -135,6 +135,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     result.replace(Ok(()))
+}
+
+/// The path the app claims for the service on `socket`. [`claim`] replaces
+/// the extension, and `a.sock` and `a.alt` are two services.
+fn claimed(socket: &Path) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".window");
+    path.into()
 }
 
 fn window_options(cx: &App) -> WindowOptions {

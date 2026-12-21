@@ -5,13 +5,15 @@
 //! on a desktop that shows none, closing the window quits, and the start
 //! screen is where an agent's request shows.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, SessionInfo, Tab};
 use gpui::{AnyWindowHandle, App, AppContext, QuitMode, SvgRenderer, SystemNotification};
 use ksni::menu::StandardItem;
 use ksni::{MenuItem, OfflineReason, TrayMethods};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::{Instant, timeout};
 
 use super::home::HomeWindow;
 use super::strip::{canonical, clean, cut};
@@ -45,8 +47,8 @@ struct Item {
     /// Each open request's [`Alert::id`] and text.
     requests: Vec<(String, String)>,
     events: mpsc::UnboundedSender<Event>,
-    /// Whether a panel shows the item.
-    shown: watch::Sender<bool>,
+    /// Told when the panel is gone.
+    gone: Arc<Notify>,
 }
 
 impl Item {
@@ -116,18 +118,14 @@ impl ksni::Tray for Item {
         menu
     }
 
-    fn watcher_online(&self) {
-        self.shown.send_replace(true);
-    }
-
     fn watcher_offline(&self, _: OfflineReason) -> bool {
-        self.shown.send_replace(false);
-        true
+        self.gone.notify_one();
+        false
     }
 }
 
-/// A globe on a disc that stands out on light and dark panels: blue, or
-/// orange when an agent waits for the person.
+/// A globe on a blue disc, or an exclamation mark on an orange one when an
+/// agent waits for the person. Both stand out on light and dark panels.
 fn globe(asks: bool) -> ksni::Icon {
     const SIZE: i32 = 32;
     let disc = if asks {
@@ -142,8 +140,12 @@ fn globe(asks: bool) -> ksni::Icon {
             let (x, y) = (at(column), at(row));
             // An ellipse through both poles is a meridian.
             let meridian = (x / 0.45).hypot(y / 0.8);
-            let line = x.hypot(y) < 0.8
-                && (x.abs() < 0.06 || y.abs() < 0.06 || (meridian - 1.0).abs() < 0.12);
+            let line = if asks {
+                x.abs() < 0.13 && ((-0.65..0.2).contains(&y) || (0.38..0.64).contains(&y))
+            } else {
+                x.hypot(y) < 0.8
+                    && (x.abs() < 0.06 || y.abs() < 0.06 || (meridian - 1.0).abs() < 0.12)
+            };
             data.extend(match (x.hypot(y) < 0.97, line) {
                 (false, _) => [0; 4],
                 (true, true) => [0xff; 4],
@@ -158,62 +160,62 @@ fn globe(asks: bool) -> ksni::Icon {
     }
 }
 
+/// What the item says about the sessions as last listed.
+fn contents(sessions: Option<&[SessionInfo]>) -> (String, Vec<(String, String)>) {
+    let requests = open_requests(sessions.unwrap_or_default())
+        .iter()
+        .map(|alert| (alert.id(), text(alert)))
+        .collect();
+    (menu_lines(sessions).swap_remove(0), requests)
+}
+
 /// Offers the item for as long as the app runs, filled from `sessions`.
+/// Each panel that comes gets a new item: only a start checks that a panel
+/// shows it.
 async fn offer_item(
     events: mpsc::UnboundedSender<Event>,
     mut sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
 ) {
-    let (shown, mut shows) = watch::channel(true);
-    let item = loop {
+    let mut shown = false;
+    let mut lost = Instant::now();
+    loop {
+        let gone = Arc::new(Notify::new());
+        let (status, requests) = contents(sessions.borrow_and_update().as_deref());
         let item = Item {
-            status: menu_lines(Some(&[])).swap_remove(0),
-            requests: Vec::new(),
+            status,
+            requests,
             events: events.clone(),
-            shown: shown.clone(),
+            gone: gone.clone(),
         };
-        match item.spawn().await {
-            Ok(item) => break item,
-            Err(ksni::Error::Dbus(error)) => {
-                return eprintln!("no status area item: {error}");
+        if let Ok(Ok(item)) = timeout(PANEL_RESTART, item.spawn()).await {
+            if !shown {
+                shown = true;
+                events.send(Event::Item(true)).ok();
             }
-            // Nothing shows items yet. A panel may start after the app.
-            Err(_) => tokio::time::sleep(POLL_EVERY).await,
-        }
-    };
-    sessions.mark_changed();
-    let tell = async {
-        let mut told = false;
-        loop {
-            let now = *shows.borrow_and_update();
-            let restarted = told
-                && !now
-                && tokio::time::timeout(PANEL_RESTART, shows.wait_for(|shown| *shown))
-                    .await
-                    .is_ok();
-            if !restarted && now != told {
-                told = now;
-                if events.send(Event::Item(now)).is_err() {
-                    return;
+            loop {
+                tokio::select! {
+                    () = gone.notified() => break,
+                    listed = sessions.changed() => {
+                        if listed.is_err() {
+                            return;
+                        }
+                        let new = contents(sessions.borrow_and_update().as_deref());
+                        item.update(|item| (item.status, item.requests) = new).await;
+                    }
                 }
             }
-            if shows.changed().await.is_err() {
-                return;
-            }
+            lost = Instant::now();
+        } else if shown && lost.elapsed() >= PANEL_RESTART {
+            shown = false;
+            events.send(Event::Item(false)).ok();
         }
-    };
-    let fill = async {
-        while sessions.changed().await.is_ok() {
-            let listed = sessions.borrow_and_update().clone();
-            let status = menu_lines(listed.as_deref()).swap_remove(0);
-            let requests = open_requests(listed.as_deref().unwrap_or_default())
-                .iter()
-                .map(|alert| (alert.id(), text(alert)))
-                .collect();
-            item.update(|item| (item.status, item.requests) = (status, requests))
-                .await;
-        }
-    };
-    tokio::join!(tell, fill);
+        let wait = if shown {
+            Duration::from_secs(1)
+        } else {
+            POLL_EVERY
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The request's text on one line. An agent chose the name in it, which
@@ -238,7 +240,7 @@ async fn read_sessions(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        let sessions = tokio::time::timeout(POLL_EVERY, endpoint.list_sessions())
+        let sessions = timeout(POLL_EVERY, endpoint.list_sessions())
             .await
             .ok()
             .and_then(Result::ok);
@@ -395,7 +397,7 @@ mod tests {
             status: "1 active, 0 settled".into(),
             requests,
             events,
-            shown: watch::channel(true).0,
+            gone: Arc::default(),
         };
         (item, received)
     }
