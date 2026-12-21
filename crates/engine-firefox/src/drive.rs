@@ -14,18 +14,25 @@ use crate::{CALL, FirefoxContext, LOAD, chord_actions, engine, lock};
 /// How far the pointer may move during a press that still counts as a click.
 const CLICK_SLOP: f64 = 4.0;
 
-/// Called with a point after the second click there: sends the `dblclick`
-/// Firefox does not, and selects the word unless the page prevents it.
-const DOUBLE_CLICK: &str = "((x, y) => {
-    let el = document.elementFromPoint(x, y);
+/// Remembers the next click in this document, for [`DOUBLE_CLICK`].
+const NOTE_CLICK: &str = "(() => {
+    globalThis.clastClicked = null;
+    globalThis.clastNoteClick ??= (event) => {
+        if (event.isTrusted) clastClicked = [event.composedPath()[0], event.clientX, event.clientY];
+    };
+    addEventListener('click', clastNoteClick, true);
+})()";
+
+/// Run in each document of the tab after the second click: the one it
+/// landed in sends the `dblclick` Firefox does not, and selects the word
+/// unless the page prevents it.
+const DOUBLE_CLICK: &str = "(() => {
+    removeEventListener('click', clastNoteClick, true);
+    if (!clastClicked) return;
+    const [el, x, y] = clastClicked;
+    clastClicked = null;
     const roots = [];
-    while (el?.shadowRoot) {
-        const inner = el.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === el) break;
-        roots.push(el.shadowRoot);
-        el = inner;
-    }
-    if (!el) return;
+    for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) roots.push(root);
     const event = new MouseEvent('dblclick', {
         bubbles: true, cancelable: true, composed: true, view: window,
         detail: 2, clientX: x, clientY: y,
@@ -48,7 +55,7 @@ const DOUBLE_CLICK: &str = "((x, y) => {
     if (at?.offsetNode?.nodeType !== Node.TEXT_NODE) return;
     const range = word(at.offsetNode.data, at.offset);
     if (range) getSelection().setBaseAndExtent(at.offsetNode, range[0], at.offsetNode, range[1]);
-})";
+})()";
 
 /// Called with text to insert where the focus is, followed into open shadow
 /// roots and same-origin frames, as an editing command: one undo step, with
@@ -113,39 +120,38 @@ impl FirefoxContext {
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
                 self.set_pressed(context, None);
-                // The release may land in a frame, whose events stay there.
-                let documents = self.documents(context);
-                for document in &documents {
-                    let _ = self.read::<Value>(document, SWALLOW).await;
-                }
+                self.each_document(context, SWALLOW).await;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
-                for document in &documents {
-                    let _ = self.read::<Value>(document, UNSWALLOW).await;
-                }
+                self.each_document(context, UNSWALLOW).await;
                 released?;
             }
             DriveInput::Up { at, count } => {
-                let armed = self.arm(context, popups, false).await;
-                let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 let still = self
                     .set_pressed(context, None)
                     .is_some_and(|from| (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP);
-                let popup = self.taken(context, armed, released).await?;
-                if *count == 2 && still {
-                    self.double_click(context, *at).await?;
+                let second = *count == 2 && still;
+                if second {
+                    self.each_document(context, NOTE_CLICK).await;
                 }
-                return Ok(popup);
+                let armed = self.arm(context, popups, false).await;
+                let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
+                if second {
+                    self.each_document(context, DOUBLE_CLICK).await;
+                }
+                return self.taken(context, armed, released).await;
             }
             DriveInput::Click { at, count } => {
                 self.front(context).await?;
+                if *count == 2 {
+                    self.each_document(context, NOTE_CLICK).await;
+                }
                 let armed = self.arm(context, popups, true).await;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
-                let popup = self.taken(context, armed, clicked).await?;
                 if *count == 2 {
-                    self.double_click(context, *at).await?;
+                    self.each_document(context, DOUBLE_CLICK).await;
                 }
-                return Ok(popup);
+                return self.taken(context, armed, clicked).await;
             }
             DriveInput::RightClick { at } => {
                 self.front(context).await?;
@@ -307,9 +313,13 @@ impl FirefoxContext {
         ])
     }
 
-    async fn double_click(&self, context: &str, at: [f64; 2]) -> Result<()> {
-        let call = format!("({DOUBLE_CLICK})({}, {})", at[0], at[1]);
-        self.read::<Value>(context, &call).await.map(drop)
+    /// Runs `script` in the tab's document and those of its frames: a click
+    /// in a frame reaches no listener outside it. One that cannot run it, as
+    /// it is being replaced, has no click to handle.
+    async fn each_document(&self, context: &str, script: &str) {
+        for document in self.documents(context) {
+            let _ = self.read::<Value>(&document, script).await;
+        }
     }
 
     /// Types `text` key by key, so a date field takes it too. A line break

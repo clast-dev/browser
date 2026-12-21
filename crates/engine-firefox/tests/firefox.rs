@@ -745,7 +745,7 @@ async fn text_with_a_line_break_submits_nothing() {
 }
 
 #[tokio::test]
-async fn a_frame_of_another_origin_in_a_shadow_root_copies_and_pastes() {
+async fn a_frame_of_another_origin_in_a_shadow_root_takes_edits_and_double_clicks() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     let page = "data:text/html,<body style='margin:0'><div id=h></div><script>\
@@ -757,4 +757,11 @@ async fn a_frame_of_another_origin_in_a_shadow_root_copies_and_pastes() {
     send(&context, &tab, DriveInput::Key("Mod+A".parse().unwrap())).await;
     let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
     assert_eq!(copied, Driven::Text("framed".into()));
+
+    // A double-click selects the word there.
+    send(&context, &tab, DriveInput::Text("one two".into())).await;
+    press(&context, &tab, [12.0, 15.0], 1).await;
+    press(&context, &tab, [12.0, 15.0], 2).await;
+    let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+    assert_eq!(copied, Driven::Text("one".into()));
 }

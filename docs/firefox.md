@@ -121,6 +121,8 @@ What differs from Chromium:
 - Firefox counts a double-click only within one BiDi call. The engine sends the
   `dblclick` event itself (`isTrusted` false) and selects the word, and both
   `click` events report a `detail` of 1.
+- A menu or color picker inside a frame does not show in the window. Chromium
+  tabs have the same limit.
 - The window does not learn that a page is loading, so it offers no Stop. A
   page that cannot load shows Firefox's own error page.
 
