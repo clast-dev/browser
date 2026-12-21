@@ -5,6 +5,10 @@
 //! answers. Two clients starting at once start one service: the second
 //! finds the first one's service once it holds the lock.
 //!
+//! A service that exits closes its socket first and keeps its own locks
+//! until its browsers are closed, and a second one would exit at once. So
+//! the start waits for that lock (#518).
+//!
 //! The service must outlive the agent that started it:
 //! - Linux: a transient user unit (`systemd-run --user`). On a host where
 //!   every agent runs in its own scope with `KillMode=control-group`, a
@@ -34,6 +38,7 @@
 //!
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
 
+use std::fs::TryLockError;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -244,6 +249,13 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
             }
         },
     };
+    if let Some(status) = wait_for_exit(socket).await? {
+        return match (status.speaks_ours(), restarted) {
+            (false, _) => Err(outdated(&status)),
+            (true, true) => Ok(Ensured::Restarted),
+            (true, false) => Ok(Ensured::Running),
+        };
+    }
     launch(daemon, socket, state_dir)?;
     wait_until_running(socket, state_dir).await?;
     Ok(if restarted {
@@ -320,6 +332,34 @@ pub(crate) async fn request_stop(
             "expected the service to stop, got {other:?}"
         ))),
     }
+}
+
+/// Whether a service holds `<socket>.lock`, which it takes before it
+/// answers on `socket` and keeps until it has exited.
+pub fn socket_locked(socket: &Path) -> bool {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".lock");
+    std::fs::File::open(path)
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
+/// Waits until no service holds the socket's lock. The status of the
+/// service that answers instead, when the holder was starting, not exiting.
+async fn wait_for_exit(socket: &Path) -> Result<Option<Status>> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    while socket_locked(socket) {
+        if let Ok(Probe::Running(status)) = probe(socket).await {
+            return Ok(Some(status));
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Protocol(format!(
+                "a browser service holds {}.lock but does not answer; it may still be shutting down",
+                socket.display()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(None)
 }
 
 async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<()> {

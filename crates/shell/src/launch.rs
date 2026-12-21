@@ -9,7 +9,7 @@
 //! child serves the socket, by its peer credentials, reports it as started.
 
 use std::ffi::OsStr;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -91,6 +91,21 @@ pub async fn ensure_service(
         .mode(0o700)
         .create(state_dir)?;
     let log_path = state_dir.join("browserd.log");
+    let deadline = Instant::now() + START_TIMEOUT;
+    // A service that exits closes its socket first and holds its locks until
+    // its browsers are closed; a daemon started before that exits at once.
+    while clast_browser_sdk::socket_locked(&endpoint.socket) {
+        if answers(&endpoint.socket).await {
+            return Ok(Service::Running);
+        }
+        if Instant::now() >= deadline {
+            return Err(LaunchError::Timeout {
+                socket: endpoint.socket.clone(),
+                log: log_path,
+            });
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -107,7 +122,6 @@ pub async fn ensure_service(
         .stderr(log)
         .process_group(0)
         .spawn()?;
-    let deadline = Instant::now() + START_TIMEOUT;
     let mut exited = false;
     let result = loop {
         if !exited {
@@ -170,12 +184,8 @@ async fn peer_pid(socket: &Path) -> Option<u32> {
 /// Whether another daemon holds `<socket>.lock`. A daemon takes the state
 /// directory's lock just before the socket's, so allow it a moment.
 async fn socket_lock_held(socket: &Path) -> bool {
-    let mut path = socket.as_os_str().to_owned();
-    path.push(".lock");
     for _ in 0..20 {
-        if File::open(&path)
-            .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
-        {
+        if clast_browser_sdk::socket_locked(socket) {
             return true;
         }
         sleep(Duration::from_millis(50)).await;
