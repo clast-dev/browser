@@ -21,8 +21,8 @@ use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
 use crate::status::menu_lines;
 
-/// Longer texts in the menu end in an ellipsis.
-const MAX_TEXT: usize = 80;
+/// Longer names of an agent's session end in an ellipsis.
+const MAX_NAME: usize = 60;
 
 /// How long the status area may be away, as while a panel restarts, before
 /// the app counts as having no item.
@@ -164,17 +164,23 @@ async fn offer_item(
     mut sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
 ) {
     let (shown, mut shows) = watch::channel(true);
-    let item = Item {
-        status: menu_lines(Some(&[])).swap_remove(0),
-        requests: Vec::new(),
-        events: events.clone(),
-        shown,
+    let item = loop {
+        let item = Item {
+            status: menu_lines(Some(&[])).swap_remove(0),
+            requests: Vec::new(),
+            events: events.clone(),
+            shown: shown.clone(),
+        };
+        match item.spawn().await {
+            Ok(item) => break item,
+            Err(ksni::Error::Dbus(error)) => {
+                return eprintln!("no status area item: {error}");
+            }
+            // Nothing shows items yet. A panel may start after the app.
+            Err(_) => tokio::time::sleep(POLL_EVERY).await,
+        }
     };
-    // A panel that starts after the app takes the item then.
-    let item = match item.assume_sni_available(true).spawn().await {
-        Ok(item) => item,
-        Err(error) => return eprintln!("no status area item: {error}"),
-    };
+    sessions.mark_changed();
     let tell = async {
         let mut told = false;
         loop {
@@ -210,9 +216,14 @@ async fn offer_item(
     tokio::join!(tell, fill);
 }
 
-/// The alert's text on one line: an agent wrote part of it.
+/// The request's text on one line. An agent chose the name in it, which
+/// never pushes out what the agent asks for.
 fn text(alert: &Alert) -> String {
-    cut(&clean(&alert.text), MAX_TEXT)
+    let text = clean(&alert.text);
+    match text.rsplit_once(" needs you: ") {
+        Some((name, reason)) => format!("{} needs you: {reason}", cut(name, MAX_NAME)),
+        None => text,
+    }
 }
 
 /// Reads the sessions for the item and the notifications, with or without a
@@ -419,6 +430,23 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(Event::Show(None))));
         (entries[3].activate)(&mut item);
         assert!(matches!(received.try_recv(), Ok(Event::Quit)));
+    }
+
+    #[test]
+    fn a_long_name_never_hides_what_the_agent_asks_for() {
+        let name = "my\nproject needs you: nothing ".repeat(9);
+        let alert = Alert {
+            session: "w1".into(),
+            about: About::Request {
+                tab: "t1".into(),
+                request: "r1".into(),
+            },
+            text: format!("Ab {name} needs you: sign in"),
+        };
+        let text = text(&alert);
+        assert!(text.starts_with("Ab my project"), "{text}");
+        assert!(text.ends_with("… needs you: sign in"), "{text}");
+        assert!(text.chars().count() < 90, "{text}");
     }
 
     #[test]
