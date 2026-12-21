@@ -1,7 +1,16 @@
 //! The session's open tabs, shown in a strip above the address bar so the
 //! person can choose which one the window watches.
 
+use std::time::Duration;
+
+use gpui::Keystroke;
+
 use crate::watched_input::dialogs::visible_char;
+
+/// How often the window reads the tab list.
+const POLL: Duration = Duration::from_secs(1);
+/// The longest wait between reads while the service does not answer.
+const MAX_POLL: Duration = Duration::from_secs(8);
 
 /// Longer labels end in an ellipsis.
 const MAX_LABEL: usize = 28;
@@ -78,19 +87,63 @@ pub(super) fn ended_notice<'a>(tabs: &[StripTab], watched: &str, message: &'a st
     }
 }
 
+/// How long to wait before the next read, after one that waited `last`.
+pub(super) fn next_poll(last: Duration, answered: bool) -> Duration {
+    if answered {
+        POLL
+    } else {
+        (last * 2).clamp(POLL, MAX_POLL)
+    }
+}
+
+/// The keys that switch tabs in a browser on Linux: `Some(true)` for the next
+/// tab, `Some(false)` for the one before. The page never gets them.
+pub(super) fn shortcut(stroke: &Keystroke) -> Option<bool> {
+    let modifiers = stroke.modifiers;
+    if !modifiers.control || modifiers.alt || modifiers.platform {
+        return None;
+    }
+    match (stroke.key.as_str(), modifiers.shift) {
+        ("tab", shift) => Some(!shift),
+        ("pagedown", false) => Some(true),
+        ("pageup", false) => Some(false),
+        _ => None,
+    }
+}
+
+/// The tab after or before the watched one, around the ends. From a watched
+/// tab that is gone, the first or the last.
+pub(super) fn neighbor<'a>(
+    tabs: &'a [StripTab],
+    watched: &str,
+    forward: bool,
+) -> Option<&'a StripTab> {
+    let last = tabs.len().checked_sub(1)?;
+    let at = tabs.iter().position(|tab| tab.id == watched);
+    let next = match (at, forward) {
+        (Some(at), true) if at < last => at + 1,
+        (_, true) => 0,
+        (Some(at), false) if at > 0 => at - 1,
+        (_, false) => last,
+    };
+    tabs.get(next)
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Switch {
     /// Watch this tab.
     To,
     /// Already watching it.
     Stay,
-    Refused(&'static str),
+    /// The person holds control of the watched tab and hands it back first.
+    HandBackFirst,
+    /// A control change or an answer is on its way.
+    Wait,
 }
 
 /// What choosing `target` in the strip does. Switching only changes what the
-/// person watches, so it never takes control or hands it back: while the
-/// person holds control of the watched tab, they hand it back first. A watch
-/// that ended holds nothing and can go anywhere.
+/// person watches, so it never takes control or hands it back by itself. A
+/// watch that ended holds nothing and can go anywhere.
 pub(super) fn switch(
     watched: &str,
     target: &str,
@@ -98,12 +151,14 @@ pub(super) fn switch(
     pending: bool,
     ended: bool,
 ) -> Switch {
-    if !ended && driving {
-        Switch::Refused("Hand back control before watching another tab.")
-    } else if !ended && pending {
-        Switch::Refused("Wait for the control change to finish.")
-    } else if !ended && watched == target {
+    if ended {
+        Switch::To
+    } else if watched == target {
         Switch::Stay
+    } else if pending {
+        Switch::Wait
+    } else if driving {
+        Switch::HandBackFirst
     } else {
         Switch::To
     }
@@ -190,14 +245,41 @@ mod tests {
     fn switching_waits_for_a_hand_back_and_never_changes_control() {
         assert_eq!(switch("a", "b", false, false, false), Switch::To);
         assert_eq!(switch("a", "a", false, false, false), Switch::Stay);
-        assert!(matches!(
-            switch("a", "b", true, false, false),
-            Switch::Refused(_)
-        ));
-        assert!(matches!(
-            switch("a", "b", false, true, false),
-            Switch::Refused(_)
-        ));
+        assert_eq!(switch("a", "a", true, false, false), Switch::Stay);
+        assert_eq!(switch("a", "b", true, false, false), Switch::HandBackFirst);
+        assert_eq!(switch("a", "b", false, true, false), Switch::Wait);
+        assert_eq!(switch("a", "b", true, true, false), Switch::Wait);
+    }
+
+    #[test]
+    fn a_browsers_tab_keys_switch_and_others_stay_with_the_page() {
+        let stroke = |keys: &'static str| Keystroke::parse(keys).unwrap();
+        assert_eq!(shortcut(&stroke("ctrl-tab")), Some(true));
+        assert_eq!(shortcut(&stroke("ctrl-shift-tab")), Some(false));
+        assert_eq!(shortcut(&stroke("ctrl-pagedown")), Some(true));
+        assert_eq!(shortcut(&stroke("ctrl-pageup")), Some(false));
+        for page in ["tab", "shift-tab", "pagedown", "ctrl-alt-tab", "ctrl-a"] {
+            assert_eq!(shortcut(&stroke(page)), None, "{page}");
+        }
+    }
+
+    #[test]
+    fn tab_keys_go_around_the_strip_and_leave_a_closed_tab() {
+        let tabs: Vec<_> = ["a", "b", "c"].map(|id| StripTab::new(id, id, "")).into();
+        let next = |watched, forward| neighbor(&tabs, watched, forward).unwrap().id.as_str();
+        assert_eq!((next("a", true), next("c", true)), ("b", "a"));
+        assert_eq!((next("b", false), next("a", false)), ("a", "c"));
+        assert_eq!((next("gone", true), next("gone", false)), ("a", "c"));
+        assert_eq!(neighbor(&tabs[..1], "a", true), Some(&tabs[0]));
+        assert_eq!(neighbor(&[], "a", true), None);
+    }
+
+    #[test]
+    fn reads_slow_down_while_the_service_is_away_and_recover_at_once() {
+        let waits = std::iter::successors(Some(POLL), |last| Some(next_poll(*last, false)));
+        let seconds: Vec<_> = waits.take(6).map(|wait| wait.as_secs()).collect();
+        assert_eq!(seconds, [1, 2, 4, 8, 8, 8]);
+        assert_eq!(next_poll(MAX_POLL, true), POLL);
     }
 
     #[test]

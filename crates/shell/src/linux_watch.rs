@@ -118,6 +118,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     page_bounds: Cell::default(),
                     copies_pending: 0,
                     strip_notice: None,
+                    hand_back_offer: None,
+                    after_hand_back: None,
+                    strip_scroll: ScrollHandle::new(),
                     send: connection.send.clone(),
                     tasks: Vec::new(),
                     listener: None,
@@ -194,10 +197,9 @@ async fn poll_tabs(
     updates: watch::Sender<Option<Vec<StripTab>>>,
 ) {
     let mut client = None;
-    let mut tick = tokio::time::interval(TAB_POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wait = Duration::ZERO;
     loop {
-        tick.tick().await;
+        tokio::time::sleep(wait).await;
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
@@ -205,6 +207,7 @@ async fn poll_tabs(
                 .await
         })
         .await;
+        wait = strip::next_poll(wait, matches!(listed, Ok(Ok(_))));
         match listed {
             Ok(Ok(tabs)) => {
                 let tabs: Vec<_> = tabs
@@ -345,7 +348,6 @@ fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<
 }
 
 const DIALOG_POLL: Duration = Duration::from_millis(150);
-const TAB_POLL: Duration = Duration::from_secs(1);
 
 fn paste_text(
     fallback: Option<String>,
@@ -762,6 +764,11 @@ struct WatchWindow {
     copies_pending: usize,
     /// Why the last choice in the tab strip did nothing.
     strip_notice: Option<&'static str>,
+    /// The tab that choice was for, when handing back would let it through.
+    hand_back_offer: Option<String>,
+    /// The tab to watch once the hand back on its way succeeded.
+    after_hand_back: Option<String>,
+    strip_scroll: ScrollHandle,
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -794,18 +801,23 @@ impl WatchWindow {
                     }
                     Ok(()) = control.changed() => {
                         let control = control.borrow_and_update().clone();
-                        if this.update_in(window, |view, window, cx| {
+                        let switched = this.update_in(window, |view, window, cx| {
                             // A result can arrive after select polled the clipboard
                             // receiver but before it saw the new control state.
                             while let Ok(text) = copies.try_recv() {
                                 view.copied(text, cx);
                             }
-                            if view.control.transition != control.transition {
+                            let settled = view.control.transition != control.transition;
+                            if settled {
                                 view.pending = None;
+                                view.clear_strip_notice();
                             }
                             view.update_control(control, window);
                             cx.notify();
-                        }).is_err() {
+                            settled && view.finish_hand_back(window, cx)
+                        });
+                        // These channels are the old tab's after a switch.
+                        if !matches!(switched, Ok(false)) {
                             break;
                         }
                     }
@@ -863,7 +875,50 @@ impl WatchWindow {
         self.prompt = None;
         self.popup = None;
         self.address_bar.reset();
+        self.clear_strip_notice();
+        self.after_hand_back = None;
         self.ended = Some(message);
+    }
+
+    fn clear_strip_notice(&mut self) {
+        self.strip_notice = None;
+        self.hand_back_offer = None;
+    }
+
+    /// Takes control of the watched tab, or hands it back.
+    fn change_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (command, pending) = if self.control.driving {
+            (Command::HandBack, Pending::HandBack)
+        } else {
+            (Command::TakeControl, Pending::TakeControl)
+        };
+        if self.ended.is_none() && self.pending.is_none() && self.send.send(command).is_ok() {
+            self.pending = Some(pending);
+            self.popup = None;
+            self.address_bar.reset();
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Goes to the tab a hand back was for. A hand back that failed or a tab
+    /// that closed meanwhile leaves the window where it is.
+    fn finish_hand_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.after_hand_back.take() else {
+            return false;
+        };
+        let target = self.listed(&target).cloned();
+        match target {
+            Some(tab) if !self.control.driving && self.control.error.is_none() => {
+                self.switch_to(&tab, window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn listed(&self, id: &str) -> Option<&StripTab> {
+        self.tabs.as_deref()?.iter().find(|tab| tab.id == id)
     }
 
     /// Watches `tab` instead. Nothing of the old tab stays: not its frame,
@@ -877,9 +932,19 @@ impl WatchWindow {
             self.pending.is_some(),
             self.ended.is_some(),
         ) {
-            strip::Switch::Stay => return,
-            strip::Switch::Refused(notice) => {
-                self.strip_notice = Some(notice);
+            strip::Switch::Stay => {
+                self.clear_strip_notice();
+                cx.notify();
+                return;
+            }
+            strip::Switch::HandBackFirst => {
+                self.strip_notice = Some("Hand back control before watching another tab.");
+                self.hand_back_offer = Some(tab.id.clone());
+                cx.notify();
+                return;
+            }
+            strip::Switch::Wait => {
+                self.strip_notice = Some("Wait for the current action, then choose the tab again.");
                 cx.notify();
                 return;
             }
@@ -907,7 +972,16 @@ impl WatchWindow {
         self.address_bar.reset();
         self.input_revision.set(0);
         self.copies_pending = 0;
-        self.strip_notice = None;
+        self.clear_strip_notice();
+        self.after_hand_back = None;
+        let place = self
+            .tabs
+            .iter()
+            .flatten()
+            .position(|other| other.id == tab.id);
+        if let Some(place) = place {
+            self.strip_scroll.scroll_to_item(place);
+        }
         let connection = self.link.open(&self.tab);
         self.attach(connection, window, cx);
         self.focus.focus(window, cx);
@@ -1033,7 +1107,7 @@ impl WatchWindow {
             self.message_scroll = ScrollHandle::new();
         }
         if !control.driving {
-            self.strip_notice = None;
+            self.clear_strip_notice();
         }
         if !control.driving || changed {
             self.press = None;
@@ -1091,6 +1165,7 @@ impl WatchWindow {
             // Not on the press: the page moves when the notice goes, and the
             // release would land elsewhere.
             self.address_bar.clear_error();
+            self.clear_strip_notice();
         }
     }
 
@@ -1152,6 +1227,7 @@ impl WatchWindow {
             .flex()
             .items_center()
             .overflow_x_scroll()
+            .track_scroll(&self.strip_scroll)
             .children(tabs.iter().map(|tab| {
                 let watched = tab.id == self.tab.0;
                 let target = tab.clone();
@@ -1584,6 +1660,11 @@ impl Render for WatchWindow {
                 (self.control.right_click_notice && !self.control.right_click)
                     .then_some("Update the browser service to enable right-click."),
             );
+        let offer = self
+            .hand_back_offer
+            .as_deref()
+            .filter(|_| driving && !ended && self.pending.is_none())
+            .and_then(|id| self.listed(id));
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
         let toolbar_row = div()
@@ -1605,21 +1686,7 @@ impl Render for WatchWindow {
                         button
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, window, cx| {
-                                let (command, pending) = if view.control.driving {
-                                    (Command::HandBack, Pending::HandBack)
-                                } else {
-                                    (Command::TakeControl, Pending::TakeControl)
-                                };
-                                if view.ended.is_none()
-                                    && view.pending.is_none()
-                                    && view.send.send(command).is_ok()
-                                {
-                                    view.pending = Some(pending);
-                                    view.popup = None;
-                                    view.address_bar.reset();
-                                    view.focus.focus(window, cx);
-                                    cx.notify();
-                                }
+                                view.change_control(window, cx);
                             }))
                     })
                     .child(label)
@@ -1660,6 +1727,26 @@ impl Render for WatchWindow {
                     .line_height(px(18.))
                     .whitespace_normal()
                     .child(message.to_owned())
+            }))
+            .children(offer.map(|tab| {
+                let target = tab.id.clone();
+                div().px_3().pb_2().flex().child(
+                    div()
+                        .id("hand-back-and-watch")
+                        .min_w_0()
+                        .truncate()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_sm()
+                        .bg(rgb(0x375d8c))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.after_hand_back = Some(target.clone());
+                            view.change_control(window, cx);
+                        }))
+                        .child(format!("Hand back and watch {}", tab.label)),
+                )
             }));
         div()
             .size_full()
@@ -1670,7 +1757,19 @@ impl Render for WatchWindow {
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 view.dialog_input.key_up(&event.keystroke.key);
             }))
-            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(forward) = strip::shortcut(&event.keystroke) {
+                    cx.stop_propagation();
+                    let tabs = view.tabs.as_deref().unwrap_or_default();
+                    // A notice moves the page, so not under a press in it.
+                    if !event.is_held
+                        && view.press.is_none()
+                        && let Some(tab) = strip::neighbor(tabs, &view.tab.0, forward).cloned()
+                    {
+                        view.switch_to(&tab, window, cx);
+                    }
+                    return;
+                }
                 if view.control.dialog.is_some() {
                     view.dialog_key_down(event, cx);
                     return;
