@@ -505,6 +505,15 @@ impl Page {
 }
 
 impl FakeContext {
+    /// A tab whose URL contains `slowstart` holds its page loads, stops and
+    /// close for a second before they start, so tests can take it meanwhile.
+    async fn starting(&self, tab: &TabId) -> Result<()> {
+        if self.with_page(tab, |page| page.history[page.index].0.contains("slowstart"))? {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        super::may_start()
+    }
+
     fn remove_tab(&self, tab: &TabId, reason: CloseReason) -> Result<()> {
         self.with_tab(tab, |tabs, i| {
             tabs.remove(i);
@@ -836,6 +845,7 @@ impl Context for FakeContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        self.starting(tab).await?;
         self.remove_tab(tab, CloseReason::Client)
     }
 
@@ -844,6 +854,7 @@ impl Context for FakeContext {
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        self.starting(tab).await?;
         if url == FAKE_BLOCKING_URL {
             self.with_page(tab, |_| ())?;
             std::future::pending::<()>().await;
@@ -870,18 +881,21 @@ impl Context for FakeContext {
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {
+        self.starting(tab).await?;
         let moved = self.with_page(tab, |page| page.traverse(-1))??;
         self.emit_move(tab, moved);
         Ok(())
     }
 
     async fn forward(&self, tab: &TabId) -> Result<()> {
+        self.starting(tab).await?;
         let moved = self.with_page(tab, |page| page.traverse(1))??;
         self.emit_move(tab, moved);
         Ok(())
     }
 
     async fn reload(&self, tab: &TabId) -> Result<()> {
+        self.starting(tab).await?;
         let url = self.with_page(tab, |page| {
             page.commit();
             page.history[page.index].0.clone()
@@ -891,6 +905,7 @@ impl Context for FakeContext {
     }
 
     async fn stop(&self, tab: &TabId) -> Result<()> {
+        self.starting(tab).await?;
         self.with_page(tab, |_| ())
     }
 

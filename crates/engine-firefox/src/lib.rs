@@ -911,6 +911,7 @@ impl Context for FirefoxContext {
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         let context = self.context(tab)?;
+        clast_browser_engine::may_start()?;
         lock(&self.opened).0.retain(|(id, _)| id != tab);
         lock(&self.tabs).0.remove(&context);
         self.call("browsingContext.close", json!({ "context": context }), CALL)
@@ -921,6 +922,7 @@ impl Context for FirefoxContext {
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         let context = self.context(tab)?;
         let params = json!({ "context": context, "url": url, "wait": "complete" });
+        clast_browser_engine::may_start()?;
         match self.call("browsingContext.navigate", params, LOAD).await {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),

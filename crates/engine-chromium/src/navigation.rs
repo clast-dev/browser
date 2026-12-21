@@ -144,6 +144,7 @@ impl Shared {
             frame,
             same_url_index,
         };
+        clast_browser_engine::may_start()?;
         self.load(tab, navigation, wait).await
     }
 

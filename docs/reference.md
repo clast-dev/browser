@@ -1894,7 +1894,9 @@ connection that took it. While it lasts:
   checks before each step and while a step waits, and stops at that step with
   the same error, also when the takeover already ended. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
-  only a drag stops early ([Pointer](#pointer), `interrupted`).
+  only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
+  `stop` or `close_tab` that still waits in the engine, as behind another
+  call in the tab, has not started and gets `under_human_control`.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands

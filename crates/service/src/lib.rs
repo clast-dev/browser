@@ -3508,7 +3508,28 @@ impl<E: Engine> Service<E> {
                 }
             }
             let inspected = matches!(op, Op::Inspect { .. });
-            let result = self.executing(ws, &context, epoch, conn, access, op).await;
+            // The person can take the tab after the check above.
+            let changes = tab_of(&mut op)
+                .filter(|_| mutates)
+                .map(|tab| client_tab(tab.clone(), epoch));
+            let executing = self.executing(ws, &context, epoch, conn, access, op);
+            let result = match changes {
+                Some(tab) => {
+                    let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
+                    let refuses = refused.clone();
+                    let check = move || {
+                        let checked = entry.leases.check(conn, &tab).map_err(taken);
+                        refuses.store(checked.is_err(), Ordering::Relaxed);
+                        checked
+                    };
+                    let result = clast_browser_engine::checking_start(check, executing).await;
+                    if refused.load(Ordering::Relaxed) {
+                        dispatched.reached.store(false, Ordering::Relaxed);
+                    }
+                    result
+                }
+                None => executing.await,
+            };
             if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
                 lock(&ws.events.brief).inspected(access, tab, found);
             }
@@ -3759,7 +3780,7 @@ impl<E: Engine> Service<E> {
                 entry.events.journal.snapshot(&client, snap, false);
             }
         };
-        let ran = Box::pin(workflow::run_planned(
+        let running = Box::pin(workflow::run_planned(
             ws.as_ref(),
             &caps,
             &tab,
@@ -3770,8 +3791,15 @@ impl<E: Engine> Service<E> {
             &secrets,
             &snapshot,
             observe_selectors,
-        ))
-        .await;
+        ));
+        let check = {
+            let (entry, client) = (entry.clone(), client.clone());
+            move || {
+                let checked = entry.leases.check_since(conn, &client, mark);
+                checked.map_err(taken)
+            }
+        };
+        let ran = clast_browser_engine::checking_start(check, running).await;
         if !ran.selectors.is_empty() {
             lock(&entry.events.brief).workflow(&client, ran.selectors);
         }
@@ -8060,6 +8088,11 @@ pub(crate) fn fail(e: EngineError) -> Failure {
     }
 }
 
+/// A lease's refusal as the engine passes it back; [`error`] restores it.
+fn taken(refused: ErrorBody) -> EngineError {
+    EngineError::UnderHumanControl(refused.message)
+}
+
 pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
@@ -8091,6 +8124,7 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
         EngineError::Installing(_) => ErrorCode::BrowserInstalling,
         EngineError::InstallFailed(_) => ErrorCode::BrowserInstallFailed,
+        EngineError::UnderHumanControl(_) => ErrorCode::UnderHumanControl,
         EngineError::Engine(_) => ErrorCode::Engine,
     };
     let message = match e {

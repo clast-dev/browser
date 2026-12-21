@@ -8,7 +8,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, Dialog, EVENT_BUFFER, EngineError, Result, TabEvent, TabId, TabInfo,
+    Capability, Dialog, EVENT_BUFFER, EngineError, Result, StartCheck, TabEvent, TabId, TabInfo,
 };
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
@@ -697,8 +697,9 @@ pub(super) async fn list_tabs(id: u64) -> Result<Vec<(TabId, TabInfo)>> {
 
 pub(super) async fn close_tab(id: u64, tab: &TabId) -> Result<()> {
     let tab = tab.clone();
+    let check = StartCheck::current();
     with_context(id, "close tab", move |_, context, reply| {
-        let result = context.tab(&tab, false);
+        let result = context.tab(&tab, false).and_then(|_| check.run());
         let _ = reply.send(result.and_then(|_| context.remove_tab(&tab)));
     })
     .await
@@ -839,9 +840,11 @@ pub(super) async fn navigate(
     let tab = tab.clone();
     let start = Start::default();
     let begin = start.clone();
+    let check = StartCheck::current();
     let done = with_context(id, name, move |_, context, reply| {
         let started = context.tab(&tab, include_opening).and_then(|tab| {
             dialog::refuse_open(tab.dialogs.current())?;
+            check.run()?;
             Ok(tab)
         });
         match started {

@@ -1106,6 +1106,13 @@ impl HostedContext {
     }
 
     async fn call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
+        use wire::HostOp as H;
+        if matches!(
+            op,
+            H::CloseTab | H::Navigate { .. } | H::Back | H::Forward | H::Reload | H::Stop
+        ) {
+            clast_browser_engine::may_start()?;
+        }
         let queued = self.enqueue(&mut self.shared.lock(), tab, op)?;
         self.wait(queued, None).await
     }
@@ -1174,6 +1181,9 @@ impl HostedContext {
                     wire::HostOp::Navigate { url } => (url.clone(), true),
                     _ => (url, false),
                 };
+                if opens {
+                    clast_browser_engine::may_start()?;
+                }
                 let open = wire::HostOp::OpenTab { url: Some(url) };
                 // The answer marks the tab as opened.
                 let opened = self.call(tab, open).await?;
@@ -1885,6 +1895,7 @@ impl Context for HostedContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
+        clast_browser_engine::may_start()?;
         {
             // The host has no view of it to close.
             let mut st = self.shared.lock();
