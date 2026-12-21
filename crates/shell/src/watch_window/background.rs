@@ -154,7 +154,13 @@ impl Background {
             while let Some(event) = received.recv().await {
                 cx.update(|cx| match event {
                     Event::Show(request) => self.show(request.as_deref(), cx),
-                    Event::Quit => cx.quit(),
+                    Event::Quit => {
+                        // Nobody answers a click on one from here on.
+                        for alert in &self.requests {
+                            cx.dismiss_system_notification(&alert.id());
+                        }
+                        cx.quit();
+                    }
                     Event::Item(true) => cx.set_quit_mode(QuitMode::Explicit),
                     Event::Item(false) => {
                         cx.set_quit_mode(QuitMode::LastWindowClosed);

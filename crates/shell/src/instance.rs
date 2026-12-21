@@ -207,9 +207,12 @@ impl Instance {
     pub fn serve(self) -> std::io::Result<mpsc::UnboundedReceiver<Request>> {
         let listener = local::listen(&self.socket)?;
         let (requests, received) = mpsc::unbounded_channel();
-        let lock = self._lock;
+        let lock = Arc::new(self._lock);
         tokio::spawn(async move {
-            let _lock = lock;
+            // The lock goes last. The next shell takes it and listens at
+            // once, which fails on Windows while any pipe is open here.
+            let lock = lock;
+            let listener = listener;
             while !requests.is_closed() {
                 let Ok((stream, _)) = listener.accept().await else {
                     // Out of descriptors or an aborted connection: keep the
@@ -218,7 +221,9 @@ impl Instance {
                     continue;
                 };
                 let requests = requests.clone();
+                let lock = lock.clone();
                 tokio::spawn(async move {
+                    let _lock = lock;
                     let within = HANDOFF_TIMEOUT + REMOVE_WITHIN;
                     let _ = tokio::time::timeout(within, answer(stream, &requests)).await;
                 });

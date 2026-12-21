@@ -11,8 +11,9 @@ use tokio::sync::{mpsc, watch};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo,
+    FindWindowW, GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo,
 };
+use windows_sys::w;
 
 use super::{Event, ICON_SIZE, PANEL_RESTART, contents, icon};
 
@@ -72,9 +73,9 @@ pub(super) fn offer(
             let new = contents(sessions.borrow_and_update().as_deref());
             let item = item.borrow();
             let Some(item) = item.as_ref() else { return };
-            // The taskbar has none while it restarts. The icon adds itself
-            // to the new one.
-            if item.rect().is_some() {
+            // The icon adds itself to a taskbar that starts anew. Its place
+            // is no sign of it: a hidden icon may have none.
+            if taskbar() {
                 seen = Instant::now();
                 if !shown {
                     shown = true;
@@ -145,6 +146,12 @@ fn choice(id: &str) -> Option<Event> {
         QUIT => Some(Event::Quit),
         id => Some(Event::Show(Some(id.strip_prefix(REQUEST)?.to_owned()))),
     }
+}
+
+/// Whether the desktop has a taskbar, which is what shows the icon.
+fn taskbar() -> bool {
+    // SAFETY: a NUL-terminated class name and no title.
+    !unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) }.is_null()
 }
 
 /// Whether a menu of this thread is open.
