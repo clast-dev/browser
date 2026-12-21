@@ -15,8 +15,10 @@
 # keychain): the zip is notarized, the ticket stapled to the app, and the
 # stapled app zipped again.
 #
-# Linux: the one `clast-browser` binary with LICENSE, NOTICE and the
-# third-party notices. It downloads its pinned Chromium on first start.
+# Linux: `clast-browser` and its window, `clast-browser-shell`, with LICENSE,
+# NOTICE and the third-party notices. The service downloads its pinned
+# Chromium on first start. The window builds against the libraries that
+# CONTRIBUTING.md names.
 #
 # Both builds stamp `clast-browser --version` with the version and commit,
 # and the check runs the packaged binary to confirm it.
@@ -57,6 +59,18 @@ check_version() {
   got=$("$1" --version)
   [ "$got" = "$build" ] || {
     echo "release-package.sh: $1 --version printed '$got', expected build $build" >&2
+    exit 1
+  }
+}
+
+# The Linux window has no --version and holds no build ID; one cargo command
+# builds it with clast-browser. Without a Wayland session it says so and exits,
+# which shows that its libraries load.
+check_window() {
+  local got
+  got=$(env -u WAYLAND_DISPLAY "$1" 2>&1) || true
+  [[ $got == *"requires a native Wayland session"* ]] || {
+    echo "release-package.sh: $1 did not start: $got" >&2
     exit 1
   }
 }
@@ -116,17 +130,19 @@ case "$platform" in
       exit 2
     }
     export CARGO_TARGET_DIR="$PWD/target"
-    CLAST_BROWSER_BUILD=$build cargo build --locked --release -p clast-browser-cli --bin clast-browser
+    CLAST_BROWSER_BUILD=$build cargo build --locked --release \
+      -p clast-browser-cli -p clast-browser-shell --bin clast-browser --bin clast-browser-shell
     scripts/licenses.sh notices
     name="clast-browser-$label-linux-x86_64"
     mkdir "$scratch/$name"
-    cp target/release/clast-browser LICENSE NOTICE target/THIRD-PARTY-NOTICES.md "$scratch/$name/"
+    cp target/release/clast-browser target/release/clast-browser-shell LICENSE NOTICE target/THIRD-PARTY-NOTICES.md "$scratch/$name/"
     tarball="$out/$name.tar.gz"
     tar -C "$scratch" -czf "$tarball" "$name"
     mkdir "$scratch/check"
     tar -C "$scratch/check" -xzf "$tarball"
     check_notices "$scratch/check/$name"
     check_version "$scratch/check/$name/clast-browser"
+    check_window "$scratch/check/$name/clast-browser-shell"
     echo "wrote $tarball"
     ;;
   *) usage ;;

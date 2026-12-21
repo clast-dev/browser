@@ -28,6 +28,10 @@ case \$1 in
 esac
 EOF
   chmod +x "$name/clast-browser"
+  if [[ ${3-} == window ]]; then
+    printf '#!/bin/sh\necho "window %s"\n' "$version" > "$name/clast-browser-shell"
+    chmod +x "$name/clast-browser-shell"
+  fi
   touch -d @1700000000 "$name/clast-browser"
   for file in LICENSE NOTICE THIRD-PARTY-NOTICES.md; do echo "$file" > "$name/$file"; done
   tar czf "$assets/$name.tar.gz" "$name"
@@ -100,4 +104,44 @@ make_release 0.3.0 +abc1234
 list v0.3.0
 if head -c -2 "$installer" | bash; then echo "ran a partial script" >&2; exit 1; fi
 [[ $("$link" --version) == 0.2.0+abc1234 ]]
+
+# The window comes with a menu entry that starts it.
+window="$HOME/.local/bin/clast-browser-shell"
+menu="$HOME/.local/share/applications/clast-browser.desktop"
+[[ ! -e $window && ! -e $menu ]]
+make_release 0.4.0 +abc1234 window
+mkdir -p "$(dirname "$menu")"
+for taken in "$window" "$menu"; do
+  echo keep > "$taken"
+  reject "v$version"
+  grep -qx keep "$taken"
+  unlink "$taken"
+done
+[[ $("$link" --version) == 0.2.0+abc1234 ]]
+bash "$installer" "v$version"
+bash "$installer" "v$version"
+[[ $("$link" --version) == 0.4.0+abc1234 ]]
+[[ $("$window") == "window 0.4.0" ]]
+grep -Fxq "Exec=\"$window\"" "$menu"
+make_release 0.5.0 +abc1234 window
+bash "$installer" "v$version"
+[[ $("$window") == "window 0.5.0" ]]
+# npm carries only the command.
+bash "$installer" "v$version" --npm-pack
+[[ $(tar tzf clast-browser-0.5.0.tgz) != *clast-browser-shell* ]]
+# Back to an archive without the window: our window goes, another one stays.
+make_release 0.3.1 +abc1234
+bash "$installer" "v$version"
+[[ $("$link" --version) == 0.3.1+abc1234 ]]
+[[ ! -L $window && ! -L $menu ]]
+echo keep > "$window"
+echo keep > "$menu"
+bash "$installer" "v$version"
+grep -qx keep "$window"
+grep -qx keep "$menu"
+# A home that Exec has to escape, and a data directory of the user's choice.
+make_release 0.5.1 +abc1234 window
+odd="$tmp/a \$b%c"
+HOME=$odd XDG_DATA_HOME="$tmp/data" bash "$installer" "v$version"
+grep -Fxq "Exec=\"$tmp/a \\\\\$b%%c/.local/bin/clast-browser-shell\"" "$tmp/data/applications/clast-browser.desktop"
 echo "Installer checks passed"

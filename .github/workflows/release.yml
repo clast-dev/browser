@@ -283,7 +283,14 @@ jobs:
           rustup toolchain install
           cargo --version
 
-      - name: Build, package and check the CLI
+      # The Linux window builds against these (CONTRIBUTING.md).
+      - name: Linux window libraries
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libfontconfig-dev libxkbcommon-dev
+
+      - name: Build, package and check the command and window
         env:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: |
