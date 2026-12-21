@@ -75,7 +75,10 @@ fn entries(sessions: &[SessionInfo], now_ms: u64) -> Vec<Entry> {
                         }
                     })
                     .collect(),
-                detail: format!("{} · {}", row.engine, row.detail()),
+                detail: match watchable.is_empty() {
+                    true => format!("{} · {} · nothing to watch", row.engine, row.detail()),
+                    false => format!("{} · {}", row.engine, row.detail()),
+                },
                 label: cut(&clean(&row.label), MAX_TEXT),
                 id: row.id,
                 color: row.color,
@@ -129,6 +132,7 @@ type Listing = Result<Vec<Entry>, String>;
 async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing>>) {
     let mut client = None;
     let mut wait = Duration::ZERO;
+    let mut slow = false;
     loop {
         tokio::select! {
             () = updates.closed() => return,
@@ -155,9 +159,14 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
             }
             Err(_) => {
                 client = None;
+                // One slow answer, as while a browser starts, keeps the list.
+                if !std::mem::replace(&mut slow, true) {
+                    continue;
+                }
                 Err("The browser service does not answer.".into())
             }
         };
+        slow = false;
         updates.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&listing);
             if changed {
@@ -197,7 +206,14 @@ impl HomeWindow {
             while updates.changed().await.is_ok() {
                 let listing = updates.borrow_and_update().clone();
                 let shown = this.update_in(window, |view, _, cx| {
+                    let before = view.selected_place();
                     view.listing = listing;
+                    // The chosen session stays in view when the order changes.
+                    if let Some(place) = view.selected_place()
+                        && before != Some(place)
+                    {
+                        view.scroll.scroll_to_item(place);
+                    }
                     cx.notify();
                 });
                 if shown.is_err() {
@@ -224,6 +240,13 @@ impl HomeWindow {
         }
     }
 
+    fn selected_place(&self) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        self.entries()
+            .iter()
+            .position(|entry| entry.id == *selected)
+    }
+
     /// Tab and the arrows choose a session, Enter and Space watch it.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let forward = match event.keystroke.key.as_str() {
@@ -231,13 +254,10 @@ impl HomeWindow {
             "down" => true,
             "up" => false,
             "enter" | "space" if !event.is_held => {
-                let selected = self
-                    .entries()
-                    .iter()
-                    .find(|entry| Some(&entry.id) == self.selected.as_ref());
-                if let Some(Entry {
-                    id, tab: Some(tab), ..
-                }) = selected
+                if let Some(place) = self.selected_place()
+                    && let Entry {
+                        id, tab: Some(tab), ..
+                    } = &self.entries()[place]
                 {
                     self.watch(id, tab, window, cx);
                 }
@@ -278,10 +298,10 @@ impl HomeWindow {
             .flex()
             .rounded_md()
             .border_1()
-            .border_color(rgb(if entry.needs.is_empty() {
-                0x2f3d52
-            } else {
-                0xe69f00
+            .border_color(rgb(match (selected, entry.needs.is_empty()) {
+                (true, _) => 0xf1f5f9,
+                (false, true) => 0x2f3d52,
+                (false, false) => 0xe69f00,
             }))
             .bg(rgb(if selected { 0x375d8c } else { 0x1a2433 }))
             .when_some(tab, |row, tab| {
@@ -315,7 +335,7 @@ impl HomeWindow {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0xa9b8cc))
+                            .text_color(rgb(if selected { 0xf1f5f9 } else { 0xa9b8cc }))
                             .child(entry.detail.clone()),
                     )
                     .children(entry.needs.iter().map(|needs| {
@@ -434,6 +454,7 @@ mod tests {
             .map(|entry| (entry.id.as_str(), entry.tab.as_deref()))
             .collect();
         assert_eq!(tabs, [("w2", None), ("w1", Some("t1"))]);
+        assert_eq!(entries[0].detail, "Chromium · 0 tabs · nothing to watch");
     }
 
     #[test]
