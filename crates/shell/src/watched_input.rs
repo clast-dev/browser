@@ -275,6 +275,8 @@ pub(crate) enum Field {
     /// The address, in the edit with this number.
     Address(u64),
     Page,
+    /// A field of a tab the window no longer watches. Typing never goes there.
+    OtherTab,
 }
 
 /// The field an input method composes in. It does not know when the person
@@ -301,13 +303,18 @@ impl Composition {
     pub(crate) fn composed(&mut self, now: Option<Field>, composing: bool) {
         self.0 = now.filter(|_| composing);
     }
+
+    /// The window watches another tab: a composition stays with the old one.
+    pub(crate) fn switch_tab(&mut self) {
+        self.0 = self.0.map(|_| Field::OtherTab);
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         ops::Range,
         time::{Duration, Instant},
     };
@@ -319,6 +326,8 @@ pub(crate) mod dialogs {
         dialog: Option<u64>,
         ready_at: Option<Instant>,
         keys: HashMap<String, bool>,
+        /// The keys pressed in the page and not released since.
+        page_keys: HashSet<String>,
         button_press: Option<bool>,
     }
 
@@ -332,6 +341,7 @@ pub(crate) mod dialogs {
             self.button_press = None;
             // Until release, repeats still belong to the previous input context.
             self.keys.values_mut().for_each(|allowed| *allowed = false);
+            self.page_keys.clear();
         }
 
         pub(crate) fn show(&mut self, now: Instant) -> Option<Instant> {
@@ -357,13 +367,17 @@ pub(crate) mod dialogs {
 
         pub(crate) fn key_up(&mut self, key: &str) {
             self.keys.remove(key);
+            self.page_keys.remove(key);
         }
 
+        /// Whether a key does not go to the page: a repeat does only if its
+        /// press went there too, not to a dialog or another tab.
         pub(crate) fn blocks_page_key(&mut self, key: &str, held: bool) -> bool {
             if !held {
                 self.key_up(key);
+                self.page_keys.insert(key.to_owned());
             }
-            self.keys.contains_key(key)
+            self.keys.contains_key(key) || !self.page_keys.contains(key)
         }
 
         pub(crate) fn press_button(&mut self, accept: bool, enabled: bool) {
@@ -699,6 +713,26 @@ pub(crate) mod dialogs {
             assert!(!input.ready(next_deadline));
         }
 
+        /// #455: a key held while the person switches tabs and takes control
+        /// again does not repeat into the new tab. The switch starts over
+        /// with a new `DialogInput`.
+        #[test]
+        fn a_key_repeats_only_into_the_page_it_was_pressed_in() {
+            let mut input = DialogInput::default();
+            assert!(!input.blocks_page_key("down", false));
+            assert!(!input.blocks_page_key("down", true));
+
+            input = DialogInput::default();
+            assert!(input.blocks_page_key("down", true));
+            input.key_up("down");
+            assert!(!input.blocks_page_key("down", false));
+            assert!(!input.blocks_page_key("down", true));
+
+            input.track(Some(1));
+            input.track(None);
+            assert!(input.blocks_page_key("down", true), "a dialog came between");
+        }
+
         #[test]
         fn reading_keys_scroll_every_kind_and_horizontal_keys_edit_the_prompt() {
             for kind in [
@@ -782,6 +816,13 @@ mod tests {
         assert!(composition.admits(Some(Field::Page), true));
         composition.composed(Some(Field::Page), false);
         assert!(composition.admits(None, true));
+        // After a switch the page is another one, though typing goes to a
+        // page again. The next composition is that page's.
+        composition.composed(Some(Field::Page), true);
+        composition.switch_tab();
+        assert!(!composition.admits(Some(Field::Page), false));
+        assert!(!composition.admits(Some(Field::Page), true));
+        assert!(composition.admits(Some(Field::Page), false));
     }
 
     /// The German layout's "Grüße ^ä" as macOS's input method reports it:

@@ -980,6 +980,7 @@ impl WatchWindow {
         self.pending = None;
         self.press = None;
         self.composer.cancel();
+        self.composing_in.switch_tab();
         self.prompt = None;
         self.dialog_input = DialogInput::default();
         self.message_scroll = ScrollHandle::new();
