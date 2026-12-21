@@ -20,13 +20,19 @@ pub fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Called in the isolated world with a popup id and `fresh` right before
-/// one input of the person's: until [`TAKE`] or [`DISARM`], the popups that
-/// input would open stay closed, and one it keeps closed takes the id. A
+/// Called in the isolated world with a popup id, `fresh` and a point right
+/// before one input of the person's: until [`TAKE`] or [`DISARM`], the popups
+/// that input would open stay closed, and one it keeps closed takes the id. A
 /// fresh one (a press) forgets the popup of the press before.
 ///
-/// The listener, installed once per document, sits on the window and moves
-/// to the end of its listeners on each arming: it runs after the page's
+/// It covers the document and the frames of its origin. When the input goes
+/// to a frame of another origin, by its point or, for a key (`null`), the
+/// focus, it answers where that frame's content starts, `[x, y]`, and
+/// [`FRAME`] is the frame: the engine then arms that frame's document the
+/// same way. Else it answers `null`.
+///
+/// The listener, installed once per document, sits on its window and moves
+/// to the end of the window's listeners on each arming: it runs after the page's
 /// own, delegated ones on an ancestor included, so a page that prevents the
 /// default (a custom dropdown) keeps its behavior. A page that stops the
 /// event's propagation before the window keeps Chromium's popup. Only
@@ -36,11 +42,13 @@ pub fn next_id() -> u64 {
 /// over one) and a customizable select draw in the page and are left
 /// alone. A color input keeps its picker closed on `click`, as a date or
 /// time input does, and on Alt with an arrow too.
-pub const ARM: &str = "((id, fresh, keys) => {
+pub const ARM: &str = "((id, fresh, keys, at) => {
     const state = globalThis.clastPopup ??= (() => {
-        const state = { armed: null, pending: null, open: null };
+        const state = { armed: null, pending: null, open: null, frame: null };
         const temporal = ['date', 'time', 'datetime-local', 'month', 'week'];
-        const menu = (el) => el instanceof HTMLSelectElement && !el.multiple && el.size <= 1
+        // Each document has its own element classes.
+        const is = (el, kind) => el instanceof (el.ownerDocument?.defaultView?.[kind] ?? Window);
+        const menu = (el) => is(el, 'HTMLSelectElement') && !el.multiple && el.size <= 1
             && !el.matches(':disabled') && getComputedStyle(el).appearance !== 'base-select';
         state.decide = (event) => {
             if (state.armed === null || !event.isTrusted || event.defaultPrevented) return;
@@ -50,28 +58,76 @@ pub const ARM: &str = "((id, fresh, keys) => {
                 : event.type === 'keydown'
                 ? state.keys.includes(event.key) && menu(el)
                     || event.altKey && ['ArrowDown', 'ArrowUp'].includes(event.key)
-                        && el instanceof HTMLInputElement && temporal.includes(el.type)
-                : el instanceof HTMLInputElement
+                        && is(el, 'HTMLInputElement') && temporal.includes(el.type)
+                : is(el, 'HTMLInputElement')
                     && (el.type === 'color' || temporal.includes(el.type));
             if (!opens) return;
             event.preventDefault();
             if (event.type === 'mousedown') el.focus();
-            if (el instanceof HTMLSelectElement || el.type === 'color') {
-                const kind = el instanceof HTMLSelectElement ? 'select' : 'color';
-                state.pending = { id: state.armed, el, kind };
+            const select = is(el, 'HTMLSelectElement');
+            if (select || el.type === 'color') {
+                state.pending = { id: state.armed, el, kind: select ? 'select' : 'color' };
             }
+        };
+        state.note = () => { state.seen = true; };
+        // Where a frame's content starts, in its parent's viewport.
+        state.inside = (frame) => {
+            const r = frame.getBoundingClientRect();
+            const style = getComputedStyle(frame);
+            return [
+                r.x + frame.clientLeft + parseFloat(style.paddingLeft),
+                r.y + frame.clientTop + parseFloat(style.paddingTop),
+            ];
         };
         return state;
     })();
-    for (const type of ['mousedown', 'keydown', 'click']) {
-        window.removeEventListener(type, state.decide);
-        window.addEventListener(type, state.decide);
-    }
+    const cover = (view) => {
+        for (const type of ['mousedown', 'keydown', 'click']) {
+            view.removeEventListener(type, state.decide);
+            view.addEventListener(type, state.decide);
+        }
+        for (const type of ['mousedown', 'mouseup', 'keydown']) {
+            view.addEventListener(type, state.note, true);
+        }
+        for (let i = 0; i < view.length; i++) {
+            // One of another origin cannot be reached.
+            try {
+                if (view[i].document) cover(view[i]);
+            } catch {}
+        }
+    };
+    cover(window);
     state.armed = id;
     state.keys = keys;
     state.pending = null;
+    state.frame = null;
+    state.seen = false;
     if (fresh) state.open = null;
+    let [doc, x, y] = [document, 0, 0];
+    for (;;) {
+        const hit = (root) => at ? root.elementFromPoint(at[0] - x, at[1] - y) : root.activeElement;
+        let el = hit(doc);
+        while (el?.shadowRoot && hit(el.shadowRoot) && hit(el.shadowRoot) !== el) {
+            el = hit(el.shadowRoot);
+        }
+        if (!['IFRAME', 'FRAME'].includes(el?.tagName)) return null;
+        const [left, top] = state.inside(el);
+        [x, y] = [x + left, y + top];
+        if (!el.contentDocument) {
+            state.frame = el;
+            return [x, y];
+        }
+        doc = el.contentDocument;
+    }
 })";
+
+/// The frame of another origin the armed input goes to, after an [`ARM`]
+/// that answered a place.
+pub const FRAME: &str = "clastPopup.frame";
+
+/// Whether the armed input has reached the document. An engine that hears of
+/// an input's end before a frame in another process handled it waits for this.
+pub const SEEN: &str = "clastPopup.seen";
 
 /// The keys that open a focused select's menu: the engine arms [`ARM`] for
 /// them, and the page listener keeps the menu closed on them. Chromium on a
@@ -102,7 +158,8 @@ pub const DISARM: &str = "(() => {
 
 /// Evaluated in the isolated world after the input [`ARM`] armed for:
 /// disarms, and answers the popup that input kept closed, which [`PICK`]
-/// then applies to, or `null`. A menu lists the options a person can see,
+/// then applies to, or `null`. Its place is in this document's viewport. A
+/// menu lists the options a person can see,
 /// each with its index among all of them.
 pub const TAKE: &str = "(() => {
     const state = globalThis.clastPopup;
@@ -114,6 +171,11 @@ pub const TAKE: &str = "(() => {
     const { id, el, kind } = popup;
     const r = el.getBoundingClientRect();
     const bounds = { x: r.x, y: r.y, width: r.width, height: r.height };
+    for (let view = el.ownerDocument.defaultView; view !== window; view = view.parent) {
+        const [x, y] = state.inside(view.frameElement);
+        bounds.x += x;
+        bounds.y += y;
+    }
     if (kind === 'color') {
         state.open = popup;
         return { id, kind, bounds, value: el.value };
@@ -121,7 +183,7 @@ pub const TAKE: &str = "(() => {
     const hidden = (e) => e.hidden || getComputedStyle(e).display === 'none';
     const options = [];
     Array.from(el.options).forEach((o, index) => {
-        const group = o.parentElement instanceof HTMLOptGroupElement ? o.parentElement : null;
+        const group = o.parentElement.tagName === 'OPTGROUP' ? o.parentElement : null;
         if (hidden(o) || (group && hidden(group))) return;
         options.push({
             index,
@@ -159,8 +221,7 @@ pub const PICK: &str = "((kind, id, wanted) => {
         if (!option || option.label !== shown.label || option.value !== shown.value) {
             return 'option ' + wanted + ' changed';
         }
-        const group = option.parentElement instanceof HTMLOptGroupElement
-            ? option.parentElement : null;
+        const group = option.parentElement.tagName === 'OPTGROUP' ? option.parentElement : null;
         const hidden = (e) => e.hidden || getComputedStyle(e).display === 'none';
         if (hidden(option) || (group && hidden(group))) {
             return 'option ' + wanted + ' is hidden';
@@ -200,13 +261,13 @@ pub const TEMPORAL_FOCUS: &str = "(() => {
         && ['date', 'time', 'datetime-local', 'month', 'week'].includes(focus.type);
 })()";
 
-/// The popup [`TAKE`] answered, `None` for `null` or a shape it never
-/// answers.
-pub fn parse(value: &Value) -> Option<Popup> {
+/// The popup [`TAKE`] answered in a document at `origin` in the tab's
+/// viewport, `None` for `null` or a shape it never answers.
+pub fn parse(value: &Value, origin: [f64; 2]) -> Option<Popup> {
     let number = |key: &str| value.pointer(&format!("/bounds/{key}"))?.as_f64();
     let bounds = Bounds {
-        x: number("x")?,
-        y: number("y")?,
+        x: number("x")? + origin[0],
+        y: number("y")? + origin[1],
         width: number("width")?,
         height: number("height")?,
     };
@@ -266,12 +327,12 @@ mod tests {
             bounds,
             options,
             selected,
-        }) = parse(&taken)
+        }) = parse(&taken, [5.0, 7.0])
         else {
             panic!("a menu");
         };
         assert_eq!(id, 4);
-        assert_eq!((bounds.y, bounds.width), (100.5, 200.0));
+        assert_eq!((bounds.x, bounds.y, bounds.width), (25.0, 107.5, 200.0));
         assert_eq!(selected, Some(2));
         assert_eq!(options[0].group, None);
         assert!(!options[0].disabled);
@@ -282,21 +343,21 @@ mod tests {
 
     #[test]
     fn nothing_taken_or_an_unknown_shape_is_no_popup() {
-        assert_eq!(parse(&Value::Null), None);
+        assert_eq!(parse(&Value::Null, [0.0; 2]), None);
         let bounds = json!({ "x": 0, "y": 0, "width": 1, "height": 1 });
         let date = json!({ "kind": "date", "id": 1, "bounds": bounds });
-        assert_eq!(parse(&date), None);
+        assert_eq!(parse(&date, [0.0; 2]), None);
         let color = json!({ "kind": "color", "id": 2, "bounds": bounds, "value": "#00ff00" });
         assert!(
-            matches!(parse(&color), Some(Popup::Color { id: 2, value, .. }) if value == "#00ff00")
+            matches!(parse(&color, [0.0; 2]), Some(Popup::Color { id: 2, value, .. }) if value == "#00ff00")
         );
         let unnamed = json!({ "kind": "color", "bounds": bounds, "value": "#00ff00" });
-        assert_eq!(parse(&unnamed), None, "a popup without an id");
+        assert_eq!(parse(&unnamed, [0.0; 2]), None, "a popup without an id");
         let empty = json!({
             "kind": "select", "id": 3, "bounds": bounds, "options": [], "selected": null,
         });
         assert!(matches!(
-            parse(&empty),
+            parse(&empty, [0.0; 2]),
             Some(Popup::Select { selected: None, .. })
         ));
     }

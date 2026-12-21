@@ -11,12 +11,15 @@ use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{CALL, FirefoxContext, LOAD, chord_actions, engine, lock};
+use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
 
 /// How long a load that cannot start gets to say so.
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
-/// How long a dialog's report waits for the page to let its popups open.
-const DISARM_WITHIN: Duration = Duration::from_millis(250);
+/// How long an input or a dialog's report waits for a document that is not
+/// the tab's own, or that may not answer.
+const FRAME_WITHIN: Duration = Duration::from_millis(250);
+/// How many documents of other origins an input is followed through.
+const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
 const CLICK_SLOP: f64 = 4.0;
 
@@ -144,7 +147,7 @@ impl FirefoxContext {
         if popups {
             // Not waited for: the page may not answer.
             let disarm = self.read::<Value>(context, popup::DISARM);
-            let _ = tokio::time::timeout(DISARM_WITHIN, disarm).await;
+            let _ = tokio::time::timeout(FRAME_WITHIN, disarm).await;
         }
         // The page's own dialog came before the release was sent, so the
         // button is still down.
@@ -159,7 +162,7 @@ impl FirefoxContext {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
                 self.set_pressed(context, Some(*at));
-                let armed = self.arm(context, popups, true).await;
+                let armed = self.arm(context, popups, true, Some(*at)).await;
                 let pressed = self.mouse(context, *at, &[button("pointerDown", 0)]).await;
                 return self.taken(context, armed, pressed).await;
             }
@@ -182,7 +185,7 @@ impl FirefoxContext {
                 if second {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, false).await;
+                let armed = self.arm(context, popups, false, Some(*at)).await;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 if second {
                     self.each_document(context, DOUBLE_CLICK).await;
@@ -194,7 +197,7 @@ impl FirefoxContext {
                 if *count == 2 {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, true).await;
+                let armed = self.arm(context, popups, true, Some(*at)).await;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
                 if *count == 2 {
@@ -232,7 +235,7 @@ impl FirefoxContext {
             DriveInput::Key(chord) => {
                 let code = chord.key.code.as_str();
                 let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
-                let armed = self.arm(context, popups && opens, false).await;
+                let armed = self.arm(context, popups && opens, false, None).await;
                 let pressed = self.act(context, "key", chord_actions(chord)).await;
                 return self.taken(context, armed, pressed).await;
             }
@@ -353,9 +356,14 @@ impl FirefoxContext {
     }
 
     async fn act(&self, context: &str, device: &str, actions: Vec<Value>) -> Result<()> {
+        // A key ends at a frame of another site, too, unless it goes there.
+        let target = match device {
+            "key" => &self.focused(context).await,
+            _ => context,
+        };
         let id = format!("person-{device}");
         let source = json!({ "type": device, "id": id, "actions": actions });
-        let params = json!({ "context": context, "actions": [source] });
+        let params = json!({ "context": target, "actions": [source] });
         if let Some(page) = lock(&self.tabs).0.get_mut(context) {
             page.sent += 1;
         }
@@ -425,7 +433,9 @@ impl FirefoxContext {
     /// cross-origin frame its sandbox does not reach.
     async fn focused(&self, context: &str) -> String {
         for candidate in self.documents(context) {
-            if self.read(&candidate, HOLDS_FOCUS).await.unwrap_or(false) {
+            let holds = self.read(&candidate, HOLDS_FOCUS);
+            let holds = tokio::time::timeout(FRAME_WITHIN, holds).await;
+            if matches!(holds, Ok(Ok(true))) {
                 return candidate;
             }
         }
@@ -458,29 +468,107 @@ impl FirefoxContext {
     }
 
     /// With `popups`, keeps the popups the next input would open closed
-    /// ([`popup::ARM`]) until [`Self::taken`]; `fresh` for a press.
-    async fn arm(&self, context: &str, popups: bool, fresh: bool) -> bool {
+    /// ([`popup::ARM`]) until [`Self::taken`]; `at` is where a press or
+    /// release goes, and `fresh` is for a press. Answers the browsing contexts
+    /// it armed, each with its place in the tab's viewport.
+    async fn arm(
+        &self,
+        context: &str,
+        popups: bool,
+        fresh: bool,
+        at: Option<[f64; 2]>,
+    ) -> Vec<(String, [f64; 2])> {
+        let mut armed = Vec::new();
+        if !popups {
+            return armed;
+        }
+        if fresh {
+            self.set_popup_in(context, None);
+        }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
-        let call = format!("({})({id}, {fresh}, {keys})", popup::ARM);
-        // A page that cannot be read opens what it opens.
-        popups && self.read::<Value>(context, &call).await.is_ok()
+        let mut next = Some((context.to_owned(), [0.0, 0.0]));
+        while let Some((document, [left, top])) = next.take() {
+            let at = json!(at.map(|[x, y]| [x - left, y - top]));
+            let call = format!("({})({id}, {fresh}, {keys}, {at})", popup::ARM);
+            let arm = self.read::<Option<[f64; 2]>>(&document, &call);
+            // A page that cannot be read opens what it opens, and a frame
+            // that does not answer holds up no input.
+            let place = match armed.is_empty() {
+                true => arm.await.ok(),
+                false => tokio::time::timeout(FRAME_WITHIN, arm)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+            };
+            let Some(place) = place else { break };
+            if let Some([x, y]) = place
+                && armed.len() < MAX_FRAME_DEPTH
+            {
+                let frame = self.armed_frame(&document).await;
+                next = frame.map(|frame| (frame, [left + x, top + y]));
+            }
+            armed.push((document, [left, top]));
+        }
+        armed
+    }
+
+    /// The browsing context of the frame [`popup::ARM`] found in `document`.
+    async fn armed_frame(&self, document: &str) -> Option<String> {
+        let params = json!({
+            "expression": format!("{}.contentWindow", popup::FRAME),
+            "target": { "context": document, "sandbox": SANDBOX },
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        });
+        let found = self.call("script.evaluate", params, CALL).await.ok()?;
+        let frame = found["result"]["value"]["context"].as_str()?;
+        Some(frame.to_owned())
+    }
+
+    fn set_popup_in(&self, context: &str, document: Option<String>) {
+        if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+            page.popup_in = document;
+        }
     }
 
     /// The popup the input `sent` kept closed, else what `sent` answered.
-    async fn taken(&self, context: &str, armed: bool, sent: Result<()>) -> Result<Driven> {
-        let popup = match armed {
-            true => self.read(context, popup::TAKE).await.ok(),
-            false => None,
-        };
+    async fn taken(
+        &self,
+        context: &str,
+        armed: Vec<(String, [f64; 2])>,
+        sent: Result<()>,
+    ) -> Result<Driven> {
+        let mut opened = None;
+        // The input went to the last one, which may handle it only after
+        // Firefox answered: a frame of another site has its own process.
+        if let Some((document, _)) = armed.last() {
+            let reached = async {
+                while matches!(self.read(document, popup::SEEN).await, Ok(false)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let _ = tokio::time::timeout(FRAME_WITHIN, reached).await;
+        }
+        for (document, origin) in armed {
+            let taken = self.read(&document, popup::TAKE);
+            let taken = tokio::time::timeout(FRAME_WITHIN, taken).await;
+            if let Ok(Ok(taken)) = taken
+                && let Some(popup) = popup::parse(&taken, origin)
+            {
+                self.set_popup_in(context, Some(document));
+                opened = Some(popup);
+            }
+        }
         sent?;
-        let popup = popup.as_ref().and_then(popup::parse);
-        Ok(popup.map_or(Driven::Done, Driven::Popup))
+        Ok(opened.map_or(Driven::Done, Driven::Popup))
     }
 
     async fn pick(&self, context: &str, kind: &str, id: u64, wanted: Value) -> Result<()> {
         let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
-        let why: String = self.read(context, &call).await?;
+        let document = self.page(context, |page| page.popup_in.clone())?;
+        let document = document.as_deref().unwrap_or(context);
+        let why: String = self.read(document, &call).await?;
         if why.is_empty() {
             return Ok(());
         }

@@ -11,6 +11,8 @@ use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
 use clast_browser_engine_firefox::{Firefox, ensure_firefox};
 
+#[path = "../../../tests/support/frame_popups.rs"]
+mod frame_popups;
 #[path = "../../../tests/support/parity.rs"]
 mod parity;
 
@@ -1027,4 +1029,11 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     let refused = DriveInput::Navigate("http://127.0.0.1:1/".into());
     let _ = context.drive_popups(&tab, &refused).await;
     loads(&context, &tab, false, false).await;
+}
+
+#[tokio::test]
+async fn popups_in_frames_are_the_windows_to_show() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    frame_popups::popups_in_frames_are_the_windows_to_show(&context).await;
 }
