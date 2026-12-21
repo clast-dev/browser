@@ -1136,43 +1136,43 @@ impl WatchWindow {
         }
     }
 
-    /// One button per open tab, the watched one marked.
-    fn strip_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let tabs = self.tabs.as_ref().filter(|tabs| !tabs.is_empty())?;
+    /// One button per open tab, the watched one marked. The row keeps its
+    /// height without tabs, so a list that arrives does not move the page
+    /// under a press.
+    fn strip_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = self.tabs.as_deref().unwrap_or_default();
         let gone = self.ended.is_some() && strip::is_gone(tabs, &self.tab.0);
-        Some(
-            div()
-                .id("strip")
-                .h(px(30.))
-                .flex_none()
-                .px_3()
-                .pb_1()
-                .gap_1()
-                .flex()
-                .items_center()
-                .overflow_x_scroll()
-                .children(tabs.iter().map(|tab| {
-                    let watched = tab.id == self.tab.0;
-                    let target = tab.clone();
-                    div()
-                        .id(SharedString::from(tab.element_id()))
-                        .flex_none()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_sm()
-                        .whitespace_nowrap()
-                        .bg(rgb(if watched && !gone { 0x375d8c } else { 0x2f3d52 }))
-                        .when(watched && !gone, |button| {
-                            button.font_weight(gpui::FontWeight::SEMIBOLD)
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.switch_to(&target, window, cx);
-                        }))
-                        .child(tab.label.clone())
-                })),
-        )
+        div()
+            .id("strip")
+            .h(px(30.))
+            .flex_none()
+            .px_3()
+            .pb_1()
+            .gap_1()
+            .flex()
+            .items_center()
+            .overflow_x_scroll()
+            .children(tabs.iter().map(|tab| {
+                let watched = tab.id == self.tab.0;
+                let target = tab.clone();
+                div()
+                    .id(SharedString::from(tab.element_id()))
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .bg(rgb(if watched && !gone { 0x375d8c } else { 0x2f3d52 }))
+                    .when(watched && !gone, |button| {
+                        button.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.switch_to(&target, window, cx);
+                    }))
+                    .child(tab.label.clone())
+            }))
     }
 
     fn marked_len(&self) -> usize {
@@ -1570,14 +1570,11 @@ impl Render for WatchWindow {
             None if driving => "Human control",
             None => "Agent control",
         };
-        let closed = self
-            .tabs
-            .as_deref()
-            .is_some_and(|tabs| strip::is_gone(tabs, &self.tab.0));
+        let tabs = self.tabs.as_deref().unwrap_or_default();
         let notice = self
             .ended
             .as_deref()
-            .map(|message| if closed { strip::CLOSED } else { message })
+            .map(|message| strip::ended_notice(tabs, &self.tab.0, message))
             .or(self.control.error.as_deref())
             .or(self.address_bar.error())
             .or(self.strip_notice)
@@ -1650,7 +1647,7 @@ impl Render for WatchWindow {
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             .child(toolbar_row)
-            .children(self.strip_row(cx))
+            .child(self.strip_row(cx))
             .child(self.address_row(window, cx))
             .children(notice.map(|message| {
                 div()

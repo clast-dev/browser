@@ -6,7 +6,7 @@ use crate::watched_input::dialogs::visible_char;
 /// Longer labels end in an ellipsis.
 const MAX_LABEL: usize = 28;
 
-pub(super) const CLOSED: &str = "This tab was closed. Choose another tab above.";
+const CLOSED: &str = "This tab was closed. Choose another tab above.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct StripTab {
@@ -66,6 +66,16 @@ fn label(id: &str, title: &str, url: &str) -> String {
 pub(super) fn is_gone(tabs: &[StripTab], watched: &str) -> bool {
     let watched = canonical(watched);
     !tabs.iter().any(|tab| tab.id == watched)
+}
+
+/// What an ended watch says: to choose another tab when the watched one is
+/// gone and there is another, else `message`, the watch's own reason.
+pub(super) fn ended_notice<'a>(tabs: &[StripTab], watched: &str, message: &'a str) -> &'a str {
+    if !tabs.is_empty() && is_gone(tabs, watched) {
+        CLOSED
+    } else {
+        message
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -143,6 +153,14 @@ mod tests {
         assert!(!is_gone(&tabs, "a"));
         assert!(is_gone(&tabs, "b"));
         assert!(is_gone(&[], "a"));
+    }
+
+    #[test]
+    fn an_ended_watch_offers_another_tab_only_when_there_is_one() {
+        let tabs = vec![StripTab::new("a", "One", "")];
+        assert_eq!(ended_notice(&tabs, "b", "Why."), CLOSED);
+        assert_eq!(ended_notice(&tabs, "a", "Why."), "Why.");
+        assert_eq!(ended_notice(&[], "a", "Why."), "Why.");
     }
 
     #[test]
