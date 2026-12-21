@@ -1,0 +1,356 @@
+//! A person's input to a watched tab ([`DriveInput`]), as BiDi input actions
+//! at viewport points, which pages see as trusted. What BiDi has no action
+//! for runs in the page sandbox: paste, copy, the choice in a menu or color
+//! picker the window shows, and the second click of a double-click, which
+//! Firefox counts only within one action chain.
+
+use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{CALL, FirefoxContext, LOAD, chord_actions, engine, lock};
+
+/// How far the pointer may move during a press that still counts as a click.
+const CLICK_SLOP: f64 = 4.0;
+
+/// Called with a point after the second click there: sends the `dblclick`
+/// Firefox does not, and selects the word unless the page prevents it.
+const DOUBLE_CLICK: &str = "((x, y) => {
+    let el = document.elementFromPoint(x, y);
+    const roots = [];
+    while (el?.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        roots.push(el.shadowRoot);
+        el = inner;
+    }
+    if (!el) return;
+    const event = new MouseEvent('dblclick', {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        detail: 2, clientX: x, clientY: y,
+    });
+    if (!el.dispatchEvent(event)) return;
+    const word = (text, at) => {
+        const segments = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text);
+        const found = segments.containing(Math.min(at, text.length - 1));
+        return found && [found.index, found.index + found.segment.length];
+    };
+    const field = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
+    if (field) {
+        if (el.selectionStart === null || el.type === 'password') return el.select();
+        const range = word(el.value, el.selectionStart);
+        if (range) el.setSelectionRange(...range);
+        return;
+    }
+    if (getComputedStyle(el).userSelect === 'none') return;
+    const at = document.caretPositionFromPoint(x, y, { shadowRoots: roots });
+    if (at?.offsetNode?.nodeType !== Node.TEXT_NODE) return;
+    const range = word(at.offsetNode.data, at.offset);
+    if (range) getSelection().setBaseAndExtent(at.offsetNode, range[0], at.offsetNode, range[1]);
+})";
+
+/// Called with text to insert where the focus is, followed into same-origin
+/// frames, as an editing command: one undo step, with `beforeinput` and
+/// `input`.
+const INSERT: &str = "((text) => {
+    let doc = document;
+    while (doc.activeElement?.contentDocument) doc = doc.activeElement.contentDocument;
+    doc.execCommand('insertText', false, text);
+})";
+
+/// Whether the focus is in this document or a frame this sandbox reaches.
+const HOLDS_FOCUS: &str = "(() => {
+    let doc = document;
+    if (!doc.hasFocus()) return false;
+    while (doc.activeElement?.contentDocument) doc = doc.activeElement.contentDocument;
+    return !['IFRAME', 'FRAME'].includes(doc.activeElement?.tagName);
+})()";
+
+impl FirefoxContext {
+    pub(crate) async fn drive_input(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        popups: bool,
+    ) -> Result<Driven> {
+        let context = &self.context(tab)?;
+        match input {
+            DriveInput::Down { at, .. } => {
+                self.front(context).await?;
+                self.set_pressed(context, Some(*at));
+                let armed = self.arm(context, popups, true).await;
+                let pressed = self.mouse(context, *at, &[button("pointerDown", 0)]).await;
+                return self.taken(context, armed, pressed).await;
+            }
+            DriveInput::Up { at, count } => {
+                let armed = self.arm(context, popups, false).await;
+                let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
+                let still = self
+                    .set_pressed(context, None)
+                    .is_some_and(|from| (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP);
+                if released.is_ok() && *count == 2 && still {
+                    self.double_click(context, *at).await?;
+                }
+                return self.taken(context, armed, released).await;
+            }
+            DriveInput::Click { at, count } => {
+                self.front(context).await?;
+                let armed = self.arm(context, popups, true).await;
+                let click = [button("pointerDown", 0), button("pointerUp", 0)];
+                let clicked = self.mouse(context, *at, &click).await;
+                if clicked.is_ok() && *count == 2 {
+                    self.double_click(context, *at).await?;
+                }
+                return self.taken(context, armed, clicked).await;
+            }
+            DriveInput::RightClick { at } => {
+                self.front(context).await?;
+                let click = [button("pointerDown", 2), button("pointerUp", 2)];
+                self.mouse(context, *at, &click).await?;
+            }
+            DriveInput::Move { at, pressed } => {
+                self.mouse(context, *at, &[]).await?;
+                if !pressed {
+                    let cursor = format!("({CURSOR_AT})({}, {})", at[0], at[1]);
+                    // A page between documents shows the arrow.
+                    let cursor = self.read(context, &cursor).await;
+                    return Ok(Driven::Text(cursor.unwrap_or_else(|_| "default".into())));
+                }
+            }
+            DriveInput::Wheel([x, y], [dx, dy]) => {
+                let [x, y] = self.inside(context, [*x, *y]).await?;
+                let scroll = json!({
+                    "type": "scroll",
+                    "x": x as i64,
+                    "y": y as i64,
+                    "deltaX": dx.round() as i64,
+                    "deltaY": dy.round() as i64,
+                });
+                self.act(context, "wheel", vec![scroll]).await?;
+            }
+            DriveInput::Text(text) => self.type_keys(context, text).await?,
+            DriveInput::Key(chord) => {
+                let code = chord.key.code.as_str();
+                let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
+                let armed = self.arm(context, popups && opens, false).await;
+                let pressed = self.act(context, "key", chord_actions(chord)).await;
+                return self.taken(context, armed, pressed).await;
+            }
+            // BiDi has no composition: the page gets the text once it is
+            // committed. An empty one is how the window takes control.
+            DriveInput::Compose { text, .. } => {
+                if text.is_empty() {
+                    self.front(context).await?;
+                }
+            }
+            DriveInput::Paste(text) => {
+                let focused = &self.focused(context).await;
+                let call = format!("({PASTE_EVENT})({})", json!(text));
+                if self.read::<String>(focused, &call).await? == "insert" {
+                    self.insert(focused, text).await?;
+                }
+            }
+            DriveInput::Copy { cut } => {
+                let focused = &self.focused(context).await;
+                let call = format!("({COPY_SELECTION})({cut})");
+                let (text, editable): (String, bool) = self.read(focused, &call).await?;
+                if *cut && editable && !text.is_empty() {
+                    let delete = "Backspace".parse().expect("a named key");
+                    self.act(context, "key", chord_actions(&delete)).await?;
+                }
+                return Ok(Driven::Text(text));
+            }
+            DriveInput::Choose { popup, index } => {
+                self.pick(context, "select", *popup, json!(index)).await?;
+            }
+            DriveInput::Color { popup, value } => {
+                self.pick(context, "color", *popup, json!(value)).await?;
+            }
+            DriveInput::Scale(scale) => {
+                let ratio = (*scale != 1.0).then_some(*scale);
+                let params = json!({ "context": context, "devicePixelRatio": ratio });
+                self.call("browsingContext.setViewport", params, CALL)
+                    .await?;
+            }
+            DriveInput::Back => self.traverse(context, -1).await?,
+            DriveInput::Forward => self.traverse(context, 1).await?,
+            DriveInput::Navigate(url) => {
+                let params = json!({ "context": context, "url": url, "wait": "none" });
+                self.load("browsingContext.navigate", params).await?;
+            }
+            DriveInput::Reload => {
+                let params = json!({ "context": context, "wait": "none" });
+                self.load("browsingContext.reload", params).await?;
+            }
+            DriveInput::Stop => self.read(context, "window.stop()").await?,
+        }
+        Ok(Driven::Done)
+    }
+
+    /// The viewport's size in CSS pixels.
+    pub(crate) async fn viewport_size(&self, context: &str) -> Result<[f64; 2]> {
+        self.read(context, "[innerWidth, innerHeight]").await
+    }
+
+    /// `expression`'s value, evaluated in the sandbox.
+    async fn read<T: for<'de> Deserialize<'de>>(
+        &self,
+        context: &str,
+        expression: &str,
+    ) -> Result<T> {
+        let json = self
+            .evaluate(context, format!("JSON.stringify({expression} ?? null)"))
+            .await?;
+        clast_browser_engine::from_page_json(&json)
+            .map_err(|e| engine(format!("invalid page script result: {e}")))
+    }
+
+    /// Brings the tab to the front, where Firefox gives a page the focus, and
+    /// has the snapshot script watch for password fields: what the person
+    /// types in one stays masked, also once the page shows it as text.
+    async fn front(&self, context: &str) -> Result<()> {
+        self.call(
+            "browsingContext.activate",
+            json!({ "context": context }),
+            CALL,
+        )
+        .await?;
+        let _: Value = self.dom(context, "visible", json!(0)).await?;
+        Ok(())
+    }
+
+    fn set_pressed(&self, context: &str, at: Option<[f64; 2]>) -> Option<[f64; 2]> {
+        let mut tabs = lock(&self.tabs);
+        let page = tabs.0.get_mut(context)?;
+        std::mem::replace(&mut page.pressed, at)
+    }
+
+    async fn act(&self, context: &str, device: &str, actions: Vec<Value>) -> Result<()> {
+        let id = format!("person-{device}");
+        let source = json!({ "type": device, "id": id, "actions": actions });
+        let params = json!({ "context": context, "actions": [source] });
+        self.call("input.performActions", params, CALL).await?;
+        Ok(())
+    }
+
+    /// Moves the mouse to `at` and does `then` there. Firefox refuses points
+    /// outside the viewport, where a drag may end: the nearest one inside
+    /// takes their place.
+    async fn mouse(&self, context: &str, at: [f64; 2], then: &[Value]) -> Result<()> {
+        let [x, y] = self.inside(context, at).await?;
+        let mut actions = vec![json!({ "type": "pointerMove", "x": x, "y": y })];
+        actions.extend_from_slice(then);
+        self.act(context, "pointer", actions).await
+    }
+
+    async fn inside(&self, context: &str, at: [f64; 2]) -> Result<[f64; 2]> {
+        let [width, height] = self.viewport_size(context).await?;
+        Ok([
+            at[0].clamp(0.0, (width - 1.0).max(0.0)),
+            at[1].clamp(0.0, (height - 1.0).max(0.0)),
+        ])
+    }
+
+    async fn double_click(&self, context: &str, at: [f64; 2]) -> Result<()> {
+        let call = format!("({DOUBLE_CLICK})({}, {})", at[0], at[1]);
+        self.read::<Value>(context, &call).await.map(drop)
+    }
+
+    /// Types `text` key by key, so a date field takes it too. WebDriver
+    /// reads private use characters as named keys: a text with one is
+    /// inserted whole.
+    async fn type_keys(&self, context: &str, text: &str) -> Result<()> {
+        if text.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)) {
+            let focused = self.focused(context).await;
+            return self.insert(&focused, text).await;
+        }
+        let keys = text.chars().map(|c| match c {
+            '\n' => '\u{E007}',
+            c => c,
+        });
+        let actions = keys
+            .flat_map(|c| ["keyDown", "keyUp"].map(|kind| json!({ "type": kind, "value": c })))
+            .collect();
+        self.act(context, "key", actions).await
+    }
+
+    async fn insert(&self, context: &str, text: &str) -> Result<()> {
+        let call = format!("({INSERT})({})", json!(text));
+        self.read::<Value>(context, &call).await.map(drop)
+    }
+
+    /// The browsing context the focus is in: the tab's, or that of a
+    /// cross-origin frame its sandbox does not reach.
+    async fn focused(&self, context: &str) -> String {
+        let frames: Vec<String> = {
+            let tabs = lock(&self.tabs);
+            let of_tab = tabs.1.iter().filter(|(_, top)| *top == context);
+            of_tab.map(|(frame, _)| frame.clone()).collect()
+        };
+        for candidate in std::iter::once(context.to_owned()).chain(frames) {
+            if self.read(&candidate, HOLDS_FOCUS).await.unwrap_or(false) {
+                return candidate;
+            }
+        }
+        context.to_owned()
+    }
+
+    async fn traverse(&self, context: &str, delta: i64) -> Result<()> {
+        let params = json!({ "context": context, "delta": delta });
+        match self
+            .call("browsingContext.traverseHistory", params, LOAD)
+            .await
+        {
+            Err(EngineError::Engine(why)) if why.starts_with("no such history entry") => {
+                Err(EngineError::NavigationFailed("no history entry".into()))
+            }
+            result => result.map(drop),
+        }
+    }
+
+    async fn load(&self, method: &str, params: Value) -> Result<()> {
+        match self.call(method, params, LOAD).await {
+            Err(EngineError::Engine(why)) => Err(EngineError::NavigationFailed(why)),
+            result => result.map(drop),
+        }
+    }
+
+    /// With `popups`, keeps the popups the next input would open closed
+    /// ([`popup::ARM`]) until [`Self::taken`]; `fresh` for a press.
+    async fn arm(&self, context: &str, popups: bool, fresh: bool) -> bool {
+        let id = popup::next_id();
+        let keys = json!(popup::MENU_KEYS);
+        let call = format!("({})({id}, {fresh}, {keys})", popup::ARM);
+        // A page that cannot be read opens what it opens.
+        popups && self.read::<Value>(context, &call).await.is_ok()
+    }
+
+    /// The popup the input `sent` kept closed, else what `sent` answered.
+    async fn taken(&self, context: &str, armed: bool, sent: Result<()>) -> Result<Driven> {
+        let popup = match armed {
+            true => self.read(context, popup::TAKE).await.ok(),
+            false => None,
+        };
+        sent?;
+        let popup = popup.as_ref().and_then(popup::parse);
+        Ok(popup.map_or(Driven::Done, Driven::Popup))
+    }
+
+    async fn pick(&self, context: &str, kind: &str, id: u64, wanted: Value) -> Result<()> {
+        let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
+        let why: String = self.read(context, &call).await?;
+        if why.is_empty() {
+            return Ok(());
+        }
+        let what = match kind {
+            "select" => "the menu",
+            _ => "the color picker",
+        };
+        Err(EngineError::NotInteractable(what.into(), why))
+    }
+}
+
+fn button(kind: &str, button: u8) -> Value {
+    json!({ "type": kind, "button": button })
+}

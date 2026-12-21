@@ -1376,6 +1376,10 @@ impl HostedViews {
                 ctx.fill_login(page, binding, username).await?;
                 HostResult::Done
             }
+            // This host's tabs are on screen: it declares no `drive`.
+            HostOp::Drive { .. } | HostOp::Viewport => {
+                return Err(EngineError::Unsupported(Capability::Drive));
+            }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::ReleasePointer

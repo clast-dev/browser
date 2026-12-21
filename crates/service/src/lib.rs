@@ -1612,7 +1612,7 @@ impl<E: Engine> Service<E> {
         tab: &str,
     ) -> Result<Watching<Ctx<E::Context>>, ErrorBody> {
         let entry = self.find_session(session).await?;
-        if entry.hosted.is_some() {
+        if entry.hosted.is_some() && !self.caps(&entry).contains(&Capability::Drive) {
             return Err(err(
                 ErrorCode::Unsupported,
                 "a hosted session's tabs are already visible in its app",
@@ -1811,8 +1811,12 @@ impl<E: Engine> Service<E> {
             // A page that keeps changing is captured at each tick without it.
             let mut changes: Option<clast_browser_engine::Changes> = None;
             let mut counts_changes = true;
+            let mut unchanged = 0;
             let mut captured = tokio::time::Instant::now();
             loop {
+                if drive.has_changed().unwrap_or(false) {
+                    unchanged = 0;
+                }
                 drive.mark_unchanged();
                 // An engine that cannot stream the tab (a recording holds
                 // its screencast) keeps the watch rate.
@@ -1866,9 +1870,18 @@ impl<E: Engine> Service<E> {
                     }
                     continue;
                 }
+                // A hosted tab has no stream: while a person drives it, it is
+                // captured at their rate instead, and less often while it
+                // stays the same, until their next input.
+                let polled = watching.entry.hosted.is_some() && self.driven(&watching);
+                let next = captured + drive_period * unchanged.clamp(1, 12);
                 tokio::select! {
-                    _ = tick.tick() => {}
-                    _ = drive.changed() => continue,
+                    () = tokio::time::sleep_until(next), if polled => {}
+                    _ = tick.tick(), if !polled => {}
+                    _ = drive.changed() => {
+                        unchanged = 0;
+                        continue;
+                    }
                 }
                 let still = changes
                     .as_ref()
@@ -1907,12 +1920,13 @@ impl<E: Engine> Service<E> {
                 }
                 match frame {
                     Ok(frame) if frame.image != last || frame.url != url => {
+                        unchanged = 0;
                         last.clone_from(&frame.image);
                         url.clone_from(&frame.url);
                         let frame = self.measured(&watching, frame).await;
                         frames.send_modify(|next| *next = Ok(frame));
                     }
-                    Ok(_) => {}
+                    Ok(_) => unchanged += 1,
                     Err(e) if ends_watch(e.code) => {
                         frames.send_modify(|next| *next = Err(e));
                         return std::future::pending().await;
@@ -4927,8 +4941,9 @@ impl<E: Engine> Service<E> {
         }
         // Wake a watch waiting on the snapshot timer or a quiet stream.
         // The driver stays the same, only its source of frames changes.
-        if matches!(input, D::Down { .. } | D::Up { .. })
-            && entry.events.tab_secrets.clipping(&client)
+        if entry.hosted.is_some()
+            || matches!(input, D::Down { .. } | D::Up { .. })
+                && entry.events.tab_secrets.clipping(&client)
         {
             self.drive.send_modify(|_| {});
         }
@@ -4961,12 +4976,14 @@ impl<E: Engine> Service<E> {
         answer: Option<WatchedDialogAnswer>,
     ) -> Result<Reply, Failure> {
         let current = || async {
-            ws.identified_dialog(tab).await.map_err(fail).map(|open| {
-                open.map(|(id, dialog)| WatchedDialog {
-                    id,
-                    dialog: wire_dialog(dialog, &self.nonce),
-                })
-            })
+            let open = match ws.identified_dialog(tab).await {
+                Err(EngineError::Unsupported(Capability::Dialogs)) => None,
+                open => open.map_err(fail)?,
+            };
+            Ok::<_, Failure>(open.map(|(id, dialog)| WatchedDialog {
+                id,
+                dialog: wire_dialog(dialog, &self.nonce),
+            }))
         };
         let ours = || {
             self.drive.borrow().as_ref() == Some(driven)
@@ -5037,14 +5054,8 @@ impl<E: Engine> Service<E> {
             && entry.leases.holder(&driven.tab) == Some(driven.conn)
         {
             let held = entry.leases.mark(&driven.tab);
-            let (context, epoch) = {
-                let binding = entry.binding.lock().await;
-                (binding.context.clone(), binding.epoch)
-            };
-            let live = context
-                .as_ref()
-                .zip(engine_tab(&driven.tab, epoch))
-                .map(|((_, ws), id)| (ws, TabId(id)));
+            let live = live_tab(&entry, &driven.tab).await;
+            let live = live.as_ref().map(|(ws, id)| (ws, id.clone()));
             if let Some((ws, id)) = &live {
                 self.settle_driven(&driven.session, &driven.tab, ws, id)
                     .await;
@@ -7436,11 +7447,8 @@ impl WatchFrame {
 
 /// The watched tab in its session's current context, unless the context or
 /// the tab is gone.
-async fn watched_tab<C>(watching: &Watching<C>) -> Option<(Arc<C>, TabId)> {
-    let binding = watching.entry.binding.lock().await;
-    let (_, ws) = binding.context.as_ref()?;
-    let tab = engine_tab(&canonical_tab(&watching.tab), binding.epoch)?;
-    Some((ws.clone(), TabId(tab)))
+async fn watched_tab<C: Context>(watching: &Watching<Ctx<C>>) -> Option<(Arc<Ctx<C>>, TabId)> {
+    live_tab(&watching.entry, &canonical_tab(&watching.tab)).await
 }
 
 impl<C> Drop for Watching<C> {
@@ -8861,8 +8869,8 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Usage => Capability::Budget,
         Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
-        Op::Drive { .. } | Op::DriveEnd { .. } => Capability::Drive,
-        Op::WatchedDialog { .. } => Capability::Dialogs,
+        // An engine that drives but reports no dialogs answers with none.
+        Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => Capability::Drive,
         Op::Navigate { .. } => Capability::Navigate,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History

@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Engine, EngineError, TabId,
+    Area as EngineArea, Capability, Chord, Context, Driven, Engine, EngineError, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
 use clast_browser_engine_hosted::HostedContext;
 use clast_browser_protocol::{
-    Area, ErrorBody, ErrorCode, LoadState, NetworkRequest, monotonic_now_ms,
+    Area, DriveInput, ErrorBody, ErrorCode, LoadState, NetworkRequest, monotonic_now_ms,
 };
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
@@ -314,7 +314,15 @@ impl Session {
                 call.remaining_ms
             ))),
         };
-        if matches!(call.call, HostOp::Click { .. } | HostOp::Press { .. }) {
+        let clicks = match &call.call {
+            HostOp::Click { .. } | HostOp::Press { .. } => true,
+            HostOp::Drive { input, .. } => matches!(
+                input,
+                DriveInput::Click { .. } | DriveInput::Up { .. } | DriveInput::Key { .. }
+            ),
+            _ => false,
+        };
+        if clicks {
             // A popup the input opened is announced before the reply; when
             // the budget is spent, the next poll announces it.
             self.discover(deadline).await?;
@@ -413,6 +421,25 @@ impl Session {
                 let key: Chord = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(&page, r#ref.as_deref(), &key).await?;
                 HostResult::Done
+            }
+            HostOp::Drive { input, popups } => {
+                let input =
+                    crate::drive_input(input).map_err(|e| EngineError::Engine(e.message))?;
+                let driven = match popups {
+                    true => ctx.drive_popups(&page, &input).await?,
+                    false => ctx.drive(&page, &input).await?,
+                };
+                match driven {
+                    Driven::Done => HostResult::Done,
+                    Driven::Text(text) => HostResult::Text { text },
+                    Driven::Popup(popup) => HostResult::Popup {
+                        popup: crate::client_popup(popup),
+                    },
+                }
+            }
+            HostOp::Viewport => {
+                let [width, height] = ctx.viewport(&page).await?;
+                HostResult::Viewport { width, height }
             }
             HostOp::Fill { r#ref, text } => HostResult::Filled {
                 value: ctx.fill(&page, r#ref, text).await?,

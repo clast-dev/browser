@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{BrowserMode, Client, ErrorCode, Event, Gesture, Origin, Unit};
+use clast_browser_sdk::{BrowserMode, Client, DriveInput, ErrorCode, Event, Gesture, Origin, Unit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -731,4 +731,121 @@ async fn a_popup_is_announced_while_its_opener_is_hung() {
     let mut ws = Client::connect(&service.socket, &token).await.unwrap();
     let tabs = ws.list_tabs().await.unwrap();
     assert!(tabs.iter().any(|t| t.tab.0 == popup), "{tabs:?}");
+}
+
+/// The next frame `wanted` accepts.
+async fn frame(
+    watch: &mut clast_browser_sdk::Watch,
+    wanted: impl Fn(&clast_browser_sdk::WatchFrame) -> bool,
+) -> clast_browser_sdk::WatchFrame {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let frame = watch.next().await.unwrap().expect("the watch goes on");
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("a frame in time")
+}
+
+/// The desktop window's contract for a tab, on Firefox: a person watches it,
+/// takes it over, the agent waits, and the same tab goes back.
+#[tokio::test]
+async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_firefox_workspace()
+        .await
+        .unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/drive-form.html")))
+        .await
+        .unwrap();
+    let before = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&before, "Query");
+    agent.fill(&tab, &field, "agent").await.unwrap();
+
+    let mut watch = owner().await.unwrap().watch(session, &tab).await.unwrap();
+    let first = frame(&mut watch, |_| true).await;
+    let css = first.css_size.expect("the viewport's size");
+    assert!(css[0] > 100.0 && css[1] > 100.0, "{css:?}");
+
+    let mut person = owner().await.unwrap();
+    let state = person.watched_dialog(session, &tab).await.unwrap();
+    assert!(state.dialog.is_none() && !state.driving, "{state:?}");
+    let click = |x, y| DriveInput::Click { x, y, count: 1 };
+    person
+        .drive(session, &tab, click(200.0, 50.0))
+        .await
+        .unwrap();
+    let typed = DriveInput::Text {
+        text: " person".into(),
+    };
+    person.drive(session, &tab, typed).await.unwrap();
+    frame(&mut watch, |f| f.image != first.image).await;
+    assert!(person.watched_dialog(session, &tab).await.unwrap().driving);
+    let refused = agent.fill(&tab, &field, "late").await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+
+    // Handed back with the button down.
+    let down = DriveInput::Down {
+        x: 400.0,
+        y: 300.0,
+        count: 1,
+    };
+    person.drive(session, &tab, down).await.unwrap();
+    person.drive_end(session, &tab).await.unwrap();
+    let stale = agent.fill(&tab, &field, "stale").await.unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::StaleRef));
+    let after = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(after.contains("agent person"), "{after}");
+    let field = ref_of(&after, "Query");
+    let value = agent.fill(&tab, &field, "again").await.unwrap();
+    assert_eq!(value.text, "again");
+
+    // A window that goes away gives the tab back too.
+    person
+        .drive(session, &tab, click(40.0, 50.0))
+        .await
+        .unwrap();
+    drop(person);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = agent.snapshot(&tab).await.unwrap().content.text;
+        match agent.fill(&tab, &ref_of(&page, "Query"), "free").await {
+            Ok(_) => break,
+            Err(e) if e.code() == Some(ErrorCode::UnderHumanControl) => {}
+            Err(e) if e.code() == Some(ErrorCode::StaleRef) => {}
+            Err(e) => panic!("{e}"),
+        }
+        assert!(Instant::now() < deadline, "the tab stayed taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    agent.close_tab(&tab).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match watch.next().await {
+                Ok(Some(_)) => {}
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the watch ends with its tab");
+    let ended = ended.unwrap_err().code();
+    assert!(
+        matches!(ended, Some(ErrorCode::UnknownTab | ErrorCode::TabClosed)),
+        "{ended:?}"
+    );
 }

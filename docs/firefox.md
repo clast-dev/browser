@@ -71,8 +71,9 @@ We may download and run the official build. Checked on 2026-11-28:
 
 Open, list and close tabs; navigate; snapshot (also of one element);
 click, type, fill, press and choose a `<select>` option by ref; viewport,
-full-page and element screenshots; console and network logs. Every other
-operation answers `unsupported`.
+full-page and element screenshots; console and network logs; a person's
+[watch and takeover](#a-person-at-the-tab). Every other operation answers
+`unsupported`.
 
 - Snapshots and ref actions run hosted WebKit's DOM projection
   (`crates/engine-webkit/src/page_dom.js`) in a BiDi sandbox, so it passes the
@@ -100,6 +101,28 @@ operation answers `unsupported`.
 - The host reports what a tab did when its next call arrives (a new document,
   URL or title), not the moment it happens, and the engine has no history, so
   `can_go_back` and `can_go_forward` stay false.
+
+## A person at the tab
+
+The owner can watch a Firefox tab and drive it as they drive a Chromium tab: the
+service blocks the agent meanwhile and hands the same tab back. The person's
+clicks, drags, wheel and keys are BiDi input actions, which pages see as
+trusted. Menus and color pickers are closed in the page and shown by the
+window. Going back loads the page again: Firefox reports no navigation for a
+page it restores from its back/forward cache, so the engine turns that cache
+off.
+
+What differs from Chromium:
+
+- Dialogs are dismissed before the person sees them, as they are for agents: a
+  `confirm` answers Cancel.
+- An input method's text reaches the page once it is committed. The page does
+  not show it while it is composed.
+- Firefox counts a double-click only within one BiDi call. The engine sends the
+  `dblclick` event itself (`isTrusted` false) and selects the word, and both
+  `click` events report a `detail` of 1.
+- The window does not learn that a page is loading, so it offers no Stop. A
+  page that cannot load shows Firefox's own error page.
 
 ## Bumping
 

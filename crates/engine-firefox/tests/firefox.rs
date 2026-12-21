@@ -4,8 +4,11 @@
 
 use std::time::Duration;
 
-use clast_browser_engine::{Area, Context, Engine, EngineError, Level};
+use clast_browser_engine::{
+    Area, Context, DriveInput, Driven, Engine, EngineError, Level, Popup, TabId,
+};
 use clast_browser_engine_chromium::default_cache_dir;
+use clast_browser_engine_firefox::FirefoxContext;
 use clast_browser_engine_firefox::{Firefox, ensure_firefox};
 
 #[path = "../../../tests/support/parity.rs"]
@@ -419,4 +422,249 @@ async fn a_network_change_does_not_end_a_slow_load() {
         ended = context.navigate(&tab, &url) => panic!("the load ended: {ended:?}"),
         () = change => {}
     }
+}
+
+/// The tab's snapshot once it contains `wanted`.
+async fn until(context: &FirefoxContext, tab: &TabId, wanted: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // A page that is just changing refuses the snapshot.
+        let text = match context.snapshot(tab).await {
+            Ok(page) if page.text.contains(wanted) => return page.text,
+            page => page.map(|p| p.text),
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {wanted:?} in {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn press(context: &FirefoxContext, tab: &TabId, at: [f64; 2], count: u8) -> Driven {
+    let down = DriveInput::Down { at, count };
+    let pressed = context.drive_popups(tab, &down).await.unwrap();
+    let up = DriveInput::Up { at, count };
+    match context.drive_popups(tab, &up).await.unwrap() {
+        Driven::Done => pressed,
+        released => released,
+    }
+}
+
+async fn send(context: &FirefoxContext, tab: &TabId, input: DriveInput) -> Driven {
+    context.drive_popups(tab, &input).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_person_points_drags_and_double_clicks() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("drive-pointer.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    // A tab behind another one gets the focus back with the first press.
+    context.open_tab(None).await.unwrap();
+
+    for (at, cursor) in [
+        ([30.0, 210.0], "pointer"),
+        ([30.0, 250.0], "text"),
+        ([30.0, 330.0], "crosshair"),
+        ([600.0, 500.0], "default"),
+    ] {
+        let hover = DriveInput::Move { at, pressed: false };
+        assert_eq!(
+            send(&context, &tab, hover).await,
+            Driven::Text(cursor.into())
+        );
+    }
+
+    let down = DriveInput::Down {
+        at: [40.0, 140.0],
+        count: 1,
+    };
+    send(&context, &tab, down).await;
+    for x in [60.0, 90.0, 120.0] {
+        let pressed = true;
+        send(
+            &context,
+            &tab,
+            DriveInput::Move {
+                at: [x, 150.0],
+                pressed,
+            },
+        )
+        .await;
+    }
+    let up = DriveInput::Up {
+        at: [140.0, 150.0],
+        count: 1,
+    };
+    send(&context, &tab, up).await;
+    until(&context, &tab, "knob 120px,130px").await;
+
+    // A drag may end outside the page.
+    let down = DriveInput::Down {
+        at: [140.0, 150.0],
+        count: 1,
+    };
+    send(&context, &tab, down).await;
+    for at in [[-1.0, -1.0], [9000.0, 9000.0]] {
+        send(&context, &tab, DriveInput::Move { at, pressed: true }).await;
+    }
+    let up = DriveInput::Up {
+        at: [-1.0, -1.0],
+        count: 1,
+    };
+    send(&context, &tab, up).await;
+    until(&context, &tab, "knob -120px,-30px").await;
+
+    let field = [30.0, 250.0];
+    press(&context, &tab, field, 1).await;
+    send(&context, &tab, DriveInput::Text("Grüße".into())).await;
+    press(&context, &tab, field, 1).await;
+    press(&context, &tab, field, 2).await;
+    until(&context, &tab, "dblclick 2").await;
+    // The word is selected: typing replaces it.
+    send(&context, &tab, DriveInput::Text("漢字 😀".into())).await;
+    let text = until(&context, &tab, "漢字 😀").await;
+    assert!(!text.contains("Grüße"), "{text}");
+}
+
+#[tokio::test]
+async fn a_person_edits_copies_and_pastes() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("drive-form.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    press(&context, &tab, [40.0, 50.0], 1).await;
+    send(&context, &tab, DriveInput::Text("one two".into())).await;
+    send(&context, &tab, DriveInput::Key("Mod+A".parse().unwrap())).await;
+    let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+    assert_eq!(copied, Driven::Text("one two".into()));
+    until(&context, &tab, "one two").await;
+    let cut = send(&context, &tab, DriveInput::Copy { cut: true }).await;
+    assert_eq!(cut, Driven::Text("one two".into()));
+    let text = until(&context, &tab, "Query").await;
+    assert!(!text.contains("one two"), "{text}");
+    send(&context, &tab, DriveInput::Paste("drei vier".into())).await;
+    until(&context, &tab, "drei vier").await;
+
+    // A date field takes typed digits.
+    press(&context, &tab, [40.0, 175.0], 1).await;
+    send(&context, &tab, DriveInput::Text("12242026".into())).await;
+    until(&context, &tab, "2026-12-24").await;
+}
+
+#[tokio::test]
+async fn a_menu_and_a_color_picker_are_the_windows_to_show() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("drive-popups.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+
+    let menu = press(&context, &tab, [40.0, 35.0], 1).await;
+    let Driven::Popup(Popup::Select { id, options, .. }) = menu else {
+        panic!("a menu, not {menu:?}");
+    };
+    let labels: Vec<_> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["Pick one", "Apple", "Lemon", "Lime", "Quince"]);
+    let choose = |index| DriveInput::Choose { popup: id, index };
+    send(&context, &tab, choose(options[2].index)).await;
+    until(&context, &tab, "s:change=lemon").await;
+    let again = context.drive(&tab, &choose(0)).await.unwrap_err();
+    assert!(
+        matches!(again, EngineError::NotInteractable(..)),
+        "{again:?}"
+    );
+
+    let picker = press(&context, &tab, [40.0, 315.0], 1).await;
+    let Driven::Popup(Popup::Color { id, .. }) = picker else {
+        panic!("a color picker, not {picker:?}");
+    };
+    let value = "#336699".to_owned();
+    send(&context, &tab, DriveInput::Color { popup: id, value }).await;
+    until(&context, &tab, "c:change=#336699").await;
+
+    // Neither swallowed the input after it.
+    press(&context, &tab, [40.0, 365.0], 1).await;
+    send(&context, &tab, DriveInput::Text("after".into())).await;
+    let text = until(&context, &tab, ": \"after\"").await;
+    assert!(text.contains("\"Note\""), "{text}");
+}
+
+#[tokio::test]
+async fn a_person_loads_pages_and_sets_the_density() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let base = serve_fixtures().await;
+    let tab = context.open_tab(None).await.unwrap();
+    for page in ["counter.html", "form.html"] {
+        let url = format!("{base}/{page}");
+        send(&context, &tab, DriveInput::Navigate(url)).await;
+        until(
+            &context,
+            &tab,
+            if page == "form.html" {
+                "Name"
+            } else {
+                "Count: 0"
+            },
+        )
+        .await;
+    }
+    send(&context, &tab, DriveInput::Back).await;
+    until(&context, &tab, "Count: 0").await;
+    send(&context, &tab, DriveInput::Forward).await;
+    until(&context, &tab, "Name").await;
+    let none = context.drive(&tab, &DriveInput::Forward).await.unwrap_err();
+    assert!(matches!(none, EngineError::NavigationFailed(_)), "{none:?}");
+    send(&context, &tab, DriveInput::Reload).await;
+    until(&context, &tab, "Name").await;
+
+    let css = context.viewport(&tab).await.unwrap();
+    for (scale, pixels) in [(2.0, css[0] * 2.0), (1.0, css[0])] {
+        send(&context, &tab, DriveInput::Scale(scale)).await;
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap();
+        let png = png::Decoder::new(std::io::Cursor::new(shot.png));
+        let width = png.read_info().unwrap().info().width;
+        assert_eq!(f64::from(width), pixels);
+        assert_eq!(context.viewport(&tab).await.unwrap(), css);
+    }
+}
+
+/// A page that goes back by itself is one an agent can still read.
+#[tokio::test]
+async fn a_page_that_goes_back_is_read_like_any_other() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let base = serve_fixtures().await;
+    let first = format!("{base}/counter.html");
+    let tab = context.open_tab(Some(&first)).await.unwrap();
+    let second = "data:text/html,<button onclick='history.back()'>Return</button>";
+    context.navigate(&tab, second).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap().text;
+    context.click(&tab, &ref_of(&page, "button")).await.unwrap();
+    until(&context, &tab, "Count: 0").await;
+    assert_eq!(context.tab_info(&tab).await.unwrap().url, first);
+}
+
+/// A page that shows a password field as text later must not hand the
+/// agent what the person typed into it.
+#[tokio::test]
+async fn a_password_a_person_typed_stays_masked() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<body style='margin:0'>\
+        <input id=p type=password aria-label=Secret style='width:200px;height:30px'>\
+        <button onclick=\"p.type='text'\">Show</button>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    press(&context, &tab, [20.0, 15.0], 1).await;
+    send(&context, &tab, DriveInput::Text("hunter2".into())).await;
+    let shown = context.snapshot(&tab).await.unwrap().text;
+    context
+        .click(&tab, &ref_of(&shown, "button"))
+        .await
+        .unwrap();
+    let shown = context.snapshot(&tab).await.unwrap().text;
+    assert!(shown.contains("Secret"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
 }

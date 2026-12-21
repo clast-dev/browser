@@ -6,7 +6,8 @@
 //! Snapshots and ref actions run the same DOM projection as hosted WebKit
 //! (`crates/engine-webkit/src/page_dom.js`) in a BiDi sandbox, so the page
 //! never sees its state. Clicks and typing are DOM-dispatched from that
-//! sandbox, as on hosted WebKit; key presses are BiDi input actions.
+//! sandbox, as on hosted WebKit; key presses and a person's input to a
+//! watched tab (`drive.rs`) are BiDi input actions.
 //! Everything else answers [`EngineError::Unsupported`].
 
 use std::collections::{HashMap, VecDeque};
@@ -18,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Engine, EngineError, Level,
-    META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT, Screenshot, SelectedOption, TabId,
-    TabInfo, from_page_json,
+    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, DriveInput, Driven, Engine,
+    EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT, Screenshot,
+    SelectedOption, TabId, TabInfo, from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ use tokio::sync::oneshot;
 
 mod bidi;
 mod download;
+mod drive;
 
 use bidi::{Bidi, engine};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
@@ -67,6 +69,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Screenshot,
     Capability::Console,
     Capability::Network,
+    Capability::Drive,
 ];
 
 /// What BiDi events change: per browsing context, the tab's page and logs.
@@ -99,6 +102,8 @@ struct Page {
     issued: VecDeque<Range<u64>>,
     console: VecDeque<ConsoleMessage>,
     requests: VecDeque<NetworkRequest>,
+    /// Where the person's button went down, while it is.
+    pressed: Option<[f64; 2]>,
 }
 
 impl Page {
@@ -277,6 +282,10 @@ fn running(pid: libc::pid_t) -> bool {
 /// aborts every request without traffic for `network-changed.timeout`, by
 /// default 5 seconds. A slow page would then fail instead of getting the
 /// call's whole deadline, so this limit (in seconds) is longer than `LOAD`.
+///
+/// Firefox reports no commit for a page it takes from its back/forward cache,
+/// so the tab would keep the address it left and refuse every snapshot. With
+/// no page kept, going back loads it.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -284,6 +293,7 @@ user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("network.http.network-changed.timeout", 600);
+user_pref("browser.sessionhistory.max_total_viewers", 0);
 "#;
 
 const EVENTS: &[&str] = &[
@@ -968,6 +978,18 @@ impl Context for FirefoxContext {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
         }
+    }
+
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_input(tab, input, false).await
+    }
+
+    async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_input(tab, input, true).await
+    }
+
+    async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
+        self.viewport_size(&self.context(tab)?).await
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
