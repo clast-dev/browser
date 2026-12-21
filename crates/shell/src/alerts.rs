@@ -289,7 +289,8 @@ impl Alerts {
     }
 }
 
-fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
+/// Every open request for the person, in the order the sessions are listed.
+pub fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
     sessions
         .iter()
         .flat_map(|session| {

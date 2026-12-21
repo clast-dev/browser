@@ -10,6 +10,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -270,7 +271,12 @@ pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceE
         move |source| InstanceError::Io { path, source }
     };
     if let Some(dir) = service_socket.parent() {
-        std::fs::create_dir_all(dir).map_err(io(dir))?;
+        // As private as the service makes it, which may start later.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(io(dir))?;
     }
     let lock_path = service_socket.with_extension("shell.lock");
     let socket = service_socket.with_extension("shell.sock");
