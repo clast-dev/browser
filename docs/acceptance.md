@@ -27,16 +27,18 @@ merging, including changes from dependency updates.
 | Resize the browser's own controls | Settings → Appearance, or ⌃⌘+ and ⌃⌘− | Sidebar, tabs, toolbar and Settings are legible and unclipped at 80% and 150%, pages keep their size, and the choice survives a restart | `interface_size_scales_the_chrome_and_survives_a_relaunch`, `interface_size_survives_a_relaunch` | On a Mac, capture the tabs, the address suggestions and every Settings section at 80% and 150%, then restart the app | `crates/shell/src/macos/theme.rs`, `crates/shell/src/macos/sidebar.rs`, `crates/shell/src/macos/settings.rs`, `crates/shell/src/macos/address_suggestions.rs`, `crates/shell/src/macos/sidebar_hint.rs`, `crates/shell/src/macos/annotation.rs` |
 | Judge the agent cursor's look | Open Settings → Agent cursor | Four sample pages each repeat an action, and moving a slider shows its effect at once | `cursor_preview::tests` | Use `-- window settings_view` to see the pages play, park a cursor with a click, pause and resume. Check the narrowest window, the largest cursor and Reduce Motion | `crates/shell/src/cursor_preview.rs`, `crates/shell/src/macos/settings/preview.rs`, `crates/shell/assets/cursor-preview/` |
 
-## Linux watched-tab spike
+## Linux window
 
 Serve `fixtures/` on loopback. Open `linux-watch.html` in a Chromium workspace
-using an agent client. Get the session ID from `clast-browser sessions list`
-and keep the tab ID returned by the agent. From a Wayland session, run
-`cargo run --locked -p clast-browser-shell --bin linux-watch -- SESSION TAB`.
-The window uses the same service and state directory as the agent.
+using an agent client. From a Wayland session, run
+`cargo run --locked -p clast-browser-shell` and choose the session. To start on
+one tab, add `-- SESSION TAB` with the session ID from `clast-browser sessions
+list` and the tab ID returned by the agent. The window uses the same service
+and state directory as the agent.
 
 | Journey | Success signal | Paths |
 | --- | --- | --- |
+| Find the session that needs you | Start the window with no service running: it says so and starts none (with `install-service`, its connection starts the service and the list is empty). Open tabs in two workspaces and run `request-human TAB login "Sign in"` in one. That session moves to the top with its reason. Click it: the tab that asked is watched, and Take control ends the request. Sessions, under Human control, says to hand back first; after Hand back it shows the list again. Choose a session with Tab or the arrows and Enter. End every session, then stop the service: the window says each and lists new sessions when an agent starts one. Repeat at 420 × 260. | `crates/shell/src/linux_watch/home.rs`, `crates/shell/src/linux_watch.rs`, `crates/shell/src/main.rs`, `crates/shell/src/sessions.rs` |
 | Find the tabs to watch | Open two fixture pages as an agent. Run `clast-browser sessions tabs ID` with the session ID from `sessions list`. Each row shows the tab ID, title and URL in open order. Repeat after Chromium sleeps. The rows match and Chromium stays asleep. | `crates/cli/src/main.rs`, `crates/protocol/src/lib.rs`, `crates/sdk/src/lib.rs`, `crates/sdk/src/endpoint.rs`, `crates/service/src/lib.rs` |
 | Watch and resize | The frame fits both window sizes. The tab keeps its CSS viewport, and clicking the scaled field and button works at each size. | `crates/shell/src/linux_watch.rs`, `crates/shell/src/watched_input.rs`, `fixtures/linux-watch.html` |
 | Take control and hand back | The agent can edit before takeover. After Take control, a fresh agent edit gets `under_human_control`. Type, click Save message and scroll in the window. After Hand back, the same agent sees the saved message and edits the same tab again. | `crates/shell/src/linux_watch.rs`, `fixtures/linux-watch.html` |

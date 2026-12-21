@@ -1,4 +1,5 @@
-//! One watched Chromium or Firefox tab in a native Wayland window.
+//! The Linux window: the agents' sessions, and one watched Chromium or
+//! Firefox tab.
 
 use std::{
     cell::{Cell, RefCell},
@@ -24,10 +25,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
+mod home;
 mod popup;
 mod strip;
 
 use address::{AddressBar, Shortcut};
+use home::HomeWindow;
 use strip::StripTab;
 
 use crate::drive::OpenPopup;
@@ -49,16 +52,16 @@ const MAX_BAD_FRAMES: usize = 10;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let (Some(session), Some(tab), None) = (args.next(), args.next(), args.next()) else {
-        return Err("Usage: linux-watch SESSION TAB".into());
+    let watched = match (args.next(), args.next(), args.next()) {
+        (None, ..) => None,
+        (Some(session), Some(tab), None) => Some((session, Tab(strip::canonical(&tab)))),
+        _ => return Err("Usage: clast-browser-shell [SESSION TAB]".into()),
     };
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Err("linux-watch requires a native Wayland session.".into());
+        return Err("Clast Browser's window requires a native Wayland session.".into());
     }
 
     let endpoint = Endpoint::from_env()?;
-    let state_dir = endpoint.state_dir.clone();
-    let tab = Tab(strip::canonical(&tab));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -67,20 +70,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let startup = result.clone();
     let tasks = runtime.handle().clone();
     gpui_platform::linux(WindowingModes::WAYLAND).run(move |cx| {
-        let link = Link {
-            endpoint,
-            session,
-            tasks,
-            svg: cx.svg_renderer(),
-        };
-        let (listed, tab_updates) = watch::channel(None);
-        link.tasks.spawn(poll_tabs(
-            link.endpoint.clone(),
-            link.session.clone(),
-            listed,
-        ));
+        let svg = cx.svg_renderer();
         let options = WindowOptions {
-            app_id: Some("clast-linux-watch".into()),
+            app_id: Some("clast-browser".into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(960.0), px(650.0)),
@@ -90,48 +82,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             window_decorations: Some(WindowDecorations::Server),
             ..Default::default()
         };
-        let opened = cx.open_window(options, move |window, cx| {
-            window.set_window_title("Clast Browser — Watched tab");
-            cx.new(|cx: &mut Context<WatchWindow>| {
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                let connection = link.open(&tab);
-                let mut view = WatchWindow {
-                    focus,
-                    tab,
-                    tabs: None,
-                    link,
-                    frame: None,
-                    ended: None,
-                    control: Control::default(),
-                    pending: None,
-                    press: None,
-                    composer: Composer::default(),
-                    composing_in: Composition::default(),
-                    prompt: None,
-                    dialog_input: DialogInput::default(),
-                    message_scroll: ScrollHandle::new(),
-                    popup: None,
-                    last_popup: None,
-                    address_bar: AddressBar::default(),
-                    state_dir,
-                    input_revision: Cell::default(),
-                    page_bounds: Cell::default(),
-                    copies_pending: 0,
-                    strip_notice: None,
-                    hand_back_offer: None,
-                    after_hand_back: None,
-                    strip_scroll: ScrollHandle::new(),
-                    send: connection.send.clone(),
-                    tasks: Vec::new(),
-                    listener: None,
-                    tab_listener: None,
+        let opened = match watched {
+            Some((session, tab)) => {
+                let link = Link {
+                    endpoint,
+                    session,
+                    tasks,
+                    svg,
                 };
-                view.listen_for_tabs(tab_updates, window, cx);
-                view.attach(connection, window, cx);
-                view
-            })
-        });
+                cx.open_window(options, move |window, cx| {
+                    cx.new(|cx| WatchWindow::new(link, tab, window, cx))
+                })
+                .map(drop)
+            }
+            None => cx
+                .open_window(options, move |window, cx| {
+                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, window, cx))
+                })
+                .map(drop),
+        };
         if let Err(error) = opened {
             *startup.borrow_mut() = Err(error.into());
             cx.quit();
@@ -200,7 +169,10 @@ async fn poll_tabs(
     let mut client = None;
     let mut wait = Duration::ZERO;
     loop {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = updates.closed() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
@@ -222,9 +194,6 @@ async fn poll_tabs(
                     }
                     changed
                 });
-                if updates.is_closed() {
-                    return;
-                }
             }
             Ok(Err(error)) if error.code() == Some(ErrorCode::UnknownSession) => {
                 // The session is gone: no stale buttons, no more polling.
@@ -785,6 +754,53 @@ struct WatchWindow {
 }
 
 impl WatchWindow {
+    fn new(link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_window_title("Clast Browser — Watched tab");
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let (listed, tab_updates) = watch::channel(None);
+        link.tasks.spawn(poll_tabs(
+            link.endpoint.clone(),
+            link.session.clone(),
+            listed,
+        ));
+        let connection = link.open(&tab);
+        let mut view = Self {
+            focus,
+            tab,
+            tabs: None,
+            state_dir: link.endpoint.state_dir.clone(),
+            link,
+            frame: None,
+            ended: None,
+            control: Control::default(),
+            pending: None,
+            press: None,
+            composer: Composer::default(),
+            composing_in: Composition::default(),
+            prompt: None,
+            dialog_input: DialogInput::default(),
+            message_scroll: ScrollHandle::new(),
+            popup: None,
+            last_popup: None,
+            address_bar: AddressBar::default(),
+            input_revision: Cell::default(),
+            page_bounds: Cell::default(),
+            copies_pending: 0,
+            strip_notice: None,
+            hand_back_offer: None,
+            after_hand_back: None,
+            strip_scroll: ScrollHandle::new(),
+            send: connection.send.clone(),
+            tasks: Vec::new(),
+            listener: None,
+            tab_listener: None,
+        };
+        view.listen_for_tabs(tab_updates, window, cx);
+        view.attach(connection, window, cx);
+        view
+    }
+
     fn attach(&mut self, connection: Connection, window: &mut Window, cx: &mut Context<Self>) {
         let Connection {
             send,
@@ -937,6 +953,38 @@ impl WatchWindow {
         self.tabs.as_deref()?.iter().find(|tab| tab.id == id)
     }
 
+    /// Stops the tasks of the watched tab and drops its frame.
+    fn detach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send.send(Command::Stop).ok();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        self.listener = None;
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame.image, Some(window));
+        }
+    }
+
+    /// Goes back to the list of sessions. Like a switch to another tab, it
+    /// never hands control back by itself.
+    fn show_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hand_back_offer = None;
+        self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
+            (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
+            (false, None, true) => Some("Hand back control before you leave this tab."),
+            _ => {
+                self.detach(window, cx);
+                let endpoint = self.link.endpoint.clone();
+                let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
+                window.replace_root(cx, |window, cx| {
+                    HomeWindow::new(endpoint, tasks, svg, window, cx)
+                });
+                return;
+            }
+        };
+        cx.notify();
+    }
+
     /// Watches `tab` instead. Nothing of the old tab stays: not its frame,
     /// its dialog, popup, address edit, press or composition, and its tasks
     /// stop, so nothing more goes to it.
@@ -966,14 +1014,7 @@ impl WatchWindow {
             }
             strip::Switch::To => {}
         }
-        self.send.send(Command::Stop).ok();
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-        self.listener = None;
-        if let Some(frame) = self.frame.take() {
-            cx.drop_image(frame.image, Some(window));
-        }
+        self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
         self.ended = None;
         self.control = Control::default();
@@ -1728,6 +1769,20 @@ impl Render for WatchWindow {
             .gap_3()
             .flex()
             .items_center()
+            .child(
+                div()
+                    .id("sessions")
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x465269))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.show_sessions(window, cx);
+                    }))
+                    .child("Sessions"),
+            )
             .children((!ended).then(|| {
                 div()
                     .id("control")

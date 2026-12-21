@@ -51,24 +51,30 @@ pub(super) fn canonical(tab: &str) -> String {
     }
 }
 
-/// The page's title, else its address, else the tab's id. The title is page
-/// text: control and direction-changing characters become white space, runs
-/// of white space become one space.
+/// Text of a page or an agent on one line: control and direction-changing
+/// characters become white space, runs of white space become one space.
+pub(super) fn clean(text: &str) -> String {
+    let text: String = text.chars().map(visible_char).collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text`, ending in an ellipsis when it is longer than `max` characters.
+pub(super) fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        let head: String = text.chars().take(max - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The page's title, else its address, else the tab's id.
 fn label(id: &str, title: &str, url: &str) -> String {
-    let clean = |text: &str| {
-        let text: String = text.chars().map(visible_char).collect();
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
     let text = [clean(title), clean(url)]
         .into_iter()
         .find(|text| !text.is_empty())
         .unwrap_or_else(|| format!("Tab {id}"));
-    if text.chars().count() > MAX_LABEL {
-        let head: String = text.chars().take(MAX_LABEL - 1).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        text
-    }
+    cut(&text, MAX_LABEL)
 }
 
 /// Whether a tab list the service gave leaves out the watched tab.

@@ -80,6 +80,14 @@ The shell uses the public SDK for all service calls and the app-side
 `clast-browser-view` API to present the active tab. Switching tabs detaches
 the previous view and keeps its document alive.
 
+## Run on Linux
+
+In a Wayland session, `cargo run --locked -p clast-browser-shell` opens a
+window that lists the agents' sessions, those with an open request for you
+first. Choose one to watch its tab, take control and hand it back. The window
+does not start the service itself, but its connection starts one set up with
+`clast-browser install-service`. Add `-- SESSION TAB` to start on one tab.
+
 ## Run on macOS
 
 From the repository root, build the service and open the shell. Agents can use this
