@@ -15,9 +15,9 @@ use clast_browser_sdk::host::{
     HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
-    Area, BrowserMode, Client, CloseReason, DialogKind, Endpoint, Error, ErrorBody, ErrorCode,
-    Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope, Step,
-    Subscription, Tab, Target, WorkspaceEngine,
+    Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error, ErrorBody,
+    ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope,
+    Step, Subscription, Tab, Target, WorkspaceEngine,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -3843,4 +3843,99 @@ async fn a_login_fill_is_unsupported_on_a_host_that_does_not_declare_it() {
         2,
         "no host call went out"
     );
+}
+
+/// A hosted tab has no frame stream: while a person drives it, the service
+/// captures it at `view.drive_fps`, less often while it stays the same, and
+/// at once after an input.
+#[tokio::test]
+async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
+    let env = start().await;
+    let files = env._dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let fps = |watch, drive| {
+        let text = format!("[view]\nwatch_fps = {watch}\ndrive_fps = {drive}\n");
+        std::fs::write(files.join("settings.toml"), text).unwrap();
+    };
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner.create_hosted_workspace().await.unwrap();
+    let caps = ["open", "screenshot", "drive"];
+    let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "fake", &caps)
+        .await
+        .unwrap();
+    // How many captures the host took, and whether each looks different.
+    let shots: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+    let moving = Arc::new(AtomicBool::new(true));
+    let (taken, moves) = (shots.clone(), moving.clone());
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match &call.call {
+                HostOp::Screenshot { .. } => {
+                    let n = taken.fetch_add(1, Ordering::SeqCst);
+                    let image = if moves.load(Ordering::SeqCst) { n } else { 0 };
+                    HostResult::Screenshot {
+                        png_base64: format!("{image:08}"),
+                        element: None,
+                        geometry: None,
+                    }
+                }
+                HostOp::Viewport => HostResult::Viewport {
+                    width: 800.0,
+                    height: 600.0,
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let click = DriveInput::Click {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    };
+    let count = || shots.load(Ordering::SeqCst);
+
+    // One capture a second while watched, many more once driven.
+    fps(1, 60);
+    let watcher = env.client(&env.owner).await;
+    let mut watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    let first = watch.next().await.unwrap().unwrap();
+    assert_eq!(first.css_size, Some([800.0, 600.0]));
+    let before = count();
+    owner
+        .drive(&grant.workspace, &tab, click.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count() < before + 10 {
+            watch.next().await.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("ten captures in less than the ten seconds a watch takes");
+    owner.drive_end(&grant.workspace, &tab).await.unwrap();
+    drop(watch);
+
+    // A still tab at one frame a second is captured after 1, 2, 4 and 7
+    // seconds. An input ends the wait.
+    moving.store(false, Ordering::SeqCst);
+    fps(1, 1);
+    let watcher = env.client(&env.owner).await;
+    let _watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    owner
+        .drive(&grant.workspace, &tab, click.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(4700)).await;
+    let before = count();
+    owner.drive(&grant.workspace, &tab, click).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while count() == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an input wakes the watch");
 }

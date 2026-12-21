@@ -647,24 +647,86 @@ async fn a_page_that_goes_back_is_read_like_any_other() {
     assert_eq!(context.tab_info(&tab).await.unwrap().url, first);
 }
 
-/// A page that shows a password field as text later must not hand the
-/// agent what the person typed into it.
+/// A page that shows a password field as text must not hand the agent what
+/// the person typed into it, also when no snapshot saw the field before.
 #[tokio::test]
 async fn a_password_a_person_typed_stays_masked() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let page = "data:text/html,<body style='margin:0'>\
+    let tab = context.open_tab(None).await.unwrap();
+    let page = "data:text/html,<title>Login</title><body style='margin:0'>\
         <input id=p type=password aria-label=Secret style='width:200px;height:30px'>\
-        <button onclick=\"p.type='text'\">Show</button>";
-    let tab = context.open_tab(Some(page)).await.unwrap();
-    press(&context, &tab, [20.0, 15.0], 1).await;
+        <button onclick=\"p.type='text';document.title='Shown'\">Show</button>\
+        <script>p.focus()</script>";
+    send(&context, &tab, DriveInput::Navigate(page.into())).await;
+    titled(&context, &tab, "Login").await;
     send(&context, &tab, DriveInput::Text("hunter2".into())).await;
-    let shown = context.snapshot(&tab).await.unwrap().text;
-    context
-        .click(&tab, &ref_of(&shown, "button"))
-        .await
-        .unwrap();
+    for key in ["Tab", "Enter"] {
+        send(&context, &tab, DriveInput::Key(key.parse().unwrap())).await;
+    }
+    titled(&context, &tab, "Shown").await;
     let shown = context.snapshot(&tab).await.unwrap().text;
     assert!(shown.contains("Secret"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
+}
+
+/// Waits without a snapshot, which would mark the page's fields itself.
+async fn titled(context: &FirefoxContext, tab: &TabId, title: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.tab_info(tab).await.unwrap().title != title {
+        assert!(std::time::Instant::now() < deadline, "no title {title:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The service lets go of a button at a point outside the page.
+#[tokio::test]
+async fn a_press_let_go_outside_clicks_nothing() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<body style='margin:0'>\
+        <button style='width:300px;height:200px' onclick='n.textContent=++c'>Buy</button>\
+        <p>Bought: <b id=n>0</b></p><script>c=0</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let at = [50.0, 50.0];
+    send(&context, &tab, DriveInput::Down { at, count: 1 }).await;
+    let out = [-1.0, -1.0];
+    let away = DriveInput::Move {
+        at: out,
+        pressed: true,
+    };
+    send(&context, &tab, away).await;
+    send(&context, &tab, DriveInput::Up { at: out, count: 0 }).await;
+    until(&context, &tab, "\"0\"").await;
+    press(&context, &tab, at, 1).await;
+    until(&context, &tab, "\"1\"").await;
+}
+
+#[tokio::test]
+async fn text_with_a_line_break_submits_nothing() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<title>Form</title><body style='margin:0'>\
+        <form onsubmit=\"document.title='Sent';return false\">\
+        <input aria-label=Name style='width:200px;height:30px'></form>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    press(&context, &tab, [20.0, 15.0], 1).await;
+    send(&context, &tab, DriveInput::Text("one\ntwo".into())).await;
+    until(&context, &tab, "two").await;
+    assert_eq!(context.tab_info(&tab).await.unwrap().title, "Form");
+}
+
+#[tokio::test]
+async fn a_frame_of_another_origin_in_a_shadow_root_copies_and_pastes() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<body style='margin:0'><div id=h></div><script>\
+        h.attachShadow({mode:'open'}).innerHTML=\"<iframe style='border:0' \
+        src='data:text/html,<body style=margin:0><input style=width:200px;height:30px>'>\"</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    press(&context, &tab, [20.0, 15.0], 1).await;
+    send(&context, &tab, DriveInput::Paste("framed".into())).await;
+    send(&context, &tab, DriveInput::Key("Mod+A".parse().unwrap())).await;
+    let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+    assert_eq!(copied, Driven::Text("framed".into()));
 }

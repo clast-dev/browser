@@ -39,6 +39,11 @@ pub use download::{FIREFOX_VERSION, ensure_firefox};
 /// The DOM projection hosted WebKit uses. It is plain DOM script; only its
 /// marker operation, which this engine never calls, needs WebKit.
 const DOM: &str = include_str!("../../engine-webkit/src/page_dom.js");
+/// [`DOM`] as an expression: the file is one, which Prettier ends with `;`.
+fn dom_function() -> &'static str {
+    DOM.trim_end().trim_end_matches(';')
+}
+
 /// Keep in sync with `maxNewRefs` in the DOM projection.
 const REF_BATCH: u64 = 512;
 const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
@@ -467,6 +472,17 @@ impl Engine for Firefox {
             .as_str()
             .ok_or_else(|| engine("createUserContext gave no id"))?
             .to_owned();
+        // The snapshot script watches each document from its start: a
+        // password typed into it stays masked, also once the page shows it.
+        let watch = format!("() => {{ ({})('visible', 0); }}", dom_function());
+        let params = json!({
+            "functionDeclaration": watch,
+            "userContexts": [user_context],
+            "sandbox": SANDBOX,
+        });
+        self.bidi
+            .call("script.addPreloadScript", params, CALL)
+            .await?;
         Ok(FirefoxContext {
             bidi: self.bidi.clone(),
             tabs: self.tabs.clone(),
@@ -659,8 +675,7 @@ impl FirefoxContext {
         operation: &str,
         argument: Value,
     ) -> Result<T> {
-        // The file is one function expression; Prettier ends it with `;`.
-        let function = DOM.trim_end().trim_end_matches(';');
+        let function = dom_function();
         let json = self
             .evaluate(context, format!("({function})({operation:?}, {argument})"))
             .await?;

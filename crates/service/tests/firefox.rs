@@ -849,3 +849,33 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
         "{ended:?}"
     );
 }
+
+/// Firefox does not say whether a tab can go back: it is asked, and a tab with
+/// nowhere to go stays with its agent.
+#[tokio::test]
+async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let mut person = Client::connect(&service.socket, &token).await.unwrap();
+    let grant = person.create_firefox_workspace().await.unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let first = format!("{base}/counter.html");
+    let tab = agent.open_tab(Some(&first)).await.unwrap();
+    let nowhere = person.drive(session, &tab, DriveInput::Forward).await;
+    assert_eq!(
+        nowhere.unwrap_err().code(),
+        Some(ErrorCode::NavigationFailed)
+    );
+    let second = format!("{base}/form.html");
+    agent.navigate(&tab, &second).await.unwrap();
+
+    person.drive(session, &tab, DriveInput::Back).await.unwrap();
+    let refused = agent.navigate(&tab, &second).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+    person.drive_end(session, &tab).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("Count: 0"), "{page}");
+}

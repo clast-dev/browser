@@ -4863,8 +4863,10 @@ impl<E: Engine> Service<E> {
             // Another connection's hold on this tab refuses the drive before
             // anything is handed back.
             entry.leases.check(conn, &client)?;
-            // Nor does a history button with nowhere to go take the tab.
-            if matches!(input, D::Back | D::Forward) {
+            // Nor does a history button with nowhere to go take the tab. A
+            // host that drives does not report its history: it is asked, and
+            // the tab goes back when there is no entry.
+            if matches!(input, D::Back | D::Forward) && entry.hosted.is_none() {
                 let info = ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
                 let leads = match input {
                     D::Back => info.can_go_back,
@@ -4884,13 +4886,13 @@ impl<E: Engine> Service<E> {
             lock(&self.open).popup = None;
             // Before the takeover: should this call be dropped midway, the
             // connection's close still finds the tab to hand back.
-            self.drive.send_replace(Some(driven));
+            self.drive.send_replace(Some(driven.clone()));
             if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone()).await {
                 self.drive.send_replace(None);
                 return Err(e);
             }
         }
-        let _gate = entry.input_gate(conn, &client).await?;
+        let gate = entry.input_gate(conn, &client).await?;
         // Text commits a composition. A paste may not (the page can cancel
         // it), so it leaves the mark: a cancel with nothing composed is
         // harmless, an inherited composition is not.
@@ -4951,6 +4953,14 @@ impl<E: Engine> Service<E> {
         // composition it showed is the person's to cancel at Hand back.
         if let (Some(composing), true) = (composing, applied) {
             lock(&self.open).composing = composing;
+        }
+        if !driving
+            && entry.hosted.is_some()
+            && matches!(input, D::Back | D::Forward)
+            && matches!(reply, Err(EngineError::NavigationFailed(_)))
+        {
+            drop(gate);
+            self.end_drive(&driven, false).await?;
         }
         let reply = reply.map_err(fail)?;
         use clast_browser_engine::Driven as R;
