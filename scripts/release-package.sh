@@ -65,7 +65,7 @@ check_version() {
 
 # The Linux window has no --version and holds no build ID; one cargo command
 # builds it with clast-browser. Without a Wayland session it says so and exits,
-# which shows that its libraries load.
+# which shows that the libraries it links load.
 check_window() {
   local got
   got=$(env -u WAYLAND_DISPLAY "$1" 2>&1) || true

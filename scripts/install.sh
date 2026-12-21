@@ -172,21 +172,7 @@ check_link() {
 check_link "$link" clast-browser
 if [[ $window ]]; then
   check_link "$window_link" clast-browser-shell
-  check_link "$menu_link" clast-browser.desktop
-  mkdir -p "$(dirname "$menu_link")"
-  # The menu may not have ~/.local/bin on its PATH. Quoted and escaped as the
-  # Desktop Entry Specification asks for Exec.
-  exec=$(sed -e 's/[\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g' <<< "$window_link")
-  cat > clast-browser.desktop <<EOF
-[Desktop Entry]
-Type=Application
-Name=Clast Browser
-Comment=Watch your agents' browser tabs and take over
-Exec="$exec"
-Icon=web-browser
-Categories=Network;WebBrowser;
-EOF
-  files+=(clast-browser-shell clast-browser.desktop)
+  files+=(clast-browser-shell)
 fi
 
 # Stage on the destination filesystem so the link changes in one rename.
@@ -206,20 +192,46 @@ else
   mv -T "$stage/build" "$dest"
 fi
 switch() {
-  ln -s "$dest/$2" "$stage/link"
-  mv -Tf "$stage/link" "$1"
+  ln -s "$dest/$2" "$stage/link" && mv -Tf "$stage/link" "$1"
+}
+# The menu may not have ~/.local/bin on its PATH.
+add_to_menu() {
+  (check_link "$menu_link" clast-browser.desktop) || return 1
+  cat > "$stage/desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Clast Browser
+Comment=Watch your agents' browser tabs and take over
+Exec=sh -c "exec \\"\\$HOME/.local/bin/clast-browser-shell\\""
+Icon=web-browser
+Categories=Network;WebBrowser;
+EOF
+  mv -Tf "$stage/desktop" "$dest/clast-browser.desktop" &&
+    mkdir -p "$(dirname "$menu_link")" && switch "$menu_link" clast-browser.desktop
 }
 switch "$link" clast-browser
 if [[ $window ]]; then
   switch "$window_link" clast-browser-shell
-  switch "$menu_link" clast-browser.desktop
-  missing=$(ldd "$dest/clast-browser-shell" | awk '/not found/ { print $1 }') || true
-  [[ -z $missing ]] || echo "The window also needs:" $missing
-else
+elif ours "$window_link" clast-browser-shell; then
   # A window of another build would not match this service.
-  ! ours "$window_link" clast-browser-shell || unlink "$window_link"
-  ! ours "$menu_link" clast-browser.desktop || unlink "$menu_link"
+  unlink "$window_link"
 fi
 echo "Installed $version at $link"
+# The menu is a convenience: a problem there doesn't fail the install.
+if [[ $window ]]; then
+  if add_to_menu; then
+    echo "Its window is Clast Browser in the desktop menu, or $window_link"
+  else
+    echo "Its window is $window_link. It is not in the desktop menu."
+  fi
+  missing=$(ldd "$window_link" | awk '/not found/ { print $1 }') || true
+  # Loaded when the window opens, so ldd doesn't list it.
+  libraries=$(PATH=$PATH:/sbin ldconfig -p 2>/dev/null) || true
+  [[ -z $libraries || $libraries == *libvulkan.so.1* ]] || missing+=" libvulkan.so.1"
+  [[ -z $missing ]] || echo "The window needs libraries that are missing here:" $missing \
+    "(https://github.com/clast-dev/browser/blob/main/docs/releases.md#linux-prerequisites)"
+elif ours "$menu_link" clast-browser.desktop; then
+  unlink "$menu_link" || echo "Remove $menu_link: this build has no window."
+fi
 exit
 }

@@ -75,9 +75,9 @@ sudo apparmor_parser -r /etc/apparmor.d/clast-browser-chromium
 ```
 
 The window needs a Wayland session, a Vulkan driver, and the libraries below.
-A desktop usually has them. The Bash installer names a linked library that is
-missing, such as libxkbcommon; Wayland and Vulkan load when the window opens.
-The `clast-browser` command needs none of them. For Ubuntu 24.04:
+A desktop usually has them. The Bash installer names libxkbcommon or the
+Vulkan loader if it is missing. The `clast-browser` command needs none of
+them. For Ubuntu 24.04:
 
 ```sh
 sudo apt-get install --no-install-recommends libwayland-client0 libxkbcommon0 \
@@ -113,8 +113,10 @@ The script also installs the window from an archive that has it: a
 `clast-browser-shell` link beside the command, and **Clast Browser** in the
 desktop menu (`clast-browser.desktop` in `~/.local/share/applications`, or
 under `XDG_DATA_HOME`). The window lists the agents' sessions and lets you
-watch a tab and take over. Going back to an archive without the window removes
-both. To uninstall, remove both as well.
+watch a tab and take over. If the menu entry can't be written, or a file the
+script did not make is in its place, the script says so and installs the rest.
+Going back to an archive without the window removes both. To uninstall, remove
+both as well.
 
 ### npm and npx on Linux
 
@@ -278,9 +280,9 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    needs no window run.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
-   commit. On Linux it also starts the packaged window far enough to load its
-   libraries. It verifies the app's signature, and for the release channel the
-   stapled ticket and a Gatekeeper assessment.
+   commit. On Linux it also starts the packaged window far enough to load the
+   libraries it links; it opens no window. It verifies the app's signature,
+   and for the release channel the stapled ticket and a Gatekeeper assessment.
 6. The macOS job opens the unpacked app and waits for its shell process.
 7. Assets go to a draft first; it is published only when all three are there.
 

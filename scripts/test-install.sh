@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 export HOME="$tmp/home" PATH="$tmp:$PATH" assets="$tmp/assets"
+unset XDG_DATA_HOME
 mkdir -p "$assets" "$HOME/.local/bin"
 cat > curl <<'EOF'
 #!/bin/bash
@@ -111,37 +112,54 @@ menu="$HOME/.local/share/applications/clast-browser.desktop"
 [[ ! -e $window && ! -e $menu ]]
 make_release 0.4.0 +abc1234 window
 mkdir -p "$(dirname "$menu")"
-for taken in "$window" "$menu"; do
-  echo keep > "$taken"
-  reject "v$version"
-  grep -qx keep "$taken"
-  unlink "$taken"
-done
+echo keep > "$window"
+reject "v$version"
+grep -qx keep "$window"
+unlink "$window"
 [[ $("$link" --version) == 0.2.0+abc1234 ]]
+# Someone else's menu entry stays, and the rest installs.
+echo keep > "$menu"
 bash "$installer" "v$version"
+grep -qx keep "$menu"
+unlink "$menu"
+bash "$installer" "v$version"
+echo stale > "$(readlink "$menu")"
 bash "$installer" "v$version"
 [[ $("$link" --version) == 0.4.0+abc1234 ]]
 [[ $("$window") == "window 0.4.0" ]]
-grep -Fxq "Exec=\"$window\"" "$menu"
+# What the entry's Exec runs, without its two levels of escaping.
+run=$(sed -n 's/^Exec=sh -c "\(.*\)"$/\1/p' "$menu" | sed 's/\\\\//g')
+[[ $(sh -c "$run") == "window 0.4.0" ]]
 make_release 0.5.0 +abc1234 window
 bash "$installer" "v$version"
 [[ $("$window") == "window 0.5.0" ]]
-# npm carries only the command.
-bash "$installer" "v$version" --npm-pack
-[[ $(tar tzf clast-browser-0.5.0.tgz) != *clast-browser-shell* ]]
-# Back to an archive without the window: our window goes, another one stays.
+# A menu directory that can't be written fails neither way.
+make_release 0.5.1 +abc1234 window
+chmod a-w "$(dirname "$menu")"
+XDG_DATA_HOME=/dev/null bash "$installer" "v$version"
+[[ $("$window") == "window 0.5.1" ]]
 make_release 0.3.1 +abc1234
 bash "$installer" "v$version"
-[[ $("$link" --version) == 0.3.1+abc1234 ]]
+[[ $("$link" --version) == 0.3.1+abc1234 && ! -L $window ]]
+chmod u+w "$(dirname "$menu")"
+make_release 0.5.2 +abc1234 window
+bash "$installer" "v$version"
+# npm carries only the command.
+bash "$installer" "v$version" --npm-pack
+[[ $(tar tzf clast-browser-0.5.2.tgz) != *clast-browser-shell* ]]
+# Back to an archive without the window: our window goes, another one stays.
+make_release 0.3.2 +abc1234
+bash "$installer" "v$version"
+[[ $("$link" --version) == 0.3.2+abc1234 ]]
 [[ ! -L $window && ! -L $menu ]]
 echo keep > "$window"
 echo keep > "$menu"
 bash "$installer" "v$version"
 grep -qx keep "$window"
 grep -qx keep "$menu"
-# A home that Exec has to escape, and a data directory of the user's choice.
-make_release 0.5.1 +abc1234 window
-odd="$tmp/a \$b%c"
-HOME=$odd XDG_DATA_HOME="$tmp/data" bash "$installer" "v$version"
-grep -Fxq "Exec=\"$tmp/a \\\\\$b%%c/.local/bin/clast-browser-shell\"" "$tmp/data/applications/clast-browser.desktop"
+# A data directory of the user's choice.
+make_release 0.5.3 +abc1234 window
+rm "$window" "$menu"
+XDG_DATA_HOME="$tmp/data" bash "$installer" "v$version"
+[[ -s $tmp/data/applications/clast-browser.desktop && ! -e $menu ]]
 echo "Installer checks passed"
