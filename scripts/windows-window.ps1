@@ -40,7 +40,9 @@ public static class Desk {
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint k, uint t);
   [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr d, int x, int y);
   public static void Move(int x, int y) { SetCursorPos(x, y); Thread.Sleep(60); }
-  public static void Click(int x, int y) { Move(x, y); mouse_event(2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(30); mouse_event(4, 0, 0, 0, IntPtr.Zero); Thread.Sleep(150); }
+  static void Button(int x, int y, uint down) { Move(x, y); mouse_event(down, 0, 0, 0, IntPtr.Zero); Thread.Sleep(30); mouse_event(down * 2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(150); }
+  public static void Click(int x, int y) { Button(x, y, 2); }
+  public static void RightClick(int x, int y) { Button(x, y, 8); }
   public static void Wheel(int notches) { mouse_event(0x800, 0, 0, notches * 120, IntPtr.Zero); }
   static void Key(byte key, bool up) {
     uint extended = key == 0xA5 ? 1u : 0u;
@@ -132,6 +134,28 @@ function ClickPage($x, $y) {
   [Desk]::Click([int]($page.Right - ($script:width - $x) * $page.Scale), [int]($page.Top + $y * $page.Scale))
 }
 
+function AppWindow { $script:app.Refresh(); $h = $script:app.MainWindowHandle; if ($h -ne 0) { $h } }
+
+# The middle of the app's icon on the screen, or of the arrow that hides it.
+function Icon {
+  $owner = [Desk]::FindWindow('tray_icon_app', [NullString]::Value)
+  foreach ($number in 1..4) {
+    $id = [IconId]@{ Size = [System.Runtime.InteropServices.Marshal]::SizeOf([type][IconId]); Window = $owner; Id = $number }
+    $box = [Box]::new()
+    if ([Desk]::Shell_NotifyIconGetRect([ref]$id, [ref]$box) -eq 0) {
+      return [System.Drawing.Point]::new(($box.L + $box.R) / 2, ($box.T + $box.B) / 2)
+    }
+  }
+}
+
+function OpenIcons {
+  $arrow = Icon
+  Write-Host "icon or its arrow at $arrow"
+  [Desk]::Click($arrow.X, $arrow.Y)
+  Start-Sleep 2
+  Write-Host "icon at $(Icon)"
+}
+
 $server = $app = $null
 try {
   [void][Desk]::SetProcessDPIAware()
@@ -205,25 +229,36 @@ try {
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
 
-  # With its icon in the taskbar the app outlives the window.
-  $icon = Await 'the taskbar has the icon' {
-    $id = [IconId]@{ Size = [System.Runtime.InteropServices.Marshal]::SizeOf([type][IconId]); Window = [Desk]::FindWindow('tray_icon_app', $null); Id = 1 }
-    $box = [Box]::new()
-    if ([Desk]::Shell_NotifyIconGetRect([ref]$id, [ref]$box) -eq 0) { $box }
-  }
+  # With its icon in the taskbar the app outlives the window. Windows keeps a
+  # new icon behind the arrow, so that opens first.
+  Await 'the taskbar has the icon' { Icon } | Out-Null
   Browser request-human $tab login 'Sign in' | Out-Null
-  Start-Sleep 7
-  Capture '6-request'
-  [void][Desk]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+  Start-Sleep 6
+  [Desk]::Press(0x5B, 0x4E)   # Windows and N: the notifications
   Start-Sleep 2
+  Capture '6-notification'
+  [Desk]::Press(0x1B)
+  [void][Desk]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+  Start-Sleep 3
   $app.Refresh()
-  Check 'closing the window keeps the app' (-not $app.HasExited) "exit $($app.ExitCode)"
-  Capture '7-window-closed'
+  Check 'closing the window keeps the app' (-not $app.HasExited) ''
+  OpenIcons
+  Capture '7-icon-asks'
+  $at = Icon
+  [Desk]::Click($at.X, $at.Y)
+  $script:window = Await 'a click on the icon opens the window' { AppWindow }
+  Start-Sleep 1
+  Capture '8-window-from-icon'
   $second = Start-Process $shell -PassThru -Wait
   Check 'a second start hands over' ($second.ExitCode -eq 0) $second.ExitCode
-  $script:window = Await 'the running app opens its window again' { $app.Refresh(); $h = $app.MainWindowHandle; if ($h -ne 0) { $h } }
+  OpenIcons
+  $at = Icon
+  [Desk]::RightClick($at.X, $at.Y)
   Start-Sleep 1
-  Capture '8-window-again'
+  Capture '9-menu'
+  [Desk]::Press(0x26); [Desk]::Press(0x0D)   # up to the last entry: Quit
+  Await 'Quit in the menu ends the app' { $app.Refresh(); $app.HasExited } | Out-Null
+  Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
   foreach ($process in $app, $server) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
