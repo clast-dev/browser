@@ -10,6 +10,8 @@ this repository existed; its full history is in `git log`.
 - One `clast-browser` command runs the service (`serve`), the MCP server
   (`mcp`) and the CLI. The old `clast-browserd` and `clast-browser-mcp` names
   still work for one release.
+- The Linux archive holds the window, and `scripts/install.sh` adds it to
+  the desktop menu.
 - One process per machine owns one pinned `chrome-headless-shell`, with SHA-256
   checks, a signed updater, a staleness warning and pruning of old builds.
 - Clients connect over a local socket with a token and get a workspace: a

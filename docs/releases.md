@@ -74,6 +74,16 @@ EOF
 sudo apparmor_parser -r /etc/apparmor.d/clast-browser-chromium
 ```
 
+The window needs a Wayland session, a Vulkan driver, and the libraries below.
+A desktop usually has them. The Bash installer names libxkbcommon or the
+Vulkan loader if it is missing. The `clast-browser` command needs none of
+them. For Ubuntu 24.04:
+
+```sh
+sudo apt-get install --no-install-recommends libwayland-client0 libxkbcommon0 \
+  mesa-vulkan-drivers
+```
+
 Without root access, you can set `CLAST_BROWSER_NO_SANDBOX=1` for your MCP
 client before the service starts. A malicious page that exploits Chromium can
 then act as your user, so use it only for pages you trust.
@@ -93,18 +103,27 @@ checkout, run `bash scripts/install.sh "$tag"`.
 
 Add `$HOME/.local/bin` to your `PATH` if needed. The script checks the Linux
 archive against that release's `SHA256SUMS`, checks the build ID and keeps the
-executable and notices together under `~/.local/lib/clast-browser/`. It
+executables and notices together under `~/.local/lib/clast-browser/`. It
 switches the link in `~/.local/bin` only after those checks pass. Run it again
 without a tag, or with a newer one, to upgrade or a retained older tag to roll
 back. Restart your MCP client after switching. To uninstall, remove the link
 and only the version directories you installed. Browser data lives separately.
 
+The script also installs the window from an archive that has it: a
+`clast-browser-shell` link beside the command, and **Clast Browser** in the
+desktop menu (`clast-browser.desktop` in `~/.local/share/applications`, or
+under `XDG_DATA_HOME`). The window lists the agents' sessions and lets you
+watch a tab and take over. If the menu entry can't be written, or a file the
+script did not make is in its place, the script says so and installs the rest.
+Going back to an archive without the window removes both. To uninstall, remove
+both as well.
+
 ### npm and npx on Linux
 
 For a local npm package, use the same `tag` in the repository root.
-The package contains the verified executable and notices. No npm registry
-account or install hook is needed. Use a fresh directory for each build
-and an npm prefix you own. npm resets file times on extraction, so the
+The package contains the verified command and notices, not the window. No
+npm registry account or install hook is needed. Use a fresh directory for
+each build and an npm prefix you own. npm resets file times on extraction, so the
 launcher restores the binary's build time on first use. This lets the
 service tell which build is newer.
 
@@ -140,8 +159,8 @@ To switch builds, set the new tag and repeat the block from `tap=` with
 `brew reinstall` in place of `brew install`. This also works for a rollback
 or two nightlies from the same day. Remove the formula's installation with
 `brew uninstall local/clast/clast-browser`. Nightly downloads expire, so
-an old formula can stop working. These npm and Homebrew packages are local
-to you.
+an old formula can stop working. The formula installs the command, not the
+window. These npm and Homebrew packages are local to you.
 
 Maintainers can run `bash scripts/test-install.sh` on x86_64 Linux with npm
 to check the installer and package generation offline. The test uses a
@@ -152,7 +171,7 @@ temporary home and fixture archives.
 | Asset                                    | Contents                                                                                       |
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `Clast-Browser-<label>-macos-arm64.zip`  | `Clast Browser.app` for Apple silicon, macOS 13 or later, built by `scripts/mac-app.sh`.        |
-| `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), `LICENSE`, `NOTICE`, third-party notices. |
+| `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), its window `clast-browser-shell`, `LICENSE`, `NOTICE`, third-party notices. |
 | `SHA256SUMS`                             | SHA-256 of both.                                                                               |
 
 New builds include `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md` in
@@ -166,7 +185,7 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binary links the glibc of the Ubuntu 24.04 runner (2.39),
+an asset. The Linux binaries link the glibc of the Ubuntu 24.04 runner (2.39),
 which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
 yet: neither has a native test run behind it.
 
@@ -261,8 +280,9 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    needs no window run.
 5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
-   commit. It verifies the app's signature, and for the release channel the
-   stapled ticket and a Gatekeeper assessment.
+   commit. On Linux it also starts the packaged window far enough to load the
+   libraries it links; it opens no window. It verifies the app's signature,
+   and for the release channel the stapled ticket and a Gatekeeper assessment.
 6. The macOS job opens the unpacked app and waits for its shell process.
 7. Assets go to a draft first; it is published only when all three are there.
 

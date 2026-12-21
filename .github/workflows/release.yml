@@ -283,7 +283,14 @@ jobs:
           rustup toolchain install
           cargo --version
 
-      - name: Build, package and check the CLI
+      # The Linux window builds against these (CONTRIBUTING.md).
+      - name: Linux window libraries
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libfontconfig-dev libxkbcommon-dev
+
+      - name: Build, package and check the command and window
         env:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: |
@@ -340,7 +347,7 @@ jobs:
               echo
             fi
             echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`. Open the zip in Finder or with \`ditto -x -k\`; plain \`unzip\` drops the login launcher's signature."
-            echo "- \`clast-browser-*-linux-x86_64.tar.gz\`: the \`clast-browser\` command for x86_64 Linux (service, MCP server and CLI)."
+            echo "- \`clast-browser-*-linux-x86_64.tar.gz\`: the \`clast-browser\` command for x86_64 Linux (service, MCP server and CLI) and its window, \`clast-browser-shell\`. \`scripts/install.sh\` adds the window to the desktop menu."
             echo "- Both download their pinned browser engine on first start. Verify downloads with \`SHA256SUMS\`."
             echo
             # The CHANGELOG section for this version, without its heading.

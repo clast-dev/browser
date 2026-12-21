@@ -107,6 +107,12 @@ done
 # An alpha or release also names its commit, as in 0.1.0-alpha.1+1a4e7b2.
 built=$(./clast-browser --version)
 [[ ${built%%+*} == "$version" ]] || fail "unexpected build"
+# Archives from before the Linux window hold only the command.
+window=
+if [[ -e clast-browser-shell || -L clast-browser-shell ]]; then
+  [[ -f clast-browser-shell && -x clast-browser-shell && ! -L clast-browser-shell ]] || fail "invalid clast-browser-shell"
+  window=1
+fi
 
 if [[ $mode == --npm-pack ]]; then
   npm_version=$version
@@ -145,14 +151,28 @@ fi
 [[ $HOME == /* ]] || fail "HOME must be an absolute path"
 root="$HOME/.local/lib/clast-browser"
 link="$HOME/.local/bin/clast-browser"
+window_link="$HOME/.local/bin/clast-browser-shell"
+data=${XDG_DATA_HOME-}
+[[ $data == /* ]] || data="$HOME/.local/share"
+menu_link="$data/applications/clast-browser.desktop"
 mkdir -p "$root" "$(dirname "$link")"
-if [[ -L $link ]]; then
-  target=$(readlink "$link")
+
+# ours LINK FILE: this script linked LINK to a build's FILE.
+ours() {
+  [[ -L $1 ]] || return 1
+  local target old
+  target=$(readlink "$1")
   old=${target#"$root"/}
-  old=${old%/clast-browser}
-  [[ $old =~ ^$number($alpha|$nightly)?$ && $target == "$root/$old/clast-browser" ]] || fail "unmanaged link at $link"
-elif [[ -e $link ]]; then
-  fail "file exists at $link"
+  old=${old%"/$2"}
+  [[ $old =~ ^$number($alpha|$nightly)?$ && $target == "$root/$old/$2" ]]
+}
+check_link() {
+  ours "$1" "$2" || [[ ! -e $1 && ! -L $1 ]] || fail "$1 exists and is not from this script"
+}
+check_link "$link" clast-browser
+if [[ $window ]]; then
+  check_link "$window_link" clast-browser-shell
+  files+=(clast-browser-shell)
 fi
 
 # Stage on the destination filesystem so the link changes in one rename.
@@ -171,8 +191,47 @@ else
   cp --preserve=timestamps "${files[@]}" "$stage/build/"
   mv -T "$stage/build" "$dest"
 fi
-ln -s "$dest/clast-browser" "$stage/link"
-mv -Tf "$stage/link" "$link"
+switch() {
+  ln -s "$dest/$2" "$stage/link" && mv -Tf "$stage/link" "$1"
+}
+# The menu may not have ~/.local/bin on its PATH.
+add_to_menu() {
+  (check_link "$menu_link" clast-browser.desktop) || return 1
+  cat > "$stage/desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Clast Browser
+Comment=Watch your agents' browser tabs and take over
+Exec=sh -c "exec \\"\\$HOME/.local/bin/clast-browser-shell\\""
+Icon=web-browser
+Categories=Network;WebBrowser;
+EOF
+  mv -Tf "$stage/desktop" "$dest/clast-browser.desktop" &&
+    mkdir -p "$(dirname "$menu_link")" && switch "$menu_link" clast-browser.desktop
+}
+switch "$link" clast-browser
+if [[ $window ]]; then
+  switch "$window_link" clast-browser-shell
+elif ours "$window_link" clast-browser-shell; then
+  # A window of another build would not match this service.
+  unlink "$window_link"
+fi
 echo "Installed $version at $link"
+# The menu is a convenience: a problem there doesn't fail the install.
+if [[ $window ]]; then
+  if add_to_menu; then
+    echo "Its window is Clast Browser in the desktop menu, or $window_link"
+  else
+    echo "Its window is $window_link. It is not in the desktop menu."
+  fi
+  missing=$(ldd "$window_link" | awk '/not found/ { print $1 }') || true
+  # Loaded when the window opens, so ldd doesn't list it.
+  libraries=$(PATH=$PATH:/sbin ldconfig -p 2>/dev/null) || true
+  [[ -z $libraries || $libraries == *libvulkan.so.1* ]] || missing+=" libvulkan.so.1"
+  [[ -z $missing ]] || echo "The window needs libraries that are missing here:" $missing \
+    "(https://github.com/clast-dev/browser/blob/main/docs/releases.md#linux-prerequisites)"
+elif ours "$menu_link" clast-browser.desktop; then
+  unlink "$menu_link" || echo "Remove $menu_link: this build has no window."
+fi
 exit
 }
