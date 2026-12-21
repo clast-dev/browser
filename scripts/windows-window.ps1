@@ -5,10 +5,12 @@
 #   cargo build --bin clast-browser --bin clast-browser-shell; ./scripts/windows-window.ps1
 #
 # Captures and the measured times go to target/windows-window.
+# `-Build release` drives an optimized build, whose times are the ones to judge.
+param([ValidateSet('debug', 'release')] $Build = 'debug')
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
-$exe = Join-Path $repo 'target/debug/clast-browser.exe'
-$shell = Join-Path $repo 'target/debug/clast-browser-shell.exe'
+$exe = Join-Path $repo "target/$Build/clast-browser.exe"
+$shell = Join-Path $repo "target/$Build/clast-browser-shell.exe"
 $out = New-Item -ItemType Directory -Force (Join-Path $repo 'target/windows-window')
 $state = Join-Path $env:TEMP "clast-window-$PID"
 $port = 8731
@@ -86,6 +88,8 @@ function Browser {
   $answer.Trim()
 }
 
+function Field($page) { [regex]::Match($page, 'textbox[^\n]*?\b(e\d+)\b').Groups[1].Value }
+
 # Repeats `$see` until it is true.
 function Await($what, [scriptblock]$see, $seconds = 15) {
   $until = (Get-Date).AddSeconds($seconds)
@@ -137,7 +141,7 @@ try {
   $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
   $tab = Browser open "http://127.0.0.1:$port/linux-watch.html"
   $page = Browser snapshot $tab
-  $field = [regex]::Match($page, 'textbox[^\n]*?\b(e\d+)\b').Groups[1].Value
+  $field = Field $page
   $script:width = [int][regex]::Match($page, 'Viewport (\d+)').Groups[1].Value
   Check 'an agent opened the page' ($field -and $script:width) $page
   Browser type $tab $field 'agent' | Out-Null
@@ -198,7 +202,7 @@ try {
   Set-Content "$out/page.txt" $page
   Check 'the page has what was typed, AltGr and dead key included' ($page.Contains('Saved: hi @€{}äüé')) $page
   Check 'the wheel scrolled the page' ($page -match 'scroll [1-9]') $page
-  Browser type $tab $field 'agent again' | Out-Null
+  Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
 
   # With its icon in the taskbar the app outlives the window.
