@@ -261,8 +261,17 @@ try {
   # With its icon in the taskbar the app outlives the window.
   $script:arrow = Await 'the taskbar has the icon' { Icon }
   CloseWindow
+  # A request that arrives while the menu is open shows once it closes. The
+  # app reads the sessions every 5 seconds.
+  Menu | Out-Null
   Browser request-human $tab login 'Sign in' | Out-Null
-  $menu = Await 'the menu lists the request' { $text = Menu; if ($text -match 'needs you') { $text } else { [Desk]::Press(0x1B) } }
+  Start-Sleep 7
+  $menu = [Desk]::MenuText()
+  Check 'an open menu stays as it is' ($menu -match 'Quit Clast Browser' -and $menu -notmatch 'needs you') $menu
+  [Desk]::Press(0x1B)
+  Start-Sleep 1
+  $menu = Menu
+  Check 'the menu lists the request' ($menu -match 'needs you') $menu
   Capture '6-menu-asks'
   Write-Host $menu
   Check 'the menu opens and quits too' ($menu -match 'Open Browser' -and $menu -match 'Quit Clast Browser') $menu
