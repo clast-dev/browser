@@ -29,7 +29,7 @@ async fn run(socket: &std::path::Path, token: &str, args: &[&str]) -> (i32, Stri
 async fn fill_login_prints_who_it_filled_and_never_the_password() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let logins = FakeLogins::default();
     logins.save("https://example.test", "example.test", "ada", PASSWORD);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), dir.path().join("files"));

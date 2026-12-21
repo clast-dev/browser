@@ -27,7 +27,7 @@ async fn run(socket: &std::path::Path, token: &str, args: &[&str]) -> (i32, Stri
 async fn request_site_signin_prints_what_it_copied_and_why_it_cannot() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let jars = FakeJars::default();
     jars.refuse("blocked");
     let (service, owner) = Service::new(CookieEngine(jars), dir.path().join("files"));

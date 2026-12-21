@@ -8,10 +8,23 @@
 //!   this process and `LISTEN_FDS` is 1, the socket is descriptor 3.
 //! - launchd: the plist's `Sockets` entry named [`LAUNCHD_SOCKET`], taken
 //!   with `launch_activate_socket`.
+//!
+//! Windows has neither: a named pipe cannot be handed to a process that starts
+//! later, so there the service always listens itself.
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd as _, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
+
+use clast_browser_os::local::Listener;
+
+/// The socket a service manager handed over.
+#[cfg(unix)]
+pub(crate) type Inherited = UnixListener;
+#[cfg(windows)]
+pub(crate) type Inherited = Listener;
 
 /// The `Sockets` key of the launchd plist `install-service` writes (the SDK
 /// spells it too).
@@ -24,7 +37,8 @@ pub(crate) const LAUNCHD_SOCKET: &str = "Listener";
 ///
 /// Call before the process starts a thread: it clears systemd's variables,
 /// so the browser and other children never see them.
-pub(crate) unsafe fn take() -> io::Result<Option<UnixListener>> {
+#[cfg(unix)]
+pub(crate) unsafe fn take() -> io::Result<Option<Inherited>> {
     // SAFETY: the caller guarantees no other thread reads the environment.
     if let Some(fd) = unsafe { systemd()? } {
         return adopt(fd).map(Some);
@@ -36,7 +50,27 @@ pub(crate) unsafe fn take() -> io::Result<Option<UnixListener>> {
     Ok(None)
 }
 
+/// # Safety
+///
+/// None: it is unsafe for the signature it has on Unix.
+#[cfg(windows)]
+pub(crate) unsafe fn take() -> io::Result<Option<Inherited>> {
+    Ok(None)
+}
+
+/// The listener to serve on an inherited socket, within the runtime.
+#[cfg(unix)]
+pub(crate) fn serve(inherited: Inherited) -> io::Result<Listener> {
+    Listener::from_std(inherited)
+}
+
+#[cfg(windows)]
+pub(crate) fn serve(inherited: Inherited) -> io::Result<Listener> {
+    Ok(inherited)
+}
+
 /// sd_listen_fds(3): the first passed descriptor is 3.
+#[cfg(unix)]
 unsafe fn systemd() -> io::Result<Option<RawFd>> {
     let pid = std::env::var("LISTEN_PID").ok();
     let fds = std::env::var("LISTEN_FDS").ok();
@@ -94,6 +128,7 @@ fn launchd() -> io::Result<Option<RawFd>> {
         .ok_or_else(|| io::Error::other("launchd passed no socket"))
 }
 
+#[cfg(unix)]
 fn adopt(fd: RawFd) -> io::Result<UnixListener> {
     // SAFETY: the manager passed this descriptor to this process alone.
     let listener = unsafe { UnixListener::from_raw_fd(fd) };

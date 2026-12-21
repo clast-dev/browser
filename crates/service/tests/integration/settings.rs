@@ -11,7 +11,7 @@ use clast_browser_service::Service;
 async fn saved_agent_engine_applies_only_to_new_workspaces() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().to_owned());
     tokio::spawn(service.serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
@@ -108,7 +108,7 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
     let socket = dir.path().join("browser.sock");
     let mut daemon = command(dir.path(), &[]).spawn().unwrap();
     let started = std::time::Instant::now();
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+    while !clast_browser_os::local::answers(&socket) {
         assert!(daemon.try_wait().unwrap().is_none(), "the daemon exited");
         assert!(started.elapsed().as_secs() < 5, "the daemon never listened");
         std::thread::sleep(std::time::Duration::from_millis(5));

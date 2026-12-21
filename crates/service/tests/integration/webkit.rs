@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::{Engine, fake::FakeEngine};
+use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostCalls, HostSender};
 use clast_browser_sdk::{Client, ErrorCode};
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 
 struct Env {
     socket: PathBuf,
@@ -25,7 +25,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = Listener::bind(&socket).unwrap();
     let (service, owner) = Service::unstarted(
         "fake",
         FakeEngine.capabilities(),
@@ -56,7 +56,7 @@ impl Env {
 }
 
 /// Answers one request line on `instance` with `ok`; the line.
-async fn take_request(listener: &UnixListener) -> String {
+async fn take_request(listener: &Listener) -> String {
     let (stream, _) = listener.accept().await.unwrap();
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
@@ -67,7 +67,7 @@ async fn take_request(listener: &UnixListener) -> String {
 
 /// Answers one `host <token> <store>` request with `ok`; the token and
 /// the store.
-async fn take_host_and_store(listener: &UnixListener) -> (String, String) {
+async fn take_host_and_store(listener: &Listener) -> (String, String) {
     let line = take_request(listener).await;
     let (token, store) = line
         .strip_prefix("host ")
@@ -80,13 +80,13 @@ async fn take_host_and_store(listener: &UnixListener) -> (String, String) {
 }
 
 /// Answers one `host <token> <store>` request with `ok`; the token.
-async fn take_host_request(listener: &UnixListener) -> String {
+async fn take_host_request(listener: &Listener) -> String {
     take_host_and_store(listener).await.0
 }
 
 /// The app's side: takes the token, then attaches as the workspace's host.
 fn fake_app(
-    listener: UnixListener,
+    listener: Listener,
     socket: PathBuf,
 ) -> tokio::task::JoinHandle<(HostCalls, HostSender)> {
     tokio::spawn(async move {
@@ -102,10 +102,7 @@ async fn a_running_app_hosts_the_workspace_and_no_client_gets_its_host_token() {
     let env = start().await;
     let app = env.dir.path().join("no-app-to-start");
     env.service.set_webkit_host(app, env.socket.clone(), None);
-    let attached = fake_app(
-        UnixListener::bind(env.instance()).unwrap(),
-        env.socket.clone(),
-    );
+    let attached = fake_app(Listener::bind(env.instance()).unwrap(), env.socket.clone());
 
     let grant = env.owner().await.create_webkit_workspace().await.unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
@@ -121,7 +118,7 @@ async fn a_workspace_whose_app_quit_is_handed_again_with_its_store() {
     let env = start().await;
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
-    let listener = UnixListener::bind(env.instance()).unwrap();
+    let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
     let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
     let (first, store) = take_host_and_store(&listener).await;
@@ -185,7 +182,7 @@ async fn ending_tells_the_app_to_forget(attached: bool) {
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     env.service.set_end_grace(Duration::ZERO);
-    let listener = UnixListener::bind(env.instance()).unwrap();
+    let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
     let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
     let (token, store) = take_host_and_store(&listener).await;
@@ -221,7 +218,7 @@ async fn forget_waits_for_a_handoff_whose_call_hung_up() {
     env.service
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     env.service.set_end_grace(Duration::ZERO);
-    let listener = UnixListener::bind(env.instance()).unwrap();
+    let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
     let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
     let (token, store) = take_host_and_store(&listener).await;
@@ -278,7 +275,7 @@ async fn with_no_app_running_the_service_starts_one_windowless() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let started = std::fs::read_to_string(&marker).unwrap();
-        let host = fake_app(UnixListener::bind(&instance).unwrap(), socket)
+        let host = fake_app(Listener::bind(&instance).unwrap(), socket)
             .await
             .unwrap();
         (started, host)
@@ -304,7 +301,7 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     env.service
         .set_webkit_host_timing(Duration::from_millis(200), Duration::from_millis(300));
-    let listener = UnixListener::bind(env.instance()).unwrap();
+    let listener = Listener::bind(env.instance()).unwrap();
     let token = tokio::spawn(async move {
         let (token, store) = take_host_and_store(&listener).await;
         (token, store, listener)
@@ -339,7 +336,7 @@ async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     env.service
         .set_webkit_host_timing(Duration::from_millis(200), Duration::from_secs(2));
-    let listener = UnixListener::bind(env.instance()).unwrap();
+    let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
     let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
     let (host_token, store) = take_host_and_store(&listener).await;

@@ -1209,7 +1209,7 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
             "config_invalid: {key}: unknown key"
         )));
     }
-    let shown = if std::os::unix::net::UnixStream::connect(&endpoint.socket).is_ok() {
+    let shown = if clast_browser_os::local::answers(&endpoint.socket) {
         endpoint.settings().await?
     } else {
         let file = settings::File::read(state_dir?).map_err(|e| failed(&e))?;

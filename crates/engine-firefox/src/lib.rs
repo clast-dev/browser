@@ -331,21 +331,13 @@ fn sweep_profiles(dir: &Path) {
             .to_str()
             .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
             .and_then(|n| n.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok());
-        if owner.is_some_and(|pid| pid > 0 && !running(pid)) {
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
             // Another user's profile, or one already removed, stays an error
             // nobody needs to see.
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-}
-
-/// Whether process `pid` exists. One this user may not signal still exists;
-/// only "no such process" says it is gone.
-fn running(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks that `pid` exists; nothing is sent.
-    let signalled = unsafe { libc::kill(pid, 0) } == 0;
-    signalled || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// No first-run pages, update checks or telemetry. Firefox's remote agent

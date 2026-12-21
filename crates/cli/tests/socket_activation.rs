@@ -2,6 +2,7 @@
 //! first connection. The service serves the socket it is handed and never
 //! unlinks it; `install-service` writes the units that do this, and
 //! `uninstall-service` removes them.
+#![cfg(unix)]
 
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;

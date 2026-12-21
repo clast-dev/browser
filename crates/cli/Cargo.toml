@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clast-browser-mcp.workspace = true
+clast-browser-os.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-service.workspace = true
 serde_json.workspace = true

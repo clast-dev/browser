@@ -12,9 +12,9 @@
 //! grant to a space needs no open window.
 
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use clast_browser_os::files::Private as _;
 use clast_browser_sdk::{Client, Endpoint, Error, ErrorBody, ErrorCode, Role};
 
 const GRANT_FILE: &str = "cli-grant";
@@ -134,7 +134,7 @@ fn keep(file: &Path, grant: &Kept) -> std::io::Result<()> {
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private()
         .open(&partial)?;
     out.write_all(grant.token.as_bytes())?;
     if let Some(project) = &grant.project {

@@ -7,10 +7,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::FakeEngine;
+use clast_browser_os::local::{Listener, Stream};
 use clast_browser_sdk::{Client, Tab, session_key};
 use clast_browser_service::Service;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -33,7 +33,7 @@ impl Daemon {
                 std::fs::write(state.join("owner-token"), &owner).unwrap();
                 let socket = state.join("browser.sock");
                 let _ = std::fs::remove_file(&socket);
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
                 tokio::spawn(service.serve(listener));
                 ready.send(()).unwrap();
                 let _ = tokio::task::spawn_blocking(move || stopped.recv()).await;
@@ -254,12 +254,12 @@ async fn watch_finds_the_harness_session_again_after_a_restart() {
 
 /// A socket the watch can lose without losing its workspace or notes.
 fn relay(socket: &Path, service: PathBuf) -> JoinHandle<()> {
-    let relay = UnixListener::bind(socket).unwrap();
+    let relay = Listener::bind(socket).unwrap();
     tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
             let (mut client, _) = relay.accept().await.unwrap();
-            let mut daemon = UnixStream::connect(&service).await.unwrap();
+            let mut daemon = Stream::connect(&service).await.unwrap();
             connections.spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
             });

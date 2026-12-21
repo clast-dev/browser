@@ -17,6 +17,8 @@ mod lazy_start;
 mod lifetime;
 mod login_fill;
 mod pairing;
+#[path = "../../../../tests/support/processes.rs"]
+mod processes;
 mod profile_host;
 mod replay;
 mod sessions;
@@ -25,4 +27,5 @@ mod site_signin;
 mod spaces;
 mod stats;
 mod takeover;
+#[cfg(unix)]
 mod webkit;

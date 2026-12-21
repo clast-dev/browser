@@ -8,6 +8,8 @@
 
 #[path = "acceptance/clip.rs"]
 mod clip;
+#[path = "../../../tests/support/processes.rs"]
+mod processes;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -57,7 +59,10 @@ impl Service {
         let mut reap = Reap(vec![cmd.spawn().unwrap()]);
         // The first run downloads the pinned Chromium.
         let deadline = Instant::now() + Duration::from_secs(600);
-        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        while clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_err()
+        {
             if let Some(status) = reap.0[0].try_wait().unwrap() {
                 panic!("clast-browserd exited before listening: {status}");
             }
@@ -103,16 +108,16 @@ impl Service {
     /// Browser processes the service started (Chromium's own helpers are
     /// children of the browser, not of the service).
     fn browsers(&self) -> Vec<u32> {
-        processes()
+        processes::all()
             .into_iter()
-            .filter(|p| p.ppid == self.child.id() && p.comm.contains("chrome-headless"))
+            .filter(|p| p.ppid == self.child.id() && p.args.contains("chrome-headless"))
             .map(|p| p.pid)
             .collect()
     }
 
     /// The browser and every process below it.
     fn browser_tree(&self) -> Vec<u32> {
-        let all = processes();
+        let all = processes::all();
         let mut tree = self.browsers();
         let mut i = 0;
         while i < tree.len() {
@@ -125,21 +130,8 @@ impl Service {
 }
 
 impl Drop for Service {
-    /// SIGTERM so the service stops Chromium and removes its profile; SIGKILL
-    /// only if it does not exit in time.
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        processes::stop(&mut self.child);
     }
 }
 
@@ -151,30 +143,6 @@ fn daemon(socket: &Path, state_dir: &Path) -> Command {
         .arg(state_dir)
         .stdout(Stdio::null());
     cmd
-}
-
-struct Process {
-    pid: u32,
-    ppid: u32,
-    comm: String,
-}
-
-fn processes() -> Vec<Process> {
-    let ps = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,comm="])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&ps.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            Some(Process {
-                pid: f.next()?.parse().ok()?,
-                ppid: f.next()?.parse().ok()?,
-                comm: f.collect::<Vec<_>>().join(" "),
-            })
-        })
-        .collect()
 }
 
 /// TCP sockets in LISTEN state owned by any of `pids`.
@@ -210,7 +178,25 @@ fn listening_tcp(pids: &[u32]) -> Vec<String> {
     found
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn listening_tcp(pids: &[u32]) -> Vec<String> {
+    let out = Command::new("netstat")
+        .args(["-ano", "-p", "TCP"])
+        .output()
+        .expect("netstat runs");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|row| {
+            let f: Vec<_> = row.split_whitespace().collect();
+            // Protocol, local address, foreign address, state, process.
+            matches!(f[..], ["TCP", _, _, "LISTENING", pid]
+                if pid.parse().is_ok_and(|pid| pids.contains(&pid)))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 fn listening_tcp(pids: &[u32]) -> Vec<String> {
     let list: Vec<_> = pids.iter().map(u32::to_string).collect();
     let out = Command::new("lsof")
@@ -517,11 +503,8 @@ async fn no_tcp_debugging_port_is_open() {
     owned.push(service.child.id());
     assert_eq!(listening_tcp(&owned), Vec::<String>::new());
 
-    let args = Command::new("ps")
-        .args(["-o", "args=", "-p", &tree[0].to_string()])
-        .output()
-        .unwrap();
-    let args = String::from_utf8_lossy(&args.stdout);
+    let all = processes::all();
+    let args = &all.iter().find(|p| p.pid == tree[0]).unwrap().args;
     assert!(args.contains("--remote-debugging-pipe"), "{args}");
     assert!(!args.contains("--remote-debugging-port"), "{args}");
 }
@@ -2787,8 +2770,11 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
         !raw.contains("other.html"),
         "another workspace's page is in the trace"
     );
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     // A stop without a start fails; the other session's trace ends apart.
     let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
@@ -2838,8 +2824,11 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     let file = Path::new(&rec.file);
     assert!(file.starts_with(service.state.path().join("state/recordings")));
     assert_eq!(file.extension().unwrap(), "mov");
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let movie = std::fs::read(file).unwrap();
     let (duration_ms, frames) = read_movie(&movie);
     assert_eq!(duration_ms, rec.duration_ms);
@@ -2946,16 +2935,7 @@ struct Reap(Vec<Child>);
 impl Drop for Reap {
     fn drop(&mut self) {
         for child in &mut self.0 {
-            if !matches!(child.try_wait(), Ok(None)) {
-                continue;
-            }
-            let _ = Command::new("kill").arg(child.id().to_string()).status();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            processes::stop(child);
         }
     }
 }
@@ -3534,7 +3514,7 @@ async fn a_crash_reaches_its_session_once_and_the_next_call_runs_in_a_new_browse
         panic!("a browser of B's own: {:?}", service.browsers())
     };
 
-    kill(old);
+    processes::kill(old);
     // A hears of the crash once; that call does not run.
     let err = a.snapshot(&tab_a).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BrowserCrashed), "{err}");
@@ -3579,7 +3559,7 @@ async fn listing_a_crashed_sessions_tabs_leaves_the_crash_to_its_agent() {
     };
     let session = owner.list_sessions().await.unwrap().remove(0);
 
-    kill(old);
+    processes::kill(old);
     let _ = owner.session_tabs(&session.id).await;
     let _ = owner.session_tabs(&session.id).await;
     // The killed one may not be reaped yet; no other may start.
@@ -3643,7 +3623,7 @@ async fn a_call_in_flight_when_the_browser_dies_is_its_crash_report() {
     };
     let killer = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        kill(pid);
+        processes::kill(pid);
     });
     let err = ws.click(&tab, &hang).await.unwrap_err();
     killer.await.unwrap();
@@ -3837,7 +3817,7 @@ async fn a_sleeping_workspace_survives_another_ones_crash_with_stale_refs() {
     b.snapshot(&tab_b).await.unwrap();
     let pids = service.browsers();
     assert_eq!(pids.len(), 1);
-    kill(pids[0]);
+    processes::kill(pids[0]);
     assert!(b.snapshot(&tab_b).await.is_err(), "B hears of its crash");
 
     // A never joined that browser: its tab is still there.
@@ -4049,19 +4029,11 @@ async fn a_crash_with_no_call_after_it_is_still_announced() {
     let [pid] = service.browsers()[..] else {
         panic!("one browser")
     };
-    kill(pid);
+    processes::kill(pid);
     events_until(&mut events, |e| {
         *e == Event::BrowserExited { crashed: true }
     })
     .await;
-}
-
-fn kill(pid: u32) {
-    let status = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
 }
 
 /// #614: five steps in one call against a real page: type and click by

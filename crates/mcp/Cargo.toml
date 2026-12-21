@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["io-std"] }
 [dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
 clast-browser-engine-chromium.workspace = true
+clast-browser-os.workspace = true
 clast-browser-service.workspace = true
 tempfile.workspace = true
 

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 async fn ask(socket: &Path, message: Value) -> Value {
-    let (read, mut write) = tokio::net::UnixStream::connect(socket)
+    let (read, mut write) = clast_browser_os::local::Stream::connect(socket)
         .await
         .unwrap()
         .into_split();
@@ -30,7 +30,7 @@ async fn ask(socket: &Path, message: Value) -> Value {
 async fn sessions_refuse_a_stop_and_only_the_owner_may_stop() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
 
@@ -69,7 +69,7 @@ async fn sessions_refuse_a_stop_and_only_the_owner_may_stop() {
 async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut admin = Client::connect(&socket, &owner).await.unwrap();
@@ -97,7 +97,7 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
     // With the shell's workspace the only session, the shell may stop it.
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut admin = Client::connect(&socket, &owner).await.unwrap();
@@ -147,7 +147,7 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
 async fn an_app_stops_the_service_under_its_own_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     std::fs::write(dir.path().join("owner-token"), &owner).unwrap();
     let serving = tokio::spawn(service.clone().serve(listener));
@@ -171,7 +171,7 @@ async fn an_app_stops_the_service_under_its_own_workspace() {
     // then exits, which the test plays by no longer serving.
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     std::fs::write(dir.path().join("owner-token"), &owner).unwrap();
     let serving = tokio::spawn(service.clone().serve(listener));
@@ -195,14 +195,18 @@ async fn an_app_stops_the_service_under_its_own_workspace() {
         .await
         .expect("returns once the service is gone")
         .unwrap();
-    assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+    assert!(
+        clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn an_unused_service_stops_when_asked_or_after_its_idle_time() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
 

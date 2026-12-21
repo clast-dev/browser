@@ -40,7 +40,7 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
     let (service, token) = Service::with_config(FakeEngine, config);
     std::fs::write(state.join("owner-token"), &token).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &token).await.unwrap();
     let grant = owner.create_workspace().await.unwrap();
@@ -142,7 +142,7 @@ async fn run_without_a_session_uses_a_workspace_of_its_own_and_ends_it() {
     let (service, token) = Service::new(FakeEngine, state.to_owned());
     std::fs::write(state.join("owner-token"), &token).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
     std::fs::create_dir_all(state.join("workflows")).unwrap();
     let write = |name: &str, step: serde_json::Value| {

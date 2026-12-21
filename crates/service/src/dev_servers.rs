@@ -112,7 +112,7 @@ impl Discovery {
 struct Route {
     hostname: String,
     port: u16,
-    pid: libc::pid_t,
+    pid: u32,
 }
 
 fn parse_routes(bytes: &[u8]) -> Vec<Route> {
@@ -134,7 +134,7 @@ fn parse_routes(bytes: &[u8]) -> Vec<Route> {
                 return None;
             }
             let port = u16::try_from(entry.get("port")?.as_u64()?).ok()?;
-            let pid = libc::pid_t::try_from(entry.get("pid")?.as_u64()?).ok()?;
+            let pid = u32::try_from(entry.get("pid")?.as_u64()?).ok()?;
             (port != 0).then_some(Route {
                 hostname,
                 port,
@@ -176,15 +176,12 @@ impl Proxy {
     }
 }
 
-fn pid_alive(pid: libc::pid_t) -> bool {
-    // Static routes have no process. Signal zero checks a positive PID
-    // without sending a signal, and EPERM still establishes existence.
-    pid == 0
-        || unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+fn pid_alive(pid: u32) -> bool {
+    // Static routes have no process.
+    pid == 0 || clast_browser_os::process::exists(pid)
 }
 
-fn process_cwd(pid: libc::pid_t) -> Option<String> {
+fn process_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     if pid > 0 {
         return std::fs::read_link(format!("/proc/{pid}/cwd"))
@@ -235,7 +232,7 @@ mod tests {
     };
     use clast_browser_protocol::settings::Source;
     use clast_browser_sdk::{Client, ErrorCode};
-    use tokio::net::{TcpListener, UnixListener};
+    use tokio::net::TcpListener;
 
     use super::*;
     use crate::{Config, Service};
@@ -358,8 +355,8 @@ mod tests {
         // concern this test's two ephemeral ports.
         let (service, token) = Service::with_config(PortEngine([hidden]), config);
         let socket = dir.path().join("browser.sock");
-        let unix = UnixListener::bind(&socket).unwrap();
-        tokio::spawn(service.serve(unix));
+        let ours = clast_browser_os::local::Listener::bind(&socket).unwrap();
+        tokio::spawn(service.serve(ours));
         let mut owner = Client::connect(&socket, &token).await.unwrap();
         let grant = owner.create_hosted_workspace().await.unwrap();
         let mut agent = Client::connect(&socket, &grant.token).await.unwrap();

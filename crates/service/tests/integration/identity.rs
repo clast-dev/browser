@@ -21,7 +21,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     service.set_end_grace(Duration::from_millis(50));
     tokio::spawn(service.clone().serve(listener));
@@ -103,8 +103,11 @@ async fn a_client_sent_color_or_glyph_is_ignored() {
     let grant = env.owner.create_workspace().await.unwrap();
     let before = env.identity(&grant.workspace).await;
 
-    let mut raw =
-        tokio::io::BufReader::new(tokio::net::UnixStream::connect(&env.socket).await.unwrap());
+    let mut raw = tokio::io::BufReader::new(
+        clast_browser_os::local::Stream::connect(&env.socket)
+            .await
+            .unwrap(),
+    );
     let hello = format!(
         "{{\"type\":\"hello\",\"protocol\":{PROTOCOL_VERSION},\"token\":\"{}\"}}\n",
         grant.token
@@ -145,9 +148,10 @@ async fn a_reported_pid_is_checked_against_the_socket_peer() {
     agent.report_context(labelled("honest")).await.unwrap();
     let info = env.session(&grant.workspace).await.unwrap().agent.unwrap();
     // The test process is the peer: it connected the socket itself.
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert_eq!(info.pid, PidCheck::Verified, "{info:?}");
-        assert_eq!(info.peer.pid, Some(std::process::id()));
+    assert_eq!(info.pid, PidCheck::Verified, "{info:?}");
+    assert_eq!(info.peer.pid, Some(std::process::id()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
         assert_eq!(
             info.peer.parent_pid,
             Some(std::os::unix::process::parent_id())
@@ -160,11 +164,9 @@ async fn a_reported_pid_is_checked_against_the_socket_peer() {
     lie.pid = Some(1);
     agent.report_context(lie).await.unwrap();
     let info = env.session(&grant.workspace).await.unwrap().agent.unwrap();
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert_eq!(info.pid, PidCheck::Mismatched, "{info:?}");
-        assert_eq!(info.reported.pid, Some(1));
-        assert_eq!(info.peer.pid, Some(std::process::id()), "the peer's own");
-    }
+    assert_eq!(info.pid, PidCheck::Mismatched, "{info:?}");
+    assert_eq!(info.reported.pid, Some(1));
+    assert_eq!(info.peer.pid, Some(std::process::id()), "the peer's own");
 }
 
 #[tokio::test]

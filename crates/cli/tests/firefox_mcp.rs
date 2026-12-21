@@ -40,7 +40,10 @@ impl Service {
             .unwrap();
         let mut service = Self { child, state };
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        while clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_err()
+        {
             if let Some(status) = service.child.try_wait().unwrap() {
                 panic!("clast-browser serve exited before listening: {status}");
             }

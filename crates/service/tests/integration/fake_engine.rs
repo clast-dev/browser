@@ -25,7 +25,7 @@ struct Running {
 async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner): (Arc<Service<FakeEngine>>, String) =
         Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.serve(listener));
@@ -75,7 +75,7 @@ async fn connections_without_a_valid_token_are_rejected() {
     assert_eq!(err.code(), Some(ErrorCode::Unauthorized), "{err}");
 
     // A request without hello is refused and the connection closed.
-    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+    let mut raw = clast_browser_os::local::Stream::connect(&service.socket)
         .await
         .unwrap();
     raw.write_all(b"{\"type\":\"request\",\"id\":1,\"op\":{\"op\":\"create_workspace\"}}\n")
@@ -227,7 +227,7 @@ async fn revisions_belong_to_their_tab() {
 #[tokio::test]
 async fn a_silent_peer_is_closed_after_the_handshake_deadline() {
     let service = start().await;
-    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+    let mut raw = clast_browser_os::local::Stream::connect(&service.socket)
         .await
         .unwrap();
     let started = std::time::Instant::now();
@@ -240,7 +240,7 @@ async fn a_silent_peer_is_closed_after_the_handshake_deadline() {
 #[tokio::test]
 async fn an_oversized_hello_is_refused_without_buffering_it() {
     let service = start().await;
-    let mut raw = tokio::net::UnixStream::connect(&service.socket)
+    let mut raw = clast_browser_os::local::Stream::connect(&service.socket)
         .await
         .unwrap();
     // Exactly the 8 KiB cap without a newline: the service reads it all, so
@@ -257,14 +257,14 @@ async fn peers_beyond_the_handshake_limit_are_dropped() {
     let mut idle = Vec::new();
     for _ in 0..64 {
         idle.push(
-            tokio::net::UnixStream::connect(&service.socket)
+            clast_browser_os::local::Stream::connect(&service.socket)
                 .await
                 .unwrap(),
         );
     }
     // Give the accept loop time to admit all 64.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let mut extra = tokio::net::UnixStream::connect(&service.socket)
+    let mut extra = clast_browser_os::local::Stream::connect(&service.socket)
         .await
         .unwrap();
     let mut buf = Vec::new();
@@ -333,7 +333,7 @@ async fn a_cancelled_request_retires_the_connection() {
 async fn a_request_ends_when_its_client_disconnects() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let grant = Client::connect(&socket, &owner)
@@ -371,12 +371,12 @@ async fn a_request_ends_when_its_client_disconnects() {
 /// A raw connection to a fresh service, authenticated as a new workspace.
 async fn raw_workspace() -> (
     Arc<Service<FakeEngine>>,
-    tokio::io::BufReader<tokio::net::UnixStream>,
+    tokio::io::BufReader<clast_browser_os::local::Stream>,
     tempfile::TempDir,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let grant = Client::connect(&socket, &owner)
@@ -385,8 +385,11 @@ async fn raw_workspace() -> (
         .create_workspace()
         .await
         .unwrap();
-    let mut raw =
-        tokio::io::BufReader::new(tokio::net::UnixStream::connect(&socket).await.unwrap());
+    let mut raw = tokio::io::BufReader::new(
+        clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .unwrap(),
+    );
     let hello = format!(
         "{{\"type\":\"hello\",\"protocol\":{PROTOCOL_VERSION},\"token\":\"{}\"}}\n",
         grant.token
@@ -562,7 +565,7 @@ async fn a_workspace_cannot_list_or_close_another_workspaces_tabs() {
 async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
@@ -710,7 +713,7 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
 async fn a_running_workflow_keeps_its_tabs_from_freezing() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let running = Running {
@@ -758,7 +761,7 @@ async fn a_malformed_workflow_runs_no_step() {
 async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
@@ -1048,7 +1051,7 @@ async fn a_slow_subscriber_lags_without_stalling_the_service() {
 async fn notices_reach_the_stream_too() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
@@ -1167,7 +1170,7 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
     assert!(person.acknowledge_note(id).await.is_err());
     let mut host = tokio::io::BufReader::new(
-        tokio::net::UnixStream::connect(&running.socket)
+        clast_browser_os::local::Stream::connect(&running.socket)
             .await
             .unwrap(),
     );
@@ -1183,7 +1186,7 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     assert!(replies.contains("private edit"));
     assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
     let mut raw = tokio::io::BufReader::new(
-        tokio::net::UnixStream::connect(&running.socket)
+        clast_browser_os::local::Stream::connect(&running.socket)
             .await
             .unwrap(),
     );
@@ -1331,7 +1334,7 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
 async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
@@ -1517,7 +1520,7 @@ async fn the_workspace_hears_who_claims_a_tabs_notes() {
 async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
@@ -1610,7 +1613,7 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
 async fn a_lost_reply_is_answered_by_its_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let grant = Client::connect(&socket, &owner)

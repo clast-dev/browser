@@ -970,6 +970,7 @@ version = "0.1.0"
 dependencies = [
  "clast-browser-engine",
  "clast-browser-mcp",
+ "clast-browser-os",
  "clast-browser-sdk",
  "clast-browser-service",
  "libc",
@@ -1006,6 +1007,7 @@ dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
  "clast-browser-movie",
+ "clast-browser-os",
  "ed25519-dalek",
  "futures-util",
  "libc",
@@ -1026,6 +1028,7 @@ dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
  "clast-browser-engine-chromium",
+ "clast-browser-os",
  "futures-util",
  "libc",
  "lzma-rust2",
@@ -1092,6 +1095,7 @@ dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
  "clast-browser-engine-chromium",
+ "clast-browser-os",
  "clast-browser-sdk",
  "clast-browser-service",
  "serde_json",
@@ -1103,7 +1107,19 @@ dependencies = [
 name = "clast-browser-movie"
 version = "0.1.0"
 dependencies = [
+ "clast-browser-os",
  "tempfile",
+]
+
+[[package]]
+name = "clast-browser-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1122,6 +1138,7 @@ name = "clast-browser-sdk"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "clast-browser-os",
  "clast-browser-protocol",
  "getrandom 0.4.3",
  "libc",
@@ -1142,6 +1159,7 @@ dependencies = [
  "clast-browser-engine-chromium",
  "clast-browser-engine-firefox",
  "clast-browser-engine-hosted",
+ "clast-browser-os",
  "clast-browser-protocol",
  "clast-browser-sdk",
  "clast-browser-view",

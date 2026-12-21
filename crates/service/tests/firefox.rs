@@ -48,7 +48,7 @@ impl Service {
             _slot: slot,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tokio::net::UnixStream::connect(&service.socket)
+        while clast_browser_os::local::Stream::connect(&service.socket)
             .await
             .is_err()
         {

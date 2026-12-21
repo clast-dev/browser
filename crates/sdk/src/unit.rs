@@ -18,8 +18,10 @@
 //! uninstalling; either refuses while the service holds sessions. Neither
 //! touches the state dir's contents.
 
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 
+use clast_browser_os::files::Private as _;
 use clast_browser_protocol::{ErrorBody, ErrorCode};
 
 use crate::start::{self, Probe};
@@ -68,10 +70,9 @@ pub(crate) async fn install(
     let _ = std::fs::remove_file(&socket);
     let written: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
     let publish = async {
-        use std::os::unix::ffi::OsStrExt as _;
         write_bytes(
             &daemon_record(&state_dir, &socket),
-            daemon.as_os_str().as_bytes(),
+            daemon.as_os_str().as_encoded_bytes(),
         )?;
         for (path, text) in &files {
             write_file(path, text)?;
@@ -222,12 +223,11 @@ async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Resul
 /// which it shows by writing another owner token. Without a `token` no service
 /// agreed to stop, and `None` means one still holds the lock.
 async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<std::fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .mode(0o600)
+        .private()
         .open(state_dir.join("lock"))?;
     let wait = match token {
         Some(_) => start::START_TIMEOUT,
@@ -235,19 +235,10 @@ async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<s
     };
     let deadline = std::time::Instant::now() + wait;
     loop {
-        // SAFETY: flock on a descriptor this function owns.
-        let rc = unsafe {
-            libc::flock(
-                std::os::fd::AsRawFd::as_raw_fd(&file),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-        };
-        if rc == 0 {
-            return Ok(Some(file));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(e.into());
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let current = std::fs::read_to_string(state_dir.join("owner-token")).ok();
         if token.is_some_and(|t| current.as_deref().is_some_and(|c| c != t))
@@ -264,12 +255,12 @@ async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<s
 /// not with the binary they would start themselves: the manager only ever
 /// starts this one.
 pub(crate) fn installed_daemon(socket: &Path, state_dir: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt as _;
     if !Units::new(state_dir, socket).ok()?.installed() {
         return None;
     }
-    let bytes = std::fs::read(daemon_record(state_dir, socket)).ok()?;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+    // `install` refuses a path that is not UTF-8.
+    let daemon = std::fs::read_to_string(daemon_record(state_dir, socket)).ok()?;
+    Some(daemon.into())
 }
 
 /// Where install records the units' binary.
@@ -323,12 +314,14 @@ fn unit_name(state_dir: &Path, socket: &Path) -> String {
 }
 
 /// Runs `program args`, failing with its output.
+#[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> Result<()> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     start::run_quietly(cmd, &format!("{program} {}", args.join(" "))).map_err(Error::Protocol)
 }
 
+#[cfg(unix)]
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())

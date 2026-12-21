@@ -2,7 +2,6 @@
 //! the person's approval, keeps the grant for later runs, and asks again
 //! once the grant is revoked.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -40,7 +39,7 @@ async fn an_own_space_grant_is_kept_for_its_project() {
     // No app ever hosts the space: the commands fail once they joined.
     service.set_webkit_host(state.join("no-app"), socket.clone(), None);
     service.set_webkit_host_timing(Duration::ZERO, Duration::ZERO);
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     let (_host, mut requests, mut person) = open_window(&socket, &mut owner).await;
@@ -118,7 +117,7 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     service.set_auto_allow_join(false);
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
 
     // No window yet: no token and nothing to join is an error, not a new
@@ -149,8 +148,14 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     let (code, _, err) = finished(first).await;
     assert_eq!(code, 0, "{err}");
     let kept = state.join("cli-grant");
-    let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(kept.is_file());
 
     // A second run reuses the grant.
     let (code, _, err) = finished(run(state, &["tabs"]).await).await;
@@ -198,7 +203,7 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
     service.set_auto_allow_join(false);
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
 

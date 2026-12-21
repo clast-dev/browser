@@ -33,7 +33,7 @@ impl Drop for Running {
 async fn start(toml: &str) -> Running {
     let state = tempfile::tempdir().unwrap();
     let socket = state.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let settings: Vec<Setting> = settings::from_file(&settings::File::parse(toml).unwrap());
     let config = Config {
         files_dir: state.path().to_path_buf(),
@@ -182,10 +182,13 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
             ]
         })
     );
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions();
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(mode(&service.workflows()).mode() & 0o777, 0o700);
-    assert_eq!(mode(Path::new(&saved.path)).mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions();
+        assert_eq!(mode(&service.workflows()).mode() & 0o777, 0o700);
+        assert_eq!(mode(Path::new(&saved.path)).mode() & 0o777, 0o600);
+    }
     assert!(
         !std::fs::read_to_string(&saved.path)
             .unwrap()
@@ -775,7 +778,10 @@ async fn a_workflows_directory_that_is_a_symlink_is_neither_read_nor_written() {
     service.write("real", json!([{"step": "sleep", "ms": 1}]), &[], &[]);
     let elsewhere = service.state.path().join("elsewhere");
     std::fs::rename(service.workflows(), &elsewhere).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&elsewhere, service.workflows()).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&elsewhere, service.workflows()).unwrap();
     let error = service
         .owner
         .run_saved(

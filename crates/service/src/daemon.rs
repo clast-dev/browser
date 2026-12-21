@@ -81,15 +81,15 @@
 //! One daemon per state directory and socket; a second one exits.
 
 use std::ffi::OsString;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs::TryLockError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use std::sync::Arc;
 
+use crate::activation::{self, Inherited};
 use crate::screen::{Viewport, headless_viewport};
 use crate::{Config, Installer, Service, SessionBrowsers};
 use clast_browser_engine::EngineError;
@@ -97,6 +97,8 @@ use clast_browser_engine_chromium::{
     CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
     default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, update_chrome,
 };
+use clast_browser_os::files::{self, Private as _};
+use clast_browser_os::local;
 use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 
 /// `clast-browser firefox-host`, which the service starts for each Firefox
@@ -323,7 +325,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
 /// main screen ([`headless_viewport`]).
 pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // SAFETY: no thread runs yet, as this function's contract requires.
-    let inherited = match unsafe { crate::activation::take() } {
+    let inherited = match unsafe { activation::take() } {
         Ok(inherited) => inherited,
         Err(e) => {
             eprintln!("clast-browserd: inherited socket: {e}");
@@ -351,10 +353,7 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     code
 }
 
-async fn start(
-    mode: Result<Mode, String>,
-    inherited: Option<std::os::unix::net::UnixListener>,
-) -> ExitCode {
+async fn start(mode: Result<Mode, String>, inherited: Option<Inherited>) -> ExitCode {
     let result = match mode {
         Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
             println!("{}", held.exe.display());
@@ -408,14 +407,16 @@ fn exclusive_lock(path: &std::path::Path, held_by: &str) -> Result<std::fs::File
         .create(true)
         .truncate(false)
         .write(true)
-        .mode(0o600)
+        .private()
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("another clast-browserd is running {held_by}"));
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(format!("another clast-browserd is running {held_by}"))
+        }
+        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
-    Ok(file)
 }
 
 /// The locks a daemon holds for its whole life, taken before it launches
@@ -428,11 +429,7 @@ fn lock_instance(
     state_dir: &std::path::Path,
     socket: &std::path::Path,
 ) -> Result<[std::fs::File; 2], String> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state_dir)
-        .map_err(|e| format!("state dir: {e}"))?;
+    files::create_private_dir(state_dir).map_err(|e| format!("state dir: {e}"))?;
     let state = exclusive_lock(
         &state_dir.join("lock"),
         &format!("with state dir {}", state_dir.display()),
@@ -446,17 +443,14 @@ fn lock_instance(
     Ok([state, socket])
 }
 
-async fn run(
-    args: Args,
-    inherited: Option<std::os::unix::net::UnixListener>,
-) -> Result<(), String> {
+async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
     // An inherited socket's own address is no check: launchd binds it at a
     // temporary path and renames it to the plist's.
     let _locks = lock_instance(&args.state_dir, &args.socket)?;
     // A socket that answers belongs to a live process that does not take
     // the lock (not a clast-browserd); only a dead daemon's file may go.
     // The service manager's socket answers for this daemon.
-    if inherited.is_none() && std::os::unix::net::UnixStream::connect(&args.socket).is_ok() {
+    if inherited.is_none() && local::answers(&args.socket) {
         return Err(format!(
             "{} is in use by another process",
             args.socket.display()
@@ -500,10 +494,7 @@ async fn run(
         let profile = launch_profiles.join(session);
         Box::pin(async move {
             let held = installer.get().await?;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&profile)
+            files::create_private_dir(&profile)
                 .map_err(|e| EngineError::Engine(format!("{}: {e}", profile.display())))?;
             opts.profile = Some(profile);
             let engine = Chromium::launch(&held.exe, &opts).await?;
@@ -558,7 +549,7 @@ async fn run(
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private()
         .open(&token_path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, owner_token.as_bytes()))
         .map_err(|e| format!("owner token: {e}"))?;
@@ -571,15 +562,11 @@ async fn run(
                 "clast-browserd: listening on {} (from the service manager)",
                 args.socket.display()
             );
-            tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?
+            activation::serve(listener).map_err(|e| e.to_string())?
         }
         None => {
-            // A dead daemon's leftover socket would make bind fail.
-            let _ = std::fs::remove_file(&args.socket);
-            let listener = tokio::net::UnixListener::bind(&args.socket)
-                .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
-            std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("socket mode: {e}"))?;
+            let listener = local::listen(&args.socket)
+                .map_err(|e| format!("listen on {}: {e}", args.socket.display()))?;
             eprintln!("clast-browserd: listening on {}", args.socket.display());
             listener
         }
@@ -587,8 +574,7 @@ async fn run(
 
     // Returning drops the engine, which stops Chromium and removes its
     // temporary profile; SIGKILL leaves the profile behind.
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("signal handler: {e}"))?;
+    let terminated = terminated().map_err(|e| format!("signal handler: {e}"))?;
     let freezing = async {
         match args.settings.freeze_after {
             Some(idle) => service.clone().freeze_idle_tabs(idle).await,
@@ -635,7 +621,7 @@ async fn run(
         () = exiting => Ok(()),
         () = settling => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
-        _ = term.recv() => Ok(()),
+        () = terminated => Ok(()),
     };
     service.save_spaces().await;
     service.flush_journal().await;
@@ -647,6 +633,22 @@ async fn run(
     result
 }
 
+/// Resolves on SIGTERM. Windows sends a process without a console no such
+/// signal; clients stop the service over its socket.
+#[cfg(unix)]
+pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    Ok(async move {
+        term.recv().await;
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(std::future::pending())
+}
+
 /// How long the helper processes of a browser that is gone get to stop
 /// writing to its profile.
 const PROFILE_WRITERS_GONE: Duration = Duration::from_secs(2);
@@ -655,16 +657,17 @@ const PROFILE_WRITERS_GONE: Duration = Duration::from_secs(2);
 /// directory may run.
 fn remove_profiles(dir: &std::path::Path) -> Result<(), String> {
     use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    // Windows refuses to delete a file that is still open.
+    let in_use = |e: &std::io::Error| cfg!(windows) || e.kind() == DirectoryNotEmpty;
     let deadline = std::time::Instant::now() + PROFILE_WRITERS_GONE;
     loop {
         match std::fs::remove_dir_all(dir) {
-            Err(e) if e.kind() == DirectoryNotEmpty && std::time::Instant::now() < deadline => {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            Err(e) if in_use(&e) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) if e.kind() != NotFound => {
-                return Err(format!("removing {}: {e}", dir.display()));
-            }
-            _ => return Ok(()),
+            Err(e) => return Err(format!("removing {}: {e}", dir.display())),
         }
     }
 }

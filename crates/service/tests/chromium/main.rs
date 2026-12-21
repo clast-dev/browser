@@ -6,5 +6,7 @@
 
 mod inspect;
 mod network_since;
+#[path = "../../../../tests/support/processes.rs"]
+mod processes;
 mod request_details;
 mod scripts;

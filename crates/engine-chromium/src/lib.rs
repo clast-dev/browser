@@ -5845,13 +5845,13 @@ fn engine(e: CdpError) -> EngineError {
 /// Writes a new file only this user can read, whole or not at all: it is
 /// written beside `path` and renamed into place.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use clast_browser_os::files::Private as _;
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let partial = path.with_extension("partial");
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private()
         .open(&partial)
         .and_then(|mut f| f.write_all(bytes))
         .and_then(|()| std::fs::rename(&partial, path));

@@ -32,7 +32,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let logins = FakeLogins::default();
     logins.save(ORIGIN, "example.test", "ada", ADA);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), dir.path().join("files"));
@@ -643,7 +643,7 @@ async fn only_a_grant_in_a_profile_window_fills_and_only_the_profile_host_answer
 async fn raw_answer(env: &Env, token: &str) -> Option<ErrorCode> {
     use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, ServerMessage};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = tokio::net::UnixStream::connect(&env.socket)
+    let (read, mut write) = clast_browser_os::local::Stream::connect(&env.socket)
         .await
         .unwrap()
         .into_split();

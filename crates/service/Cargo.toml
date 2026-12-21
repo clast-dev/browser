@@ -16,6 +16,7 @@ clast-browser-engine.workspace = true
 clast-browser-engine-chromium.workspace = true
 clast-browser-engine-firefox.workspace = true
 clast-browser-engine-hosted.workspace = true
+clast-browser-os.workspace = true
 clast-browser-protocol.workspace = true
 clast-browser-sdk.workspace = true
 base64.workspace = true

@@ -566,6 +566,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, b'x']);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_corrupt_file_that_cannot_be_set_aside_is_left_alone() {
         use std::os::unix::fs::PermissionsExt;

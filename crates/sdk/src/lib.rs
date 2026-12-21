@@ -33,9 +33,8 @@ pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args};
 
 use base64::Engine as _;
+use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub use clast_browser_protocol::WatchedDialog;
 pub use clast_browser_protocol::{AgentMark, TabAgent};
@@ -477,8 +476,8 @@ pub enum Evidence {
 /// One authenticated connection. Requests run one at a time; open another
 /// connection with the same token for concurrent work in one workspace.
 pub struct Client {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf>,
+    writer: WriteHalf,
     next_id: u64,
     role: Role,
     /// Set while a request waits for its response. Still set when the next
@@ -553,7 +552,7 @@ impl Client {
     }
 
     async fn open(socket: impl AsRef<Path>, hello: ClientMessage) -> Result<Self> {
-        let (read, writer) = UnixStream::connect(socket).await?.into_split();
+        let (read, writer) = Stream::connect(socket).await?.into_split();
         let mut client = Self {
             reader: BufReader::new(read),
             writer,
@@ -2530,12 +2529,12 @@ impl Client {
 /// A workspace's event stream, from [`Client::subscribe`]. Dropping it
 /// ends the subscription.
 pub struct Subscription {
-    reader: BufReader<OwnedReadHalf>,
+    reader: BufReader<ReadHalf>,
     /// The part of the next line read so far. Kept here so a cancelled
     /// [`Subscription::next`] loses nothing.
     partial: Vec<u8>,
     /// Kept open: the service ends the stream when this side closes.
-    _writer: OwnedWriteHalf,
+    _writer: WriteHalf,
 }
 
 impl Subscription {
@@ -2562,9 +2561,9 @@ impl Subscription {
 /// it unregisters.
 pub struct ProfileHost {
     store: String,
-    reader: BufReader<OwnedReadHalf>,
+    reader: BufReader<ReadHalf>,
     /// The service ends the registration when this side closes.
-    writer: OwnedWriteHalf,
+    writer: WriteHalf,
     /// The part of the next line read so far, kept across a cancelled read.
     partial: Vec<u8>,
     next_id: u64,
@@ -2708,12 +2707,12 @@ impl ProfileHost {
 
 /// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
 pub struct Watch {
-    reader: BufReader<OwnedReadHalf>,
+    reader: BufReader<ReadHalf>,
     /// The part of the next line read so far, kept across a cancelled
     /// [`Watch::next`].
     partial: Vec<u8>,
     /// Kept open: the service ends the watch when this side closes.
-    _writer: OwnedWriteHalf,
+    _writer: WriteHalf,
 }
 
 /// One frame of a [`Watch`]: the tab's viewport.
@@ -2777,8 +2776,8 @@ impl Watch {
 /// tabs, and read what happens to them in order with the replies. The
 /// claims end when this is dropped.
 pub struct NoteClaims {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf>,
+    writer: WriteHalf,
     /// The part of the next line read so far, kept across a cancelled
     /// [`NoteClaims::next`].
     partial: Vec<u8>,
@@ -3368,6 +3367,15 @@ pub fn site_signin_error(e: Error) -> Error {
 mod tests {
     use super::*;
 
+    /// Both ends of one connection.
+    pub(crate) async fn pair() -> (Stream, Stream) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pair.sock");
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+        let (ours, theirs) = tokio::join!(Stream::connect(&socket), listener.accept());
+        (ours.unwrap(), theirs.unwrap().0)
+    }
+
     #[test]
     fn a_receipt_says_whether_repeating_is_safe() {
         let mut r = Receipt {
@@ -3451,7 +3459,7 @@ mod tests {
     async fn an_older_daemon_does_not_imply_a_request_revision() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("old.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -3496,7 +3504,7 @@ mod tests {
     async fn a_service_that_cannot_read_the_report_still_serves() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("old.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -3543,7 +3551,7 @@ mod tests {
     async fn watched_dialog_requires_a_service_that_knows_the_operation() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("old.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -3576,7 +3584,7 @@ mod tests {
     async fn an_old_service_is_not_asked_for_an_own_space() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("old.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         let asked = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -3655,7 +3663,7 @@ mod tests {
     /// read (Codex critic on #673).
     #[tokio::test]
     async fn a_cancelled_next_keeps_the_partial_line() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (ours, mut theirs) = pair().await;
         let (read, writer) = ours.into_split();
         let mut sub = Subscription {
             reader: BufReader::new(read),

@@ -9,10 +9,10 @@
 //! written: typed values are `{value_N}` variables and secrets are
 //! `secret_N` references.
 
+use clast_browser_os::files::{self, Private as _};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use clast_browser_protocol::{
@@ -1020,25 +1020,14 @@ fn dir(state: &Path) -> PathBuf {
     state.join(DIR)
 }
 
-/// Whether `dir` is a real directory the service's user owns: not a
-/// symlink to somewhere else, which the final-name `O_NOFOLLOW` of the
-/// files below would not catch.
-fn own_dir(dir: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(dir)?;
-    // SAFETY: geteuid has no preconditions.
-    Ok(meta.is_dir() && meta.uid() == unsafe { libc::geteuid() })
-}
-
 /// Writes `saved` as `<state>/workflows/<name>.json`, 0600 in a 0700
 /// directory, replacing an existing file only with `force`.
 pub(crate) fn write(state: &Path, saved: &Saved, force: bool) -> io::Result<PathBuf> {
     let dir = dir(state);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    if !own_dir(&dir)? {
+    files::create_private_dir(&dir)?;
+    // A symlink there is not caught by `open_no_follow` below, which checks
+    // the last name of a path only.
+    if !files::is_own_dir(&dir)? {
         return Err(io::Error::other(
             "the workflows path is not a directory of this user, or is a symlink",
         ));
@@ -1051,9 +1040,8 @@ pub(crate) fn write(state: &Path, saved: &Saved, force: bool) -> io::Result<Path
         OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?
+            .private()
+            .open_no_follow(&temp)?
             .write_all(&text)?;
         if force {
             fs::rename(&temp, &path)
@@ -1076,7 +1064,7 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
         ));
     }
     let dir = dir(state);
-    match own_dir(&dir) {
+    match files::is_own_dir(&dir) {
         Ok(true) => {}
         Ok(false) => {
             return Err(bad(
@@ -1092,8 +1080,7 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
     let mut bytes = Vec::new();
     let read = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open_no_follow(&path)
         .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
     match read {
         Ok(_) if bytes.len() as u64 > MAX_FILE_BYTES => {

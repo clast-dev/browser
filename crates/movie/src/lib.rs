@@ -7,8 +7,6 @@
 //! is patched at the end), then `moov` with the sample tables. QuickTime
 //! Player, VLC, mpv and ffmpeg play it; browsers do not play JPEG video.
 
-#![cfg(unix)]
-
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -57,12 +55,12 @@ pub struct Movie {
 impl Movie {
     /// Starts a movie that will be at most about `limit` bytes.
     pub fn create(path: &Path, limit: u64) -> io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use clast_browser_os::files::Private as _;
         let partial = path.with_extension("partial");
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private()
             .open(&partial)?;
         let mut movie = Self {
             file: Some(BufWriter::new(file)),
@@ -498,8 +496,11 @@ mod tests {
             }
         );
         assert!(!path.with_extension("partial").exists());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
         let data = std::fs::read(&path).unwrap();
         let mvhd = find(&data, &[b"moov", b"mvhd"]);

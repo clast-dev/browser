@@ -22,7 +22,7 @@ async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let files = dir.path().join("files");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, files.clone());
     tokio::spawn(service.serve(listener));
     Running {

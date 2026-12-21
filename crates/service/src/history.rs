@@ -19,10 +19,10 @@
 //! With `history.record_agents = "off"`, agent commits are not stored; they
 //! still count for rule 3.
 
+use clast_browser_os::files::Private as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -312,7 +312,7 @@ fn open(path: &Path, append: bool) -> io::Result<File> {
         .write(true)
         .append(append)
         .truncate(!append)
-        .mode(0o600)
+        .private()
         .open(path)
 }
 
