@@ -11,6 +11,8 @@ use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
 use clast_browser_engine_firefox::{Firefox, ensure_firefox};
 
+#[path = "../../../tests/support/frame_popups.rs"]
+mod frame_popups;
 #[path = "../../../tests/support/parity.rs"]
 mod parity;
 
@@ -826,8 +828,15 @@ async fn a_password_a_person_typed_stays_masked() {
 /// Waits without a snapshot, which would mark the page's fields itself.
 async fn titled(context: &FirefoxContext, tab: &TabId, title: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while context.tab_info(tab).await.unwrap().title != title {
-        assert!(std::time::Instant::now() < deadline, "no title {title:?}");
+    loop {
+        let now = context.tab_info(tab).await.unwrap().title;
+        if now == title {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{now:?}, not {title:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1027,4 +1036,57 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     let refused = DriveInput::Navigate("http://127.0.0.1:1/".into());
     let _ = context.drive_popups(&tab, &refused).await;
     loads(&context, &tab, false, false).await;
+}
+
+#[tokio::test]
+async fn popups_in_frames_are_the_windows_to_show() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    frame_popups::popups_in_frames_are_the_windows_to_show(&context).await;
+}
+
+/// What a dialog interrupts leaves a frame's menus as they were: an agent
+/// opens them later.
+#[tokio::test]
+async fn a_dialog_in_a_frame_leaves_none_of_its_popups_closed() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let frame = "data:text/html,<body style='margin:0'><button style='width:100px;height:60px' \
+                 onclick='alert(1)'>Ask</button>\
+                 <input type=color style='display:block;width:100px;height:60px'>\
+                 <script>addEventListener('click', (e) => setTimeout(() => \
+                 top.postMessage(e.target.localName + (e.defaultPrevented ? ' kept,' : ' free,'), '*')))</script>";
+    let page = format!(
+        "data:text/html,<body style='margin:0'><iframe style='border:0' src=\"{}\"></iframe>\
+         <script>onmessage = (e) => {{document.title += e.data}}</script>",
+        frame.replace('<', "%3C")
+    );
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    let click = DriveInput::Click {
+        at: [20.0, 20.0],
+        count: 1,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Not into a frame that is not painted yet.
+    while context.dialog(&tab).await.unwrap().is_none() {
+        let _ = context.drive_popups(&tab, &click).await;
+        assert!(std::time::Instant::now() < deadline, "no dialog");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    titled(&context, &tab, "button free,").await;
+    // Not from a client that shows popups itself.
+    let color = DriveInput::Click {
+        at: [20.0, 90.0],
+        count: 1,
+    };
+    context.drive(&tab, &color).await.unwrap();
+    titled(&context, &tab, "button free,input free,").await;
+}
+
+#[tokio::test]
+async fn a_busy_frame_is_not_left_armed() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    frame_popups::a_busy_frame_is_not_left_armed(&context).await;
 }

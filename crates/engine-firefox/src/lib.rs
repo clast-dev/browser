@@ -121,6 +121,10 @@ struct Page {
     pressed: Option<[f64; 2]>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
+    /// The browsing contexts armed for the input being sent.
+    armed: Vec<String>,
+    /// Where the person's popup is open: its browsing context.
+    popup_in: Option<String>,
     /// How many of the person's input actions were sent.
     sent: u64,
     dialog: watch::Sender<Option<Shown>>,
@@ -353,6 +357,10 @@ fn running(pid: libc::pid_t) -> bool {
 /// Firefox reports no commit for a page it takes from its back/forward cache,
 /// so the tab would keep the address it left and refuse every snapshot. With
 /// no page kept, going back loads it.
+///
+/// By default Firefox gives a person's press and scroll to the page's own
+/// process, where they end at the frame of another site they are over. Sent
+/// from the parent process they reach what is in the frame.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -361,6 +369,8 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("network.http.network-changed.timeout", 600);
 user_pref("browser.sessionhistory.max_total_viewers", 0);
+user_pref("remote.events.async.mouse.enabled", true);
+user_pref("remote.events.async.wheel.enabled", true);
 "#;
 
 const EVENTS: &[&str] = &[

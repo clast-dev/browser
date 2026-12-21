@@ -749,6 +749,49 @@ struct Deferred {
     waiting: Waiting,
 }
 
+/// The isolated world of the tab's page or of one of its frames.
+struct FrameWorld {
+    cdp: Arc<Cdp>,
+    session: String,
+    /// Whether the session is this one's own, to end with it.
+    attached: bool,
+    context: i64,
+}
+
+impl Drop for FrameWorld {
+    fn drop(&mut self) {
+        if self.attached {
+            let session = json!({ "sessionId": self.session });
+            self.cdp
+                .send_and_forget(None, "Target.detachFromTarget", session);
+        }
+    }
+}
+
+/// The worlds a tab keeps for the popups in its frames.
+#[derive(Default)]
+struct FrameWorlds {
+    /// By frame id, until the page goes: Chromium keeps every world as long
+    /// as its document, so each press uses the same one.
+    worlds: HashMap<String, Arc<FrameWorld>>,
+    /// The one the person's popup is open in.
+    popup: Option<Arc<FrameWorld>>,
+}
+
+/// What [`Shared::arm`] armed: each world with the guard that disarms it, and
+/// where its document lies in the tab's viewport.
+type Armed = Vec<(Undo, Arc<FrameWorld>, popup::Place)>;
+
+/// How long an input waits for a frame of another origin to be armed: one that
+/// does not answer holds up no input.
+const FRAME_WITHIN: Duration = Duration::from_millis(250);
+
+/// The object group of the frame elements an input is followed through.
+const FRAME_GROUP: &str = "clast-frame";
+
+/// How many documents of other origins an input is followed through.
+const MAX_FRAME_DEPTH: usize = 8;
+
 type Waiting = Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
 
 impl Deferred {
@@ -758,6 +801,15 @@ impl Deferred {
             session: tab.session.clone(),
             shown: tab.revision.dialog(),
             waiting: tab.after_dialog.clone(),
+        }
+    }
+
+    /// The same for a frame's `session`, whose commands wait on their own.
+    fn in_session(cdp: &Arc<Cdp>, tab: &Tab, session: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            waiting: Waiting::default(),
+            ..Self::new(cdp, tab)
         }
     }
 
@@ -835,6 +887,7 @@ struct Tab {
     /// world until the frame navigates, so a world per check would pile up
     /// while a workflow polls.
     world: Mutex<Option<(String, i64)>>,
+    frame_worlds: std::sync::Mutex<FrameWorlds>,
     /// Serializes client navigations, snapshots and actions. Shared so
     /// that work outliving its call (a chord's key events) keeps holding it.
     busy: Arc<Mutex<()>>,
@@ -951,6 +1004,10 @@ struct Recorder {
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
     tab.held.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_frames(tab: &Tab) -> std::sync::MutexGuard<'_, FrameWorlds> {
+    tab.frame_worlds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_button(tab: &Tab) -> std::sync::MutexGuard<'_, pointer::Button> {
@@ -1944,6 +2001,7 @@ impl Shared {
             revision,
             refs: Mutex::default(),
             world: Mutex::default(),
+            frame_worlds: std::sync::Mutex::default(),
             busy: Arc::default(),
             loading: navigation::Loading::default(),
             log,
@@ -2380,6 +2438,7 @@ impl Shared {
             .and_then(Value::as_i64)
             .ok_or_else(|| EngineError::Engine("isolated world without a context".into()))?;
         *cached = Some((loader, context));
+        *lock_frames(tab) = FrameWorlds::default();
         Ok(context)
     }
 
@@ -2515,50 +2574,207 @@ impl Shared {
         }
     }
 
+    /// The value `expression` evaluates to in `world`.
+    async fn in_frame(&self, tab: &Tab, world: &FrameWorld, expression: &str) -> Result<Value> {
+        let params = json!({
+            "expression": expression,
+            "contextId": world.context,
+            "returnByValue": true,
+        });
+        let reply = self.frame_call(tab, Some(&world.session), "Runtime.evaluate", params);
+        Ok(reply
+            .await?
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Runs the [`popup::ARM`] call `arm` in `world`. The guard is there
+    /// before the call is sent and its command runs after it, so a page that
+    /// takes the call late, when nobody waits for it, is disarmed too.
+    async fn arm_world(&self, tab: &Tab, world: &FrameWorld, arm: &str) -> Result<(Undo, Value)> {
+        let disarm = json!({ "expression": popup::DISARM, "contextId": world.context });
+        let undo = Undo {
+            deferred: Deferred::in_session(&self.cdp, tab, &world.session),
+            command: Some(("Runtime.evaluate", disarm)),
+        };
+        let answer = self.in_frame(tab, world, arm).await?;
+        Ok((undo, answer))
+    }
+
+    /// [`Self::arm_world`] in the frame [`popup::ARM`] found in `parent`.
+    async fn arm_found_frame(
+        &self,
+        tab: &Tab,
+        parent: &FrameWorld,
+        arm: &str,
+    ) -> Result<(Arc<FrameWorld>, (Undo, Value))> {
+        let session = Some(parent.session.as_str());
+        let group = json!({ "objectGroup": FRAME_GROUP });
+        let release = "Runtime.releaseObjectGroup";
+        // What a call dropped part way left.
+        self.cdp.send_and_forget(session, release, group.clone());
+        let found = json!({
+            "expression": popup::FRAME,
+            "contextId": parent.context,
+            "objectGroup": FRAME_GROUP,
+        });
+        let found = self
+            .frame_call(tab, session, "Runtime.evaluate", found)
+            .await?;
+        let node = json!({ "objectId": found["result"]["objectId"] });
+        let node = self
+            .frame_call(tab, session, "DOM.describeNode", node)
+            .await;
+        self.cdp.send_and_forget(session, release, group);
+        let frame = str_field(&node?["node"], "frameId")?;
+        let known = lock_frames(tab).worlds.get(&frame).cloned();
+        if let Some(world) = known
+            && let Ok(armed) = self.arm_world(tab, &world, arm).await
+        {
+            return Ok((world, armed));
+        }
+        // Not seen before, or it shows another document now.
+        let world = Arc::new(self.frame_world(tab, parent, &frame).await?);
+        lock_frames(tab).worlds.insert(frame, world.clone());
+        let armed = self.arm_world(tab, &world, arm).await?;
+        Ok((world, armed))
+    }
+
+    /// A new isolated world in `frame`, a frame of `parent`'s document. A
+    /// frame of another site has a target of its own, which stays attached as
+    /// long as the world is kept.
+    async fn frame_world(&self, tab: &Tab, parent: &FrameWorld, frame: &str) -> Result<FrameWorld> {
+        let method = "Page.createIsolatedWorld";
+        let params = json!({ "frameId": frame, "worldName": INPUT_WORLD });
+        let mut world = FrameWorld {
+            cdp: self.cdp.clone(),
+            session: parent.session.clone(),
+            attached: false,
+            context: 0,
+        };
+        let created = self
+            .frame_call(tab, Some(&parent.session), method, params.clone())
+            .await;
+        let created = match created {
+            Err(EngineError::Engine(_)) => {
+                let target = json!({ "targetId": frame, "flatten": true });
+                let attached = self
+                    .frame_call(tab, None, "Target.attachToTarget", target)
+                    .await?;
+                world.session = str_field(&attached, "sessionId")?;
+                world.attached = true;
+                self.frame_call(tab, Some(&world.session), method, params)
+                    .await?
+            }
+            created => created?,
+        };
+        world.context = created["executionContextId"]
+            .as_i64()
+            .ok_or_else(|| EngineError::Engine("isolated world without a context".into()))?;
+        Ok(world)
+    }
+
+    async fn frame_call(
+        &self,
+        tab: &Tab,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let sent = self.cdp.call(session, method, params);
+        self.unless_dialog(tab, async { sent.await.map_err(engine) })
+            .await
+    }
+
     /// With `popups`, keeps the popups the person's next input would open
-    /// closed ([`popup::ARM`]) until [`Shared::taken`]; `fresh` for a press,
-    /// which closes the popup of the one before. The guard disarms should
-    /// the input be dropped first. A page that cannot be read now has no
-    /// popup to keep closed.
-    async fn arm(&self, tab: &Tab, popups: bool, fresh: bool) -> Option<Undo> {
+    /// closed ([`popup::ARM`]) until [`Shared::taken`]; `at` is where a press
+    /// or release goes, and a press closes the popup of the one before. The
+    /// guards disarm should the input be dropped first. A page that cannot be
+    /// read now has no popup to keep closed.
+    async fn arm(
+        &self,
+        tab: &Tab,
+        popups: bool,
+        fresh: bool,
+        at: Option<[f64; 2]>,
+    ) -> Option<Armed> {
         if !popups {
             return None;
         }
-        let context = self.isolated_world(tab).await.ok()?;
-        let armed = format!(
-            "({})({}, {fresh}, {})",
-            popup::ARM,
-            popup::next_id(),
-            json!(popup::MENU_KEYS)
-        );
-        self.in_world(tab, &armed).await.ok()?;
-        let disarm = json!({ "expression": popup::DISARM, "contextId": context });
-        Some(Undo::new(&self.cdp, tab, "Runtime.evaluate", disarm))
+        if fresh {
+            lock_frames(tab).popup = None;
+        }
+        let id = popup::next_id();
+        let arm = |place: popup::Place| {
+            format!(
+                "({})({id}, {fresh}, {}, {})",
+                popup::ARM,
+                json!(popup::MENU_KEYS),
+                json!(at.map(|at| place.point(at))),
+            )
+        };
+        let mut world = Arc::new(FrameWorld {
+            cdp: self.cdp.clone(),
+            session: tab.session.clone(),
+            attached: false,
+            context: self.isolated_world(tab).await.ok()?,
+        });
+        let mut place = popup::Place::TAB;
+        let Ok((mut undo, mut frame)) = self.arm_world(tab, &world, &arm(place)).await else {
+            self.forget_world(tab).await;
+            return None;
+        };
+        let mut armed = Armed::new();
+        loop {
+            armed.push((undo, world.clone(), place));
+            // The input goes to a frame of another origin.
+            let Ok(at) = serde_json::from_value::<[f64; 4]>(frame) else {
+                break;
+            };
+            place = place.inner(at);
+            if armed.len() == MAX_FRAME_DEPTH {
+                break;
+            }
+            let next = arm(place);
+            let next = self.arm_found_frame(tab, &world, &next);
+            match tokio::time::timeout(FRAME_WITHIN, next).await {
+                Ok(Ok(next)) => (world, (undo, frame)) = next,
+                _ => break,
+            }
+        }
+        Some(armed)
     }
 
     /// Disarms what [`Shared::arm`] armed: the popup the input `sent`
     /// kept closed ([`popup::TAKE`]), else what `sent` answered. A page
     /// that cannot be read opened none that this could tell.
-    async fn taken(&self, tab: &Tab, armed: Option<Undo>, sent: Result<()>) -> Result<Driven> {
-        let Some(armed) = armed else {
-            return sent.map(|()| Driven::Done);
-        };
-        match self.in_world(tab, popup::TAKE).await {
-            Ok(taken) => {
-                armed.disarm();
-                sent?;
-                Ok(popup::parse(&taken).map_or(Driven::Done, Driven::Popup))
-            }
+    async fn taken(&self, tab: &Tab, armed: Option<Armed>, sent: Result<()>) -> Result<Driven> {
+        let mut opened = None;
+        for (undo, world, place) in armed.into_iter().flatten() {
             // The guard disarms, once a dialog in the way has closed.
-            Err(_) => sent.map(|()| Driven::Done),
+            let Ok(taken) = self.in_frame(tab, &world, popup::TAKE).await else {
+                continue;
+            };
+            undo.disarm();
+            if let Some(popup) = popup::parse(&taken, place) {
+                lock_frames(tab).popup = Some(world);
+                opened = Some(popup);
+            }
         }
+        sent?;
+        Ok(opened.map_or(Driven::Done, Driven::Popup))
     }
 
     /// Sets the person's pick in the popup `id`, the one the last press
     /// answered.
     async fn pick(&self, tab: &Tab, kind: &str, id: u64, wanted: Value) -> Result<Driven> {
         let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
-        let why = self.in_world(tab, &call).await?;
+        let world = lock_frames(tab).popup.clone();
+        let why = match world {
+            Some(world) => self.in_frame(tab, &world, &call).await?,
+            None => self.in_world(tab, &call).await?,
+        };
         match why.as_str() {
             Some("") => Ok(Driven::Done),
             why => Err(EngineError::NotInteractable(
@@ -3358,7 +3574,7 @@ impl ChromiumContext {
                 let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
-                let armed = self.arm(&tab, popups, true).await;
+                let armed = self.arm(&tab, popups, true, Some([*x, *y])).await;
                 let clicked = async {
                     // A press is always followed by a release, so a dropped
                     // click never leaves the button down in the page.
@@ -3413,7 +3629,7 @@ impl ChromiumContext {
                 // the press as a pointer's travel does.
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
-                let armed = self.arm(&tab, popups, true).await;
+                let armed = self.arm(&tab, popups, true, Some([*x, *y])).await;
                 let press = json!({
                     "type": "mousePressed", "x": x, "y": y,
                     "button": "left", "buttons": 1, "clickCount": count,
@@ -3445,7 +3661,7 @@ impl ChromiumContext {
                 });
                 // A color input opens its picker on the click; the menu a
                 // press answered stays open.
-                let armed = self.arm(&tab, popups, false).await;
+                let armed = self.arm(&tab, popups, false, Some([*x, *y])).await;
                 // Under a dialog the release is sent once it closes, never
                 // dropped: the button would stay down in the page.
                 let released = self.release_input(&tab, mouse, release).await;
@@ -3465,7 +3681,7 @@ impl ChromiumContext {
             DriveInput::Key(chord) => {
                 let code = chord.key.code.as_str();
                 let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
-                let armed = self.arm(&tab, popups && opens, false).await;
+                let armed = self.arm(&tab, popups && opens, false, None).await;
                 let pressed = self.press_keys(&tab, chord, busy, true).await;
                 return self.taken(&tab, armed, pressed).await;
             }

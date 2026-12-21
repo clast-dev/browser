@@ -109,10 +109,10 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
 The owner can watch a Firefox tab and drive it as they drive a Chromium tab: the
 service blocks the agent meanwhile and hands the same tab back. The person's
 clicks, drags, wheel and keys are BiDi input actions, which pages see as
-trusted. Menus and color pickers are closed in the page and shown by the
-window. Going back loads the page again: Firefox reports no navigation for a
-page it restores from its back/forward cache, so the engine turns that cache
-off.
+trusted, and they reach a frame of another site too. Menus and color pickers
+are closed in the page, in its frames as well, and shown by the window. Going
+back loads the page again: Firefox reports no navigation for a page it restores
+from its back/forward cache, so the engine turns that cache off.
 
 What differs from Chromium:
 
@@ -121,8 +121,6 @@ What differs from Chromium:
 - Firefox counts a double-click only within one BiDi call. The engine sends the
   `dblclick` event itself (`isTrusted` false) and selects the word, and both
   `click` events report a `detail` of 1.
-- A menu or color picker inside a frame does not show in the window. Chromium
-  tabs have the same limit.
 - A page that cannot load shows Firefox's own error page.
 
 ## Bumping

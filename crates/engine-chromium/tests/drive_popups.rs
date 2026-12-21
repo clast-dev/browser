@@ -14,6 +14,9 @@ use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
 
+#[path = "../../../tests/support/frame_popups.rs"]
+mod frame_popups;
+
 async fn open() -> (Chromium, ChromiumContext, TabId) {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
         .await
@@ -520,4 +523,16 @@ async fn an_arrow_on_a_focused_select_answers_its_menu() {
     assert_eq!(driven, Driven::Done);
     let snapshot = context.snapshot(&tab).await.unwrap().text;
     assert!(!snapshot.contains("[expanded=true]"), "{snapshot}");
+}
+
+#[tokio::test]
+async fn popups_in_frames_are_the_windows_to_show() {
+    let (_chromium, context, _) = open().await;
+    frame_popups::popups_in_frames_are_the_windows_to_show(&context).await;
+}
+
+#[tokio::test]
+async fn a_busy_frame_is_not_left_armed() {
+    let (_chromium, context, _) = open().await;
+    frame_popups::a_busy_frame_is_not_left_armed(&context).await;
 }
