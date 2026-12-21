@@ -104,7 +104,7 @@ const COMPOSE: &str = "((text, start, end) => {
     // A field does not tell where its caret is.
     const caret = () => 'value' in el || !selection.rangeCount
         ? null : selection.getRangeAt(0).getClientRects()[0];
-    const host = globalThis.clastComposed = doc.createElement('div');
+    const host = doc.createElement('div');
     host.popover = 'manual';
     const show = doc.createElement('span');
     const marked = doc.createElement('b');
@@ -125,7 +125,6 @@ const COMPOSE: &str = "((text, start, end) => {
     doc.documentElement.append(host);
     host.showPopover();
     const place = () => {
-        if (!host.isConnected) return view.removeEventListener('scroll', place, true);
         const at = caret() ?? el.getBoundingClientRect();
         const box = host.getBoundingClientRect();
         const below = at.bottom + box.height <= view.innerHeight;
@@ -137,6 +136,12 @@ const COMPOSE: &str = "((text, start, end) => {
     };
     place();
     view.addEventListener('scroll', place, true);
+    globalThis.clastComposed = {
+        remove() {
+            host.remove();
+            view.removeEventListener('scroll', place, true);
+        },
+    };
 })";
 
 const COMPOSED: &str = "globalThis.clastComposed?.remove()";
