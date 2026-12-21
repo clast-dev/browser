@@ -2085,14 +2085,8 @@ impl Render for WatchWindow {
                     }))
                     .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
                         if let Some([x, y]) = view.at(event.position, false) {
-                            let [delta_x, delta_y] = match event.delta {
-                                ScrollDelta::Pixels(delta) => {
-                                    [-f64::from(delta.x), -f64::from(delta.y)]
-                                }
-                                ScrollDelta::Lines(delta) => {
-                                    [-f64::from(delta.x) * 40.0, -f64::from(delta.y) * 40.0]
-                                }
-                            };
+                            let css = view.frame.as_ref().map_or([0.; 2], |frame| frame.css);
+                            let [delta_x, delta_y] = wheel_delta(event.delta, css);
                             if delta_x != 0.0 || delta_y != 0.0 {
                                 view.input(DriveInput::Wheel {
                                     x,
@@ -2201,6 +2195,18 @@ fn point_on_frame(
     }
 }
 
+/// How far a turn of the wheel scrolls a page of the size `css`. Windows can
+/// be set to scroll a screen at a time, which arrives as billions of lines.
+fn wheel_delta(delta: ScrollDelta, css: [f64; 2]) -> [f64; 2] {
+    match delta {
+        ScrollDelta::Pixels(delta) => [-f64::from(delta.x), -f64::from(delta.y)],
+        ScrollDelta::Lines(delta) => [
+            (-f64::from(delta.x) * 40.).clamp(-css[0], css[0]),
+            (-f64::from(delta.y) * 40.).clamp(-css[1], css[1]),
+        ],
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum KeyInput {
     Drive(DriveInput),
@@ -2299,6 +2305,17 @@ mod tests {
             point_on_frame(notice, with_notice, css, true),
             Some([400., 0.])
         );
+    }
+
+    #[test]
+    fn a_wheel_set_to_a_screen_at_a_time_scrolls_one_page() {
+        let css = [1280., 720.];
+        let lines = |y| ScrollDelta::Lines(point(0., y));
+        assert_eq!(wheel_delta(lines(-3.), css), [0., 120.]);
+        assert_eq!(wheel_delta(lines(-(u32::MAX as f32)), css), [0., 720.]);
+        assert_eq!(wheel_delta(lines(u32::MAX as f32), css), [0., -720.]);
+        let pixels = ScrollDelta::Pixels(point(px(0.), px(-900.)));
+        assert_eq!(wheel_delta(pixels, css), [0., 900.]);
     }
 
     #[test]

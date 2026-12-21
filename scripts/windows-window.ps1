@@ -18,7 +18,7 @@ $port = 8731
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing.Primitives, System.Drawing.Common, System.Runtime.InteropServices, System.Threading.Thread, System.Collections, System.Private.Windows.GdiPlus, System.Private.Windows.Core @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing;
-using System.Runtime.InteropServices; using System.Threading;
+using System.Runtime.InteropServices; using System.Text; using System.Threading;
 public struct IconId { public uint Size; public IntPtr Window; public uint Id; public Guid Guid; }
 public struct Box { public int L, T, R, B; }
 public static class Desk {
@@ -26,7 +26,10 @@ public static class Desk {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Box r);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr m, uint i, StringBuilder t, int n, uint f);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint f);
@@ -53,6 +56,16 @@ public static class Desk {
     foreach (var k in keys) { Key((byte)k, false); Thread.Sleep(15); }
     for (var i = keys.Length - 1; i >= 0; i--) { Key((byte)keys[i], true); Thread.Sleep(15); }
     Thread.Sleep(60);
+  }
+  // The entries of the open popup menu, one on each line.
+  public static string MenuText() {
+    var open = FindWindow("#32768", null);
+    if (open == IntPtr.Zero) return "";
+    var menu = SendMessage(open, 0x1E1, IntPtr.Zero, IntPtr.Zero); var lines = new StringBuilder();
+    for (var i = 0; i < GetMenuItemCount(menu); i++) {
+      var line = new StringBuilder(256); GetMenuString(menu, (uint)i, line, 256, 0x400); lines.AppendLine(line.ToString());
+    }
+    return lines.ToString();
   }
   public static uint Pixel(int x, int y) { var d = GetDC(IntPtr.Zero); var c = GetPixel(d, x, y); ReleaseDC(IntPtr.Zero, d); return c; }
   // The milliseconds from each key press until the pixel changes.
@@ -148,12 +161,27 @@ function Icon {
   }
 }
 
-function OpenIcons {
-  $arrow = Icon
-  Write-Host "icon or its arrow at $arrow"
-  [Desk]::Click($arrow.X, $arrow.Y)
+# Opens the icon's menu and returns its entries. Windows keeps a new icon
+# behind the arrow, in a panel that may be open still.
+function Menu {
+  foreach ($try in 1, 2) {
+    $at = Icon
+    [Desk]::RightClick($at.X, $at.Y)
+    Start-Sleep -Milliseconds 700
+    $text = [Desk]::MenuText()
+    if ($text -match 'Quit Clast Browser') { return $text }
+    [Desk]::Press(0x1B)
+    [Desk]::Click($script:arrow.X, $script:arrow.Y)
+    Start-Sleep 1
+  }
+}
+
+function CloseWindow {
+  [void][Desk]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+  Await 'the window closes' { -not [Desk]::IsWindow($script:window) } | Out-Null
   Start-Sleep 2
-  Write-Host "icon at $(Icon)"
+  $app.Refresh()
+  Check 'the app stays without a window' (-not $app.HasExited) ''
 }
 
 $server = $app = $null
@@ -213,8 +241,9 @@ try {
   $line | Tee-Object "$out/times.txt" | Write-Host
   Check 'each key press shows' ($times.Count -ge 38) $line
 
+  $before = (FindPage).Scale
   [void][Desk]::SetWindowPos($script:window, 0, 40, 40, 720, 520, 4)
-  Start-Sleep 1
+  Await 'the page shrinks with the window' { $page = FindPage; $page -and $page.Scale -lt $before * 0.85 } | Out-Null
   [Desk]::Move([int]((Origin).X + 300), [int]((Origin).Y + 350))
   [Desk]::Wheel(-3)
   Start-Sleep 1
@@ -229,40 +258,39 @@ try {
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
 
-  # With its icon in the taskbar the app outlives the window. Windows keeps a
-  # new icon behind the arrow, so that opens first.
-  Await 'the taskbar has the icon' { Icon } | Out-Null
+  # With its icon in the taskbar the app outlives the window.
+  $script:arrow = Await 'the taskbar has the icon' { Icon }
+  CloseWindow
   Browser request-human $tab login 'Sign in' | Out-Null
-  Start-Sleep 6
-  [Desk]::Press(0x5B, 0x4E)   # Windows and N: the notifications
+  $menu = Await 'the menu lists the request' { $text = Menu; if ($text -match 'needs you') { $text } else { [Desk]::Press(0x1B) } }
+  Capture '6-menu-asks'
+  Write-Host $menu
+  Check 'the menu opens and quits too' ($menu -match 'Open Browser' -and $menu -match 'Quit Clast Browser') $menu
+  [Desk]::Press(0x28); [Desk]::Press(0x0D)   # down to the first entry: the request
+  $script:window = Await 'the request opens the window' { AppWindow }
+  Await 'the window shows the tab that asked' { FindPage } | Out-Null
+  Capture '7-window-from-request'
+  [Desk]::Press(0x5B, 0x4E)   # Windows and N: the notifications, for the eye
   Start-Sleep 2
-  Capture '6-notification'
+  Capture '8-notifications'
   [Desk]::Press(0x1B)
-  [void][Desk]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-  Start-Sleep 3
-  $app.Refresh()
-  Check 'closing the window keeps the app' (-not $app.HasExited) ''
-  OpenIcons
-  Capture '7-icon-asks'
-  $at = Icon
-  [Desk]::Click($at.X, $at.Y)
-  $script:window = Await 'a click on the icon opens the window' { AppWindow }
   Start-Sleep 1
-  Capture '8-window-from-icon'
+
+  CloseWindow
   $second = Start-Process $shell -PassThru -Wait
   Check 'a second start hands over' ($second.ExitCode -eq 0) $second.ExitCode
-  OpenIcons
-  $at = Icon
-  [Desk]::RightClick($at.X, $at.Y)
+  $script:window = Await 'the running app opens its window again' { AppWindow }
   Start-Sleep 1
-  Capture '9-menu'
+  Menu | Out-Null
   [Desk]::Press(0x26); [Desk]::Press(0x0D)   # up to the last entry: Quit
   Await 'Quit in the menu ends the app' { $app.Refresh(); $app.HasExited } | Out-Null
   Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
   foreach ($process in $app, $server) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
-  Get-Process clast-browser -ErrorAction SilentlyContinue | Where-Object Path -EQ (Resolve-Path $exe).Path | Stop-Process -Force
+  # The service of this run, which the first call started.
+  Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
+    Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
   Start-Sleep 1
   Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
 }
