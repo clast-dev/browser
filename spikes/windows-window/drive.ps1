@@ -22,9 +22,13 @@ function Capture($name) {
   $g = [System.Drawing.Graphics]::FromImage($b)
   $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save("$out/$name.png"); $g.Dispose(); $b.Dispose()
 }
-$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+# The version the engine pins, as its Windows build.
+$zip = 'https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/win64/chrome-headless-shell-win64.zip'
+Invoke-WebRequest $zip -OutFile "$env:RUNNER_TEMP\shell.zip"
+Expand-Archive "$env:RUNNER_TEMP\shell.zip" "$env:RUNNER_TEMP\shell"
+$chrome = "$env:RUNNER_TEMP\shell\chrome-headless-shell-win64\chrome-headless-shell.exe"
 $page = ([Uri]"$PSScriptRoot/page.html").AbsoluteUri
-$c = Start-Process $chrome -PassThru -ArgumentList '--headless=new','--remote-debugging-port=9333','--remote-allow-origins=*',"--user-data-dir=$env:RUNNER_TEMP\probe-profile",'--no-first-run',$page
+$c = Start-Process $chrome -PassThru -ArgumentList '--remote-debugging-port=9333','--remote-allow-origins=*',"--user-data-dir=$env:RUNNER_TEMP\probe-profile",'--no-first-run',$page
 $ws = $null
 foreach ($i in 1..50) {
   try { $ws = (Invoke-RestMethod http://127.0.0.1:9333/json) | Where-Object type -eq 'page' | Select-Object -First 1 -Expand webSocketDebuggerUrl } catch {}

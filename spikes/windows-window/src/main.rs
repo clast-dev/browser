@@ -258,6 +258,9 @@ async fn cdp(
         Message::text(json!({"id": id, "method": method, "params": params}).to_string())
     };
     out.send(call("Page.enable", json!({}))).await?;
+    let focus = json!({"enabled": true});
+    out.send(call("Emulation.setFocusEmulationEnabled", focus))
+        .await?;
     let cast = json!({"format": "jpeg", "quality": 80, "everyNthFrame": 1});
     out.send(call("Page.startScreencast", cast)).await?;
     loop {
