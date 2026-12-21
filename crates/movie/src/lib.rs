@@ -298,7 +298,11 @@ fn moov(
 impl Drop for Movie {
     fn drop(&mut self) {
         if !self.renamed {
-            let _ = std::fs::remove_file(&self.partial);
+            // Closed first: some file systems on Windows keep an open file.
+            drop(self.file.take());
+            if let Err(e) = std::fs::remove_file(&self.partial) {
+                eprintln!("DIAG partial: {e}");
+            }
         }
     }
 }

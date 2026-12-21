@@ -3,13 +3,20 @@
 
 use std::process::Command;
 
+/// A state directory nobody can make: Windows lets a user make one at the root.
+const NO_DIR: &str = if cfg!(windows) {
+    concat!(env!("CARGO_MANIFEST_DIR"), "\\Cargo.toml\\state")
+} else {
+    "/nonexistent/clast-browser"
+};
+
 fn run(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_clast-browser"))
         .args(args)
         .env_remove("CLAST_BROWSER_TOKEN")
         .env_remove("CLAST_BROWSER_SOCKET")
         .env_remove("CLAST_BROWSER_MODE")
-        .env("CLAST_BROWSER_STATE_DIR", "/nonexistent/clast-browser")
+        .env("CLAST_BROWSER_STATE_DIR", NO_DIR)
         .output()
         .unwrap();
     (

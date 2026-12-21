@@ -8,32 +8,33 @@ defaults:
   run:
     shell: pwsh
 jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo build --locked --bin clast-browser
+      - run: ./target/debug/clast-browser.exe serve --install
+      - run: ./scripts/windows-smoke.ps1
   load:
     runs-on: windows-2025
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
-    env:
-      CLAST_BROWSER_CACHE: ${{ github.workspace }}\.browser-cache
+        run: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo test --locked -p clast-browser-service --test acceptance --no-run
+      - run: cargo run -q --locked --bin clast-browser -- serve --install
       - run: |
-          $sampler = Start-Job {
-            while ($true) {
-              $tcp = Get-NetTCPConnection -ErrorAction SilentlyContinue | Group-Object State | ForEach-Object { "$($_.Name)=$($_.Count)" }
-              $os = Get-CimInstance Win32_OperatingSystem
-              $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
-              "SAMPLE $(Get-Date -Format HH:mm:ss) free=$([int]($os.FreePhysicalMemory/1024))MB commit=$([int]($mem.CommittedBytes/1MB))/$([int]($mem.CommitLimit/1MB)) nonpaged=$([int]($mem.PoolNonpagedBytes/1MB)) paged=$([int]($mem.PoolPagedBytes/1MB)) $tcp"
-              Start-Sleep 3
-            }
+          foreach ($i in 1..5) {
+            cargo test --locked -p clast-browser-service --test acceptance 2>&1 | Tee-Object -Variable out | Select-String 'FAILED|panicked|test result|NO_BUFFER|unfinished|DIAG' | ForEach-Object { "$(Get-Date -Format HH:mm:ss) $_" }
+            $out | Select-String -Context 0,6 'panicked at'
           }
-          foreach ($i in 1..3) {
-            cargo test --locked -p clast-browser-service --test acceptance 2>&1 | Select-String 'FAILED|panicked|test result|NO_BUFFER|Err|left|right' | ForEach-Object { "$(Get-Date -Format HH:mm:ss) $_" }
-          }
-          Receive-Job $sampler | Select-String SAMPLE

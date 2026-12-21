@@ -31,9 +31,10 @@ function AsOther($lines, [switch]$Keep) {
   $log = Join-Path $shared "$id.log"
   Set-Content $script (@('@echo off') + $lines)
   $process = Start-Process cmd.exe -Credential $credential -WorkingDirectory $shared -PassThru `
-    -WindowStyle Hidden -ArgumentList "/c `"$script`" > `"$log`" 2>&1"
+    -WindowStyle Hidden -ArgumentList "/s /c `"`"$script`" > `"$log`" 2>&1`""
   if ($Keep) { return $process }
   if (-not $process.WaitForExit(60000)) { $process.Kill($true); throw "timed out: $lines" }
+  if (-not (Test-Path $log)) { throw "the other account ran nothing: exit $($process.ExitCode)" }
   Get-Content $log -Raw
 }
 
