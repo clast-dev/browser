@@ -4505,6 +4505,54 @@ async fn an_answer_flags_an_element_that_is_gone() {
     assert!(reopened.answer.is_some_and(|a| a.element_missing));
 }
 
+/// #501: a call that waits behind another one in the tab when the person
+/// takes it does not reach the page once its turn comes.
+#[tokio::test]
+async fn a_change_queued_in_chromium_is_refused_after_a_takeover() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_chromium_workspace()
+        .await
+        .unwrap();
+    let connect = |token| Client::connect(&service.socket, token);
+    let mut person = connect(&grant.host_token).await.unwrap();
+    let mut first = connect(&grant.token).await.unwrap();
+    let tab = first
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+
+    let (hang, loading) = (never_answers().await, tab.clone());
+    let load = tokio::spawn(async move { first.navigate(&loading, &hang).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut second = connect(&grant.token).await.unwrap();
+    let mut third = connect(&grant.token).await.unwrap();
+    let (to, url) = (tab.clone(), format!("{base}/other.html"));
+    let again = tab.clone();
+    let queued = [
+        tokio::spawn(async move { second.navigate(&to, &url).await }),
+        tokio::spawn(async move { third.reload(&again).await }),
+    ];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let started = Instant::now();
+    person.take_over(&tab).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "waited for it");
+    assert!(!load.is_finished() && !queued.iter().any(|call| call.is_finished()));
+    person.stop(&tab).await.unwrap();
+    load.await
+        .unwrap()
+        .expect_err("the person stopped the load");
+    for call in queued {
+        let refused = call.await.unwrap().expect_err("it ran under the person");
+        assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+    }
+    let shown = person.tab_info(&tab).await.unwrap();
+    assert_eq!(shown.url, format!("{base}/counter.html"));
+}
+
 /// The death of a leased tab takes precedence over the lease.
 #[tokio::test]
 async fn a_leased_tab_that_closes_itself_frees_its_lease() {

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
 use clast_browser_service::Service;
 use serde_json::json;
@@ -16,6 +16,8 @@ struct Shared {
     agent: Client,
     events: Subscription,
     tab: Tab,
+    socket: std::path::PathBuf,
+    token: String,
     _dir: tempfile::TempDir,
 }
 
@@ -50,6 +52,8 @@ async fn shared() -> Shared {
         agent,
         events,
         tab,
+        socket,
+        token: grant.token,
         _dir: dir,
     }
 }
@@ -249,6 +253,88 @@ async fn a_holder_closing_its_tab_ends_the_lease() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
+}
+
+/// #501: an agent's change that has not reached the page when the person
+/// takes the tab never does, whether it came as a call or as a step.
+#[tokio::test]
+async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
+    let shared = shared().await;
+    let mut person = shared.person;
+    let changes = [
+        "navigate", "back", "forward", "reload", "stop", "close", "step",
+    ];
+    let mut running = Vec::new();
+    for change in changes {
+        let mut agent = Client::connect(&shared.socket, &shared.token)
+            .await
+            .unwrap();
+        let url = Some("http://fixture.test/slowstart");
+        let tab = agent.open_tab(url).await.unwrap();
+        let changed = tab.clone();
+        let call = tokio::spawn(async move {
+            let tab = changed;
+            match change {
+                "navigate" => agent.navigate(&tab, "http://fixture.test/b").await,
+                "back" => agent.back(&tab).await,
+                "forward" => agent.forward(&tab).await,
+                "reload" => agent.reload(&tab).await,
+                "stop" => agent.stop(&tab).await,
+                "close" => agent.close_tab(&tab).await,
+                _ => {
+                    let go = json!([{ "step": "navigate", "url": "http://fixture.test/b" }]);
+                    let report = agent.workflow(&tab, steps(go)).await.unwrap();
+                    let failed = report.failed.expect("the workflow stopped");
+                    assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+                    return tab;
+                }
+            }
+            .map_or_else(
+                |e| {
+                    assert_eq!(
+                        e.code(),
+                        Some(ErrorCode::UnderHumanControl),
+                        "{change}: {e}"
+                    )
+                },
+                |()| panic!("{change} ran on a taken-over tab"),
+            );
+            tab
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = person.tab_info(&tab).await.unwrap();
+        person.take_over(&tab).await.unwrap();
+        assert!(!call.is_finished(), "{change} was over before the takeover");
+        running.push((change, call, before));
+    }
+    for (change, call, before) in running {
+        let tab = call.await.unwrap();
+        let after = person.tab_info(&tab).await.unwrap();
+        assert_eq!(
+            (after.url, after.revision),
+            (before.url, before.revision),
+            "{change}"
+        );
+    }
+}
+
+/// #501: a load that is under way does not hold up a takeover.
+#[tokio::test]
+async fn a_takeover_does_not_wait_for_a_load_the_agent_started() {
+    let Shared {
+        mut person,
+        mut agent,
+        tab,
+        ..
+    } = shared().await;
+    let loaded = tab.clone();
+    let load = tokio::spawn(async move { agent.navigate(&loaded, FAKE_BLOCKING_URL).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(2), person.take_over(&tab))
+        .await
+        .expect("the takeover waited for the load")
+        .unwrap();
+    assert!(!load.is_finished());
 }
 
 /// OCR on #697: a takeover that began and ended while a step ran still

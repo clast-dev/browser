@@ -32,8 +32,8 @@ use clast_browser_engine::{
     Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
     EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
-    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, TabEvent, TabId, TabInfo,
-    Traffic, TrafficPoint, UploadFile,
+    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck, TabEvent, TabId,
+    TabInfo, Traffic, TrafficPoint, UploadFile,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -733,8 +733,12 @@ impl Context for WebKitContext {
     }
 
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
-        self.bindings.lock().unwrap().forget_tab(tab);
-        lifecycle::close_tab(self.id, tab).await
+        let closed = lifecycle::close_tab(self.id, tab).await;
+        // A refused close leaves the tab as it was.
+        if !matches!(closed, Err(EngineError::UnderHumanControl(_))) {
+            self.bindings.lock().unwrap().forget_tab(tab);
+        }
+        closed
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
@@ -762,9 +766,9 @@ impl Context for WebKitContext {
     }
 
     async fn stop(&self, tab: &TabId) -> Result<()> {
-        lifecycle::with_tab(self.id, tab, "stop", |view, delegate, reply| {
-            delegate.stop(view);
-            let _ = reply.send(Ok(()));
+        let check = StartCheck::current();
+        lifecycle::with_tab(self.id, tab, "stop", move |view, delegate, reply| {
+            let _ = reply.send(check.run().map(|()| delegate.stop(view)));
         })
         .await
     }

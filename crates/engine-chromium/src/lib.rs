@@ -3910,6 +3910,7 @@ impl Context for ChromiumContext {
         let entry = loop {
             let unloading = {
                 let mut registry = self.tabs.lock().await;
+                clast_browser_engine::may_start()?;
                 match registry.get(&tab.0) {
                     // Closed by the browser first: its `Closed` went out then.
                     None if self.take_gone(&tab.0) => return Ok(()),
@@ -3965,8 +3966,14 @@ impl Context for ChromiumContext {
     }
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
+        clast_browser_engine::may_start()?;
         let (tab, restored) = self.loaded(tab, true).await?;
         let _busy = tab.busy.lock().await;
+        // Restoring already replaced the page: a refusal here would leave
+        // the tab blank.
+        if !restored {
+            clast_browser_engine::may_start()?;
+        }
         let navigated = self.navigate_tab(&tab, url).await;
         self.restored_session_storage(&tab).await;
         navigated?;
@@ -3991,6 +3998,7 @@ impl Context for ChromiumContext {
             return Ok(());
         }
         let _busy = tab.busy.lock().await;
+        clast_browser_engine::may_start()?;
         self.reload_tab(&tab).await
     }
 
@@ -4002,6 +4010,7 @@ impl Context for ChromiumContext {
             })
             .await?;
         let page = page.map(InUse);
+        clast_browser_engine::may_start()?;
         match (&page, &loading) {
             (_, Some(loading)) => self.stop_tab(page.as_deref(), loading).await,
             (Some(page), None) => self.stop_tab(Some(page), &page.loading).await,

@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod drive_script;
@@ -1445,6 +1446,10 @@ pub enum EngineError {
     /// not run; the next one tries the download again.
     #[error("installing the browser failed: {0}")]
     InstallFailed(String),
+    /// A person took the tab before the call's change was sent
+    /// ([`may_start`]). Nothing ran.
+    #[error("{0}")]
+    UnderHumanControl(String),
     #[error("engine: {0}")]
     Engine(String),
 }
@@ -1481,6 +1486,42 @@ pub async fn reporting_reload<F: Future>(op: F) -> (F::Output, Option<String>) {
 /// operation; it reaches the enclosing [`reporting_reload`], if any.
 pub fn report_reload(url: String) {
     let _ = RELOAD.try_with(|r| *r.borrow_mut() = Some(url));
+}
+
+/// Whether an operation may still change its tab.
+#[derive(Clone)]
+pub struct StartCheck(Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>);
+
+tokio::task_local! {
+    static START: StartCheck;
+}
+
+/// Runs an operation whose page load, stop or close starts only if `check`
+/// still passes when the engine is about to send it. An engine can wait
+/// before that, as behind another call in the tab.
+pub async fn checking_start<F: Future>(
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    op: F,
+) -> F::Output {
+    START.scope(StartCheck(Some(Arc::new(check))), op).await
+}
+
+impl StartCheck {
+    /// The check of the running operation, for an engine that sends the
+    /// change from another thread. It passes outside [`checking_start`].
+    pub fn current() -> Self {
+        START.try_with(Clone::clone).unwrap_or(Self(None))
+    }
+
+    pub fn run(&self) -> Result<()> {
+        self.0.as_ref().map_or(Ok(()), |check| check())
+    }
+}
+
+/// Engines call this right before they send a page load, a stop or a tab's
+/// close, with nothing to wait for in between, and fail with its error.
+pub fn may_start() -> Result<()> {
+    StartCheck::current().run()
 }
 
 pub trait Engine: Send + Sync + 'static {
