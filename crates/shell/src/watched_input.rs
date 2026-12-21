@@ -292,11 +292,17 @@ impl Composition {
     /// typing goes to. `ends`: the edit commits or cancels; an edit refused
     /// so ends the composition all the same.
     pub(crate) fn admits(&mut self, now: Option<Field>, ends: bool) -> bool {
-        let left = self.0.is_some_and(|started| Some(started) != now);
+        let left = self.left_behind(now);
         if left && ends {
             self.0 = None;
         }
         !left
+    }
+
+    /// Whether the input method still composes for a field other than `now`,
+    /// as far as it has said.
+    pub(crate) fn left_behind(&self, now: Option<Field>) -> bool {
+        self.0.is_some_and(|started| Some(started) != now)
     }
 
     /// The edit went to `now`, and leaves a composition there or none.
@@ -804,8 +810,10 @@ mod tests {
         assert!(composition.admits(address, false), "it goes on there");
         // The person moved on: the marks for the address go nowhere, and
         // so does the commit, which ends that composition.
+        assert!(!composition.left_behind(address) && composition.left_behind(prompt));
         assert!(!composition.admits(prompt, false));
         assert!(!composition.admits(prompt, true));
+        assert!(!composition.left_behind(prompt), "its end arrived");
         assert!(composition.admits(prompt, false));
         composition.composed(prompt, true);
         assert!(!composition.admits(Some(Field::Page), true));

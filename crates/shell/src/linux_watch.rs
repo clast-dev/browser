@@ -1618,10 +1618,15 @@ impl EntityInputHandler for WatchWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        (!self.composer.marked().is_empty()).then(|| {
-            let start = self.line().map_or(0, |line| line.selection_utf16().start);
-            start..start + self.marked_len()
-        })
+        // GPUI passes on the end of a composition only while there is a mark.
+        // One left behind in another field has none, but its end must arrive,
+        // or the next composition would count as that one.
+        (!self.composer.marked().is_empty() || self.composing_in.left_behind(self.field())).then(
+            || {
+                let start = self.line().map_or(0, |line| line.selection_utf16().start);
+                start..start + self.marked_len()
+            },
+        )
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
