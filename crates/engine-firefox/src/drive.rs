@@ -102,9 +102,8 @@ const COMPOSE: &str = "((text, start, end) => {
     const view = doc.defaultView;
     const selection = doc.getSelection();
     // A field does not tell where its caret is.
-    const caret = 'value' in el || !selection.rangeCount
+    const caret = () => 'value' in el || !selection.rangeCount
         ? null : selection.getRangeAt(0).getClientRects()[0];
-    const at = caret ?? el.getBoundingClientRect();
     const host = globalThis.clastComposed = doc.createElement('div');
     host.popover = 'manual';
     const show = doc.createElement('span');
@@ -125,12 +124,19 @@ const COMPOSE: &str = "((text, start, end) => {
     style(marked, { 'font-weight': 'normal', background: '#cde' });
     doc.documentElement.append(host);
     host.showPopover();
-    const box = host.getBoundingClientRect();
-    const below = at.bottom + box.height <= view.innerHeight;
-    style(host, {
-        left: Math.max(0, Math.min(at.left, view.innerWidth - box.width)) + 'px',
-        top: Math.max(0, below ? at.bottom : at.top - box.height) + 'px',
-    });
+    const place = () => {
+        if (!host.isConnected) return view.removeEventListener('scroll', place, true);
+        const at = caret() ?? el.getBoundingClientRect();
+        const box = host.getBoundingClientRect();
+        const below = at.bottom + box.height <= view.innerHeight;
+        style(host, {
+            left: Math.max(0, Math.min(at.left, view.innerWidth - box.width)) + 'px',
+            top: Math.max(0, below ? at.bottom : at.top - box.height) + 'px',
+            visibility: at.bottom > 0 && at.top < view.innerHeight ? 'visible' : 'hidden',
+        });
+    };
+    place();
+    view.addEventListener('scroll', place, true);
 })";
 
 const COMPOSED: &str = "globalThis.clastComposed?.remove()";
@@ -183,6 +189,10 @@ impl FirefoxContext {
                     | D::Scale(_)
             );
         if !kept && self.status(tab)?.opening.is_some() {
+            if matches!(input, D::Text(_)) {
+                // It ended the composition, and the page may stay.
+                self.composed(context).await;
+            }
             return Ok(match input {
                 D::Move { pressed: false, .. } => Driven::Text("default".into()),
                 D::Copy { .. } => Driven::Text(String::new()),
@@ -418,8 +428,10 @@ impl FirefoxContext {
     /// Takes away the text shown by [`COMPOSE`], if any.
     async fn composed(&self, context: &str) {
         if let Some(document) = self.composing(context) {
-            // Gone with its document otherwise.
-            let _ = self.read::<Value>(&document, COMPOSED).await;
+            // Gone with its document otherwise. A busy frame does it later and
+            // holds up no input.
+            let gone = self.read::<Value>(&document, COMPOSED);
+            let _ = tokio::time::timeout(FRAME_WITHIN, gone).await;
             if let Some(page) = lock(&self.tabs).0.get_mut(context) {
                 page.composing = None;
             }
