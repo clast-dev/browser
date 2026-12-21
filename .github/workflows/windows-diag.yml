@@ -1,0 +1,33 @@
+name: Windows diag (temporary)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  autostart:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}\.browser-cache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs') }}
+      - run: cargo clippy --workspace --exclude clast-browser-shell --exclude clast-browser-bench --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude clast-browser-shell --exclude clast-browser-bench --locked --no-run
+      - run: |
+          Get-ChildItem target/debug/clast-browser* | Select-Object Name, Length, @{n='t';e={$_.LastWriteTimeUtc.ToString('o')}} | Format-Table -AutoSize
+          foreach ($i in 1..3) { cargo test --workspace --exclude clast-browser-shell --exclude clast-browser-bench --locked --test autostart }
+          Get-ChildItem target/debug/clast-browser* | Select-Object Name, Length, @{n='t';e={$_.LastWriteTimeUtc.ToString('o')}} | Format-Table -AutoSize

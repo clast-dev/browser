@@ -79,6 +79,12 @@ async fn exits_unused(state: &Path) {
     wait_for("the socket to close", async || !answers(&socket).await).await;
 }
 
+fn log(state: &Path) -> String {
+    let log = std::fs::read_to_string(state.join("service.log")).unwrap_or_default();
+    let service = clast_browser_sdk::exe_build(&build::build_daemon());
+    format!("the daemon's file is build {service:?}; service.log:\n{log}")
+}
+
 /// The starts the clients logged, by how (`setsid`, `systemd user unit`).
 fn starts(state: &Path, how: &str) -> usize {
     std::fs::read_to_string(state.join("service.log"))
@@ -128,11 +134,16 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));
     assert!(answers(&socket).await, "the service keeps running");
-    assert_eq!(starts(state, ""), 1);
+    assert_eq!(starts(state, ""), 1, "{}", log(state));
 
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(starts(state, ""), 1, "the running service is reused");
+    assert_eq!(
+        starts(state, ""),
+        1,
+        "the running service is reused: {}",
+        log(state)
+    );
 
     // No session and no client: it exits after `service.exit_idle_after`.
     exits_unused(state).await;
@@ -170,7 +181,12 @@ async fn simultaneous_starts_give_one_service() {
     for out in futures_join(runs).await {
         assert!(out.status.success(), "{}", text(&out));
     }
-    assert_eq!(starts(state, ""), 1, "exactly one client started it");
+    assert_eq!(
+        starts(state, ""),
+        1,
+        "exactly one client started it: {}",
+        log(state)
+    );
     // Its sessions, or a client just gone, keep it up.
     processes::stop_services(state);
 }
@@ -275,7 +291,7 @@ async fn an_old_service_without_sessions_is_replaced() {
         .cloned()
         .expect("asked the old service to stop");
     assert_eq!(stop["token"], "old-owner");
-    assert_eq!(starts(state, ""), 1, "started its own");
+    assert_eq!(starts(state, ""), 1, "started its own: {}", log(state));
     exits_unused(state).await;
 }
 

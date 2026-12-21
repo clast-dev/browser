@@ -124,7 +124,12 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     // headless workspace.
     let (code, _, err) = finished(run(state, &["tabs"]).await).await;
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("open the Clast Browser window"), "{err}");
+    let hint = if cfg!(windows) {
+        "in PowerShell: $env:CLAST_BROWSER_TOKEN"
+    } else {
+        "open the Clast Browser window"
+    };
+    assert!(err.contains(hint), "{err}");
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     assert!(owner.list_sessions().await.unwrap().is_empty());
 
