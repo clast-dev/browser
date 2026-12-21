@@ -10,12 +10,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clast_browser_engine::{Bounds, Popup, PopupOption};
+use crate::{Bounds, Popup, PopupOption};
 use serde_json::Value;
 
 /// A new popup id, unique in the process: a pick names the popup it is
 /// for, so a late one never reaches a popup that opened after it.
-pub(crate) fn next_id() -> u64 {
+pub fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -36,7 +36,7 @@ pub(crate) fn next_id() -> u64 {
 /// over one) and a customizable select draw in the page and are left
 /// alone. A color input keeps its picker closed on `click`, as a date or
 /// time input does, and on Alt with an arrow too.
-pub(crate) const ARM: &str = "((id, fresh, keys) => {
+pub const ARM: &str = "((id, fresh, keys) => {
     const state = globalThis.clastPopup ??= (() => {
         const state = { armed: null, pending: null, open: null };
         const temporal = ['date', 'time', 'datetime-local', 'month', 'week'];
@@ -79,7 +79,7 @@ pub(crate) const ARM: &str = "((id, fresh, keys) => {
 /// (`LayoutTheme::PopsMenuByReturnKey`), and the arrows step the value. The
 /// arrows show the menu everywhere, as the person sees it on the Mac;
 /// Return stays with the page on a Mac, where it can submit a form.
-pub(crate) const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
+pub const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
     &["ArrowDown", "ArrowUp"]
 } else {
     &["ArrowDown", "ArrowUp", "Enter"]
@@ -88,11 +88,11 @@ pub(crate) const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
 /// The keys that activate a focused control with a click, which opens a
 /// color input's picker on every platform: the engine arms [`ARM`] for
 /// them as well, and its `click` listener keeps the picker closed.
-pub(crate) const CLICK_KEYS: &[&str] = &["Enter", "Space"];
+pub const CLICK_KEYS: &[&str] = &["Enter", "Space"];
 
 /// Evaluated in the isolated world when an input [`ARM`] armed for is
 /// dropped before [`TAKE`]: popups open as the page has them again.
-pub(crate) const DISARM: &str = "(() => {
+pub const DISARM: &str = "(() => {
     const state = globalThis.clastPopup;
     if (state) {
         state.armed = null;
@@ -104,7 +104,7 @@ pub(crate) const DISARM: &str = "(() => {
 /// disarms, and answers the popup that input kept closed, which [`PICK`]
 /// then applies to, or `null`. A menu lists the options a person can see,
 /// each with its index among all of them.
-pub(crate) const TAKE: &str = "(() => {
+pub const TAKE: &str = "(() => {
     const state = globalThis.clastPopup;
     if (!state) return null;
     state.armed = null;
@@ -143,7 +143,7 @@ pub(crate) const TAKE: &str = "(() => {
 /// label and value, visible and enabled. A menu chooses once; a color
 /// picker takes colors until the next press. Answers `''`, or why nothing
 /// was set.
-pub(crate) const PICK: &str = "((kind, id, wanted) => {
+pub const PICK: &str = "((kind, id, wanted) => {
     const state = globalThis.clastPopup;
     const popup = state?.open;
     if (!popup || popup.id !== id || popup.kind !== kind) return 'it is not open';
@@ -184,7 +184,7 @@ pub(crate) const PICK: &str = "((kind, id, wanted) => {
 /// focus, followed into open shadow roots and same-origin frames, is a
 /// date or time field. Such a field ignores inserted text and takes key
 /// presses digit by digit, as from a keyboard.
-pub(crate) const TEMPORAL_FOCUS: &str = "(() => {
+pub const TEMPORAL_FOCUS: &str = "(() => {
     let focus = document.activeElement;
     for (;;) {
         if (focus?.shadowRoot?.activeElement) {
@@ -202,7 +202,7 @@ pub(crate) const TEMPORAL_FOCUS: &str = "(() => {
 
 /// The popup [`TAKE`] answered, `None` for `null` or a shape it never
 /// answers.
-pub(crate) fn parse(value: &Value) -> Option<Popup> {
+pub fn parse(value: &Value) -> Option<Popup> {
     let number = |key: &str| value.pointer(&format!("/bounds/{key}"))?.as_f64();
     let bounds = Bounds {
         x: number("x")?,

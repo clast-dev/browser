@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Engine, EngineError, TabId,
+    Area as EngineArea, Capability, Chord, Context, Driven, Engine, EngineError, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
 use clast_browser_engine_hosted::HostedContext;
@@ -216,6 +216,7 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         sender,
         tabs: HashMap::new(),
         popups: 0,
+        driven: None,
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("signal handler: {e}"))?;
@@ -259,6 +260,10 @@ const REFRESHES: u8 = 20;
 
 /// How long one new tab's title read may take during discovery.
 const PUBLISH_WITHIN: Duration = Duration::from_secs(1);
+/// The same while a person drives a tab, whose input and frames wait for it.
+const PUBLISH_DRIVEN: Duration = Duration::from_millis(50);
+/// How long after their last input a person counts as driving.
+const DRIVING: Duration = Duration::from_secs(5);
 
 /// How long `call` may run: until the earliest of its deadlines (from
 /// receipt, on the shared monotonic clock, on the wall clock), so time it
@@ -296,6 +301,9 @@ struct Session {
     context: FirefoxContext,
     sender: HostSender,
     tabs: HashMap<String, Tab>,
+    /// When a person last sent input. The popup it opened is announced by
+    /// the next poll, which must not hold up their next one.
+    driven: Option<tokio::time::Instant>,
     /// Popups announced so far; names the next one `p<n>`.
     popups: u64,
 }
@@ -413,6 +421,26 @@ impl Session {
                 let key: Chord = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(&page, r#ref.as_deref(), &key).await?;
                 HostResult::Done
+            }
+            HostOp::Drive { input, popups } => {
+                self.driven = Some(tokio::time::Instant::now());
+                let input =
+                    crate::drive_input(input).map_err(|e| EngineError::Engine(e.message))?;
+                let driven = match popups {
+                    true => ctx.drive_popups(&page, &input).await?,
+                    false => ctx.drive(&page, &input).await?,
+                };
+                match driven {
+                    Driven::Done => HostResult::Done,
+                    Driven::Text(text) => HostResult::Text { text },
+                    Driven::Popup(popup) => HostResult::Popup {
+                        popup: crate::client_popup(popup),
+                    },
+                }
+            }
+            HostOp::Viewport => {
+                let [width, height] = ctx.viewport(&page).await?;
+                HostResult::Viewport { width, height }
             }
             HostOp::Fill { r#ref, text } => HostResult::Filled {
                 value: ctx.fill(&page, r#ref, text).await?,
@@ -538,7 +566,13 @@ impl Session {
         let Some(tab) = self.tabs.get_mut(name) else {
             return Ok(());
         };
-        let within = deadline.min(tokio::time::Instant::now() + PUBLISH_WITHIN);
+        let driving = self.driven.is_some_and(|at| at.elapsed() < DRIVING);
+        let read = if driving {
+            PUBLISH_DRIVEN
+        } else {
+            PUBLISH_WITHIN
+        };
+        let within = deadline.min(tokio::time::Instant::now() + read);
         // No time left to read: a later poll tries, at no cost to its retries.
         if within <= tokio::time::Instant::now() {
             return Ok(());

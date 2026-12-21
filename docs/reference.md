@@ -448,8 +448,8 @@ the live JPEG stream shows the page responding until you release the button.
 A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
 closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
-session does not settle. A hosted session's tabs are already visible in its
-app: watching one is `unsupported`. A Chromium tab is captured only after it
+session does not settle. A hosted WebKit session's tabs are already visible in
+its app: watching one is `unsupported`. A Chromium tab is captured only after it
 paints something new, which a screencast of the watch's own reports, and at
 least every 2 seconds: a still page costs the browser about 1% of a core.
 While the page keeps changing, the watch captures at each tick, about 10% of
@@ -2023,11 +2023,14 @@ fling does not lag behind the hand.
 One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
-the hand-back it returns to `view.watch_fps`. A tab that is being recorded
+the hand-back it returns to `view.watch_fps`. Firefox has no such stream: its
+tab is captured at `view.drive_fps` while it changes, and up to twelve times
+less often while it stays the same. A tab that is being recorded
 keeps the watch rate, and a recording does not start while a person drives
 its tab (`busy`). Closing the driving connection hands the tab back
 (`handed_back`, `disconnected`). Chromium on Linux, and on a Mac when
-chosen, drives; hosted WebKit and Firefox answer `unsupported`.
+chosen, drives, and so does [Firefox on Linux](firefox.md#a-person-at-the-tab);
+hosted WebKit answers `unsupported`.
 
 ## Notes
 
@@ -2371,7 +2374,8 @@ On Linux an owner can create a workspace on the pinned Firefox with
 `create_workspace{engine: "firefox"}` (SDK: `Client::create_firefox_workspace`).
 Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
 press, select_option, screenshot, console and network work, and replies name
-the engine `firefox` in their identity. Every other operation (pointer, paste,
+the engine `firefox` in their identity. The owner can watch and drive its tabs,
+as the Linux window does. Every other operation (pointer, paste,
 upload, dialogs, history, picking, notes markers, Chromium trace and recording)
 answers `unsupported`. On other systems the whole engine answers `unsupported`.
 

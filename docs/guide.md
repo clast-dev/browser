@@ -147,8 +147,9 @@ for redaction limits.
 - The bundled Mac app is for Apple silicon and macOS 13 or later. Persistent
   project spaces and shared Mac profile storage require macOS 14 or later.
 - Firefox runs headless [on Linux](firefox.md) and supports core navigation,
-  forms, screenshots, console, and network. Features such as takeover and
-  recording depend on the engine.
+  forms, screenshots, console, and network. The Linux preview window can show
+  a Firefox tab and take it over. Features such as dialogs and recording
+  depend on the engine.
 - Headless Chromium tabs can unload while idle. They reload on the next
   call that needs the page, which can lose transient state. Take a fresh
   snapshot when the service reports a reload. [Service behavior](reference.md#starting-the-service)

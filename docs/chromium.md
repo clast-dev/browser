@@ -48,9 +48,9 @@ Chromium tabs dismiss JavaScript dialogs automatically. A confirmation
 or prompt gets Cancel, so sites that require OK may need WebKit.
 
 The Chromium runtime can also run on Unix without the Mac window.
-Linux Firefox workspaces remain headless. A personal Firefox tab would
-need a desktop host, a separate persistent profile and interactive frame,
-clipboard and input-method support.
+Linux Firefox workspaces remain headless, though a person can watch and
+drive their tabs. A personal Firefox tab would need a desktop host and a
+separate persistent profile.
 
 ## Bumping
 

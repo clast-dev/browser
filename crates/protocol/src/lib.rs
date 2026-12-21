@@ -619,6 +619,19 @@ pub enum HostOp {
     Mouse {
         event: MouseEvent,
     },
+    /// A person's input at a viewport point or the focus, sent once as
+    /// [`Op::Drive`] sends it; answers [`HostResult::Done`],
+    /// [`HostResult::Text`] or [`HostResult::Popup`]. Hosts that declare
+    /// `drive`: their tabs are in no window, so the service lets an owner
+    /// watch and drive them.
+    Drive {
+        input: DriveInput,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        popups: bool,
+    },
+    /// The tab's viewport in CSS pixels; answers [`HostResult::Viewport`].
+    /// Hosts that declare `drive`.
+    Viewport,
     /// Releases a held left button at the host's last pointer position, for
     /// a gesture that stopped: an HTML drag ends there without a drop.
     /// Safe to repeat, including before a tab exists on a replacement host.
@@ -766,6 +779,7 @@ impl HostOp {
                 | HostOp::Upload { .. }
                 | HostOp::AnswerDialog { .. }
                 | HostOp::Mouse { .. }
+                | HostOp::Drive { .. }
                 | HostOp::CopyCookies { .. }
                 | HostOp::DeleteCookies { .. }
                 // A scroll may run page handlers.
@@ -850,6 +864,20 @@ pub enum HostResult {
         /// acts on the first match as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
+    },
+    /// Answers [`HostOp::Drive`]: the copied text, or the CSS cursor under
+    /// a hover.
+    Text {
+        text: String,
+    },
+    /// Answers [`HostOp::Drive`]: the popup the input would have opened.
+    Popup {
+        popup: Popup,
+    },
+    /// Answers [`HostOp::Viewport`].
+    Viewport {
+        width: f64,
+        height: f64,
     },
     /// Answers [`HostOp::IsVisible`].
     Visible {

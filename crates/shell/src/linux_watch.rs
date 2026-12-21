@@ -1,4 +1,4 @@
-//! One watched Chromium tab in a native Wayland window.
+//! One watched Chromium or Firefox tab in a native Wayland window.
 
 use std::{
     cell::{Cell, RefCell},

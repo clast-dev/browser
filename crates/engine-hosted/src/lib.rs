@@ -21,17 +21,18 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions, InspectTarget,
-    Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep, ResponseBody,
-    Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint, UploadFile,
-    Usage, from_page_json,
+    DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions,
+    InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep,
+    ResponseBody, Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint,
+    UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod cookies;
+mod drive;
 mod pointer;
 
 use pointer::{Cleanup, Release};
@@ -112,6 +113,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Inspect,
     Capability::SelectTab,
     Capability::SiteCookies,
+    Capability::Drive,
 ];
 
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
@@ -880,6 +882,7 @@ impl Shared {
                 | Capability::RequestDetails
                 | Capability::ResponseBody
                 | Capability::Traffic
+                | Capability::Drive
         ) || matches!(op, wire::HostOp::Place { .. } | wire::HostOp::Mouse { .. });
         if declared && !host.capabilities.contains(&capability) {
             return Err(EngineError::Unsupported(capability));
@@ -1240,6 +1243,17 @@ impl HostedContext {
         }
     }
 
+    async fn drive_call(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+        let input = drive::wire_input(input);
+        let op = wire::HostOp::Drive { input, popups };
+        match self.page_call(tab, op).await?.result {
+            wire::HostResult::Done => Ok(Driven::Done),
+            wire::HostResult::Text { text } => Ok(Driven::Text(text)),
+            wire::HostResult::Popup { popup } => Ok(Driven::Popup(drive::engine_popup(popup))),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     async fn done(&self, tab: &TabId, op: wire::HostOp) -> Result<()> {
         self.call(tab, op).await.map(|_| ())
     }
@@ -1374,6 +1388,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::SelectTab => Capability::SelectTab,
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
         O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
+        O::Drive { .. } | O::Viewport => Capability::Drive,
     }
 }
 
@@ -1387,6 +1402,7 @@ fn unrun(e: EngineError, capability: Capability) -> EngineError {
         | Capability::Fill
         | Capability::SelectOption
         | Capability::Paste
+        | Capability::Drive
         | Capability::Upload => e.before_input(),
         _ => e,
     }
@@ -2240,6 +2256,21 @@ impl Context for HostedContext {
         };
         // A `no_dialog` answer clears the stale cached dialog in `reply`.
         self.done(tab, op).await
+    }
+
+    async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_call(tab, input, false).await
+    }
+
+    async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_call(tab, input, true).await
+    }
+
+    async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
+        match self.page_call(tab, wire::HostOp::Viewport).await?.result {
+            wire::HostResult::Viewport { width, height } => Ok([width, height]),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// Wakes a sleeping view first, so the host has one to mount.
