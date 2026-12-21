@@ -64,27 +64,27 @@ impl Private for OpenOptions {
 }
 
 /// Creates `dir` with an access list for this user, administrators and the
-/// system, and its missing parents. Refuses an existing directory that
-/// another account can open.
+/// system, and its missing parents. Refuses a directory that another account
+/// can open: one that was there, or any on a file system without access lists,
+/// such as FAT.
 #[cfg(windows)]
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
     match crate::security::create_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            match crate::security::stranger(dir)? {
-                None => Ok(()),
-                Some(sid) => Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} is open to another account ({sid}); use a directory only you can open",
-                        dir.display()
-                    ),
-                )),
-            }
-        }
-        created => created,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        created => created?,
+    }
+    match crate::security::stranger(dir)? {
+        None => Ok(()),
+        Some(who) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is open to another account ({who}); use a directory only you can open",
+                dir.display()
+            ),
+        )),
     }
 }
 

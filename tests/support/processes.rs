@@ -135,9 +135,10 @@ pub fn stop(child: &mut Child) {
 
 /// Stops every service with this state directory.
 pub fn stop_services(state: &std::path::Path) {
-    let flag = format!("--state-dir {}", state.display());
+    // Apart: Windows quotes a path with a space.
+    let state = state.to_str().unwrap();
     for (pid, command) in commands() {
-        if command.contains(&flag) {
+        if command.contains("--state-dir") && command.contains(state) {
             terminate(pid);
         }
     }

@@ -86,19 +86,33 @@ try {
   $denied = AsOther "type `"$(Join-Path $state 'owner-token')`""
   Check 'the other account cannot read the owner token' ($denied -match 'denied') $denied
 
-  # The other way round: it listens first, and must not be sent a token.
+  # The other way round: it takes the pipe first and lets anyone in. Only the
+  # client's own check keeps the token from it.
   $taken = Join-Path $shared 'taken.sock'
-  $impostor = AsOther "`"$exe`" serve --socket `"$taken`" --state-dir `"$(Join-Path $shared 'other')`"" -Keep
+  $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($taken.ToLowerInvariant()))
+  $pipe = 'clast-browser-' + [Convert]::ToHexString($hash[0..15]).ToLowerInvariant()
+  $listen = Join-Path $shared 'listen.ps1'
+  $heard = Join-Path $shared 'heard.txt'
+  Set-Content $listen @"
+`$rights = New-Object IO.Pipes.PipeSecurity
+`$everyone = New-Object Security.Principal.SecurityIdentifier 'S-1-1-0'
+`$rights.AddAccessRule((New-Object IO.Pipes.PipeAccessRule `$everyone, 'FullControl', 'Allow'))
+`$server = New-Object IO.Pipes.NamedPipeServerStream '$pipe', 'InOut', 1, 'Byte', 'None', 0, 0, `$rights
+Set-Content '$heard' 'listening'
+`$server.WaitForConnection()
+`$buffer = New-Object byte[] 4096
+Set-Content '$heard' "heard `$(`$server.Read(`$buffer, 0, 4096)) bytes"
+"@
+  $impostor = AsOther "powershell -NoProfile -ExecutionPolicy Bypass -File `"$listen`"" -Keep
+  foreach ($i in 1..150) { if (Test-Path $heard) { break }; Start-Sleep -Milliseconds 200 }
+  Check 'the other account listens in place of the service' (Test-Path $heard) (Get-ChildItem $shared)
   $env:CLAST_BROWSER_SOCKET = $taken
   $env:CLAST_BROWSER_AUTOSTART = 'off'
-  $answer = ''
-  foreach ($i in 1..50) {
-    $answer = & $exe tabs 2>&1 | Out-String
-    if ($answer -notmatch 'os error 2') { break }
-    Start-Sleep -Milliseconds 200
-  }
-  Write-Host $refused $denied $answer
-  Check "this account sends nothing to the other account's service" ($answer -match 'another account|os error 5') $answer
+  $answer = & $exe tabs 2>&1 | Out-String
+  Check 'the client refuses its pipe' ($answer -match 'another account listens') $answer
+  $impostor.WaitForExit(10000) | Out-Null
+  $got = Get-Content $heard -Raw
+  Check 'the other account was sent nothing' ($got -match 'heard 0 bytes') $got
 } finally {
   if (Test-Path (Join-Path $state 'service.log')) { Get-Content (Join-Path $state 'service.log') }
   Get-Process clast-browser -ErrorAction SilentlyContinue |

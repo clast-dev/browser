@@ -390,8 +390,9 @@ fn file_name(name: &str) -> String {
 }
 
 fn is_service(exe: &Path) -> bool {
-    exe.file_name()
-        .is_some_and(|n| n == SERVICE || n == file_name(SERVICE).as_str())
+    exe.file_name().is_some_and(|n| {
+        n == SERVICE || (cfg!(windows) && n.eq_ignore_ascii_case(file_name(SERVICE)))
+    })
 }
 
 /// The daemon to start: `CLAST_BROWSERD`, else [`daemon_for`] this
@@ -779,6 +780,8 @@ mod tests {
         );
         assert_eq!(serve_args(&cli), ["serve"]);
         assert!(serve_args(&legacy).is_empty());
+        let shouted = Path::new("CLAST-BROWSER.EXE");
+        assert_eq!(serve_args(shouted).is_empty(), !cfg!(windows));
     }
 
     #[test]

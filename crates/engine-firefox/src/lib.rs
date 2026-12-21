@@ -331,7 +331,7 @@ fn sweep_profiles(dir: &Path) {
             .to_str()
             .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
             .and_then(|n| n.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+            .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
         if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
             // Another user's profile, or one already removed, stays an error
             // nobody needs to see.
