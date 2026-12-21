@@ -360,7 +360,7 @@ impl Background {
                 let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
                 let svg = self.svg.clone();
                 cx.open_window(options, |window, cx| {
-                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, window, cx))
+                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx))
                 })
                 .map(Into::into)
             }

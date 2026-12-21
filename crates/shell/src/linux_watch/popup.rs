@@ -9,7 +9,7 @@ use gpui::{
     hsla, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
 };
 
-use super::{Command, Control, WatchWindow, message_scrollbar};
+use super::{Command, Control, WatchWindow, scrollbar};
 use crate::drive::{MenuRow, color_components, view_rect};
 use crate::popup_panel::{ColorPicker, Menu, place};
 
@@ -322,7 +322,7 @@ fn menu_body(
         .relative()
         .size_full()
         .child(list)
-        .child(message_scrollbar(bar))
+        .child(scrollbar(bar))
 }
 
 fn menu_row(
