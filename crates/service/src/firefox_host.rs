@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Driven, Engine, EngineError, TabId,
+    Area as EngineArea, Capability, Chord, Context, Dialog, DialogKind as EngineDialogKind, Driven,
+    Engine, EngineError, TabId,
 };
-use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
+use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
 use clast_browser_engine_hosted::HostedContext;
 use clast_browser_protocol::{
-    Area, ErrorBody, ErrorCode, LoadState, NetworkRequest, monotonic_now_ms,
+    Area, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest, monotonic_now_ms,
 };
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
@@ -235,6 +236,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
                 let within = tokio::time::Instant::now() + DISCOVER_WITHIN;
                 session.discover(within).await.map_err(|e| e.to_string())?;
             }
+            // A page loads and opens dialogs on its own, between calls.
+            () = session.context.changed() => {
+                session.publish_changes().await.map_err(|e| e.to_string())?;
+            }
             _ = term.recv() => break Ok(()),
         }
     };
@@ -285,7 +290,8 @@ fn budget(call: &HostCall) -> Duration {
 /// What the service was last told of a tab.
 struct Seen {
     url: String,
-    title: String,
+    /// `None` until the page answered with it.
+    title: Option<String>,
     revision: u64,
 }
 
@@ -294,6 +300,26 @@ struct Tab {
     seen: Option<Seen>,
     /// Reads discovery still owes it while it loads.
     refreshes: u8,
+    told: Told,
+}
+
+/// What the service was last told of a tab beside its document.
+#[derive(Clone, Default, PartialEq)]
+struct Told {
+    /// The number of the open dialog.
+    dialog: Option<u64>,
+    opening: Option<String>,
+    unfinished: bool,
+}
+
+impl Told {
+    fn of(status: &Status) -> Self {
+        Self {
+            dialog: status.dialog.as_ref().map(|(id, _)| *id),
+            opening: status.opening.clone(),
+            unfinished: status.unfinished,
+        }
+    }
 }
 
 /// The workspace's tabs: host tab id (the service's) to Firefox tab.
@@ -330,9 +356,27 @@ impl Session {
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let revision = self.publish(&call.tab, deadline).await?;
-        let failed = result.is_err();
+        // A page that opened a dialog as it loaded is an open tab.
+        let failed = matches!(&result, Err(e) if !matches!(e, EngineError::DialogOpened(_)));
+        // The service reads the answer from the dialogs it was told of, so it
+        // hears of one that is gone already too.
+        if let Err(EngineError::DialogOpened(dialog)) = &result
+            && self
+                .tabs
+                .get(&call.tab)
+                .is_some_and(|tab| tab.told.dialog.is_none())
+        {
+            let dialog = host_dialog(dialog.clone());
+            for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
+                self.sender.event(&call.tab, event).await?;
+            }
+        }
         let (revision, outcome) = match result {
             Ok((result, captured)) => (captured.or(revision).unwrap_or(0), Ok(result)),
+            Err(e @ EngineError::DialogOpen(_)) => {
+                let refused = crate::error(e);
+                return self.sender.refuse(call.id, 0, refused).await;
+            }
             Err(e) => (0, Err(crate::error(e))),
         };
         self.sender.reply(call.id, revision, outcome).await?;
@@ -363,6 +407,7 @@ impl Session {
                     page: page.clone(),
                     seen: None,
                     refreshes: 0,
+                    told: Told::default(),
                 };
                 if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
                     let _ = self.context.close_tab(&old.page).await;
@@ -420,6 +465,16 @@ impl Session {
             HostOp::Press { r#ref, key } => {
                 let key: Chord = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(&page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::AnswerDialog { accept, text } => {
+                // The answer is for the dialog the service was told of, not
+                // for one that replaced it since.
+                let open = ctx.identified_dialog(&page).await?.map(|(id, _)| id);
+                if open != self.tabs[&call.tab].told.dialog {
+                    return Err(EngineError::NoDialog(call.tab.clone()));
+                }
+                ctx.answer_dialog(&page, *accept, text.as_deref()).await?;
                 HostResult::Done
             }
             HostOp::Drive { input, popups } => {
@@ -538,6 +593,7 @@ impl Session {
                 page,
                 seen: None,
                 refreshes: REFRESHES,
+                told: Told::default(),
             };
             self.tabs.insert(name.clone(), tab);
             self.sender.event(&name, HostEvent::Opened).await?;
@@ -563,14 +619,9 @@ impl Session {
         name: &str,
         deadline: tokio::time::Instant,
     ) -> clast_browser_sdk::Result<()> {
+        let read = self.publish_within();
         let Some(tab) = self.tabs.get_mut(name) else {
             return Ok(());
-        };
-        let driving = self.driven.is_some_and(|at| at.elapsed() < DRIVING);
-        let read = if driving {
-            PUBLISH_DRIVEN
-        } else {
-            PUBLISH_WITHIN
         };
         let within = deadline.min(tokio::time::Instant::now() + read);
         // No time left to read: a later poll tries, at no cost to its retries.
@@ -583,17 +634,110 @@ impl Session {
         // the next poll; done only once the service has heard the loaded page.
         self.publish(name, within).await?;
         if let Some(tab) = self.tabs.get_mut(name)
-            && tab.seen.as_ref().is_some_and(|s| s.url != "about:blank")
+            && tab
+                .seen
+                .as_ref()
+                .is_some_and(|s| s.url != "about:blank" && s.title.is_some())
         {
             tab.refreshes = 0;
         }
         Ok(())
     }
 
+    /// Tells the service about each tab that changed without a call.
+    async fn publish_changes(&mut self) -> clast_browser_sdk::Result<()> {
+        let names: Vec<String> = self.tabs.keys().cloned().collect();
+        for name in names {
+            let Some(status) = self.status(&name) else {
+                continue;
+            };
+            let tab = &self.tabs[&name];
+            if tab.told != Told::of(&status)
+                || tab.seen.as_ref().map(|s| s.revision) != Some(status.revision)
+            {
+                let within = tokio::time::Instant::now() + self.publish_within();
+                self.publish(&name, within).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn status(&self, tab: &str) -> Option<Status> {
+        self.context.status(&self.tabs.get(tab)?.page).ok()
+    }
+
     /// Tells the service what changed in `tab` since it last heard: a new
-    /// document, a URL or title, or that Firefox closed it. Returns the
-    /// tab's revision, or `None` when it is gone.
+    /// document, a URL or title, its dialog, what it loads, or that Firefox
+    /// closed it. Returns the tab's revision, or `None` when it is gone.
     async fn publish(
+        &mut self,
+        tab: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<Option<u64>> {
+        // A new document ends the dialog of the one before, so it is told
+        // between the two dialogs.
+        if let Some(open) = self.tabs.get(tab)
+            && open.told.dialog.is_some()
+            && let Some(status) = self.status(tab)
+            && open.told.dialog != Told::of(&status).dialog
+        {
+            self.sender.event(tab, HostEvent::DialogClosed).await?;
+            self.tell(tab, |told| told.dialog = None);
+        }
+        let revision = self.publish_page(tab, deadline).await?;
+        let (Some(open), Some(status)) = (self.tabs.get(tab), self.status(tab)) else {
+            return Ok(revision);
+        };
+        // The rest is about a document the service has not heard of yet.
+        if revision != Some(status.revision) {
+            return Ok(revision);
+        }
+        let (told, now) = (open.told.clone(), Told::of(&status));
+        if told.opening != now.opening {
+            let event = match (&now.opening, told.opening) {
+                (Some(url), _) => HostEvent::NavigationStarted { url: url.clone() },
+                (None, url) => HostEvent::NavigationFailed {
+                    url: url.unwrap_or_default(),
+                },
+            };
+            self.sender.event(tab, event).await?;
+            self.tell(tab, |told| told.opening = now.opening);
+        }
+        if told.unfinished && !now.unfinished {
+            let state = LoadState::Complete;
+            self.sender
+                .event(tab, HostEvent::LoadState { state })
+                .await?;
+            self.tell(tab, |told| told.unfinished = false);
+        }
+        if told.dialog.is_none()
+            && let Some((id, dialog)) = status.dialog
+        {
+            let dialog = host_dialog(dialog);
+            self.sender
+                .event(tab, HostEvent::DialogOpened { dialog })
+                .await?;
+            self.tell(tab, |told| told.dialog = Some(id));
+        }
+        Ok(revision)
+    }
+
+    fn tell(&mut self, tab: &str, told: impl FnOnce(&mut Told)) {
+        if let Some(open) = self.tabs.get_mut(tab) {
+            told(&mut open.told);
+        }
+    }
+
+    /// How long a read of a tab may take that no call waits for.
+    fn publish_within(&self) -> Duration {
+        match self.driven {
+            Some(at) if at.elapsed() < DRIVING => PUBLISH_DRIVEN,
+            _ => PUBLISH_WITHIN,
+        }
+    }
+
+    /// [`Self::publish`] for the tab's document, address and title.
+    async fn publish_page(
         &mut self,
         tab: &str,
         deadline: tokio::time::Instant,
@@ -604,59 +748,97 @@ impl Session {
         // Only the read is bounded: an event cut off mid-write would break
         // the host's line protocol.
         let read = tokio::time::timeout_at(deadline, self.context.tab_info(&open.page)).await;
-        let info = match read {
-            Ok(Ok(info)) => info,
+        let now = match read {
+            Ok(Ok(info)) => Seen {
+                url: info.url,
+                title: Some(info.title),
+                revision: info.revision,
+            },
             Ok(Err(EngineError::UnknownTab(_))) => {
                 self.tabs.remove(tab);
                 self.sender.event(tab, HostEvent::Closed).await?;
                 return Ok(None);
             }
-            // A failing or late read changes nothing the service has heard;
-            // the next call publishes it.
-            Ok(Err(_)) | Err(_) => return Ok(open.seen.as_ref().map(|s| s.revision)),
+            // Without an answer the title waits for a later read; a new
+            // document is told all the same.
+            Ok(Err(_)) | Err(_) => {
+                let told = open.seen.as_ref().map(|s| s.revision);
+                match self.context.status(&open.page) {
+                    Ok(status) if told != Some(status.revision) => {
+                        open.refreshes = REFRESHES;
+                        Seen {
+                            url: status.url,
+                            title: None,
+                            revision: status.revision,
+                        }
+                    }
+                    _ => return Ok(told),
+                }
+            }
         };
+        let unfinished = self
+            .context
+            .status(&open.page)
+            .is_ok_and(|status| status.unfinished);
+        let revision = now.revision;
         let previous = open.seen.take();
-        if previous
-            .as_ref()
-            .is_none_or(|p| p.revision != info.revision)
-        {
+        if previous.as_ref().is_none_or(|p| p.revision != now.revision) {
             let committed = HostEvent::Committed {
-                url: info.url.clone(),
-                revision_hint: info.revision,
+                url: now.url.clone(),
+                revision_hint: now.revision,
                 can_go_back: false,
                 can_go_forward: false,
                 initiator: None,
             };
             self.sender.event(tab, committed).await?;
-            let state = HostEvent::LoadState {
-                state: LoadState::Complete,
+            let state = match unfinished {
+                true => LoadState::Loading,
+                false => LoadState::Complete,
             };
-            self.sender.event(tab, state).await?;
-        } else if previous.as_ref().is_some_and(|p| p.url != info.url) {
+            self.sender
+                .event(tab, HostEvent::LoadState { state })
+                .await?;
+            self.tell(tab, |told| {
+                told.opening = None;
+                told.unfinished = unfinished;
+            });
+        } else if previous.as_ref().is_some_and(|p| p.url != now.url) {
             let moved = HostEvent::UrlChanged {
-                url: info.url.clone(),
+                url: now.url.clone(),
                 can_go_back: None,
                 can_go_forward: None,
             };
             self.sender.event(tab, moved).await?;
         }
-        if previous.as_ref().is_none_or(|p| p.title != info.title) {
+        if let Some(title) = &now.title
+            && previous.as_ref().is_none_or(|p| p.title != now.title)
+        {
             let title = HostEvent::Title {
-                url: info.url.clone(),
-                title: info.title.clone(),
+                url: now.url.clone(),
+                title: title.clone(),
             };
             self.sender.event(tab, title).await?;
         }
         // Recorded once every event is out; a send that failed leaves the
         // tab unrecorded, so the next call sends them all again.
         if let Some(open) = self.tabs.get_mut(tab) {
-            open.seen = Some(Seen {
-                url: info.url,
-                title: info.title,
-                revision: info.revision,
-            });
+            open.seen = Some(now);
         }
-        Ok(Some(info.revision))
+        Ok(Some(revision))
+    }
+}
+
+fn host_dialog(dialog: Dialog) -> HostDialog {
+    HostDialog {
+        kind: match dialog.kind {
+            EngineDialogKind::Alert => DialogKind::Alert,
+            EngineDialogKind::Confirm => DialogKind::Confirm,
+            EngineDialogKind::Prompt => DialogKind::Prompt,
+            EngineDialogKind::BeforeUnload => DialogKind::BeforeUnload,
+        },
+        message: dialog.message,
+        default_prompt: dialog.default_prompt,
+        url: Some(dialog.url),
     }
 }
 
@@ -668,7 +850,6 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::UploadChunk { .. } | HostOp::Upload { .. } | HostOp::UploadDiscard { .. } => {
             Capability::Upload
         }
-        HostOp::AnswerDialog { .. } => Capability::Dialogs,
         HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,
         HostOp::FindAnchor { .. } => Capability::Anchor,

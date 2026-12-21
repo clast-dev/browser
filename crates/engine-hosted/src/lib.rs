@@ -372,6 +372,10 @@ struct Tab {
     /// How many dialogs the host has reported open: a call that finds it
     /// higher on a `dialog_open` answer opened one.
     dialogs_opened: u64,
+    /// The view loads another document that has not replaced its page yet.
+    opening: bool,
+    /// The host said that the page has not finished loading.
+    unfinished: bool,
     /// The host epoch and revision a running pointer gesture placed
     /// its points in: its mouse events go to that document only.
     gesture_document: Option<(u64, u64)>,
@@ -411,6 +415,8 @@ impl Tab {
             dialog: None,
             latest_dialog: None,
             dialogs_opened: 0,
+            opening: false,
+            unfinished: false,
             gesture_document: None,
             pointer_at: None,
             pointer_held: false,
@@ -708,6 +714,7 @@ impl HostedContext {
             tab.reload_owed = true;
             // A dialog of the host before has no page here.
             tab.dialog = None;
+            (tab.opening, tab.unfinished) = (false, false);
             tab.pointer_held &= pointer_hold;
             // `pointer_press` has it released below.
             tab.release_owed = false;
@@ -1744,13 +1751,20 @@ impl HostSession {
                 t.adopt(revision_hint);
                 // A dialog cannot outlive its document.
                 t.dialog = None;
+                (t.opening, t.unfinished) = (false, false);
                 t.can_go_back = can_go_back;
                 t.can_go_forward = can_go_forward;
                 let person = initiator == Some(wire::Initiator::Person);
                 Some(TabEventKind::NavigationCommitted { url, person })
             }
-            H::NavigationStarted { url } => Some(TabEventKind::NavigationStarted { url }),
-            H::NavigationFailed { url } => Some(TabEventKind::NavigationFailed { url }),
+            H::NavigationStarted { url } => {
+                t.opening = true;
+                Some(TabEventKind::NavigationStarted { url })
+            }
+            H::NavigationFailed { url } => {
+                t.opening = false;
+                Some(TabEventKind::NavigationFailed { url })
+            }
             H::UrlChanged {
                 url,
                 can_go_back,
@@ -1765,11 +1779,14 @@ impl HostSession {
                 t.title = title.clone();
                 Some(TabEventKind::TitleChanged { url, title })
             }
-            H::LoadState { state } => Some(TabEventKind::Load(match state {
-                wire::LoadState::Loading => LoadState::Loading,
-                wire::LoadState::Interactive => LoadState::Interactive,
-                wire::LoadState::Complete => LoadState::Complete,
-            })),
+            H::LoadState { state } => {
+                t.unfinished = state != wire::LoadState::Complete;
+                Some(TabEventKind::Load(match state {
+                    wire::LoadState::Loading => LoadState::Loading,
+                    wire::LoadState::Interactive => LoadState::Interactive,
+                    wire::LoadState::Complete => LoadState::Complete,
+                }))
+            }
             H::View { state } => {
                 t.asleep = state == wire::ViewState::Asleep;
                 None
@@ -2256,6 +2273,37 @@ impl Context for HostedContext {
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
         Ok(self.shared.lock().tab(tab)?.dialog.clone())
+    }
+
+    async fn opening(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.shared.lock().tab(tab)?.opening)
+    }
+
+    async fn loading(&self, tab: &TabId) -> Result<bool> {
+        let mut st = self.shared.lock();
+        let t = st.tab(tab)?;
+        Ok(t.opening || t.unfinished)
+    }
+
+    /// Numbered by the dialogs the host has reported.
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
+        let mut st = self.shared.lock();
+        let t = st.tab(tab)?;
+        Ok(t.dialog.clone().map(|dialog| (t.dialogs_opened, dialog)))
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let open = self.identified_dialog(tab).await?;
+        if open.is_none_or(|(now, _)| now != id) {
+            return Err(EngineError::NoDialog(tab.0.clone()));
+        }
+        self.answer_dialog(tab, accept, text).await
     }
 
     /// A sleeping view has no dialog, so it is not woken for one.

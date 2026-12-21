@@ -4,6 +4,8 @@
 //! picker the window shows, and the second click of a double-click, which
 //! Firefox counts only within one action chain.
 
+use std::time::Duration;
+
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
 use serde::Deserialize;
@@ -11,6 +13,10 @@ use serde_json::{Value, json};
 
 use crate::{CALL, FirefoxContext, LOAD, chord_actions, engine, lock};
 
+/// How long a load that cannot start gets to say so.
+const QUICK_FAILURE: Duration = Duration::from_millis(500);
+/// How long a dialog's report waits for the page to let its popups open.
+const DISARM_WITHIN: Duration = Duration::from_millis(250);
 /// How far the pointer may move during a press that still counts as a click.
 const CLICK_SLOP: f64 = 4.0;
 
@@ -85,7 +91,7 @@ const SWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
 })()";
 
-const UNSWALLOW: &str = "(() => {
+pub(crate) const UNSWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
 })()";
 
@@ -107,7 +113,48 @@ impl FirefoxContext {
         input: &DriveInput,
         popups: bool,
     ) -> Result<Driven> {
+        use DriveInput as D;
         let context = &self.context(tab)?;
+        // As for a Chromium tab, input to a page that is being replaced is
+        // dropped; a release still lets go of the button.
+        let kept = matches!(
+            input,
+            D::Up { .. }
+                | D::Back
+                | D::Forward
+                | D::Navigate(_)
+                | D::Reload
+                | D::Stop
+                | D::Scale(_)
+        );
+        if !kept && self.status(tab)?.opening.is_some() {
+            return Ok(match input {
+                D::Move { pressed: false, .. } => Driven::Text("default".into()),
+                D::Copy { .. } => Driven::Text(String::new()),
+                _ => Driven::Done,
+            });
+        }
+        let sent = self.page(context, |page| page.sent)?;
+        let driven = self
+            .unless_dialog(context, self.send_input(context, input, popups))
+            .await;
+        let Err(EngineError::DialogOpened(dialog)) = driven else {
+            return driven;
+        };
+        if popups {
+            // Not waited for: the page may not answer.
+            let disarm = self.read::<Value>(context, popup::DISARM);
+            let _ = tokio::time::timeout(DISARM_WITHIN, disarm).await;
+        }
+        // The page's own dialog came before the release was sent, so the
+        // button is still down.
+        if matches!(input, D::Up { .. }) && self.page(context, |page| page.sent)? == sent {
+            return Err(EngineError::DialogOpen(dialog));
+        }
+        Err(EngineError::DialogOpened(dialog))
+    }
+
+    async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
         match input {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
@@ -120,9 +167,11 @@ impl FirefoxContext {
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
                 self.set_pressed(context, None);
+                self.set_swallowing(context, true);
                 self.each_document(context, SWALLOW).await;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 self.each_document(context, UNSWALLOW).await;
+                self.set_swallowing(context, false);
                 released?;
             }
             DriveInput::Up { at, count } => {
@@ -233,7 +282,15 @@ impl FirefoxContext {
                 let params = json!({ "context": context, "wait": "none" });
                 self.load("browsingContext.reload", params).await?;
             }
-            DriveInput::Stop => self.read(context, "window.stop()").await?,
+            DriveInput::Stop => {
+                self.read::<Value>(context, "window.stop()").await?;
+                // Firefox does not report the end of what it stopped.
+                if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+                    page.opening = None;
+                    page.unfinished = false;
+                }
+                self.changes.notify_one();
+            }
         }
         Ok(Driven::Done)
     }
@@ -273,6 +330,14 @@ impl FirefoxContext {
         std::mem::replace(&mut page.pressed, at)
     }
 
+    /// Notes whether the page's clicks are swallowed; answers what was noted.
+    pub(crate) fn set_swallowing(&self, context: &str, on: bool) -> bool {
+        lock(&self.tabs)
+            .0
+            .get_mut(context)
+            .is_some_and(|page| std::mem::replace(&mut page.swallowing, on))
+    }
+
     /// The whole pixels to scroll by, all BiDi takes; the rest is kept for
     /// the next scroll, as a touchpad sends many small ones.
     fn whole_pixels(&self, context: &str, delta: [f64; 2]) -> [i64; 2] {
@@ -291,6 +356,9 @@ impl FirefoxContext {
         let id = format!("person-{device}");
         let source = json!({ "type": device, "id": id, "actions": actions });
         let params = json!({ "context": context, "actions": [source] });
+        if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+            page.sent += 1;
+        }
         self.call("input.performActions", params, CALL).await?;
         Ok(())
     }
@@ -316,7 +384,7 @@ impl FirefoxContext {
     /// Runs `script` in the tab's document and those of its frames: a click
     /// in a frame reaches no listener outside it. One that cannot run it, as
     /// it is being replaced, has no click to handle.
-    async fn each_document(&self, context: &str, script: &str) {
+    pub(crate) async fn each_document(&self, context: &str, script: &str) {
         for document in self.documents(context) {
             let _ = self.read::<Value>(&document, script).await;
         }
@@ -347,7 +415,7 @@ impl FirefoxContext {
     /// The browsing contexts of the tab and of its frames.
     fn documents(&self, context: &str) -> Vec<String> {
         let tabs = lock(&self.tabs);
-        let frames = tabs.1.iter().filter(|(_, top)| *top == context);
+        let frames = tabs.1.iter().filter(|(_, frame)| frame.top == context);
         std::iter::once(context.to_owned())
             .chain(frames.map(|(frame, _)| frame.clone()))
             .collect()
@@ -366,21 +434,26 @@ impl FirefoxContext {
 
     async fn traverse(&self, context: &str, delta: i64) -> Result<()> {
         let params = json!({ "context": context, "delta": delta });
-        match self
-            .call("browsingContext.traverseHistory", params, LOAD)
-            .await
-        {
-            Err(EngineError::Engine(why)) if why.starts_with("no such history entry") => {
+        match self.load("browsingContext.traverseHistory", params).await {
+            Err(EngineError::NavigationFailed(why)) if why.starts_with("no such history entry") => {
                 Err(EngineError::NavigationFailed("no history entry".into()))
             }
-            result => result.map(drop),
+            result => result,
         }
     }
 
+    /// Starts a load. Firefox answers once the server has, which may take
+    /// long: waited for only as long as a failure to start takes.
     async fn load(&self, method: &str, params: Value) -> Result<()> {
-        match self.call(method, params, LOAD).await {
-            Err(EngineError::Engine(why)) => Err(EngineError::NavigationFailed(why)),
-            result => result.map(drop),
+        let started = self.call(method, params, LOAD);
+        match tokio::time::timeout(QUICK_FAILURE, started).await {
+            // A 204, a download or a newer load: the page stays, as in a
+            // browser.
+            Ok(Err(EngineError::Engine(why))) if !why.contains("NS_BINDING_ABORTED") => {
+                Err(EngineError::NavigationFailed(why))
+            }
+            Ok(Err(EngineError::Engine(_))) | Err(_) => Ok(()),
+            Ok(result) => result.map(drop),
         }
     }
 
