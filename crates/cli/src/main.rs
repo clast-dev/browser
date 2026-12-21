@@ -638,7 +638,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             };
             joined.ok_or_else(|| {
                 Error::Protocol(
-                    "set CLAST_BROWSER_TOKEN first (eval \"$(clast-browser workspace)\"), or open the Clast Browser window to join it".into(),
+                    if cfg!(windows) {
+                        "set CLAST_BROWSER_TOKEN first; in PowerShell: $env:CLAST_BROWSER_TOKEN = (clast-browser workspace) -replace '.*='"
+                    } else {
+                        "set CLAST_BROWSER_TOKEN first (eval \"$(clast-browser workspace)\"), or open the Clast Browser window to join it"
+                    }
+                    .into(),
                 )
             })?
         }
@@ -1209,7 +1214,7 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
             "config_invalid: {key}: unknown key"
         )));
     }
-    let shown = if std::os::unix::net::UnixStream::connect(&endpoint.socket).is_ok() {
+    let shown = if clast_browser_os::local::answers(&endpoint.socket) {
         endpoint.settings().await?
     } else {
         let file = settings::File::read(state_dir?).map_err(|e| failed(&e))?;

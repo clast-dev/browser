@@ -5845,13 +5845,13 @@ fn engine(e: CdpError) -> EngineError {
 /// Writes a new file only this user can read, whole or not at all: it is
 /// written beside `path` and renamed into place.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use clast_browser_os::files::Private as _;
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let partial = path.with_extension("partial");
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private()
         .open(&partial)
         .and_then(|mut f| f.write_all(bytes))
         .and_then(|()| std::fs::rename(&partial, path));
@@ -5892,6 +5892,10 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| EngineError::Engine(format!("CDP reply without {key}")))
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/file_url.rs"]
+mod file_url;
 
 #[cfg(test)]
 mod tests {
@@ -6332,10 +6336,7 @@ mod tests {
     async fn an_element_screenshot_at_device_scale_2_maps_to_css_points() {
         let (_chromium, context) = launched().await;
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/pointer.html");
-        let url = format!(
-            "file://{}",
-            std::fs::canonicalize(fixture).unwrap().display()
-        );
+        let url = file_url::file_url(fixture);
         let tab = context.open_tab(Some(&url)).await.unwrap();
         let session = context.tab(&tab).await.unwrap().session.clone();
         let metrics =

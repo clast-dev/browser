@@ -141,7 +141,7 @@ async fn workspace_engine_flag_and_environment_override_the_saved_default() {
         },
     );
     std::fs::write(state.join("owner-token"), owner).unwrap();
-    let listener = tokio::net::UnixListener::bind(state.join("browser.sock")).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(state.join("browser.sock")).unwrap();
     tokio::spawn(service.serve(listener));
 
     let command = |engine: Option<&str>| {
@@ -242,7 +242,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
     std::fs::write(state.join("owner-token"), owner).unwrap();
-    let listener = tokio::net::UnixListener::bind(state.join("browser.sock")).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(state.join("browser.sock")).unwrap();
     tokio::spawn(service.serve(listener));
 
     let (code, out, err) = run(state, &["config", "list"]).await;

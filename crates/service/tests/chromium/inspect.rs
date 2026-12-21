@@ -35,7 +35,10 @@ impl Service {
             .unwrap();
         // The first run downloads the pinned Chromium.
         let deadline = Instant::now() + Duration::from_secs(600);
-        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        while clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_err()
+        {
             assert!(Instant::now() < deadline, "clast-browserd did not start");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -52,11 +55,8 @@ impl Service {
 }
 
 impl Drop for Service {
-    /// SIGTERM, so that the service stops Chromium.
     fn drop(&mut self) {
-        let pid = self.child.id().to_string();
-        let _ = Command::new("kill").arg(pid).status();
-        let _ = self.child.wait();
+        crate::processes::stop(&mut self.child);
     }
 }
 
@@ -68,8 +68,7 @@ async fn inspect(c: &mut Client, tab: &Tab, selector: &str) -> Inspected {
 
 fn fixture() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/inspect.html");
-    let path = std::fs::canonicalize(path).unwrap();
-    format!("file://{}", path.display())
+    crate::file_url::file_url(path)
 }
 
 #[tokio::test]

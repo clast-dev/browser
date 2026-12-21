@@ -8,13 +8,15 @@ use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use clast_browser_os::local::Listener;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 use tokio::time::{Instant, sleep};
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/processes.rs"]
+mod processes;
 #[path = "../../../tests/support/service_state.rs"]
 mod service_state;
 use service_state::StateDir;
@@ -51,7 +53,9 @@ fn text(out: &Output) -> String {
 }
 
 async fn answers(socket: &Path) -> bool {
-    tokio::net::UnixStream::connect(socket).await.is_ok()
+    clast_browser_os::local::Stream::connect(socket)
+        .await
+        .is_ok()
 }
 
 async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
@@ -75,12 +79,10 @@ async fn exits_unused(state: &Path) {
     wait_for("the socket to close", async || !answers(&socket).await).await;
 }
 
-/// Stops any daemon serving `state`, for tests whose sessions keep it up.
-fn stop_daemons(state: &Path) {
-    let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "--"])
-        .arg(format!("--state-dir {}", state.display()))
-        .status();
+fn log(state: &Path) -> String {
+    let log = std::fs::read_to_string(state.join("service.log")).unwrap_or_default();
+    let service = clast_browser_sdk::exe_build(&build::build_daemon());
+    format!("the daemon's file is build {service:?}; service.log:\n{log}")
 }
 
 /// The starts the clients logged, by how (`setsid`, `systemd user unit`).
@@ -120,7 +122,10 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     let state = dir.path();
     let socket = state.join("browser.sock");
     // A dead daemon's socket file: present, with no listener.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    #[cfg(unix)]
+    drop(Listener::bind(&socket).unwrap());
+    #[cfg(windows)]
+    std::fs::write(&socket, "").unwrap();
     // A process that another test starts right now can inherit the listener
     // and hold it until it exits.
     wait_for("the dead socket to close", async || !answers(&socket).await).await;
@@ -129,11 +134,16 @@ async fn a_cli_call_starts_the_service_over_a_stale_socket_and_it_exits_when_unu
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));
     assert!(answers(&socket).await, "the service keeps running");
-    assert_eq!(starts(state, ""), 1);
+    assert_eq!(starts(state, ""), 1, "{}", log(state));
 
     let out = run(state, &daemon, &["sessions", "list"]).await;
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(starts(state, ""), 1, "the running service is reused");
+    assert_eq!(
+        starts(state, ""),
+        1,
+        "the running service is reused: {}",
+        log(state)
+    );
 
     // No session and no client: it exits after `service.exit_idle_after`.
     exits_unused(state).await;
@@ -171,8 +181,14 @@ async fn simultaneous_starts_give_one_service() {
     for out in futures_join(runs).await {
         assert!(out.status.success(), "{}", text(&out));
     }
-    assert_eq!(starts(state, ""), 1, "exactly one client started it");
-    stop_daemons(state);
+    assert_eq!(
+        starts(state, ""),
+        1,
+        "exactly one client started it: {}",
+        log(state)
+    );
+    // Its sessions, or a client just gone, keep it up.
+    processes::stop_services(state);
 }
 
 async fn futures_join<F: Future<Output = std::io::Result<Output>> + Send + 'static>(
@@ -190,7 +206,7 @@ async fn futures_join<F: Future<Output = std::io::Result<Output>> + Send + 'stat
 /// `stop` with `stop` (then goes away), recording every message.
 fn old_service(socket: &Path, status: Value, stop: Value) -> Arc<Mutex<Vec<Value>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let listener = UnixListener::bind(socket).unwrap();
+    let listener = Listener::bind(socket).unwrap();
     let (log, socket) = (seen.clone(), socket.to_owned());
     tokio::spawn(async move {
         loop {
@@ -285,7 +301,7 @@ async fn an_old_service_without_sessions_is_replaced() {
         .cloned()
         .expect("asked the old service to stop");
     assert_eq!(stop["token"], "old-owner");
-    assert_eq!(starts(state, ""), 1, "started its own");
+    assert_eq!(starts(state, ""), 1, "started its own: {}", log(state));
     exits_unused(state).await;
 }
 
@@ -412,5 +428,6 @@ async fn the_service_outlives_the_agent_scope_that_started_it() {
         "the other agent's session is still there: {}",
         text(&out)
     );
-    stop_daemons(state);
+    // Its sessions, or a client just gone, keep it up.
+    processes::stop_services(state);
 }

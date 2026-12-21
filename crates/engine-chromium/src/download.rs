@@ -4,7 +4,7 @@
 //! `clast-browserd --update` installs a newer one from a signed release
 //! manifest (`release.rs`). Bump the version, its date and every hash together.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,7 +19,7 @@ pub const CHROME_VERSION: &str = "157.0.8103.78";
 const CHROME_RELEASED_AT: u64 = 1_794_787_200;
 
 /// (Chrome for Testing platform, SHA-256 of its chrome-headless-shell zip).
-const PINNED: [(&str, &str); 4] = [
+const PINNED: [(&str, &str); 5] = [
     (
         "linux64",
         "f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a",
@@ -36,7 +36,18 @@ const PINNED: [(&str, &str); 4] = [
         "mac-x64",
         "f1a6a9561eaf1f409849538de663695d36d72fbf1ebca4d42e47c7b5f2a157f3",
     ),
+    (
+        "win64",
+        "2138c1583d25d6f3abec5269943b2f430207d87a539895aa9e90cc4697ec0e1f",
+    ),
 ];
+
+/// The browser in a build's directory.
+const EXECUTABLE: &str = if cfg!(windows) {
+    "chrome-headless-shell.exe"
+} else {
+    "chrome-headless-shell"
+};
 
 /// The verified release `--update` last installed for this platform, cached
 /// as the base64 signature on the first line and the manifest's exact bytes
@@ -57,6 +68,7 @@ fn platform() -> io::Result<&'static str> {
         ("linux", "aarch64") => Ok("linux-arm64"),
         ("macos", "aarch64") => Ok("mac-arm64"),
         ("macos", "x86_64") => Ok("mac-x64"),
+        ("windows", "x86_64") => Ok("win64"),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no chrome-headless-shell build for this platform",
@@ -85,6 +97,10 @@ pub fn default_cache_dir() -> PathBuf {
     }
     let base = match std::env::var_os("XDG_CACHE_HOME") {
         Some(x) => PathBuf::from(x),
+        None if cfg!(windows) => {
+            let local = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into());
+            return PathBuf::from(local).join("clast-browser\\cache");
+        }
         None => {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()));
             if cfg!(target_os = "macos") {
@@ -294,7 +310,8 @@ fn apply_update(
     // One update at a time per cache, so two runs cannot both pass the
     // version check and leave the older release recorded last.
     fs::create_dir_all(cache_dir)?;
-    let _lock = flock(&cache_dir.join("update.lock"), libc::LOCK_EX)?;
+    let update = open_lock(&cache_dir.join("update.lock"))?;
+    update.lock()?;
     let current = current_release(cache_dir, keys);
     if release::version_key(&offered.version) <= release::version_key(&current.version) {
         // Retries builds an earlier prune skipped while they were in use.
@@ -325,25 +342,14 @@ fn invalid_data(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Takes the `flock` operation (`LOCK_SH` or `LOCK_EX`, optionally with
-/// `LOCK_NB`) on `path`, held until the returned file is dropped. `None`
-/// when a non-blocking lock is held elsewhere.
-fn flock(path: &Path, operation: libc::c_int) -> io::Result<Option<File>> {
-    use std::os::fd::AsRawFd;
-    let file = fs::OpenOptions::new()
+/// The lock file `path`, created when missing. A lock taken on it is held
+/// until the file is dropped.
+fn open_lock(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
-    // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-        let e = io::Error::last_os_error();
-        return match e.kind() {
-            io::ErrorKind::WouldBlock => Ok(None),
-            _ => Err(e),
-        };
-    }
-    Ok(Some(file))
+        .open(path)
 }
 
 /// The lock a process running from `install_dir` holds shared. It is never
@@ -359,17 +365,15 @@ fn in_use_path(install_dir: &Path) -> PathBuf {
 /// this process cannot write, opens an existing lock read-only, or goes
 /// without one: such a cache cannot be pruned by this user either.
 fn lock_in_use(install_dir: &Path) -> io::Result<Option<File>> {
-    use std::os::fd::AsRawFd;
     let path = in_use_path(install_dir);
-    let file = match flock(&path, libc::LOCK_SH) {
-        Err(e) if is_read_only(&e) => File::open(&path),
-        locked => return locked,
+    let file = match open_lock(&path) {
+        Err(e) if is_read_only(&e) => match File::open(&path) {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        },
+        opened => opened?,
     };
-    let Ok(file) = file else { return Ok(None) };
-    // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    file.lock_shared()?;
     Ok(Some(file))
 }
 
@@ -408,7 +412,7 @@ fn prune(cache_dir: &Path, current: &str) {
         // symlink is not followed).
         let unpacked = dir
             .join(format!("chrome-headless-shell-{platform}"))
-            .join("chrome-headless-shell");
+            .join(EXECUTABLE);
         if version == CHROME_VERSION
             || version == current
             || !entry.file_type().is_ok_and(|t| t.is_dir())
@@ -416,12 +420,12 @@ fn prune(cache_dir: &Path, current: &str) {
         {
             continue;
         }
-        let removed =
-            flock(&in_use_path(&dir), libc::LOCK_EX | libc::LOCK_NB).and_then(|held| match held {
-                // In use by a running process; a later update retries it.
-                None => Ok(()),
-                Some(_held) => fs::remove_dir_all(&dir),
-            });
+        let removed = open_lock(&in_use_path(&dir)).and_then(|lock| match lock.try_lock() {
+            Ok(()) => fs::remove_dir_all(&dir),
+            // In use by a running process; a later update retries it.
+            Err(TryLockError::WouldBlock) => Ok(()),
+            Err(TryLockError::Error(e)) => Err(e),
+        });
         if let Err(e) = removed {
             eprintln!("warning: could not remove {}: {e}", dir.display());
         }
@@ -447,7 +451,7 @@ fn platform_build<'r>(
     ));
     let exe = install
         .join(format!("chrome-headless-shell-{platform}"))
-        .join("chrome-headless-shell");
+        .join(EXECUTABLE);
     Ok((build, install, exe))
 }
 
@@ -568,7 +572,7 @@ mod tests {
         let platform = platform().unwrap();
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         zip.start_file(
-            format!("chrome-headless-shell-{platform}/chrome-headless-shell"),
+            format!("chrome-headless-shell-{platform}/{EXECUTABLE}"),
             zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored),
         )
@@ -742,7 +746,7 @@ mod tests {
         // the warning is returned for printing, not raised as an error.
         let (held, warning) = ensure(cache.path(), &keys, &offline, now_unix()).unwrap();
         assert!(held.exe.ends_with(format!(
-            "chrome-headless-shell-999.0.0.1-{0}/chrome-headless-shell-{0}/chrome-headless-shell",
+            "chrome-headless-shell-999.0.0.1-{0}/chrome-headless-shell-{0}/{EXECUTABLE}",
             platform().unwrap()
         )));
         let warning = warning.expect("past the update window");
@@ -883,15 +887,10 @@ mod tests {
         update_to(cache.path(), "999.0.0.2");
         assert!(!dir.exists());
 
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock on a file descriptor this test owns.
-        assert_eq!(
-            unsafe { libc::flock(opened_early.as_raw_fd(), libc::LOCK_SH) },
-            0
-        );
+        opened_early.lock_shared().unwrap();
         let unpacked = dir.join(format!("chrome-headless-shell-{platform}"));
         fs::create_dir_all(&unpacked).unwrap();
-        fs::write(unpacked.join("chrome-headless-shell"), "#!/bin/sh\n").unwrap();
+        fs::write(unpacked.join(EXECUTABLE), "#!/bin/sh\n").unwrap();
 
         update_to(cache.path(), "999.0.0.2");
         assert!(dir.is_dir(), "pruned while in use");

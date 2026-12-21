@@ -6,10 +6,15 @@ pub struct StateDir(tempfile::TempDir);
 impl StateDir {
     /// In `/tmp`: Unix socket paths are short, and TMPDIR can be long.
     pub fn new(prefix: &str) -> Self {
+        let root = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            "/tmp".into()
+        };
         Self(
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in("/tmp")
+                .tempdir_in(root)
                 .unwrap(),
         )
     }
@@ -19,6 +24,7 @@ impl StateDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StateDir {
     fn drop(&mut self) {
         let plist = self.path().join("launchd.plist");

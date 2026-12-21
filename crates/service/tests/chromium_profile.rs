@@ -1,5 +1,8 @@
 //! Chromium profile lifetime and storage through the public SDK.
 
+#[path = "../../../tests/support/processes.rs"]
+mod processes;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -32,7 +35,7 @@ impl Service {
             state,
         };
         let deadline = Instant::now() + Duration::from_secs(600);
-        while tokio::net::UnixStream::connect(&service.socket)
+        while clast_browser_os::local::Stream::connect(&service.socket)
             .await
             .is_err()
         {
@@ -61,38 +64,18 @@ impl Service {
     }
 
     fn browsers(&self) -> Vec<u32> {
-        let ps = Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,comm="])
-            .output()
-            .unwrap();
-        assert!(ps.status.success());
         let service = self.child.id();
-        String::from_utf8_lossy(&ps.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let pid: u32 = fields.next()?.parse().ok()?;
-                let parent: u32 = fields.next()?.parse().ok()?;
-                (parent == service && fields.next()?.contains("chrome-headless")).then_some(pid)
-            })
+        processes::all()
+            .into_iter()
+            .filter(|p| p.ppid == service && p.command.contains("chrome-headless"))
+            .map(|p| p.pid)
             .collect()
     }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        processes::stop(&mut self.child);
     }
 }
 
@@ -193,12 +176,7 @@ async fn chromium_profile_is_removed_after_ending_a_session() {
     let [pid] = service.browsers()[..] else {
         panic!("expected one Chromium process");
     };
-    let args = Command::new("ps")
-        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    assert!(args.status.success());
-    let args = String::from_utf8(args.stdout).unwrap();
+    let args = processes::command(pid);
     let (_, args) = args.split_once("--user-data-dir=").unwrap();
     let (path, _) = args.split_once(" --").unwrap();
     let profile = Path::new(path);

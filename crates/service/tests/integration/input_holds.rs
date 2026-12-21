@@ -30,7 +30,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let log = KeyLog::default();
     let (service, owner) = Service::new(LoggingEngine(log.clone()), dir.path().join("files"));
     service.set_auto_allow_join(false);

@@ -4,7 +4,7 @@
 #   scripts/licenses.sh check     cargo deny check licenses advisories (deny.toml)
 #   scripts/licenses.sh notices   render target/THIRD-PARTY-NOTICES.md (about.toml)
 #
-# Both resolve the Linux and macOS dependency graphs, so a Linux runner also
+# Both resolve the Linux, macOS and Windows dependency graphs, so a Linux runner also
 # checks the macOS-only shell crates. Tools are pinned release binaries,
 # verified by SHA-256 and cached in target/tools.
 set -euo pipefail

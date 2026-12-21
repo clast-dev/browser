@@ -715,6 +715,12 @@ impl Drop for Hold<'_> {
 /// one even a thread's own time includes what other guests took.
 #[cfg(test)]
 pub(crate) fn cost_ratio(mut a: impl FnMut(), mut b: impl FnMut()) -> f64 {
+    // Windows counts a thread's time in steps of 16 ms, too coarse here.
+    #[cfg(windows)]
+    let begun = std::time::Instant::now();
+    #[cfg(windows)]
+    let used = || begun.elapsed().as_secs_f64();
+    #[cfg(unix)]
     let used = || {
         let mut t = libc::timespec {
             tv_sec: 0,

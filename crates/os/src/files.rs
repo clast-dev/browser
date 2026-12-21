@@ -1,0 +1,156 @@
+//! Files and directories only this user can open.
+//!
+//! Unix sets the mode of each file and directory. On Windows a file takes
+//! the access list of its directory, so [`create_private_dir`] is what keeps
+//! a file private, and it refuses a directory other accounts can open.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+pub trait Private {
+    /// A file this creates is only this user's: mode 0600 on Unix. On
+    /// Windows it must be in a [`create_private_dir`] directory.
+    fn private(&mut self) -> &mut Self;
+    /// Opens `path`, refusing a symlink there.
+    fn open_no_follow(&mut self, path: &Path) -> io::Result<File>;
+}
+
+#[cfg(unix)]
+impl Private for OpenOptions {
+    fn private(&mut self) -> &mut Self {
+        std::os::unix::fs::OpenOptionsExt::mode(self, 0o600)
+    }
+
+    fn open_no_follow(&mut self, path: &Path) -> io::Result<File> {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(self, libc::O_NOFOLLOW).open(path)
+    }
+}
+
+/// Creates `dir` and its missing parents, mode 0700.
+#[cfg(unix)]
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .recursive(true)
+        .create(dir)
+}
+
+/// Call before writing a secret to a new [`Private::private`] file. Unix set
+/// its mode as it was made. Windows gave it the access list of whatever
+/// directory the path named then, which this checks on the open file.
+#[cfg(unix)]
+pub fn check_private(_: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether `dir` is a real directory this user owns, not a symlink to one.
+#[cfg(unix)]
+pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    Ok(meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == user)
+}
+
+#[cfg(windows)]
+impl Private for OpenOptions {
+    fn private(&mut self) -> &mut Self {
+        self
+    }
+
+    fn open_no_follow(&mut self, path: &Path) -> io::Result<File> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Opens a link itself instead of its target.
+        let file =
+            std::os::windows::fs::OpenOptionsExt::custom_flags(self, FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+        if file.metadata()?.is_symlink() {
+            return Err(io::Error::other(format!("{} is a link", path.display())));
+        }
+        Ok(file)
+    }
+}
+
+/// Creates `dir` with an access list for this user, administrators and the
+/// system, and its missing parents. Refuses a directory that another account
+/// can open: one that was there, or any on a file system without access lists,
+/// such as FAT.
+#[cfg(windows)]
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match crate::security::create_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        created => created?,
+    }
+    refuse(crate::security::stranger(dir)?, &dir.display().to_string())
+}
+
+#[cfg(windows)]
+pub fn check_private(file: &File) -> io::Result<()> {
+    refuse(crate::security::stranger_to(file)?, "the new file")
+}
+
+#[cfg(windows)]
+fn refuse(stranger: Option<String>, what: &str) -> io::Result<()> {
+    let Some(who) = stranger else { return Ok(()) };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{what} is open to another account ({who}); use a directory only you can open"),
+    ))
+}
+
+/// Whether `dir` is a real directory only this user can open, not a link.
+#[cfg(windows)]
+pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
+    let real = std::fs::symlink_metadata(dir)?.is_dir();
+    Ok(real && crate::security::stranger(dir)?.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_dir_is_made_once_and_is_ours() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a").join("b");
+        create_private_dir(&dir).unwrap();
+        create_private_dir(&dir).unwrap();
+        assert!(is_own_dir(&dir).unwrap());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).private();
+        options.open_no_follow(&dir.join("file")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&dir.join("file"))), (0o700, 0o600));
+        }
+    }
+
+    /// `S-1-1-0` is everyone.
+    #[cfg(windows)]
+    #[test]
+    fn a_dir_open_to_everyone_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = create_private_dir(&dir).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(refused.to_string().contains("S-1-1-0"), "{refused}");
+        assert!(!is_own_dir(&dir).unwrap());
+        let open = File::create(dir.join("secret")).unwrap();
+        assert!(check_private(&open).is_err());
+        let private = root.path().join("private");
+        create_private_dir(&private).unwrap();
+        check_private(&File::create(private.join("secret")).unwrap()).unwrap();
+    }
+}

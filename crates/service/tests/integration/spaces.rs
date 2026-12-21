@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{Engine, fake::FakeEngine};
+use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
     Client, ErrorCode, Event, JoinGrant, JoinScope, ProfileHost, SessionInfo, SessionState,
@@ -16,7 +17,6 @@ use clast_browser_sdk::{
 };
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -41,7 +41,7 @@ impl Drop for Daemon {
 async fn start(dir: &Path) -> Daemon {
     let socket = dir.join("browser.sock");
     let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = Listener::bind(&socket).unwrap();
     let config = Config {
         files_dir: dir.join("files"),
         max_loaded_tabs: None,
@@ -287,7 +287,7 @@ impl App {
     fn declaring(dir: &Path, stores: Stores, declared: &'static [&'static str]) -> Self {
         let instance = dir.join("browser.shell.sock");
         let _ = std::fs::remove_file(&instance);
-        let listener = UnixListener::bind(instance).unwrap();
+        let listener = Listener::bind(instance).unwrap();
         let socket = dir.join("browser.sock");
         let (handed, forgot) = (Arc::<Mutex<Vec<_>>>::default(), Arc::default());
         let (taken, removed) = (handed.clone(), Arc::clone(&forgot));
@@ -891,7 +891,7 @@ async fn a_space_needs_a_project_and_the_app() {
 
     let other = tempfile::tempdir().unwrap();
     let socket = other.path().join("browser.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = Listener::bind(&socket).unwrap();
     let (service, _) = Service::new(FakeEngine, other.path().join("files"));
     tokio::spawn(service.serve(listener));
     let mut pairing = Client::pair(&socket).await.unwrap();

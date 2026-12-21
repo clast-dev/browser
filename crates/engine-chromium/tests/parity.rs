@@ -4,16 +4,15 @@
 use clast_browser_engine::{Context, Engine, EngineError, PointFrame, Pointer};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
+#[path = "../../../tests/support/file_url.rs"]
+mod file_url;
 #[path = "../../../tests/support/parity.rs"]
 mod parity;
+use file_url::file_url;
 
 fn fixture_url(name: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(name)
-        .canonicalize()
-        .expect("find parity fixture");
-    format!("file://{}", path.display())
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    file_url(fixtures.join(name))
 }
 
 #[tokio::test]

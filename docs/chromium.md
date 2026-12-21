@@ -16,13 +16,15 @@ the hashes. This page records where they come from.
 | Linux aarch64 | `linux-arm64` | `912fbf877e53de34d7b3cca5104f3b95607d41bd35412ccc6cd2a599ff0c0dbf` |
 | macOS arm64   | `mac-arm64`   | `17bf66d53c1b1104dcb641c5b331cd4ac5d200c778f5feed0934a0b92deaf8d6` |
 | macOS x86_64  | `mac-x64`     | `f1a6a9561eaf1f409849538de663695d36d72fbf1ebca4d42e47c7b5f2a157f3` |
+| Windows x86_64 | `win64`      | `2138c1583d25d6f3abec5269943b2f430207d87a539895aa9e90cc4697ec0e1f` |
 
 Chrome for Testing publishes no checksums. The hashes above were computed
-from the downloads on 2026-11-16, and the service refuses a zip that does not
+from the downloads on 2026-11-16 (Windows: 2026-12-21), and the service refuses a zip that does not
 match them.
 
-The download lands in `$XDG_CACHE_HOME/clast-browser` (else `~/.cache/clast-browser`) on Linux and
-`~/Library/Caches/clast-browser` on macOS. `--cache-dir` or
+The download lands in `$XDG_CACHE_HOME/clast-browser` (else `~/.cache/clast-browser`) on Linux,
+`~/Library/Caches/clast-browser` on macOS and
+`%LOCALAPPDATA%\clast-browser\cache` on Windows. `--cache-dir` or
 `CLAST_BROWSER_CACHE` overrides the location. `clast-browser serve --install`
 downloads the build and prints the executable's path.
 
@@ -54,7 +56,7 @@ separate persistent profile.
 
 ## Bumping
 
-1. Pick a Stable version from the index and download the four zips.
+1. Pick a Stable version from the index and download the five zips.
 2. Run `sha256sum *.zip`, then update `CHROME_VERSION` and the hashes in
    `download.rs` and in this table together.
 3. Update `CHROME_RELEASED_AT` to the day that version became Stable.

@@ -2,6 +2,10 @@
 //! reach the page as one gesture, HTML5 drag and drop included, and a
 //! hover reports the cursor the page shows there.
 
+#[path = "../../../tests/support/file_url.rs"]
+mod file_url;
+use file_url::file_url;
+
 use clast_browser_engine::{Area, Context, DriveInput, Driven, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -22,10 +26,7 @@ async fn open() -> (Chromium, ChromiumContext, TabId) {
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/drive-pointer.html"
     );
-    let url = format!(
-        "file://{}",
-        std::fs::canonicalize(fixture).unwrap().display()
-    );
+    let url = file_url(fixture);
     let tab = context.open_tab(Some(&url)).await.unwrap();
     (chromium, context, tab)
 }

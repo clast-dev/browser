@@ -1,11 +1,10 @@
 //! A minimal CDP client over `--remote-debugging-pipe`: Chromium reads
 //! NUL-terminated JSON commands on fd 3 and writes replies and events on fd 4.
+//! On Windows `--remote-debugging-io-pipes` names the two handles instead.
 //! The service holds the only connection; no debugging port is opened.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -438,6 +437,49 @@ const MAX_STDERR: u64 = 8 << 10;
 /// it started can still hold.
 const STDERR_WITHIN: Duration = Duration::from_secs(1);
 
+/// Starts the browser reading commands from `commands` and writing to
+/// `replies`. This process keeps neither end.
+#[cfg(unix)]
+fn spawn_with_pipes(
+    mut cmd: Command,
+    commands: io::PipeReader,
+    replies: io::PipeWriter,
+) -> io::Result<Child> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let (r, w) = (commands.as_raw_fd(), replies.as_raw_fd());
+    // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
+    // exec. Duplicating above 10 first keeps dup2 correct even when a
+    // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
+    unsafe {
+        cmd.pre_exec(move || {
+            let r2 = libc::fcntl(r, libc::F_DUPFD_CLOEXEC, 10);
+            let w2 = libc::fcntl(w, libc::F_DUPFD_CLOEXEC, 10);
+            if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+#[cfg(windows)]
+fn spawn_with_pipes(
+    mut cmd: Command,
+    commands: io::PipeReader,
+    replies: io::PipeWriter,
+) -> io::Result<Child> {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    let (r, w) = (commands.as_raw_handle(), replies.as_raw_handle());
+    cmd.arg(format!(
+        "--remote-debugging-io-pipes={},{}",
+        r as usize, w as usize
+    ));
+    let handles = [commands.as_handle(), replies.as_handle()];
+    clast_browser_os::process::spawn_with(&mut cmd, &handles)
+}
+
 /// The browser process and the one CDP connection to it. Dropping it kills
 /// the process.
 pub struct Browser {
@@ -491,23 +533,7 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let (r, w) = (to_chrome_r.as_raw_fd(), from_chrome_w.as_raw_fd());
-        // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
-        // exec. Duplicating above 10 first keeps dup2 correct even when a
-        // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
-        unsafe {
-            cmd.pre_exec(move || {
-                let r2 = libc::fcntl(r, libc::F_DUPFD_CLOEXEC, 10);
-                let w2 = libc::fcntl(w, libc::F_DUPFD_CLOEXEC, 10);
-                if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn()?;
-        drop(to_chrome_r);
-        drop(from_chrome_w);
+        let mut child = spawn_with_pipes(cmd, to_chrome_r, from_chrome_w)?;
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, _) = broadcast::channel(1024);
@@ -963,13 +989,19 @@ mod tests {
         assert_eq!(launch_failure(""), "browser exited while starting");
     }
 
-    /// `sh` rejects Chromium's arguments on stderr and exits.
+    /// `sh`, and on Windows this test program, rejects Chromium's arguments
+    /// on stderr and exits.
     #[tokio::test]
     async fn a_browser_that_exits_while_starting_says_why() {
         let opts = crate::LaunchOptions::default();
-        let launched = crate::Chromium::launch(Path::new("/bin/sh"), &opts).await;
+        let program = if cfg!(windows) {
+            std::env::current_exe().unwrap()
+        } else {
+            "/bin/sh".into()
+        };
+        let launched = crate::Chromium::launch(&program, &opts).await;
         let Err(clast_browser_engine::EngineError::Crashed(why)) = launched else {
-            panic!("sh is no browser");
+            panic!("{} is no browser", program.display());
         };
         assert!(why.contains("option"), "{why}");
     }

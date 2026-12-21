@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{ProcessStats, SHARED, Stats};
 
+#[cfg(unix)]
 fn cpu_seconds() -> Option<f64> {
     let mut usage = std::mem::MaybeUninit::uninit();
     // SAFETY: getrusage writes one rusage on success.
@@ -15,6 +16,12 @@ fn cpu_seconds() -> Option<f64> {
     let usage = unsafe { usage.assume_init() };
     let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+}
+
+/// Not read on Windows, so its usage shows as unknown.
+#[cfg(windows)]
+fn cpu_seconds() -> Option<f64> {
+    None
 }
 
 pub(super) async fn service() -> ProcessStats {

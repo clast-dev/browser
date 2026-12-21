@@ -26,7 +26,7 @@ impl Drop for Running {
 
 async fn start(state: &Path, toml: &str) -> Running {
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = Config {
         files_dir: state.to_path_buf(),
         max_loaded_tabs: None,

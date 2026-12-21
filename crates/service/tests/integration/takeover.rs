@@ -26,7 +26,7 @@ struct Shared {
 async fn shared() -> Shared {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,

@@ -1,6 +1,7 @@
 //! Agent audit records through the public socket, with a real journal directory.
 
 use std::fs::{self, File, FileTimes};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ impl Drop for Running {
 
 async fn start(state: &std::path::Path, settings: Vec<Setting>) -> Running {
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = Config {
         files_dir: state.to_path_buf(),
         max_loaded_tabs: None,
@@ -256,14 +257,11 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
 
     let dir = state.path().join("journal");
     let file = dir.join(format!("{}-{}.jsonl", days[0].day, days[0].session));
-    assert_eq!(
-        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+    }
     let lines = fs::read_to_string(file).unwrap();
     let answer: serde_json::Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
     assert_eq!(answer["accept"], true);
@@ -437,6 +435,7 @@ async fn the_size_cap_keeps_the_latest_events_in_the_only_day_file() {
     assert_eq!(files.len(), 1);
     let meta = files[0].metadata().unwrap();
     assert!(meta.len() <= 1024);
+    #[cfg(unix)]
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 }
 

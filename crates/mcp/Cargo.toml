@@ -20,8 +20,12 @@ tokio = { workspace = true, features = ["io-std"] }
 [dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
 clast-browser-engine-chromium.workspace = true
+clast-browser-os.workspace = true
 clast-browser-service.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
 
 [lints]
 workspace = true

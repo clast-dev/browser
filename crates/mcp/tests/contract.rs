@@ -89,7 +89,8 @@ async fn browser_with(max_loaded_tabs: Option<usize>) -> Browser {
     };
     let (service, owner) = Service::with_config(Shared(Arc::clone(&chromium)), config);
     std::fs::write(state.path().join("owner-token"), owner).unwrap();
-    let listener = tokio::net::UnixListener::bind(state.path().join("browser.sock")).unwrap();
+    let listener =
+        clast_browser_os::local::Listener::bind(state.path().join("browser.sock")).unwrap();
     tokio::spawn(service.serve(listener));
     Browser { chromium, state }
 }
@@ -281,7 +282,7 @@ impl PairingFixture {
     async fn start_with(settings: Vec<clast_browser_sdk::settings::Setting>) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         let config = Config {
             files_dir: state.path().join("files"),
             max_loaded_tabs: None,
@@ -448,6 +449,10 @@ async fn an_mcp_whose_file_was_updated_asks_only_for_a_restart() {
     let file = std::fs::File::options().write(true).open(&update).unwrap();
     file.set_modified(later).unwrap();
     drop(file);
+    // Windows replaces no file that runs, but moves it.
+    if cfg!(windows) {
+        std::fs::rename(&exe, fixture.state.path().join("running")).unwrap();
+    }
     std::fs::rename(&update, &exe).unwrap();
     let file = clast_browser_sdk::exe_build(&exe).unwrap();
     let file = file.rsplit_once('+').unwrap().1;
@@ -697,7 +702,8 @@ async fn mcp_own_space_mode_works_in_the_projects_space() {
         .service
         .set_webkit_host(app, fixture.socket.clone(), None);
     let instance =
-        tokio::net::UnixListener::bind(fixture.socket.with_extension("shell.sock")).unwrap();
+        clast_browser_os::local::Listener::bind(fixture.socket.with_extension("shell.sock"))
+            .unwrap();
     let mut shown = fixture.hosted(Some("Shell")).await;
     let mut own = Mcp::start_configured(fixture.state.path(), None, Some("own-space")).await;
     let tabs = start_tool(&mut own, "tabs").await;
@@ -731,7 +737,8 @@ async fn mcp_own_space_mode_works_in_the_projects_space() {
 async fn mcp_visible_opens_the_shell_and_waits_for_its_join_prompt() {
     let mut fixture = PairingFixture::start().await;
     let instance =
-        tokio::net::UnixListener::bind(fixture.socket.with_extension("shell.sock")).unwrap();
+        clast_browser_os::local::Listener::bind(fixture.socket.with_extension("shell.sock"))
+            .unwrap();
     let app = fixture.state.path().join("app");
     std::fs::write(&app, "").unwrap();
     fixture
@@ -1491,7 +1498,7 @@ async fn request_site_signin_copies_through_the_profile_host() {
 
     let state = tempfile::tempdir().unwrap();
     let socket = state.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let jars = FakeJars::default();
     jars.refuse("blocked");
     let (service, owner) = Service::new(CookieEngine(jars), state.path().join("files"));
@@ -1586,7 +1593,7 @@ async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
     const PASSWORD: &str = "mcp-password-5e90";
     let state = tempfile::tempdir().unwrap();
     let socket = state.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let logins = FakeLogins::default();
     logins.save("https://example.test", "example.test", "ada", PASSWORD);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), state.path().join("files"));
@@ -3631,7 +3638,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
 async fn note_tools_require_acknowledgement_of_the_current_request() {
     let state = tempfile::tempdir().unwrap();
     let socket = state.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(
         DrivingEngine(Default::default()),
         state.path().join("files"),
@@ -3892,6 +3899,8 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
 
 #[path = "../../../tests/support/build_daemon.rs"]
 mod build;
+#[path = "../../../tests/support/processes.rs"]
+mod processes;
 #[path = "../../../tests/support/service_state.rs"]
 mod service_state;
 
@@ -3910,16 +3919,21 @@ async fn the_first_call_starts_the_service() {
             .env("CLAST_BROWSERD", &daemon);
     })
     .await;
-    assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+    assert!(
+        clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_err()
+    );
     let tabs = mcp.ok("tabs", json!({})).await;
     assert_eq!(tabs, "no open tabs");
-    assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
+    assert!(
+        clast_browser_os::local::Stream::connect(&socket)
+            .await
+            .is_ok()
+    );
     drop(mcp);
     // Its session keeps the service running; stop it for the next test.
-    let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "--"])
-        .arg(format!("--state-dir {}", state.path().display()))
-        .status();
+    processes::stop_services(state.path());
 }
 
 /// Records a two-step workflow through `mcp` on its tab t1 and saves it as

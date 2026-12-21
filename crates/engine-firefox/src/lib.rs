@@ -331,21 +331,13 @@ fn sweep_profiles(dir: &Path) {
             .to_str()
             .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
             .and_then(|n| n.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok());
-        if owner.is_some_and(|pid| pid > 0 && !running(pid)) {
+            .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
+        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
             // Another user's profile, or one already removed, stays an error
             // nobody needs to see.
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-}
-
-/// Whether process `pid` exists. One this user may not signal still exists;
-/// only "no such process" says it is gone.
-fn running(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks that `pid` exists; nothing is sent.
-    let signalled = unsafe { libc::kill(pid, 0) } == 0;
-    signalled || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// No first-run pages, update checks or telemetry. Firefox's remote agent
@@ -1266,15 +1258,17 @@ impl Context for FirefoxContext {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
     /// On a loaded machine Firefox listens long before its startup is done,
     /// and only then answers `session.new`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_session_may_take_longer_than_an_ordinary_call() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();

@@ -27,6 +27,7 @@ use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
     InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
 };
+use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
@@ -51,7 +52,6 @@ use clast_browser_protocol::{
 use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
@@ -1175,7 +1175,7 @@ impl<E: Engine> Service<E> {
         &self,
         token: &str,
         spare: Option<&str>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
+        write: &mut WriteHalf,
     ) -> std::io::Result<()> {
         let grants = self.grants.read().await;
         if !matches!(grants.get(&digest(token)), Some(Grant::Owner)) {
@@ -1564,9 +1564,9 @@ impl<E: Engine> Service<E> {
     async fn stream_events(
         mut events: broadcast::Receiver<Recorded>,
         host: bool,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
+        write: &mut WriteHalf,
     ) -> std::io::Result<()> {
         loop {
             if !ahead.is_empty() {
@@ -1764,9 +1764,9 @@ impl<E: Engine> Service<E> {
         &self,
         conn: u64,
         mut watching: Watching<Ctx<E::Context>>,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
+        write: &mut WriteHalf,
     ) -> std::io::Result<()> {
         if !ahead.is_empty() {
             return Ok(());
@@ -1977,9 +1977,9 @@ impl<E: Engine> Service<E> {
         conn: u64,
         (mut events, reader, ahead, write): (
             broadcast::Receiver<Recorded>,
-            &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+            &mut BufReader<ReadHalf>,
             &mut Vec<u8>,
-            &mut tokio::net::unix::OwnedWriteHalf,
+            &mut WriteHalf,
         ),
     ) -> std::io::Result<()> {
         // The event the last turn waited for, not handled yet.
@@ -2129,7 +2129,7 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+    pub async fn serve(self: Arc<Self>, listener: Listener) -> std::io::Result<()> {
         self.journal.start();
         loop {
             let (stream, _) = listener.accept().await?;
@@ -2152,7 +2152,7 @@ impl<E: Engine> Service<E> {
 
     async fn connection(
         &self,
-        stream: UnixStream,
+        stream: local::Stream,
         handshake: OwnedSemaphorePermit,
     ) -> std::io::Result<()> {
         let peer = identity::peer(&stream);
@@ -2331,11 +2331,7 @@ impl<E: Engine> Service<E> {
         engine: &str,
         declared: &[String],
         handshake: OwnedSemaphorePermit,
-        (mut reader, mut ahead, mut write): (
-            BufReader<tokio::net::unix::OwnedReadHalf>,
-            Vec<u8>,
-            tokio::net::unix::OwnedWriteHalf,
-        ),
+        (mut reader, mut ahead, mut write): (BufReader<ReadHalf>, Vec<u8>, WriteHalf),
     ) -> std::io::Result<()> {
         if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
             let e = format!(
@@ -2479,9 +2475,9 @@ impl<E: Engine> Service<E> {
         grant: &Grant<Ctx<E::Context>>,
         conn: u64,
         agent: Option<JournalAgent>,
-        mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        mut reader: BufReader<ReadHalf>,
         mut ahead: Vec<u8>,
-        mut write: tokio::net::unix::OwnedWriteHalf,
+        mut write: WriteHalf,
     ) -> std::io::Result<()> {
         let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
@@ -6576,9 +6572,9 @@ impl<E: Engine> Service<E> {
     async fn profile_stream(
         &self,
         mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
+        write: &mut WriteHalf,
     ) -> std::io::Result<()> {
         loop {
             while ahead.contains(&b'\n') {
@@ -7340,8 +7336,8 @@ async fn flagged(watch: Option<tokio::sync::watch::Receiver<bool>>) {
 /// forever. Bytes it sends meanwhile are kept, up to [`MAX_LINE`]. False
 /// when the client is gone or sent more than that: the connection ends.
 async fn send_watching(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write: &mut WriteHalf,
+    reader: &mut BufReader<ReadHalf>,
     ahead: &mut Vec<u8>,
     message: &ServerMessage,
 ) -> std::io::Result<bool> {
@@ -7363,7 +7359,7 @@ async fn send_watching(
 }
 
 async fn read_message(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<ReadHalf>,
     ahead: &mut Vec<u8>,
     max: u64,
 ) -> std::io::Result<Option<Result<ClientMessage, String>>> {
@@ -7402,10 +7398,7 @@ fn take_line(buf: &mut Vec<u8>, scanned: &mut usize) -> Option<Vec<u8>> {
     Some(std::mem::replace(buf, rest))
 }
 
-async fn send(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
-    msg: &ServerMessage,
-) -> std::io::Result<()> {
+async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     write.write_all(&line).await
@@ -7525,7 +7518,7 @@ impl Drop for Connected {
 }
 
 async fn reject(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut WriteHalf,
     code: ErrorCode,
     message: impl Into<String>,
 ) -> std::io::Result<()> {
@@ -8954,11 +8947,7 @@ fn capability(op: &Op) -> Option<Capability> {
 /// A fresh path for a `kind` file of `workspace` in `dir` (created 0700).
 /// The engine creates the file itself.
 fn new_file(dir: &Path, kind: Kind, workspace: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    clast_browser_os::files::create_private_dir(dir)?;
     Ok(dir.join(format!(
         "{}-{workspace}-{}.{}",
         kind.prefix(),

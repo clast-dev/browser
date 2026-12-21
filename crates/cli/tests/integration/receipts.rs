@@ -26,7 +26,7 @@ async fn run(socket: &std::path::Path, token: &str, args: &[&str]) -> (i32, Stri
 async fn a_change_with_an_action_id_has_a_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.serve(listener));
     let grant = Client::connect(&socket, &owner)

@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
 use clast_browser_protocol::{
     ClientMessage, HostOutcome, PROTOCOL_VERSION, Role, ServerMessage, monotonic_now_ms,
 };
@@ -34,8 +35,6 @@ pub use clast_browser_protocol::{
     HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex;
 
 use crate::{Error, ErrorBody, Result};
@@ -119,7 +118,7 @@ impl Host {
         engine: &str,
         capabilities: &[&str],
     ) -> Result<(HostCalls, HostSender)> {
-        let (read, writer) = UnixStream::connect(socket).await?.into_split();
+        let (read, writer) = Stream::connect(socket).await?.into_split();
         let mut reader = BufReader::new(read);
         let hello = ClientMessage::HostHello {
             protocol: PROTOCOL_VERSION,
@@ -153,7 +152,7 @@ impl Host {
 
 /// The calls the service forwards to this host.
 pub struct HostCalls {
-    reader: BufReader<OwnedReadHalf>,
+    reader: BufReader<ReadHalf>,
     /// The part of the next line read so far, kept so a cancelled
     /// [`HostCalls::next_call`] loses nothing.
     partial: Vec<u8>,
@@ -208,7 +207,7 @@ impl HostCalls {
 
 /// Answers and events to the service; clone it for each task that has some.
 #[derive(Clone)]
-pub struct HostSender(Arc<Mutex<OwnedWriteHalf>>);
+pub struct HostSender(Arc<Mutex<WriteHalf>>);
 
 impl HostSender {
     /// Answers call `id`. `revision` is the host's revision of the tab's
@@ -334,7 +333,7 @@ mod tests {
     /// message starts on a line of its own.
     #[tokio::test]
     async fn a_cancelled_send_leaves_whole_lines() {
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (ours, theirs) = crate::tests::pair().await;
         let (_read, write) = ours.into_split();
         let sender = HostSender(Arc::new(Mutex::new(write)));
         let big = "x".repeat(4 << 20);

@@ -3,9 +3,9 @@
 //! outlives its agents, the app and this service, so each change is written
 //! at once; only the person's delete removes one.
 
+use clast_browser_os::files::Private as _;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -266,7 +266,7 @@ impl Spaces {
             .create(true)
             .write(true)
             .truncate(true)
-            .mode(0o600)
+            .private()
             .open(&temporary)?;
         file.write_all(&serde_json::to_vec(kept)?)?;
         file.sync_all()?;
@@ -633,6 +633,7 @@ impl<E: Engine> Service<E> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -662,11 +663,11 @@ mod tests {
         let spaces = Spaces::load(dir.path());
         spaces.add(space("/a", "1")).unwrap();
         spaces.add(space("/b", "2")).unwrap();
-        let mode = std::fs::metadata(dir.path().join(FILE))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let file = std::fs::metadata(dir.path().join(FILE)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         spaces.delete("2").unwrap();
         // A save that was under way when the person deleted it.
         spaces.update("2", |s| s.tabs.clear()).unwrap();
@@ -754,9 +755,20 @@ mod tests {
         assert!(std::fs::read_to_string(aside).unwrap().contains("oops"));
 
         std::fs::write(&file, "oops").unwrap();
-        let read_only = std::fs::Permissions::from_mode(0o500);
-        std::fs::set_permissions(dir.path(), read_only).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Windows moves no file that is open without leave to delete it.
+        #[cfg(windows)]
+        let open = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            3,
+        )
+        .open(&file)
+        .unwrap();
         let stuck = Spaces::load(dir.path());
+        #[cfg(windows)]
+        drop(open);
+        #[cfg(unix)]
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root writes to a read-only directory.
         if lock(&stuck.state).unreadable {

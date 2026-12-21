@@ -26,7 +26,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
@@ -183,7 +183,7 @@ async fn a_takeover_or_the_tabs_close_ends_it() {
 async fn an_open_request_keeps_the_session_from_settling() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
@@ -230,7 +230,7 @@ async fn an_open_request_keeps_the_session_from_settling() {
 async fn an_open_request_keeps_the_sessions_tabs_from_freezing() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();

@@ -156,6 +156,7 @@ pub(crate) async fn wait_for_start(
 
 /// SIGTERM, so the host stops Firefox itself; SIGKILL after a grace.
 async fn terminate(child: &mut Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: kill(2) on a process this task has not yet reaped.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
@@ -219,8 +220,8 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         popups: 0,
         driven: None,
     };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("signal handler: {e}"))?;
+    let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
+    let mut terminated = std::pin::pin!(terminated);
     let mut watch = tokio::time::interval(Duration::from_millis(250));
     let mut popups = tokio::time::interval(POPUP_POLL);
     let ended = loop {
@@ -240,7 +241,7 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
             () = session.context.changed() => {
                 session.publish_changes().await.map_err(|e| e.to_string())?;
             }
-            _ = term.recv() => break Ok(()),
+            () = &mut terminated => break Ok(()),
         }
     };
     // Stops Firefox: its process ends with the engine, whose kill task needs

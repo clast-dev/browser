@@ -1,9 +1,9 @@
 //! Owner-readable audit records. Only the allowlisted event reaches the writer.
 
+use clast_browser_os::files::{self, Private as _};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1054,28 +1054,17 @@ impl Store {
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
         let day = utc_day(event.at)?;
-        match fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-        {
-            Ok(()) => {}
-            Err(e) => return Err(e),
-        }
+        files::create_private_dir(&self.dir)?;
         if !fs::symlink_metadata(&self.dir)?.is_dir() {
             return Err(io::Error::other("journal path is not a directory"));
         }
         let path = self.dir.join(format!("{day}-{}.jsonl", event.session));
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let (mut file, new) = match options.create_new(true).open(&path) {
+        options.read(true).append(true).private();
+        let (mut file, new) = match options.create_new(true).open_no_follow(&path) {
             Ok(file) => (file, true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                (options.create_new(false).open(&path)?, false)
+                (options.create_new(false).open_no_follow(&path)?, false)
             }
             Err(e) => return Err(e),
         };
@@ -1219,11 +1208,7 @@ impl DayFile {
     }
 
     fn open(&self) -> io::Result<Option<BufReader<File>>> {
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path)
-        {
+        match OpenOptions::new().read(true).open_no_follow(&self.path) {
             Ok(file) => Ok(Some(BufReader::new(file))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -1252,9 +1237,8 @@ impl DayFile {
         let mut temp = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+            .private()
+            .open_no_follow(&path)?;
         let result = (|| {
             io::copy(&mut reader.take(len), &mut temp)?;
             temp.set_times(fs::FileTimes::new().set_modified(self.modified))?;
@@ -1300,7 +1284,14 @@ fn days(dir: &Path) -> io::Result<Vec<DayFile>> {
         }) else {
             continue;
         };
-        let meta = match entry.metadata() {
+        // On Windows the entry holds the size from before a file that is
+        // still open was written to.
+        let meta = if cfg!(windows) {
+            fs::symlink_metadata(entry.path())
+        } else {
+            entry.metadata()
+        };
+        let meta = match meta {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -1340,9 +1331,13 @@ fn valid_day(day: &str) -> bool {
 fn utc_day(ms: u64) -> io::Result<String> {
     let seconds = (ms / 1000) as libc::time_t;
     let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r initializes calendar on success and uses UTC regardless of TZ.
+    // Both initialize calendar on success and use UTC regardless of TZ.
     let date = unsafe {
-        if libc::gmtime_r(&seconds, calendar.as_mut_ptr()).is_null() {
+        #[cfg(unix)]
+        let failed = libc::gmtime_r(&seconds, calendar.as_mut_ptr()).is_null();
+        #[cfg(windows)]
+        let failed = libc::gmtime_s(calendar.as_mut_ptr(), &seconds) != 0;
+        if failed {
             return Err(io::Error::last_os_error());
         }
         calendar.assume_init()

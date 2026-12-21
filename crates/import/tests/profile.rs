@@ -183,7 +183,13 @@ fn an_exclusive_lock_is_reported_within_seconds() {
 #[test]
 fn a_closed_wal_database_in_an_odd_directory_name_reads() {
     let parent = tempfile::tempdir().unwrap();
-    let dir = parent.path().join("Profile ?1 #2 %3");
+    // Windows allows no question mark in a name.
+    let name = if cfg!(windows) {
+        "Profile 1 #2 %3"
+    } else {
+        "Profile ?1 #2 %3"
+    };
+    let dir = parent.path().join(name);
     std::fs::create_dir(&dir).unwrap();
     let db = cookies_db(&dir, 24);
     db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();

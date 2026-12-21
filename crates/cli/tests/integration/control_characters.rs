@@ -12,7 +12,7 @@ const CLEAR: &str = "\u{1b}[2J\u{1b}[H";
 
 /// Answers every connection on `socket` from `reply`, by the op's name.
 fn serve(socket: &Path, reply: fn(&str) -> Value) {
-    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(socket).unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {

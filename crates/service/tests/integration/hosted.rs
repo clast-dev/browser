@@ -37,7 +37,7 @@ struct Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     Env {
@@ -322,12 +322,16 @@ impl FakeHost {
             tasks: Vec::new(),
         };
         let ids: Ids = Arc::default();
+        let (relayed, mut committed) =
+            tokio::sync::watch::channel(std::collections::HashMap::new());
         let relay = tokio::spawn(relay(
             host.ctx.clone(),
             ids.clone(),
             sender.clone(),
             host.mute.clone(),
+            relayed,
         ));
+        let mute = host.mute.clone();
         let (ctx, log, stall) = (host.ctx.clone(), host.log.clone(), host.stall.clone());
         let (hold, reject) = (host.hold_open.clone(), host.reject_open.clone());
         let pause = host.pause.clone();
@@ -376,6 +380,14 @@ impl FakeHost {
                     remove_anchor.load(Ordering::SeqCst),
                 );
                 let (revision, result) = run(&ctx, &ids, &sender, &call, race, anchor).await;
+                // A view reports a new document before its navigation is
+                // answered; the relay is a task of its own and may lag.
+                let navigates = matches!(call.call, HostOp::Navigate { .. });
+                if navigates && result.is_ok() && !mute.load(Ordering::SeqCst) {
+                    let _ = committed
+                        .wait_for(|tabs| tabs.get(&call.tab).is_some_and(|r| *r >= revision))
+                        .await;
+                }
                 let _ = sender.reply(call.id, revision, result).await;
             }
         });
@@ -568,7 +580,14 @@ async fn run(
 }
 
 /// Reports what the fake context's pages do, as a view's events.
-async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<AtomicBool>) {
+async fn relay(
+    ctx: Arc<FakeContext>,
+    ids: Ids,
+    sender: HostSender,
+    mute: Arc<AtomicBool>,
+    // The revision last reported for each tab.
+    committed: tokio::sync::watch::Sender<std::collections::HashMap<String, u64>>,
+) {
     let mut events = ctx.events().unwrap();
     while let Ok(event) = events.recv().await {
         let service = {
@@ -581,9 +600,11 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
             continue;
         };
         let info = ctx.tab_info(&event.tab).await;
+        let mut revision = None;
         let host_event = match event.kind {
             TabEventKind::NavigationCommitted { url, .. } => {
                 let info = info.unwrap();
+                revision = Some(info.revision);
                 HostEvent::Committed {
                     url,
                     revision_hint: info.revision,
@@ -626,6 +647,11 @@ async fn relay(ctx: Arc<FakeContext>, ids: Ids, sender: HostSender, mute: Arc<At
             _ => continue,
         };
         let _ = sender.event(&tab, host_event).await;
+        if let Some(revision) = revision {
+            committed.send_modify(|tabs| {
+                tabs.insert(tab, revision);
+            });
+        }
     }
 }
 

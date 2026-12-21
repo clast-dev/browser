@@ -17,6 +17,8 @@
 //!   dies with the agent's cgroup.
 //! - macOS: a launchd user agent (`launchctl bootstrap gui/<uid>`), else
 //!   `setsid`.
+//! - Windows: a process without a console, outside the caller's job where
+//!   that job allows it. `<state dir>/service.log` says so.
 //!
 //! A running service of another build is replaced only while it holds no
 //! session and is not newer than the client's; with sessions the client uses
@@ -39,16 +41,17 @@
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
 
 use std::fs::TryLockError;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use clast_browser_os::files::{self, Private as _};
+use clast_browser_os::local::Stream;
+use clast_browser_os::process;
 use clast_browser_protocol::{
     BUILD_ID, ClientMessage, ErrorBody, ErrorCode, PROTOCOL_VERSION, ServerMessage, exe_build,
     older_build,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 use crate::{Error, Result};
 
@@ -148,7 +151,7 @@ fn outdated(status: &Status) -> Error {
 
 /// One `status` round trip.
 pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
-    let stream = match UnixStream::connect(socket).await {
+    let stream = match Stream::connect(socket).await {
         Ok(stream) => stream,
         Err(e)
             if matches!(
@@ -178,7 +181,7 @@ pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
 
 /// Sends `message` and reads one answer; `None` when the service closed
 /// without one or sent something this client cannot read.
-async fn round_trip(stream: UnixStream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
+async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
     let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_string(message).map_err(|e| Error::Protocol(e.to_string()))?;
     line.push('\n');
@@ -317,7 +320,7 @@ pub(crate) async fn request_stop(
     spare: Option<&str>,
 ) -> Result<std::result::Result<String, ErrorBody>> {
     let token = tokio::fs::read_to_string(state_dir.join("owner-token")).await?;
-    let stream = UnixStream::connect(socket).await?;
+    let stream = Stream::connect(socket).await?;
     let message = ClientMessage::Stop {
         token: token.trim().to_owned(),
         spare: spare.map(str::to_owned),
@@ -390,31 +393,19 @@ pub(crate) struct StartLock {
 
 impl StartLock {
     pub(crate) async fn take(state_dir: &Path) -> Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
+        files::create_private_dir(state_dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .mode(0o600)
+            .private()
             .open(state_dir.join("start.lock"))?;
         let deadline = Instant::now() + START_TIMEOUT * 2;
         loop {
-            // SAFETY: flock on a descriptor this function owns.
-            let rc = unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&file),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            };
-            if rc == 0 {
-                return Ok(Self { _file: file });
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(e.into());
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
             if Instant::now() > deadline {
                 return Err(Error::Protocol(
@@ -431,6 +422,17 @@ const SERVICE: &str = "clast-browser";
 
 /// The daemon's name before #928, kept for one release.
 const LEGACY: &str = "clast-browserd";
+
+/// `name`'s file: with `.exe` on Windows.
+fn file_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn is_service(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| {
+        n == SERVICE || (cfg!(windows) && n.eq_ignore_ascii_case(file_name(SERVICE)))
+    })
+}
 
 /// The daemon to start: `CLAST_BROWSERD`, else [`daemon_for`] this
 /// executable.
@@ -452,10 +454,13 @@ pub(crate) fn daemon_path() -> PathBuf {
 /// `clast-browser` may predate `serve`.
 fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
     let candidates = exe.into_iter().flat_map(|exe| {
-        if exe.file_name().is_some_and(|n| n == SERVICE) {
+        if is_service(exe) {
             vec![exe.to_owned()]
         } else {
-            vec![exe.with_file_name(LEGACY), exe.with_file_name(SERVICE)]
+            vec![
+                exe.with_file_name(file_name(LEGACY)),
+                exe.with_file_name(file_name(SERVICE)),
+            ]
         }
     });
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
@@ -464,23 +469,19 @@ fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
     let on_path = |name: &str| {
         path.into_iter()
             .flat_map(std::env::split_paths)
-            .any(|dir| dir.join(name).is_file())
+            .any(|dir| dir.join(file_name(name)).is_file())
     };
     if !on_path(SERVICE) && on_path(LEGACY) {
-        LEGACY.into()
+        file_name(LEGACY).into()
     } else {
-        SERVICE.into()
+        file_name(SERVICE).into()
     }
 }
 
 /// The arguments before the daemon's flags: `serve` for `clast-browser`,
 /// none for a daemon of its own, such as the old `clast-browserd`.
 pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
-    if daemon.file_name().is_some_and(|n| n == SERVICE) {
-        &["serve"]
-    } else {
-        &[]
-    }
+    if is_service(daemon) { &["serve"] } else { &[] }
 }
 
 /// `daemon` as a file: itself when it names a path, else found on `PATH`.
@@ -508,7 +509,9 @@ pub(crate) fn unit_name(state_dir: &Path) -> String {
     format!("clast-browser-{:08x}", hash as u32)
 }
 
-/// The variables the daemon reads, minus the clients' credentials.
+/// The variables the daemon reads, minus the clients' credentials. A child
+/// inherits them; a service manager needs them named.
+#[cfg(unix)]
 pub(crate) fn daemon_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| {
@@ -535,7 +538,7 @@ fn launch(daemon: &Path, socket: &Path, state_dir: &Path) -> Result<()> {
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .mode(0o600)
+        .private()
         .open(state_dir.join(LOG))?;
     match managed(daemon, &args, state_dir) {
         Ok(how) => {
@@ -654,6 +657,7 @@ fn managed(
 }
 
 /// Runs `cmd` to completion; its output is the error when it fails.
+#[cfg(unix)]
 pub(crate) fn run_quietly(
     mut cmd: std::process::Command,
     what: &str,
@@ -669,8 +673,8 @@ pub(crate) fn run_quietly(
     Err(format!("{what}: {}: {}", out.status, err.trim()))
 }
 
-/// The fallback: a child in its own session, so it leaves the caller's
-/// terminal and process group, logging to `<state dir>/service.log`.
+/// The fallback, and the only way on Windows: a child that leaves the
+/// caller's terminal and process group, logging to `<state dir>/service.log`.
 fn detached(
     daemon: &Path,
     args: &[&std::ffi::OsStr],
@@ -678,10 +682,10 @@ fn detached(
     why: &str,
 ) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
+    let [how, end] = process::DETACHED;
     writeln!(
         log,
-        "{STARTED} {} with setsid ({why}), so it ends with the caller's cgroup",
+        "{STARTED} {} {how} ({why}), so it ends with {end}",
         daemon.display()
     )?;
     let mut cmd = std::process::Command::new(daemon);
@@ -689,17 +693,7 @@ fn detached(
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe and touches no memory.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
+    let mut child = process::spawn_detached(&mut cmd)
         .map_err(|e| Error::Protocol(format!("start {}: {e}", daemon.display())))?;
     // Reaps it whenever it exits, so it never lingers as a zombie.
     std::thread::spawn(move || child.wait());
@@ -790,7 +784,7 @@ mod tests {
     fn the_daemon_is_the_running_binary_else_its_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| {
-            let path = dir.path().join(name);
+            let path = dir.path().join(file_name(name));
             std::fs::write(&path, "").unwrap();
             path
         };
@@ -808,20 +802,25 @@ mod tests {
         let client = tempfile::tempdir().unwrap();
         let sdk_client = client.path().join("some-client");
         let old_only = tempfile::tempdir().unwrap();
-        std::fs::write(old_only.path().join(LEGACY), "").unwrap();
+        std::fs::write(old_only.path().join(file_name(LEGACY)), "").unwrap();
         let path = std::env::join_paths([old_only.path()]).unwrap();
         assert_eq!(
             daemon_for(Some(&sdk_client), Some(&path)),
-            PathBuf::from(LEGACY)
+            PathBuf::from(file_name(LEGACY))
         );
         let path = std::env::join_paths([old_only.path(), dir.path()]).unwrap();
         assert_eq!(
             daemon_for(Some(&sdk_client), Some(&path)),
-            PathBuf::from(SERVICE)
+            PathBuf::from(file_name(SERVICE))
         );
-        assert_eq!(daemon_for(Some(&sdk_client), None), PathBuf::from(SERVICE));
+        assert_eq!(
+            daemon_for(Some(&sdk_client), None),
+            PathBuf::from(file_name(SERVICE))
+        );
         assert_eq!(serve_args(&cli), ["serve"]);
         assert!(serve_args(&legacy).is_empty());
+        let shouted = Path::new("CLAST-BROWSER.EXE");
+        assert_eq!(serve_args(shouted).is_empty(), !cfg!(windows));
     }
 
     #[test]

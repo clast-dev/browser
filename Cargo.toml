@@ -24,6 +24,7 @@ clast-browser-engine-webkit = { path = "crates/engine-webkit" }
 clast-browser-import = { path = "crates/import" }
 clast-browser-mcp = { path = "crates/mcp" }
 clast-browser-movie = { path = "crates/movie" }
+clast-browser-os = { path = "crates/os" }
 clast-browser-sdk = { path = "crates/sdk" }
 clast-browser-service = { path = "crates/service" }
 clast-browser-view = { path = "crates/view" }
@@ -58,6 +59,7 @@ tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 ureq = "=3.5.2"
 url = "=2.5.9"
+windows-sys = "=0.61.2"
 wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl"] }
 zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

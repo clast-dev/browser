@@ -203,7 +203,10 @@ pub(super) async fn sample(hosts: &[(u32, Option<u32>)]) -> Vec<(u32, ProcessSta
     let at = Instant::now();
     tokio::time::sleep(Duration::from_secs(1)).await;
     // SAFETY: sysconf takes a constant and no pointers.
+    #[cfg(unix)]
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    #[cfg(windows)]
+    let hz = 0;
     tokio::task::spawn_blocking(move || {
         finish(procfs, service, rows, hz, || at.elapsed().as_secs_f64())
     })

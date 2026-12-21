@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use clast_browser_os::local::Stream;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 /// How long a started app gets to listen on its instance socket.
@@ -106,7 +106,6 @@ impl Launcher {
     /// Starts the app windowless, in its own process group so it outlives
     /// this service. Not waited for: it runs until it quits.
     fn start(&self, launch_arg: &str) -> std::io::Result<()> {
-        use std::os::unix::process::CommandExt as _;
         let mut command = std::process::Command::new(&self.app);
         command
             .arg(launch_arg)
@@ -116,8 +115,9 @@ impl Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             // Its errors go to the service log.
-            .stderr(Stdio::inherit())
-            .process_group(0);
+            .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         if let Some(dir) = &self.state_dir {
             command.env("CLAST_BROWSER_STATE_DIR", dir);
         }
@@ -132,10 +132,8 @@ impl Launcher {
     /// running, the store stays on disk. Whether the app said the store is
     /// gone; `None` when no app answered.
     pub(crate) async fn forget(&self, store: &str) -> Option<bool> {
-        // SAFETY: geteuid(2) cannot fail.
-        let uid = unsafe { libc::geteuid() };
         let line = format!("forget {store}");
-        let reply = exchange(&self.instance, &line, uid, FORGET_WITHIN).await;
+        let reply = exchange(&self.instance, &line, user(), FORGET_WITHIN).await;
         reply.ok().map(|reply| reply == "gone")
     }
 }
@@ -167,7 +165,7 @@ pub(crate) fn persistent_stores() -> bool {
     true
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn keeps_stores(version: &str) -> bool {
     let major = version.split('.').next().unwrap_or_default();
     major
@@ -197,8 +195,31 @@ async fn check_gui_login() -> Result<(), String> {
 
 /// One request line on the app's instance socket; `ok` is accepted.
 async fn send(instance: &Path, line: &str) -> Result<(), &'static str> {
+    send_to(instance, line, user()).await
+}
+
+/// The user the service runs as.
+#[cfg(unix)]
+fn user() -> u32 {
     // SAFETY: geteuid(2) cannot fail.
-    send_to(instance, line, unsafe { libc::geteuid() }).await
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn user_of(app: &Stream) -> Option<u32> {
+    app.peer_cred().ok().map(|peer| peer.uid())
+}
+
+/// Windows users have no number, and connecting there already refuses
+/// another user's listener.
+#[cfg(windows)]
+fn user() -> u32 {
+    0
+}
+
+#[cfg(windows)]
+fn user_of(_: &Stream) -> Option<u32> {
+    Some(user())
 }
 
 /// [`send`], to a listener that must run as `uid`: a host token goes to no
@@ -219,13 +240,10 @@ async fn exchange(
     within: Duration,
 ) -> Result<String, &'static str> {
     let exchange = async {
-        let mut stream = UnixStream::connect(instance)
+        let mut stream = Stream::connect(instance)
             .await
             .map_err(|_| "no app listens")?;
-        let peer = stream
-            .peer_cred()
-            .map_err(|_| "the app's user is unknown")?;
-        if peer.uid() != uid {
+        if user_of(&stream).ok_or("the app's user is unknown")? != uid {
             return Err("the listener is another user's");
         }
         stream
@@ -244,7 +262,8 @@ async fn exchange(
         .unwrap_or(Err("the app did not answer"))
 }
 
-#[cfg(test)]
+// The app runs on macOS; its stand-ins here are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;

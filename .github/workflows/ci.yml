@@ -123,6 +123,52 @@ jobs:
             [ -e "$lib" ] && LD_LIBRARY_PATH="$(dirname "$lib")" ldd "$lib" | grep 'not found' || true
           done
 
+  # The service, CLI and MCP server. The shell and the memory benchmark have no
+  # Windows build.
+  windows:
+    name: windows
+    if: github.event_name != 'schedule'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}\.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Restore Cargo registry, build outputs and Chromium
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs') }}
+
+      - name: Lint
+        run: cargo clippy --workspace --exclude clast-browser-shell --exclude clast-browser-bench --all-targets --locked -- -D warnings
+
+      - name: Pinned Chromium
+        timeout-minutes: 10
+        run: cargo run -q --locked --bin clast-browser -- serve --install
+
+      - name: Build and test
+        run: cargo test --workspace --exclude clast-browser-shell --exclude clast-browser-bench --locked --no-fail-fast
+
+      - name: Drive a page, and keep another account out
+        if: success() || failure()
+        run: ./scripts/windows-smoke.ps1
+
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
   licenses:

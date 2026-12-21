@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clast-browser-mcp.workspace = true
+clast-browser-os.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-service.workspace = true
 serde_json.workspace = true
@@ -22,6 +23,9 @@ tokio.workspace = true
 clast-browser-engine = { workspace = true, features = ["fake"] }
 libc.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
 
 [lints]
 workspace = true

@@ -28,7 +28,7 @@ async fn journal_lists_and_shows_events_as_owner_in_text_and_json() {
     let (service, token) = Service::new(FakeEngine, state.to_owned());
     std::fs::write(state.join("owner-token"), &token).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &token).await.unwrap();
     let grant = owner.create_workspace().await.unwrap();
@@ -70,7 +70,7 @@ async fn list_end_and_cancel_end_reach_the_running_service() {
     service.set_end_grace(std::time::Duration::from_secs(60));
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
 
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
@@ -114,7 +114,7 @@ async fn stats_prints_processes_sessions_and_tabs() {
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     let grant = owner.create_workspace().await.unwrap();
@@ -151,7 +151,7 @@ async fn revive_makes_a_settled_session_active() {
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.clone().serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     owner.create_workspace().await.unwrap();
@@ -178,7 +178,7 @@ async fn request_human_shows_in_the_session_list_until_resolved() {
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let socket = state.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     tokio::spawn(service.serve(listener));
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     let grant = owner.create_workspace().await.unwrap();

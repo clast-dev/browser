@@ -3,7 +3,7 @@
 //!
 //! | Setting        | Variable                  | Default                                  |
 //! | -------------- | ------------------------- | ---------------------------------------- |
-//! | state dir      | `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser` |
+//! | state dir      | `CLAST_BROWSER_STATE_DIR` | `$XDG_STATE_HOME/clast-browser`, else `~/.local/state/clast-browser`, on Windows `%LOCALAPPDATA%\clast-browser\state` |
 //! | socket         | `CLAST_BROWSER_SOCKET`    | `<state dir>/browser.sock`               |
 //! | workspace token| `CLAST_BROWSER_TOKEN`     | none: mint one with `<state dir>/owner-token` |
 //! | host token     | `CLAST_BROWSER_HOST_TOKEN`| none: an app that shows a workspace mints one |
@@ -413,8 +413,7 @@ async fn owner_token(state_dir: &Path) -> Result<String> {
 
 fn no_state_dir() -> Error {
     Error::Protocol(
-        "set CLAST_BROWSER_STATE_DIR or HOME, or CLAST_BROWSER_SOCKET and CLAST_BROWSER_TOKEN"
-            .into(),
+        "set CLAST_BROWSER_STATE_DIR, or CLAST_BROWSER_SOCKET and CLAST_BROWSER_TOKEN".into(),
     )
 }
 
@@ -422,7 +421,15 @@ fn default_state_dir() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     var("XDG_STATE_HOME")
         .map(|state| PathBuf::from(state).join("clast-browser"))
-        .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/state/clast-browser")))
+        .or_else(|| {
+            // Not `HOME`, which only some Windows shells set: a client in
+            // one of them would look for another service.
+            if cfg!(windows) {
+                var("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("clast-browser\\state"))
+            } else {
+                var("HOME").map(|home| PathBuf::from(home).join(".local/state/clast-browser"))
+            }
+        })
 }
 
 /// Where a harness names the session that started this process, in order:

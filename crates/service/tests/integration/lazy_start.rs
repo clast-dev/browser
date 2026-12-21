@@ -2,7 +2,6 @@
 //! a call that needs it, and installs it in the background.
 
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +13,8 @@ use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::{Client, ErrorCode};
 use clast_browser_service::{Config, Installer, Service};
 
+use crate::processes;
+
 /// A service on the fake engine that launches it through `installer`,
 /// counting launches.
 fn service(
@@ -22,7 +23,7 @@ fn service(
     launches: Arc<AtomicUsize>,
 ) -> (PathBuf, String) {
     let socket = dir.join("browser.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let config = Config {
         files_dir: dir.join("files"),
         max_loaded_tabs: None,
@@ -235,12 +236,8 @@ impl Daemon {
 
     /// Whether the daemon has a child process: Chromium.
     fn has_children(&self) -> bool {
-        let out = Command::new("pgrep")
-            .arg("-P")
-            .arg(self.child.id().to_string())
-            .output()
-            .unwrap();
-        !out.stdout.is_empty()
+        let daemon = self.child.id();
+        processes::all().iter().any(|p| p.ppid == daemon)
     }
 }
 
@@ -259,7 +256,7 @@ async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
         "webkit"
     };
     let (daemon, started) = Daemon::start_with(&[("CLAST_BROWSER_ENGINE", daemon_engine)]);
-    while UnixStream::connect(daemon.socket()).is_err() {
+    while !clast_browser_os::local::answers(&daemon.socket()) {
         assert!(started.elapsed() < Duration::from_secs(5), "never bound");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -307,7 +304,7 @@ async fn a_stopped_daemon_exits_promptly_during_a_download() {
         ("ALL_PROXY", &url),
         ("NO_PROXY", ""),
     ]);
-    while UnixStream::connect(daemon.socket()).is_err() {
+    while !clast_browser_os::local::answers(&daemon.socket()) {
         assert!(started.elapsed() < Duration::from_secs(5), "never bound");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -322,7 +319,25 @@ async fn a_stopped_daemon_exits_promptly_during_a_download() {
     let (_stalled, _) = proxy.accept().unwrap();
 
     // SAFETY: signalling the child this test spawned.
-    unsafe { libc::kill(daemon.child.id() as i32, libc::SIGTERM) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(daemon.child.id() as i32, libc::SIGTERM);
+    }
+    // Windows has no such signal: end the session and ask over the socket.
+    #[cfg(windows)]
+    {
+        owner.end_session(&grant.workspace).await.unwrap();
+        let endpoint = clast_browser_sdk::Endpoint {
+            socket: daemon.socket(),
+            state_dir: Some(daemon.dir.path().join("state")),
+            token: None,
+            host_token: None,
+        };
+        while endpoint.stop_service().await.is_err() {
+            assert!(started.elapsed() < Duration::from_secs(60), "still busy");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let stopped = Instant::now();
     while daemon.child.try_wait().unwrap().is_none() {
         assert!(

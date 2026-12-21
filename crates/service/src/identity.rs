@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use clast_browser_os::local::{self, Stream};
 use clast_browser_protocol::{
     AgentContext, AgentInfo, AgentMark, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES,
     SessionIdentity,
@@ -195,13 +196,9 @@ pub(crate) fn check(reported: AgentContext, peer: PeerProcess) -> AgentInfo {
     }
 }
 
-/// The peer process of a Unix socket connection, as far as this OS tells.
-pub(crate) fn peer(stream: &tokio::net::UnixStream) -> PeerProcess {
-    let pid = stream
-        .peer_cred()
-        .ok()
-        .and_then(|c| c.pid())
-        .and_then(|p| u32::try_from(p).ok());
+/// The peer process of a connection, as far as this OS tells.
+pub(crate) fn peer(stream: &Stream) -> PeerProcess {
+    let pid = local::peer_pid(stream);
     let (parent_pid, cwd) = pid.map_or((None, None), process);
     PeerProcess {
         pid,
