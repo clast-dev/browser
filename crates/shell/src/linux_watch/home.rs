@@ -7,9 +7,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use clast_browser_sdk::{Endpoint, Error, SessionInfo, Tab};
+use clast_browser_sdk::{BrowserMode, Endpoint, Error, SessionInfo, Tab};
 use gpui::{
-    Context, FocusHandle, SharedString, SvgRenderer, Task, Window, div, prelude::*, px, rgb,
+    Context, FocusHandle, KeyDownEvent, ScrollHandle, SharedString, SvgRenderer, Task, Window, div,
+    prelude::*, px, rgb,
 };
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -49,12 +50,15 @@ fn entries(sessions: &[SessionInfo], now_ms: u64) -> Vec<Entry> {
         .into_iter()
         .chain(groups.settled)
         .map(|row| {
-            let requests = sessions
-                .iter()
-                .find(|session| session.id == row.id)
-                .map_or(&[][..], |session| &session.human_requests);
+            let session = sessions.iter().find(|session| session.id == row.id);
+            let requests = session.map_or(&[][..], |session| &session.human_requests);
             let asked = requests.iter().map(|request| canonical(&request.tab));
-            let watchable: Vec<_> = row.watchable.iter().map(|tab| canonical(tab)).collect();
+            // The Mac's sidebar leaves out settled sessions. Watching one
+            // loads its tab again.
+            let watchable = session
+                .filter(|session| session.mode == Some(BrowserMode::Headless))
+                .map_or(&row.watchable, |session| &session.open_tabs);
+            let watchable: Vec<_> = watchable.iter().map(|tab| canonical(tab)).collect();
             Entry {
                 tab: asked
                     .into_iter()
@@ -83,6 +87,25 @@ fn entries(sessions: &[SessionInfo], now_ms: u64) -> Vec<Entry> {
     entries
 }
 
+/// The place of the session the keys go to from `selected`: the next or the
+/// previous one with a tab to watch, around the ends.
+fn neighbor(entries: &[Entry], selected: Option<&str>, forward: bool) -> Option<usize> {
+    let places: Vec<_> = (0..entries.len())
+        .filter(|&place| entries[place].tab.is_some())
+        .collect();
+    let last = places.len().checked_sub(1)?;
+    let at = places
+        .iter()
+        .position(|&place| Some(entries[place].id.as_str()) == selected);
+    let next = match (at, forward) {
+        (Some(at), true) if at < last => at + 1,
+        (_, true) => 0,
+        (Some(at), false) if at > 0 => at - 1,
+        (_, false) => last,
+    };
+    Some(places[next])
+}
+
 /// Why there is no list, for the person.
 fn failure(error: &Error, state_dir: Option<&Path>) -> String {
     // A service that never ran has written no owner token either.
@@ -100,8 +123,9 @@ fn failure(error: &Error, state_dir: Option<&Path>) -> String {
 
 type Listing = Result<Vec<Entry>, String>;
 
-/// Reads the sessions while the start screen is open. It never starts the
-/// service. `None` until the first answer.
+/// Reads the sessions while the start screen is open. It starts no service;
+/// one from `install-service` starts on the connection. `None` until the
+/// first answer.
 async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing>>) {
     let mut client = None;
     let mut wait = Duration::ZERO;
@@ -150,6 +174,9 @@ pub(super) struct HomeWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     listing: Option<Listing>,
+    /// The session the keys chose.
+    selected: Option<String>,
+    scroll: ScrollHandle,
     _listener: Task<()>,
 }
 
@@ -184,8 +211,46 @@ impl HomeWindow {
             tasks,
             svg,
             listing: None,
+            selected: None,
+            scroll: ScrollHandle::new(),
             _listener: listener,
         }
+    }
+
+    fn entries(&self) -> &[Entry] {
+        match &self.listing {
+            Some(Ok(entries)) => entries,
+            _ => &[],
+        }
+    }
+
+    /// Tab and the arrows choose a session, Enter and Space watch it.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let forward = match event.keystroke.key.as_str() {
+            "tab" => !event.keystroke.modifiers.shift,
+            "down" => true,
+            "up" => false,
+            "enter" | "space" if !event.is_held => {
+                let selected = self
+                    .entries()
+                    .iter()
+                    .find(|entry| Some(&entry.id) == self.selected.as_ref());
+                if let Some(Entry {
+                    id, tab: Some(tab), ..
+                }) = selected
+                {
+                    self.watch(id, tab, window, cx);
+                }
+                return cx.stop_propagation();
+            }
+            _ => return,
+        };
+        if let Some(place) = neighbor(self.entries(), self.selected.as_deref(), forward) {
+            self.selected = Some(self.entries()[place].id.clone());
+            self.scroll.scroll_to_item(place);
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     fn watch(&self, session: &str, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -201,9 +266,12 @@ impl HomeWindow {
 
     fn row(&self, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (session, tab) = (entry.id.clone(), entry.tab.clone());
+        let selected = self.selected.as_ref() == Some(&entry.id);
+        let target = tab.as_deref().unwrap_or_default();
         div()
-            // By session, not place: a press stays with the row it began on.
-            .id(SharedString::from(format!("session:{}", entry.id)))
+            // By session and tab, not place: a press whose row moves or gets
+            // another tab before the release opens nothing else.
+            .id(SharedString::from(format!("session:{}:{target}", entry.id)))
             .flex_none()
             .p_3()
             .gap_3()
@@ -215,12 +283,10 @@ impl HomeWindow {
             } else {
                 0xe69f00
             }))
-            .bg(rgb(0x1a2433))
+            .bg(rgb(if selected { 0x375d8c } else { 0x1a2433 }))
             .when_some(tab, |row, tab| {
-                row.tab_index(0)
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(0x263346)))
-                    .focus_visible(|row| row.bg(rgb(0x375d8c)))
+                row.cursor_pointer()
+                    .when(!selected, |row| row.hover(|row| row.bg(rgb(0x263346))))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.watch(&session, &tab, window, cx);
                     }))
@@ -271,10 +337,6 @@ impl Render for HomeWindow {
             Some(Ok(entries)) if entries.is_empty() => Some(NO_SESSIONS.to_owned()),
             Some(Ok(_)) => None,
         };
-        let entries = match &self.listing {
-            Some(Ok(entries)) => entries.as_slice(),
-            _ => &[],
-        };
         div()
             .size_full()
             .flex()
@@ -282,16 +344,7 @@ impl Render for HomeWindow {
             .bg(rgb(0x10151d))
             .text_color(rgb(0xf1f5f9))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
-                let shift = event.keystroke.modifiers.shift;
-                match event.keystroke.key.as_str() {
-                    "tab" if shift => window.focus_prev(cx),
-                    "up" => window.focus_prev(cx),
-                    "tab" | "down" => window.focus_next(cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
+            .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
                     .flex_none()
@@ -317,7 +370,8 @@ impl Render for HomeWindow {
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
-                    .children(entries.iter().map(|entry| self.row(entry, cx))),
+                    .track_scroll(&self.scroll)
+                    .children(self.entries().iter().map(|entry| self.row(entry, cx))),
             )
     }
 }
@@ -369,15 +423,39 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_live_tab_is_listed_but_not_watched() {
+    fn a_settled_session_can_be_watched_and_one_without_tabs_cannot() {
         let sessions = [
             session("w1", "settled", &["t1"], &[]),
             session("w2", "active", &[], &[]),
         ];
         let entries = entries(&sessions, 0);
-        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(ids, ["w2", "w1"]);
-        assert!(entries.iter().all(|entry| entry.tab.is_none()));
+        let tabs: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.tab.as_deref()))
+            .collect();
+        assert_eq!(tabs, [("w2", None), ("w1", Some("t1"))]);
+    }
+
+    #[test]
+    fn keys_go_around_the_sessions_that_can_be_watched() {
+        let sessions = [
+            session("w1", "active", &["t1"], &[]),
+            session("w2", "active", &[], &[]),
+            session("w3", "active", &["t1"], &[]),
+        ];
+        let entries = entries(&sessions, 0);
+        let go = |selected, forward| neighbor(&entries, selected, forward);
+        assert_eq!((go(None, true), go(None, false)), (Some(0), Some(2)));
+        assert_eq!(
+            (go(Some("w1"), true), go(Some("w3"), true)),
+            (Some(2), Some(0))
+        );
+        assert_eq!(
+            (go(Some("w3"), false), go(Some("w1"), false)),
+            (Some(0), Some(2))
+        );
+        assert_eq!(go(Some("gone"), true), Some(0));
+        assert_eq!(neighbor(&entries[1..2], None, true), None);
     }
 
     #[test]

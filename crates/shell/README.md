@@ -85,7 +85,8 @@ the previous view and keeps its document alive.
 In a Wayland session, `cargo run --locked -p clast-browser-shell` opens a
 window that lists the agents' sessions, those with an open request for you
 first. Choose one to watch its tab, take control and hand it back. The window
-never starts the service. Add `-- SESSION TAB` to start on one tab.
+does not start the service itself, but its connection starts one set up with
+`clast-browser install-service`. Add `-- SESSION TAB` to start on one tab.
 
 ## Run on macOS
 
