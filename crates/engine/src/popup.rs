@@ -27,9 +27,9 @@ pub fn next_id() -> u64 {
 ///
 /// It covers the document and the frames of its origin. When the input goes
 /// to a frame of another origin, by its point or, for a key (`null`), the
-/// focus, it answers where that frame's content starts, `[x, y]`, and
-/// [`FRAME`] is the frame: the engine then arms that frame's document the
-/// same way. Else it answers `null`.
+/// focus, it answers that frame's [`Place`], `[x, y, scale x, scale y]`,
+/// and [`FRAME`] is the frame: the engine then arms that frame's document
+/// the same way. Else it answers `null`.
 ///
 /// The listener, installed once per document, sits on its window and moves
 /// to the end of the window's listeners on each arming: it runs after the page's
@@ -70,13 +70,16 @@ pub const ARM: &str = "((id, fresh, keys, at) => {
             }
         };
         state.note = () => { state.seen = true; };
-        // Where a frame's content starts, in its parent's viewport.
+        // Where a frame's content starts in its parent's viewport, and how
+        // much a transform scales it.
         state.inside = (frame) => {
             const r = frame.getBoundingClientRect();
             const style = getComputedStyle(frame);
+            const [sx, sy] = [r.width / frame.offsetWidth || 1, r.height / frame.offsetHeight || 1];
             return [
-                r.x + frame.clientLeft + parseFloat(style.paddingLeft),
-                r.y + frame.clientTop + parseFloat(style.paddingTop),
+                r.x + (frame.clientLeft + parseFloat(style.paddingLeft)) * sx,
+                r.y + (frame.clientTop + parseFloat(style.paddingTop)) * sy,
+                sx, sy,
             ];
         };
         return state;
@@ -103,19 +106,20 @@ pub const ARM: &str = "((id, fresh, keys, at) => {
     state.frame = null;
     state.seen = false;
     if (fresh) state.open = null;
-    let [doc, x, y] = [document, 0, 0];
+    let [doc, x, y, sx, sy] = [document, 0, 0, 1, 1];
     for (;;) {
-        const hit = (root) => at ? root.elementFromPoint(at[0] - x, at[1] - y) : root.activeElement;
+        const hit = (root) => at
+            ? root.elementFromPoint((at[0] - x) / sx, (at[1] - y) / sy) : root.activeElement;
         let el = hit(doc);
         while (el?.shadowRoot && hit(el.shadowRoot) && hit(el.shadowRoot) !== el) {
             el = hit(el.shadowRoot);
         }
         if (!['IFRAME', 'FRAME'].includes(el?.tagName)) return null;
-        const [left, top] = state.inside(el);
-        [x, y] = [x + left, y + top];
+        const [left, top, wide, high] = state.inside(el);
+        [x, y, sx, sy] = [x + left * sx, y + top * sy, sx * wide, sy * high];
         if (!el.contentDocument) {
             state.frame = el;
-            return [x, y];
+            return [x, y, sx, sy];
         }
         doc = el.contentDocument;
     }
@@ -172,9 +176,11 @@ pub const TAKE: &str = "(() => {
     const r = el.getBoundingClientRect();
     const bounds = { x: r.x, y: r.y, width: r.width, height: r.height };
     for (let view = el.ownerDocument.defaultView; view !== window; view = view.parent) {
-        const [x, y] = state.inside(view.frameElement);
-        bounds.x += x;
-        bounds.y += y;
+        const [x, y, sx, sy] = state.inside(view.frameElement);
+        bounds.x = x + bounds.x * sx;
+        bounds.y = y + bounds.y * sy;
+        bounds.width *= sx;
+        bounds.height *= sy;
     }
     if (kind === 'color') {
         state.open = popup;
@@ -261,16 +267,58 @@ pub const TEMPORAL_FOCUS: &str = "(() => {
         && ['date', 'time', 'datetime-local', 'month', 'week'].includes(focus.type);
 })()";
 
-/// The popup [`TAKE`] answered in a document at `origin` in the tab's
-/// viewport, `None` for `null` or a shape it never answers.
-pub fn parse(value: &Value, origin: [f64; 2]) -> Option<Popup> {
+/// Where a document lies in the tab's viewport: its start, and how much it
+/// is scaled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    origin: [f64; 2],
+    scale: [f64; 2],
+}
+
+impl Place {
+    /// The tab's own document.
+    pub const TAB: Self = Self {
+        origin: [0.0; 2],
+        scale: [1.0; 2],
+    };
+
+    /// The place of a frame that lies `at` ([`ARM`]'s answer) in this one.
+    pub fn inner(self, at: [f64; 4]) -> Self {
+        let [x, y, wide, high] = at;
+        Self {
+            origin: [
+                self.origin[0] + x * self.scale[0],
+                self.origin[1] + y * self.scale[1],
+            ],
+            scale: [self.scale[0] * wide, self.scale[1] * high],
+        }
+    }
+
+    /// A point of the tab's viewport in this document's.
+    pub fn point(self, at: [f64; 2]) -> [f64; 2] {
+        [0, 1].map(|axis| (at[axis] - self.origin[axis]) / self.scale[axis])
+    }
+
+    fn bounds(self, b: Bounds) -> Bounds {
+        Bounds {
+            x: self.origin[0] + b.x * self.scale[0],
+            y: self.origin[1] + b.y * self.scale[1],
+            width: b.width * self.scale[0],
+            height: b.height * self.scale[1],
+        }
+    }
+}
+
+/// The popup [`TAKE`] answered in the document at `place`, `None` for `null`
+/// or a shape it never answers.
+pub fn parse(value: &Value, place: Place) -> Option<Popup> {
     let number = |key: &str| value.pointer(&format!("/bounds/{key}"))?.as_f64();
-    let bounds = Bounds {
-        x: number("x")? + origin[0],
-        y: number("y")? + origin[1],
+    let bounds = place.bounds(Bounds {
+        x: number("x")?,
+        y: number("y")?,
         width: number("width")?,
         height: number("height")?,
-    };
+    });
     let id = value.get("id")?.as_u64()?;
     let index = |v: &Value| u32::try_from(v.as_u64()?).ok();
     match value.get("kind")?.as_str()? {
@@ -327,12 +375,12 @@ mod tests {
             bounds,
             options,
             selected,
-        }) = parse(&taken, [5.0, 7.0])
+        }) = parse(&taken, Place::TAB.inner([5.0, 7.0, 2.0, 0.5]))
         else {
             panic!("a menu");
         };
         assert_eq!(id, 4);
-        assert_eq!((bounds.x, bounds.y, bounds.width), (25.0, 107.5, 200.0));
+        assert_eq!((bounds.x, bounds.y, bounds.width), (45.0, 57.25, 400.0));
         assert_eq!(selected, Some(2));
         assert_eq!(options[0].group, None);
         assert!(!options[0].disabled);
@@ -343,22 +391,30 @@ mod tests {
 
     #[test]
     fn nothing_taken_or_an_unknown_shape_is_no_popup() {
-        assert_eq!(parse(&Value::Null, [0.0; 2]), None);
+        assert_eq!(parse(&Value::Null, Place::TAB), None);
         let bounds = json!({ "x": 0, "y": 0, "width": 1, "height": 1 });
         let date = json!({ "kind": "date", "id": 1, "bounds": bounds });
-        assert_eq!(parse(&date, [0.0; 2]), None);
+        assert_eq!(parse(&date, Place::TAB), None);
         let color = json!({ "kind": "color", "id": 2, "bounds": bounds, "value": "#00ff00" });
         assert!(
-            matches!(parse(&color, [0.0; 2]), Some(Popup::Color { id: 2, value, .. }) if value == "#00ff00")
+            matches!(parse(&color, Place::TAB), Some(Popup::Color { id: 2, value, .. }) if value == "#00ff00")
         );
         let unnamed = json!({ "kind": "color", "bounds": bounds, "value": "#00ff00" });
-        assert_eq!(parse(&unnamed, [0.0; 2]), None, "a popup without an id");
+        assert_eq!(parse(&unnamed, Place::TAB), None, "a popup without an id");
         let empty = json!({
             "kind": "select", "id": 3, "bounds": bounds, "options": [], "selected": null,
         });
         assert!(matches!(
-            parse(&empty, [0.0; 2]),
+            parse(&empty, Place::TAB),
             Some(Popup::Select { selected: None, .. })
         ));
+    }
+
+    #[test]
+    fn a_point_and_a_frame_in_a_scaled_frame_keep_their_place() {
+        let outer = Place::TAB.inner([100.0, 50.0, 2.0, 2.0]);
+        assert_eq!(outer.point([140.0, 70.0]), [20.0, 10.0]);
+        let inner = outer.inner([10.0, 5.0, 0.5, 0.5]);
+        assert_eq!(inner.point([124.0, 63.0]), [4.0, 3.0]);
     }
 }

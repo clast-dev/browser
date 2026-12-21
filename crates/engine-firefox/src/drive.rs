@@ -144,9 +144,9 @@ impl FirefoxContext {
         let Err(EngineError::DialogOpened(dialog)) = driven else {
             return driven;
         };
-        if popups {
-            // Not waited for: the page may not answer.
-            let disarm = self.read::<Value>(context, popup::DISARM);
+        let armed = self.set_armed(context, Vec::new());
+        for document in armed {
+            let disarm = self.read::<Value>(&document, popup::DISARM);
             let _ = tokio::time::timeout(FRAME_WITHIN, disarm).await;
         }
         // The page's own dialog came before the release was sent, so the
@@ -470,14 +470,14 @@ impl FirefoxContext {
     /// With `popups`, keeps the popups the next input would open closed
     /// ([`popup::ARM`]) until [`Self::taken`]; `at` is where a press or
     /// release goes, and `fresh` is for a press. Answers the browsing contexts
-    /// it armed, each with its place in the tab's viewport.
+    /// it armed, each with its place.
     async fn arm(
         &self,
         context: &str,
         popups: bool,
         fresh: bool,
         at: Option<[f64; 2]>,
-    ) -> Vec<(String, [f64; 2])> {
+    ) -> Vec<(String, popup::Place)> {
         let mut armed = Vec::new();
         if !popups {
             return armed;
@@ -487,28 +487,29 @@ impl FirefoxContext {
         }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
-        let mut next = Some((context.to_owned(), [0.0, 0.0]));
-        while let Some((document, [left, top])) = next.take() {
-            let at = json!(at.map(|[x, y]| [x - left, y - top]));
+        let mut next = Some((context.to_owned(), popup::Place::TAB));
+        while let Some((document, place)) = next.take() {
+            let at = json!(at.map(|at| place.point(at)));
             let call = format!("({})({id}, {fresh}, {keys}, {at})", popup::ARM);
-            let arm = self.read::<Option<[f64; 2]>>(&document, &call);
+            let arm = self.read::<Option<[f64; 4]>>(&document, &call);
             // A page that cannot be read opens what it opens, and a frame
             // that does not answer holds up no input.
-            let place = match armed.is_empty() {
+            let frame = match armed.is_empty() {
                 true => arm.await.ok(),
                 false => tokio::time::timeout(FRAME_WITHIN, arm)
                     .await
                     .ok()
                     .and_then(Result::ok),
             };
-            let Some(place) = place else { break };
-            if let Some([x, y]) = place
+            let Some(frame) = frame else { break };
+            armed.push((document.clone(), place));
+            self.set_armed(context, armed.iter().map(|(d, _)| d.clone()).collect());
+            if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
                 let frame = self.armed_frame(&document).await;
-                next = frame.map(|frame| (frame, [left + x, top + y]));
+                next = frame.map(|frame| (frame, place.inner(at)));
             }
-            armed.push((document, [left, top]));
         }
         armed
     }
@@ -526,6 +527,14 @@ impl FirefoxContext {
         Some(frame.to_owned())
     }
 
+    /// Notes the armed documents; answers those noted before.
+    fn set_armed(&self, context: &str, documents: Vec<String>) -> Vec<String> {
+        match lock(&self.tabs).0.get_mut(context) {
+            Some(page) => std::mem::replace(&mut page.armed, documents),
+            None => Vec::new(),
+        }
+    }
+
     fn set_popup_in(&self, context: &str, document: Option<String>) {
         if let Some(page) = lock(&self.tabs).0.get_mut(context) {
             page.popup_in = document;
@@ -536,7 +545,7 @@ impl FirefoxContext {
     async fn taken(
         &self,
         context: &str,
-        armed: Vec<(String, [f64; 2])>,
+        armed: Vec<(String, popup::Place)>,
         sent: Result<()>,
     ) -> Result<Driven> {
         let mut opened = None;
@@ -550,16 +559,17 @@ impl FirefoxContext {
             };
             let _ = tokio::time::timeout(FRAME_WITHIN, reached).await;
         }
-        for (document, origin) in armed {
+        for (document, place) in armed {
             let taken = self.read(&document, popup::TAKE);
             let taken = tokio::time::timeout(FRAME_WITHIN, taken).await;
             if let Ok(Ok(taken)) = taken
-                && let Some(popup) = popup::parse(&taken, origin)
+                && let Some(popup) = popup::parse(&taken, place)
             {
                 self.set_popup_in(context, Some(document));
                 opened = Some(popup);
             }
         }
+        self.set_armed(context, Vec::new());
         sent?;
         Ok(opened.map_or(Driven::Done, Driven::Popup))
     }

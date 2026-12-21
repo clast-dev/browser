@@ -26,6 +26,11 @@ async fn serve() -> u16 {
                          padding:3px;width:500px;height:300px'></iframe>"
                     )
                 };
+                let scaled = |src: &str| {
+                    let style =
+                        "<style>iframe {transform: scale(0.5); transform-origin: 0 0}</style>";
+                    format!("{style}{}", frame(src))
+                };
                 let body = match request.split(' ').nth(1) {
                     Some("/form") => "<body style='margin:0'>\
                          <select style='display:block;width:200px;height:40px'>\
@@ -34,6 +39,8 @@ async fn serve() -> u16 {
                          <script>onchange = (e) => top.postMessage(e.target.value, '*')</script>"
                         .to_owned(),
                     Some("/same") => frame("/form"),
+                    Some("/same-scaled") => scaled("/form"),
+                    Some("/other-scaled") => scaled(&format!("http://localhost:{port}/form")),
                     Some("/other") => frame(&format!("http://localhost:{port}/form")),
                     Some("/nested") => frame(&format!("http://localhost:{port}/other-back")),
                     Some("/other-back") => frame(&format!("http://127.0.0.1:{port}/form")),
@@ -84,17 +91,24 @@ async fn got<C: Context>(context: &C, tab: &TabId, wanted: &str) {
 
 pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
     let port = serve().await;
-    for (page, frames) in [("same", 1.0), ("other", 1.0), ("nested", 2.0)] {
+    for (page, frames, scale) in [
+        ("same", 1.0, 1.0),
+        ("other", 1.0, 1.0),
+        ("nested", 2.0, 1.0),
+        ("same-scaled", 1.0, 0.5),
+        ("other-scaled", 1.0, 0.5),
+    ] {
         let url = format!("http://127.0.0.1:{port}/{page}");
         let tab = context.open_tab(Some(&url)).await.unwrap();
         // Each frame's content starts after its margin, border and padding.
-        let [x, y] = [78.0 * frames, 58.0 * frames];
+        let [x, y] = [(70.0 + 8.0 * scale) * frames, (50.0 + 8.0 * scale) * frames];
+        let within = |dx: f64, dy: f64| [x + dx * scale, y + dy * scale];
 
         // Firefox sends no press into a frame it has not painted yet, for
         // some milliseconds after the page has loaded.
         let mut menu = None;
         for _ in 0..20 {
-            menu = click(context, &tab, [x + 50.0, y + 20.0]).await;
+            menu = click(context, &tab, within(50.0, 20.0)).await;
             if menu.is_some() {
                 break;
             }
@@ -110,7 +124,7 @@ pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
             panic!("{page}: no menu: {menu:?}");
         };
         let place = [bounds.x, bounds.y, bounds.width, bounds.height];
-        assert_eq!(place, [x, y, 200.0, 40.0], "{page}");
+        assert_eq!(place, [x, y, 200.0 * scale, 40.0 * scale], "{page}");
         assert_eq!((options.len(), selected), (3, Some(0)), "{page}");
         let choose = DriveInput::Choose {
             popup: id,
@@ -130,11 +144,11 @@ pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
         };
         assert_eq!((bounds.x, bounds.y, selected), (x, y, Some(2)), "{page}");
 
-        let picker = click(context, &tab, [x + 50.0, y + 60.0]).await;
+        let picker = click(context, &tab, within(50.0, 60.0)).await;
         let Some(Popup::Color { id, bounds, value }) = picker else {
             panic!("{page}: no color picker: {picker:?}");
         };
-        assert_eq!((bounds.x, bounds.y), (x, y + 40.0), "{page}");
+        assert_eq!((bounds.x, bounds.y), (x, y + 40.0 * scale), "{page}");
         assert_eq!(value, "#336699");
         let color = DriveInput::Color {
             popup: id,

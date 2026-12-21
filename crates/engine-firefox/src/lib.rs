@@ -121,6 +121,8 @@ struct Page {
     pressed: Option<[f64; 2]>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
+    /// The browsing contexts armed for the input being sent.
+    armed: Vec<String>,
     /// Where the person's popup is open: its browsing context.
     popup_in: Option<String>,
     /// How many of the person's input actions were sent.

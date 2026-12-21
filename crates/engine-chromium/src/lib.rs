@@ -779,12 +779,15 @@ struct FrameWorlds {
 }
 
 /// What [`Shared::arm`] armed: each world with the guard that disarms it, and
-/// where its document starts in the tab's viewport.
-type Armed = Vec<(Undo, Arc<FrameWorld>, [f64; 2])>;
+/// where its document lies in the tab's viewport.
+type Armed = Vec<(Undo, Arc<FrameWorld>, popup::Place)>;
 
 /// How long an input waits for a frame of another origin to be armed: one that
 /// does not answer holds up no input.
 const FRAME_WITHIN: Duration = Duration::from_millis(250);
+
+/// The object group of the frame elements an input is followed through.
+const FRAME_GROUP: &str = "clast-frame";
 
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
@@ -2594,15 +2597,25 @@ impl Shared {
         parent: &FrameWorld,
         expression: &str,
     ) -> Result<(Arc<FrameWorld>, Value)> {
-        let found = json!({ "expression": popup::FRAME, "contextId": parent.context });
+        let session = Some(parent.session.as_str());
+        let group = json!({ "objectGroup": FRAME_GROUP });
+        let release = "Runtime.releaseObjectGroup";
+        // What a call dropped part way left.
+        self.cdp.send_and_forget(session, release, group.clone());
+        let found = json!({
+            "expression": popup::FRAME,
+            "contextId": parent.context,
+            "objectGroup": FRAME_GROUP,
+        });
         let found = self
-            .frame_call(tab, Some(&parent.session), "Runtime.evaluate", found)
+            .frame_call(tab, session, "Runtime.evaluate", found)
             .await?;
         let node = json!({ "objectId": found["result"]["objectId"] });
         let node = self
-            .frame_call(tab, Some(&parent.session), "DOM.describeNode", node)
-            .await?;
-        let frame = str_field(&node["node"], "frameId")?;
+            .frame_call(tab, session, "DOM.describeNode", node)
+            .await;
+        self.cdp.send_and_forget(session, release, group);
+        let frame = str_field(&node?["node"], "frameId")?;
         let known = lock_frames(tab).worlds.get(&frame).cloned();
         if let Some(world) = known
             && let Ok(answer) = self.in_frame(tab, &world, expression).await
@@ -2681,12 +2694,12 @@ impl Shared {
             lock_frames(tab).popup = None;
         }
         let id = popup::next_id();
-        let arm = |[left, top]: [f64; 2]| {
+        let arm = |place: popup::Place| {
             format!(
                 "({})({id}, {fresh}, {}, {})",
                 popup::ARM,
                 json!(popup::MENU_KEYS),
-                json!(at.map(|[x, y]| [x - left, y - top])),
+                json!(at.map(|at| place.point(at))),
             )
         };
         let mut world = Arc::new(FrameWorld {
@@ -2695,8 +2708,8 @@ impl Shared {
             attached: false,
             context: self.isolated_world(tab).await.ok()?,
         });
-        let mut origin = [0.0; 2];
-        let Ok(mut place) = self.in_frame(tab, &world, &arm(origin)).await else {
+        let mut place = popup::Place::TAB;
+        let Ok(mut frame) = self.in_frame(tab, &world, &arm(place)).await else {
             self.forget_world(tab).await;
             return None;
         };
@@ -2707,19 +2720,19 @@ impl Shared {
                 deferred: Deferred::in_session(&self.cdp, tab, &world.session),
                 command: Some(("Runtime.evaluate", disarm)),
             };
-            armed.push((undo, world.clone(), origin));
+            armed.push((undo, world.clone(), place));
             // The input goes to a frame of another origin.
-            let (Some(x), Some(y)) = (place[0].as_f64(), place[1].as_f64()) else {
+            let Ok(at) = serde_json::from_value::<[f64; 4]>(frame) else {
                 break;
             };
-            origin = [origin[0] + x, origin[1] + y];
+            place = place.inner(at);
             if armed.len() == MAX_FRAME_DEPTH {
                 break;
             }
-            let next = arm(origin);
+            let next = arm(place);
             let next = self.in_found_frame(tab, &world, &next);
             match tokio::time::timeout(FRAME_WITHIN, next).await {
-                Ok(Ok(next)) => (world, place) = next,
+                Ok(Ok(next)) => (world, frame) = next,
                 _ => break,
             }
         }
@@ -2731,13 +2744,13 @@ impl Shared {
     /// that cannot be read opened none that this could tell.
     async fn taken(&self, tab: &Tab, armed: Option<Armed>, sent: Result<()>) -> Result<Driven> {
         let mut opened = None;
-        for (undo, world, origin) in armed.into_iter().flatten() {
+        for (undo, world, place) in armed.into_iter().flatten() {
             // The guard disarms, once a dialog in the way has closed.
             let Ok(taken) = self.in_frame(tab, &world, popup::TAKE).await else {
                 continue;
             };
             undo.disarm();
-            if let Some(popup) = popup::parse(&taken, origin) {
+            if let Some(popup) = popup::parse(&taken, place) {
                 lock_frames(tab).popup = Some(world);
                 opened = Some(popup);
             }
