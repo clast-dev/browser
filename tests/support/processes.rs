@@ -8,35 +8,88 @@ use std::time::{Duration, Instant};
 pub struct Process {
     pub pid: u32,
     pub ppid: u32,
-    /// The command with its arguments.
-    pub args: String,
+    /// The program, on Unix with its arguments.
+    pub command: String,
 }
 
+/// Every process now. Asking PowerShell takes a second or more, in which a
+/// browser that sleeps after one second is gone.
+#[cfg(windows)]
 pub fn all() -> Vec<Process> {
-    let list = if cfg!(windows) {
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command"])
-            .arg("Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }")
-            .output()
-    } else {
-        Command::new("ps")
-            .args(["-A", "-ww", "-o", "pid=,ppid=,args="])
-            .output()
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
-    let list = list.unwrap();
+    // SAFETY: no pointers; the handle is this function's own.
+    let snapshot =
+        unsafe { OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: a snapshot, and an entry whose size is set.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        let name = entry.szExeFile.split(|&c| c == 0).next().unwrap_or(&[]);
+        found.push(Process {
+            pid: entry.th32ProcessID,
+            ppid: entry.th32ParentProcessID,
+            command: String::from_utf16_lossy(name),
+        });
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    assert!(!found.is_empty(), "no process snapshot");
+    found
+}
+
+#[cfg(unix)]
+pub fn all() -> Vec<Process> {
+    let list = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,args="])
+        .output()
+        .unwrap();
     assert!(list.status.success(), "{list:?}");
     String::from_utf8_lossy(&list.stdout)
         .lines()
         .filter_map(|line| {
             let (pid, rest) = line.trim_start().split_once(' ')?;
-            let (ppid, args) = rest.trim_start().split_once(' ')?;
+            let (ppid, command) = rest.trim_start().split_once(' ')?;
             Some(Process {
                 pid: pid.parse().ok()?,
                 ppid: ppid.parse().ok()?,
-                args: args.trim().to_owned(),
+                command: command.trim().to_owned(),
             })
         })
         .collect()
+}
+
+/// Each process with its arguments.
+fn commands() -> Vec<(u32, String)> {
+    if cfg!(unix) {
+        return all().into_iter().map(|p| (p.pid, p.command)).collect();
+    }
+    let list = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg("Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }")
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.split_once(' ')?;
+            Some((pid.parse().ok()?, command.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// The command of process `pid` with its arguments.
+pub fn command(pid: u32) -> String {
+    let found = commands().into_iter().find(|(p, _)| *p == pid);
+    found.expect("the process runs").1
 }
 
 /// SIGTERM, so a service stops its browser. On Windows it is killed, and the
@@ -83,9 +136,9 @@ pub fn stop(child: &mut Child) {
 /// Stops every service with this state directory.
 pub fn stop_services(state: &std::path::Path) {
     let flag = format!("--state-dir {}", state.display());
-    for process in all() {
-        if process.args.contains(&flag) {
-            terminate(process.pid);
+    for (pid, command) in commands() {
+        if command.contains(&flag) {
+            terminate(pid);
         }
     }
 }

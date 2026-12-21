@@ -110,7 +110,7 @@ impl Service {
     fn browsers(&self) -> Vec<u32> {
         processes::all()
             .into_iter()
-            .filter(|p| p.ppid == self.child.id() && p.args.contains("chrome-headless"))
+            .filter(|p| p.ppid == self.child.id() && p.command.contains("chrome-headless"))
             .map(|p| p.pid)
             .collect()
     }
@@ -503,8 +503,7 @@ async fn no_tcp_debugging_port_is_open() {
     owned.push(service.child.id());
     assert_eq!(listening_tcp(&owned), Vec::<String>::new());
 
-    let all = processes::all();
-    let args = &all.iter().find(|p| p.pid == tree[0]).unwrap().args;
+    let args = processes::command(tree[0]);
     assert!(args.contains("--remote-debugging-pipe"), "{args}");
     assert!(!args.contains("--remote-debugging-port"), "{args}");
 }

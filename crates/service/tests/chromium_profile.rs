@@ -67,7 +67,7 @@ impl Service {
         let service = self.child.id();
         processes::all()
             .into_iter()
-            .filter(|p| p.ppid == service && p.args.contains("chrome-headless"))
+            .filter(|p| p.ppid == service && p.command.contains("chrome-headless"))
             .map(|p| p.pid)
             .collect()
     }
@@ -176,8 +176,7 @@ async fn chromium_profile_is_removed_after_ending_a_session() {
     let [pid] = service.browsers()[..] else {
         panic!("expected one Chromium process");
     };
-    let all = processes::all();
-    let args = &all.iter().find(|p| p.pid == pid).unwrap().args;
+    let args = processes::command(pid);
     let (_, args) = args.split_once("--user-data-dir=").unwrap();
     let (path, _) = args.split_once(" --").unwrap();
     let profile = Path::new(path);

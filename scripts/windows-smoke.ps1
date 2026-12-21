@@ -18,7 +18,8 @@ function Check($what, $ok, $seen) {
 }
 
 function Browser {
-  $out = & $exe @args 2>&1 | Out-String
+  # Notes for the person go to the error stream and stay out of the answer.
+  $out = & $exe @args | Out-String
   if ($LASTEXITCODE -ne 0) { throw "clast-browser $args exited ${LASTEXITCODE}: $out" }
   $out.Trim()
 }
@@ -36,6 +37,8 @@ function AsOther($lines, [switch]$Keep) {
   Get-Content $log -Raw
 }
 
+Get-CimInstance Win32_Process -Filter "Name like 'clast-browser%'" |
+  ForEach-Object { Write-Host "already running: $($_.CommandLine)" }
 New-Item -ItemType Directory $root, $shared | Out-Null
 Copy-Item $built $exe
 $password = "Aa1!$([guid]::NewGuid())"
