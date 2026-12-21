@@ -166,15 +166,19 @@ impl Background {
                     Event::Sessions(None) => {}
                     Event::Sessions(Some(sessions)) => {
                         for step in alerts.update(&sessions) {
-                            // gpui cannot take a notification back on Linux.
-                            if let Step::Notify(alert) = step {
-                                cx.show_system_notification(SystemNotification {
-                                    tag: alert.id().into(),
-                                    // Desktops read markup in the body only.
-                                    title: text(&alert).into(),
-                                    body: "".into(),
-                                    actions: Vec::new(),
-                                });
+                            match step {
+                                Step::Notify(alert) => {
+                                    cx.show_system_notification(SystemNotification {
+                                        tag: alert.id().into(),
+                                        // Desktops read markup in the body only.
+                                        title: text(&alert).into(),
+                                        body: "".into(),
+                                        actions: Vec::new(),
+                                    });
+                                }
+                                // Does nothing on Linux: gpui cannot take one back there.
+                                Step::Withdraw(id) => cx.dismiss_system_notification(&id),
+                                Step::Ask | Step::Banner(_) => {}
                             }
                         }
                         self.requests = open_requests(&sessions);
