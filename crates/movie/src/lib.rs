@@ -300,9 +300,7 @@ impl Drop for Movie {
         if !self.renamed {
             // Closed first: some file systems on Windows keep an open file.
             drop(self.file.take());
-            if let Err(e) = std::fs::remove_file(&self.partial) {
-                eprintln!("DIAG partial: {e}");
-            }
+            let _ = std::fs::remove_file(&self.partial);
         }
     }
 }

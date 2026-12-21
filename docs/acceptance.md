@@ -27,6 +27,16 @@ merging, including changes from dependency updates.
 | Resize the browser's own controls | Settings → Appearance, or ⌃⌘+ and ⌃⌘− | Sidebar, tabs, toolbar and Settings are legible and unclipped at 80% and 150%, pages keep their size, and the choice survives a restart | `interface_size_scales_the_chrome_and_survives_a_relaunch`, `interface_size_survives_a_relaunch` | On a Mac, capture the tabs, the address suggestions and every Settings section at 80% and 150%, then restart the app | `crates/shell/src/macos/theme.rs`, `crates/shell/src/macos/sidebar.rs`, `crates/shell/src/macos/settings.rs`, `crates/shell/src/macos/address_suggestions.rs`, `crates/shell/src/macos/sidebar_hint.rs`, `crates/shell/src/macos/annotation.rs` |
 | Judge the agent cursor's look | Open Settings → Agent cursor | Four sample pages each repeat an action, and moving a slider shows its effect at once | `cursor_preview::tests` | Use `-- window settings_view` to see the pages play, park a cursor with a click, pause and resume. Check the narrowest window, the largest cursor and Reduce Motion | `crates/shell/src/cursor_preview.rs`, `crates/shell/src/macos/settings/preview.rs`, `crates/shell/assets/cursor-preview/` |
 
+## Service on Windows
+
+CI runs `scripts/windows-smoke.ps1` on a Windows runner. It needs an
+administrator, because it makes a second local account and removes it again.
+
+| Journey | Success signal | Paths |
+| --- | --- | --- |
+| Drive a page | The first `clast-browser` call starts one service, which stays. The page reports the text typed and the button clicked. | `crates/os/`, `crates/sdk/src/start.rs`, `crates/engine-chromium/src/cdp.rs`, `scripts/windows-smoke.ps1` |
+| Keep another account out | A second account can neither connect, even with a token, nor read `owner-token`. A client sends nothing to a service that account started first. | `crates/os/src/security.rs`, `crates/os/src/local.rs`, `crates/os/src/files.rs`, `scripts/windows-smoke.ps1` |
+
 ## Linux window
 
 Serve `fixtures/` on loopback. Open `linux-watch.html` in a Chromium workspace

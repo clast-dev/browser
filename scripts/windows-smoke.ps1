@@ -97,6 +97,7 @@ try {
     if ($answer -notmatch 'os error 2') { break }
     Start-Sleep -Milliseconds 200
   }
+  Write-Host $refused $denied $answer
   Check "this account sends nothing to the other account's service" ($answer -match 'another account|os error 5') $answer
 } finally {
   if (Test-Path (Join-Path $state 'service.log')) { Get-Content (Join-Path $state 'service.log') }
@@ -107,3 +108,5 @@ try {
   Start-Sleep 1
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+# The refused call above left its own exit code.
+exit 0
