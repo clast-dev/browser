@@ -5,8 +5,9 @@
 //! lock on `browser.shell.lock` for its lifetime and listens on
 //! `browser.shell.sock` beside it. A later launch that finds the lock held
 //! connects to that socket, writes its request as one line and waits for
-//! `ok`. On Windows the path names a pipe instead ([`local`]). The lock, not the socket file, decides who runs, so a socket left
-//! behind by a crashed shell is replaced instead of answered.
+//! `ok`. On Windows the path names a pipe instead ([`local`]). The lock, not
+//! the socket file, decides who runs, so a socket left behind by a crashed
+//! shell is replaced instead of answered.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};

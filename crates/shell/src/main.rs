@@ -67,14 +67,15 @@ fn main() {
 
 #[cfg(any(target_os = "linux", windows))]
 fn main() {
-    // Started from a terminal, messages still go there.
-    // SAFETY: no pointers. Without a parent's console the call only fails.
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        AttachConsole(ATTACH_PARENT_PROCESS);
-    }
     if let Err(error) = clast_browser_shell::watch_window::run() {
+        // Shows the error in the terminal the app was started from. Not
+        // earlier: closing that terminal would end the app.
+        // SAFETY: no pointers. Without a parent's console the call only fails.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
         eprintln!("{error}");
         std::process::exit(1);
     }
