@@ -2258,6 +2258,27 @@ impl Context for HostedContext {
         Ok(self.shared.lock().tab(tab)?.dialog.clone())
     }
 
+    /// Numbered by the dialogs the host has reported.
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
+        let mut st = self.shared.lock();
+        let t = st.tab(tab)?;
+        Ok(t.dialog.clone().map(|dialog| (t.dialogs_opened, dialog)))
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let open = self.identified_dialog(tab).await?;
+        if open.is_none_or(|(now, _)| now != id) {
+            return Err(EngineError::NoDialog(tab.0.clone()));
+        }
+        self.answer_dialog(tab, accept, text).await
+    }
+
     /// A sleeping view has no dialog, so it is not woken for one.
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
         self.lacks(Capability::Dialogs)?;

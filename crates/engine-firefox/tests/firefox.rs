@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Context, DriveInput, Driven, Engine, EngineError, Level, Popup, TabId,
+    Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level, Popup, TabId,
 };
 use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
@@ -236,24 +236,177 @@ async fn screenshots_console_and_network_are_read_from_the_tab() {
     }
 }
 
-#[tokio::test]
-async fn a_dialog_never_hangs_the_tab() {
-    let firefox = firefox().await;
-    let context = firefox.create_context().await.unwrap();
-    let url =
-        "data:text/html,<button onclick=\"alert('hi');this.textContent='After'\">Ask</button>";
-    let tab = context.open_tab(Some(url)).await.unwrap();
+/// A page whose button runs `onclick`, and the button's ref.
+async fn asking(context: &FirefoxContext, onclick: &str) -> (TabId, String) {
+    let url = format!(
+        "data:text/html,<body style='margin:0'><button style='width:100px;height:60px' \
+         onclick=\"this.textContent = 'Got ' %2B ({onclick})\">Ask</button>"
+    );
+    let tab = context.open_tab(Some(&url)).await.unwrap();
     let page = context.snapshot(&tab).await.unwrap();
     let ask = ref_of(&page.text, r#"button "Ask""#);
-    tokio::time::timeout(Duration::from_secs(10), context.click(&tab, &ask))
+    (tab, ask)
+}
+
+/// The dialog `result` ended with, which the tab must have open.
+async fn opened<T: std::fmt::Debug>(
+    context: &FirefoxContext,
+    tab: &TabId,
+    result: Result<T, EngineError>,
+) -> Dialog {
+    match result {
+        Err(EngineError::DialogOpened(dialog)) => {
+            assert_eq!(context.dialog(tab).await.unwrap(), Some(dialog.clone()));
+            dialog
+        }
+        other => panic!("no dialog: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_agent_answers_the_dialogs_it_opens() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    for (ask, accept, text, got) in [
+        ("alert('hi')", true, None, "Got undefined"),
+        ("confirm('Sure?')", true, None, "Got true"),
+        ("confirm('Sure?')", false, None, "Got false"),
+        ("prompt('Name?', 'anon')", true, Some("Ada"), "Got Ada"),
+        ("prompt('Name?', 'anon')", true, None, "Got anon"),
+        ("prompt('Name?', 'anon')", true, Some(""), "button \"Got\""),
+        ("prompt('Name?', 'anon')", false, None, "Got null"),
+    ] {
+        let (tab, button) = asking(&context, ask).await;
+        let clicked = tokio::time::timeout(Duration::from_secs(10), context.click(&tab, &button));
+        let clicked = clicked.await.expect("the click does not wait");
+        let dialog = opened(&context, &tab, clicked).await;
+        assert!(ask.starts_with(dialog.kind.name()), "{dialog:?}");
+        assert!(ask.contains(&dialog.message), "{dialog:?}");
+        let prompts = ask.starts_with("prompt").then_some("anon");
+        assert_eq!(dialog.default_prompt.as_deref(), prompts);
+        // Input would wait for the answer.
+        let late = context.press(&tab, None, &"a".parse().unwrap()).await;
+        assert!(matches!(late, Err(EngineError::DialogOpen(_))), "{late:?}");
+
+        context.answer_dialog(&tab, accept, text).await.unwrap();
+        assert_eq!(context.dialog(&tab).await.unwrap(), None, "{ask}");
+        until(&context, &tab, got).await;
+        let again = context.answer_dialog(&tab, true, None).await;
+        assert!(matches!(again, Err(EngineError::NoDialog(_))), "{again:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_that_follows_another_is_the_next_one() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let (tab, button) = asking(&context, "confirm('First?') %26%26 confirm('Second?')").await;
+    let clicked = context.click(&tab, &button).await;
+    assert_eq!(opened(&context, &tab, clicked).await.message, "First?");
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.dialog(&tab).await.unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no second dialog");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second = context.dialog(&tab).await.unwrap().unwrap();
+    assert_eq!(second.message, "Second?");
+    context.answer_dialog(&tab, false, None).await.unwrap();
+    until(&context, &tab, "Got false").await;
+}
+
+#[tokio::test]
+async fn a_page_asks_before_it_is_left_and_as_it_loads() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let guarded = "data:text/html,<input aria-label=Draft>\
+                   <script>onbeforeunload = (e) => e.preventDefault()</script>";
+    let tab = context.open_tab(Some(guarded)).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+    // Firefox asks only once the page was used.
+    let draft = ref_of(&page.text, r#"textbox "Draft""#);
+    let key = "a".parse().unwrap();
+    context.press(&tab, Some(&draft), &key).await.unwrap();
+    let next = "data:text/html,Next";
+    let left = context.navigate(&tab, next).await;
+    assert_eq!(
+        opened(&context, &tab, left).await.kind,
+        DialogKind::BeforeUnload
+    );
+    context.answer_dialog(&tab, false, None).await.unwrap();
+    until(&context, &tab, "Draft").await;
+    let left = context.navigate(&tab, next).await;
+    opened(&context, &tab, left).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    until(&context, &tab, "Next").await;
+
+    let loading = "data:text/html,<script>alert('Hello')</script>Ready";
+    let tab = context.open_tab(Some(loading)).await.unwrap();
+    let dialog = context.dialog(&tab).await.unwrap().expect("a dialog");
+    assert_eq!(
+        (dialog.message.as_str(), dialog.url.as_str()),
+        ("Hello", loading)
+    );
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    until(&context, &tab, "Ready").await;
+}
+
+#[tokio::test]
+async fn a_persons_press_opens_a_dialog_and_later_clicks_still_work() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let (tab, _) = asking(&context, "confirm('Sure?')").await;
+    let click = DriveInput::Click {
+        at: [20.0, 20.0],
+        count: 1,
+    };
+    let clicked = context.drive_popups(&tab, &click).await;
+    opened(&context, &tab, clicked).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    until(&context, &tab, "Got true").await;
+
+    // A release that must click nothing, cut short by a dialog.
+    let page = "data:text/html,<body style='margin:0'><button style='width:100px;height:60px' \
+                onclick=\"this.textContent='Clicked'\">Go</button>\
+                <script>addEventListener('mouseup', () => alert('Up'), {once: true})</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let down = DriveInput::Down {
+        at: [20.0, 20.0],
+        count: 1,
+    };
+    send(&context, &tab, down).await;
+    let up = DriveInput::Up {
+        at: [-1.0, -1.0],
+        count: 1,
+    };
+    let released = context.drive_popups(&tab, &up).await;
+    opened(&context, &tab, released).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    assert!(until(&context, &tab, "Go").await.contains("Go"));
+    send(&context, &tab, click).await;
+    until(&context, &tab, "Clicked").await;
+
+    // A frame's dialog carries the frame's address, not the tab's.
+    let frame = "data:text/html,<script>alert('Framed')</script>";
+    let framed = format!("data:text/html,<iframe src=\"{frame}\"></iframe>");
+    let tab = context.open_tab(Some(&framed)).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let dialog = loop {
+        match context.dialog(&tab).await.unwrap() {
+            Some(dialog) => break dialog,
+            None => assert!(std::time::Instant::now() < deadline, "no dialog"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        (dialog.message.as_str(), dialog.url.as_str()),
+        ("Framed", frame)
+    );
+    context
+        .navigate(&tab, "data:text/html,Gone")
         .await
-        .expect("a click that opens an alert returns")
-        .unwrap();
-    let after = tokio::time::timeout(Duration::from_secs(10), context.snapshot(&tab))
-        .await
-        .expect("the tab still answers")
-        .unwrap();
-    assert!(after.text.contains(r#"button "After""#), "{}", after.text);
+        .unwrap_err();
+    context.answer_dialog(&tab, true, None).await.unwrap();
 }
 
 #[tokio::test]

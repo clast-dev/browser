@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{BrowserMode, Client, DriveInput, ErrorCode, Event, Gesture, Origin, Unit};
+use clast_browser_sdk::{
+    BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -848,6 +850,90 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
         matches!(ended, Some(ErrorCode::UnknownTab | ErrorCode::TabClosed)),
         "{ended:?}"
     );
+}
+
+/// The dialog a watched tab has open now, waiting for one the page opens.
+async fn dialog_in(
+    person: &mut Client,
+    session: &str,
+    tab: &clast_browser_sdk::Tab,
+) -> (u64, String) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = person.watched_dialog(session, tab).await.unwrap();
+        if let Some(open) = state.dialog {
+            return (open.id, open.dialog.message.text);
+        }
+        assert!(Instant::now() < deadline, "no dialog");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A page's dialog stops its agent's call and nobody else, and whoever has
+/// the tab answers it: the agent, or the person who took the tab over.
+#[tokio::test]
+async fn the_agent_and_the_person_answer_a_pages_dialogs() {
+    let service = Service::start().await;
+    let token = service.owner_token();
+    let mut person = Client::connect(&service.socket, &token).await.unwrap();
+    let grant = person.create_firefox_workspace().await.unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = "data:text/html,<body style='margin:0'>\
+                <button style='width:200px;height:60px' \
+                onclick=\"this.textContent = prompt('Name?', 'anon')\">Ask</button>\
+                <button onclick=\"setTimeout(() => {this.textContent = confirm('Later?')}, 300)\">\
+                Wait</button>";
+    let tab = agent.open_tab(Some(page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+
+    let asked = agent.click(&tab, &ref_of(&text, "Ask")).await.unwrap_err();
+    let Error::DialogOpened(dialog) = asked else {
+        panic!("no dialog: {asked}");
+    };
+    assert_eq!(dialog.message.text, "Name?");
+    assert_eq!(dialog.default_prompt.unwrap().text, "anon");
+    let refused = agent.click(&tab, &ref_of(&text, "Wait")).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen));
+    agent.answer_dialog(&tab, true, Some("Ada")).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let ada = ref_of(&text, "Ada");
+    let none = agent.answer_dialog(&tab, true, None).await.unwrap_err();
+    assert_eq!(none.code(), Some(ErrorCode::NoDialog));
+
+    // One the page opens on its own reaches the person who watches, and
+    // stays for the agent when the person hands the tab back.
+    agent.click(&tab, &ref_of(&text, "Wait")).await.unwrap();
+    let (_, message) = dialog_in(&mut person, session, &tab).await;
+    assert_eq!(message, "Later?");
+    let refused = agent.click(&tab, &ada).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::DialogOpen));
+    agent.answer_dialog(&tab, false, None).await.unwrap();
+
+    let click = DriveInput::Click {
+        x: 20.0,
+        y: 20.0,
+        count: 1,
+    };
+    let asked = person.drive(session, &tab, click).await.unwrap_err();
+    assert!(matches!(asked, Error::DialogOpened(_)), "{asked}");
+    let (id, _) = dialog_in(&mut person, session, &tab).await;
+    let late = person.answer_watched_dialog(session, &tab, id + 1, true, None);
+    assert_eq!(late.await.unwrap_err().code(), Some(ErrorCode::NoDialog));
+    let answered = person
+        .answer_watched_dialog(session, &tab, id, true, Some("Grace".into()))
+        .await
+        .unwrap();
+    assert!(
+        answered.dialog.is_none() && answered.driving,
+        "{answered:?}"
+    );
+    person.drive_end(session, &tab).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(text.contains("Grace"), "{text}");
+    assert!(text.contains("false"), "{text}");
 }
 
 /// Firefox does not say whether a tab can go back: it is asked, and a tab with

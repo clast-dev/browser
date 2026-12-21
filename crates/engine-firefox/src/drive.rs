@@ -85,7 +85,7 @@ const SWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
 })()";
 
-const UNSWALLOW: &str = "(() => {
+pub(crate) const UNSWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
 })()";
 
@@ -108,6 +108,11 @@ impl FirefoxContext {
         popups: bool,
     ) -> Result<Driven> {
         let context = &self.context(tab)?;
+        self.unless_dialog(context, self.send_input(context, input, popups))
+            .await
+    }
+
+    async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
         match input {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
@@ -120,9 +125,11 @@ impl FirefoxContext {
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
                 self.set_pressed(context, None);
+                self.set_swallowing(context, true);
                 self.each_document(context, SWALLOW).await;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 self.each_document(context, UNSWALLOW).await;
+                self.set_swallowing(context, false);
                 released?;
             }
             DriveInput::Up { at, count } => {
@@ -273,6 +280,14 @@ impl FirefoxContext {
         std::mem::replace(&mut page.pressed, at)
     }
 
+    /// Notes whether the page's clicks are swallowed; answers what was noted.
+    pub(crate) fn set_swallowing(&self, context: &str, on: bool) -> bool {
+        lock(&self.tabs)
+            .0
+            .get_mut(context)
+            .is_some_and(|page| std::mem::replace(&mut page.swallowing, on))
+    }
+
     /// The whole pixels to scroll by, all BiDi takes; the rest is kept for
     /// the next scroll, as a touchpad sends many small ones.
     fn whole_pixels(&self, context: &str, delta: [f64; 2]) -> [i64; 2] {
@@ -316,7 +331,7 @@ impl FirefoxContext {
     /// Runs `script` in the tab's document and those of its frames: a click
     /// in a frame reaches no listener outside it. One that cannot run it, as
     /// it is being replaced, has no click to handle.
-    async fn each_document(&self, context: &str, script: &str) {
+    pub(crate) async fn each_document(&self, context: &str, script: &str) {
         for document in self.documents(context) {
             let _ = self.read::<Value>(&document, script).await;
         }
@@ -347,7 +362,7 @@ impl FirefoxContext {
     /// The browsing contexts of the tab and of its frames.
     fn documents(&self, context: &str) -> Vec<String> {
         let tabs = lock(&self.tabs);
-        let frames = tabs.1.iter().filter(|(_, top)| *top == context);
+        let frames = tabs.1.iter().filter(|(_, frame)| frame.top == context);
         std::iter::once(context.to_owned())
             .chain(frames.map(|(frame, _)| frame.clone()))
             .collect()

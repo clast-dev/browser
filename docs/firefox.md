@@ -71,8 +71,8 @@ We may download and run the official build. Checked on 2026-11-28:
 
 Open, list and close tabs; navigate; snapshot (also of one element);
 click, type, fill, press and choose a `<select>` option by ref; viewport,
-full-page and element screenshots; console and network logs; a person's
-[watch and takeover](#a-person-at-the-tab). Every other operation answers
+full-page and element screenshots; console and network logs; page dialogs; a
+person's [watch and takeover](#a-person-at-the-tab). Every other operation answers
 `unsupported`.
 
 - Snapshots and ref actions run hosted WebKit's DOM projection
@@ -83,9 +83,11 @@ full-page and element screenshots; console and network logs; a person's
   `fill`, are BiDi input actions, which pages see as trusted.
 - Network events cover HTTP(S) pages. Firefox reports none for `file:` URLs.
 - Each context is a BiDi user context: its own cookies and storage.
-- A modal dialog (`alert`, `confirm`, `prompt`) is dismissed by Firefox's
-  default prompt handler, so it never hangs a call. The engine does not
-  report or answer dialogs (no `Dialogs` capability).
+- A page's `alert`, `confirm`, `prompt` or leave question stays open until
+  the agent or the person answers it. The call that opened it answers
+  `dialog_open` instead of waiting, and input and navigation are refused until
+  the answer. Unlike in Chromium, snapshots and screenshots still work
+  meanwhile.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host
@@ -114,8 +116,6 @@ off.
 
 What differs from Chromium:
 
-- Dialogs are dismissed before the person sees them, as they are for agents: a
-  `confirm` answers Cancel.
 - An input method's text reaches the page once it is committed. The page does
   not show it while it is composed.
 - Firefox counts a double-click only within one BiDi call. The engine sends the

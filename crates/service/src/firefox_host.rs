@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Driven, Engine, EngineError, TabId,
+    Area as EngineArea, Capability, Chord, Context, Dialog, DialogKind as EngineDialogKind, Driven,
+    Engine, EngineError, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, ensure_firefox};
 use clast_browser_engine_hosted::HostedContext;
 use clast_browser_protocol::{
-    Area, ErrorBody, ErrorCode, LoadState, NetworkRequest, monotonic_now_ms,
+    Area, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest, monotonic_now_ms,
 };
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
@@ -235,6 +236,10 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
                 let within = tokio::time::Instant::now() + DISCOVER_WITHIN;
                 session.discover(within).await.map_err(|e| e.to_string())?;
             }
+            // A page can open a dialog on its own, between calls.
+            () = session.context.dialog_changed() => {
+                session.publish_dialogs().await.map_err(|e| e.to_string())?;
+            }
             _ = term.recv() => break Ok(()),
         }
     };
@@ -294,6 +299,8 @@ struct Tab {
     seen: Option<Seen>,
     /// Reads discovery still owes it while it loads.
     refreshes: u8,
+    /// The dialog the service was told is open.
+    dialog: Option<u64>,
 }
 
 /// The workspace's tabs: host tab id (the service's) to Firefox tab.
@@ -330,9 +337,14 @@ impl Session {
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let revision = self.publish(&call.tab, deadline).await?;
-        let failed = result.is_err();
+        // A page that opened a dialog as it loaded is an open tab.
+        let failed = matches!(&result, Err(e) if !matches!(e, EngineError::DialogOpened(_)));
         let (revision, outcome) = match result {
             Ok((result, captured)) => (captured.or(revision).unwrap_or(0), Ok(result)),
+            Err(e @ EngineError::DialogOpen(_)) => {
+                let refused = crate::error(e);
+                return self.sender.refuse(call.id, 0, refused).await;
+            }
             Err(e) => (0, Err(crate::error(e))),
         };
         self.sender.reply(call.id, revision, outcome).await?;
@@ -363,6 +375,7 @@ impl Session {
                     page: page.clone(),
                     seen: None,
                     refreshes: 0,
+                    dialog: None,
                 };
                 if let Some(old) = self.tabs.insert(call.tab.clone(), tab) {
                     let _ = self.context.close_tab(&old.page).await;
@@ -420,6 +433,10 @@ impl Session {
             HostOp::Press { r#ref, key } => {
                 let key: Chord = key.parse().map_err(EngineError::Engine)?;
                 ctx.press(&page, r#ref.as_deref(), &key).await?;
+                HostResult::Done
+            }
+            HostOp::AnswerDialog { accept, text } => {
+                ctx.answer_dialog(&page, *accept, text.as_deref()).await?;
                 HostResult::Done
             }
             HostOp::Drive { input, popups } => {
@@ -538,6 +555,7 @@ impl Session {
                 page,
                 seen: None,
                 refreshes: REFRESHES,
+                dialog: None,
             };
             self.tabs.insert(name.clone(), tab);
             self.sender.event(&name, HostEvent::Opened).await?;
@@ -590,10 +608,60 @@ impl Session {
         Ok(())
     }
 
+    /// Tells the service about each tab whose dialog changed.
+    async fn publish_dialogs(&mut self) -> clast_browser_sdk::Result<()> {
+        let names: Vec<String> = self.tabs.keys().cloned().collect();
+        for name in names {
+            if self.dialog_of(&name).map(|(id, _)| id) != self.tabs[&name].dialog {
+                let within = tokio::time::Instant::now() + PUBLISH_WITHIN;
+                self.publish(&name, within).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dialog_of(&self, tab: &str) -> Option<(u64, Dialog)> {
+        let page = &self.tabs.get(tab)?.page;
+        self.context.open_dialog(page).ok().flatten()
+    }
+
     /// Tells the service what changed in `tab` since it last heard: a new
-    /// document, a URL or title, or that Firefox closed it. Returns the
-    /// tab's revision, or `None` when it is gone.
+    /// document, a URL or title, its dialog, or that Firefox closed it.
+    /// Returns the tab's revision, or `None` when it is gone.
     async fn publish(
+        &mut self,
+        tab: &str,
+        deadline: tokio::time::Instant,
+    ) -> clast_browser_sdk::Result<Option<u64>> {
+        // A new document ends the dialog of the one before, so it is told
+        // between the two dialogs.
+        let told = self.tabs.get(tab).and_then(|open| open.dialog);
+        if told.is_some() && told != self.dialog_of(tab).map(|(id, _)| id) {
+            self.sender.event(tab, HostEvent::DialogClosed).await?;
+            self.tell(tab, None);
+        }
+        let revision = self.publish_page(tab, deadline).await?;
+        let told = self.tabs.get(tab).and_then(|open| open.dialog);
+        if told.is_none()
+            && let Some((id, dialog)) = self.dialog_of(tab)
+        {
+            let dialog = host_dialog(dialog);
+            self.sender
+                .event(tab, HostEvent::DialogOpened { dialog })
+                .await?;
+            self.tell(tab, Some(id));
+        }
+        Ok(revision)
+    }
+
+    fn tell(&mut self, tab: &str, dialog: Option<u64>) {
+        if let Some(open) = self.tabs.get_mut(tab) {
+            open.dialog = dialog;
+        }
+    }
+
+    /// [`Self::publish`] without the dialog.
+    async fn publish_page(
         &mut self,
         tab: &str,
         deadline: tokio::time::Instant,
@@ -660,6 +728,20 @@ impl Session {
     }
 }
 
+fn host_dialog(dialog: Dialog) -> HostDialog {
+    HostDialog {
+        kind: match dialog.kind {
+            EngineDialogKind::Alert => DialogKind::Alert,
+            EngineDialogKind::Confirm => DialogKind::Confirm,
+            EngineDialogKind::Prompt => DialogKind::Prompt,
+            EngineDialogKind::BeforeUnload => DialogKind::BeforeUnload,
+        },
+        message: dialog.message,
+        default_prompt: dialog.default_prompt,
+        url: Some(dialog.url),
+    }
+}
+
 /// The capability an operation this host does not run belongs to.
 fn missing(op: &HostOp) -> Capability {
     match op {
@@ -668,7 +750,6 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::UploadChunk { .. } | HostOp::Upload { .. } | HostOp::UploadDiscard { .. } => {
             Capability::Upload
         }
-        HostOp::AnswerDialog { .. } => Capability::Dialogs,
         HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,
         HostOp::FindAnchor { .. } => Capability::Anchor,

@@ -8,6 +8,7 @@
 //! never sees its state. Clicks and typing are DOM-dispatched from that
 //! sandbox, as on hosted WebKit; key presses and a person's input to a
 //! watched tab (`drive.rs`) are BiDi input actions.
+//! Page dialogs are reported and answered (`dialogs.rs`).
 //! Everything else answers [`EngineError::Unsupported`].
 
 use std::collections::{HashMap, VecDeque};
@@ -19,21 +20,23 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, DriveInput, Driven, Engine,
-    EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT, Screenshot,
-    SelectedOption, TabId, TabInfo, from_page_json,
+    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog, DriveInput, Driven,
+    Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT,
+    Screenshot, SelectedOption, TabId, TabInfo, from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 
 mod bidi;
+mod dialogs;
 mod download;
 mod drive;
 
 use bidi::{Bidi, engine};
+use dialogs::{Shown, shown_of};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
 
 /// The DOM projection hosted WebKit uses. It is plain DOM script; only its
@@ -75,16 +78,17 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::Drive,
+    Capability::Dialogs,
 ];
 
 /// What BiDi events change: per browsing context, the tab's page and logs.
 #[derive(Default)]
-/// The second map names each frame's tab: frame context → top-level context.
+/// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
 /// taken yet: (user context, top-level context).
 struct Tabs(
     HashMap<String, Page>,
-    HashMap<String, String>,
+    HashMap<String, Frame>,
     Vec<(String, String)>,
 );
 
@@ -95,9 +99,15 @@ impl Tabs {
         if self.0.contains_key(context) {
             Some(context.to_owned())
         } else {
-            self.1.get(context).cloned()
+            self.1.get(context).map(|frame| frame.top.clone())
         }
     }
+}
+
+struct Frame {
+    /// The tab's top-level context.
+    top: String,
+    url: String,
 }
 
 #[derive(Default)]
@@ -111,6 +121,9 @@ struct Page {
     pressed: Option<[f64; 2]>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
+    dialog: watch::Sender<Option<Shown>>,
+    /// The page's clicks are swallowed, as a release outside it needs.
+    swallowing: bool,
 }
 
 impl Page {
@@ -124,6 +137,7 @@ pub struct Firefox {
     bidi: Arc<Bidi>,
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
+    dialogs: Arc<Notify>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
     /// The BiDi server's loopback port.
@@ -212,16 +226,29 @@ impl Firefox {
 
         let tabs = Arc::new(Mutex::new(Tabs::default()));
         let events = tabs.clone();
+        let dialogs = Arc::new(Notify::new());
+        let changed = dialogs.clone();
         let bidi = Bidi::connect(
             &ws,
             Box::new(move |method, params| {
                 record(&mut lock(&events), method, params);
+                if method.starts_with("browsingContext.userPrompt") {
+                    changed.notify_one();
+                }
             }),
         )
         .await?;
         bidi.call(
             "session.new",
-            json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": false } } }),
+            json!({ "capabilities": { "alwaysMatch": {
+                "acceptInsecureCerts": false,
+                "unhandledPromptBehavior": {
+                    "alert": "ignore",
+                    "beforeUnload": "ignore",
+                    "confirm": "ignore",
+                    "prompt": "ignore",
+                },
+            } } }),
             START.saturating_sub(started.elapsed()),
         )
         .await?;
@@ -231,6 +258,7 @@ impl Firefox {
             bidi: Arc::new(bidi),
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
+            dialogs,
             exited,
             pid,
             ports: [port],
@@ -309,6 +337,8 @@ const EVENTS: &[&str] = &[
     "browsingContext.fragmentNavigated",
     "browsingContext.contextCreated",
     "browsingContext.contextDestroyed",
+    "browsingContext.userPromptOpened",
+    "browsingContext.userPromptClosed",
     "log.entryAdded",
     "network.beforeRequestSent",
     // Headers arrive here, so a stream that never completes still has
@@ -323,8 +353,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Applies one BiDi event to the tab it names. Only top-level browsing
-/// contexts are tabs; a frame's console and network entries go to its tab,
-/// and its navigations change nothing.
+/// contexts are tabs; a frame's console and network entries and its dialogs go
+/// to its tab, and its navigations change nothing there.
 fn record(tabs: &mut Tabs, method: &str, p: &Value) {
     let context = p["context"]
         .as_str()
@@ -333,7 +363,8 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
     match method {
         "browsingContext.contextCreated" => {
             if let Some(top) = p["parent"].as_str().and_then(|parent| tabs.top(parent)) {
-                tabs.1.insert(context.to_owned(), top);
+                let url = p["url"].as_str().unwrap_or_default().to_owned();
+                tabs.1.insert(context.to_owned(), Frame { top, url });
             } else if p["parent"].is_null()
                 && p["originalOpener"].is_string()
                 && let Some(user_context) = p["userContext"].as_str()
@@ -355,13 +386,24 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         "browsingContext.contextDestroyed" => {
             tabs.0.remove(context);
             tabs.2.retain(|(_, c)| c != context);
-            tabs.1.remove(context);
-            tabs.1.retain(|_, top| top != context);
+            // A dialog goes with the frame that opened it.
+            if let Some(frame) = tabs.1.remove(context)
+                && let Some(page) = tabs.0.get(&frame.top)
+            {
+                close_dialog(page, context);
+            }
+            tabs.1.retain(|_, frame| frame.top != context);
             return;
         }
         _ => {}
     }
+    if method == "browsingContext.navigationCommitted"
+        && let Some(frame) = tabs.1.get_mut(context)
+    {
+        frame.url = p["url"].as_str().unwrap_or_default().to_owned();
+    }
     let top_level = tabs.0.contains_key(context);
+    let frame_url = tabs.1.get(context).map(|frame| frame.url.clone());
     let Some(page) = tabs.top(context).and_then(|top| tabs.0.get_mut(&top)) else {
         return;
     };
@@ -371,7 +413,14 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         "browsingContext.navigationCommitted" if top_level => {
             page.revision += 1;
             page.url = p["url"].as_str().unwrap_or_default().to_owned();
+            // A dialog cannot outlive its document.
+            page.dialog.send_replace(None);
         }
+        "browsingContext.userPromptOpened" => {
+            let url = frame_url.as_deref().unwrap_or(&page.url);
+            page.dialog.send_replace(shown_of(context, url, p));
+        }
+        "browsingContext.userPromptClosed" => close_dialog(page, context),
         "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" if top_level => {
             page.url = p["url"].as_str().unwrap_or_default().to_owned();
         }
@@ -429,6 +478,12 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         }
         _ => {}
     }
+}
+
+/// Forgets the dialog the document of `context` had open.
+fn close_dialog(page: &Page, context: &str) {
+    page.dialog
+        .send_if_modified(|open| open.take_if(|open| open.context == context).is_some());
 }
 
 fn push<T>(list: &mut VecDeque<T>, entry: T) {
@@ -489,6 +544,7 @@ impl Engine for Firefox {
             bidi: self.bidi.clone(),
             tabs: self.tabs.clone(),
             next_ref: self.next_ref.clone(),
+            dialogs: self.dialogs.clone(),
             user_context,
             opened: Mutex::default(),
         })
@@ -503,6 +559,7 @@ pub struct FirefoxContext {
     bidi: Arc<Bidi>,
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
+    dialogs: Arc<Notify>,
     user_context: String,
     /// This context's tabs in the order they opened: service tab id and
     /// BiDi browsing context, and the counter for the next id.
@@ -621,6 +678,11 @@ impl FirefoxContext {
             .filter(|(_, context)| tabs.0.contains_key(context))
             .map(|(id, _)| id)
             .collect()
+    }
+
+    /// Resolves once a page opened a dialog or one closed.
+    pub async fn dialog_changed(&self) {
+        self.dialogs.notified().await;
     }
 
     /// The tab id the service knows a browsing context by.
@@ -864,6 +926,8 @@ impl Context for FirefoxContext {
         };
         if let Some(url) = url
             && let Err(e) = self.navigate(&tab, url).await
+            // A page that opened a dialog as it loaded is there.
+            && !matches!(e, EngineError::DialogOpened(_))
         {
             let _ = self.close_tab(&tab).await;
             return Err(e);
@@ -923,7 +987,8 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         let params = json!({ "context": context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
-        match self.call("browsingContext.navigate", params, LOAD).await {
+        let load = self.call("browsingContext.navigate", params, LOAD);
+        match self.unless_dialog(&context, load).await {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),
@@ -948,35 +1013,42 @@ impl Context for FirefoxContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let context = self.context(tab)?;
-        self.input(&context, r, "click", json!([])).await
+        self.unless_dialog(&context, self.input(&context, r, "click", json!([])))
+            .await
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let context = self.context(tab)?;
-        self.input(&context, r, "type", json!([text])).await
+        self.unless_dialog(&context, self.input(&context, r, "type", json!([text])))
+            .await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let context = self.context(tab)?;
-        if let Some(r) = r {
-            self.input(&context, r, "focus", json!([])).await?;
-        }
-        self.keys(&context, chord_actions(key)).await
+        self.unless_dialog(&context, async {
+            if let Some(r) = r {
+                self.input(&context, r, "focus", json!([])).await?;
+            }
+            self.keys(&context, chord_actions(key)).await
+        })
+        .await
     }
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let context = self.context(tab)?;
-        // Focus and select all of the field, then replace the selection.
-        self.input(&context, r, "fill", json!([])).await?;
-        if text.is_empty() {
-            let delete = [
-                json!({ "type": "keyDown", "value": "\u{E017}" }),
-                json!({ "type": "keyUp", "value": "\u{E017}" }),
-            ];
-            self.keys(&context, delete.to_vec()).await?;
-        } else {
-            self.input(&context, r, "type", json!([text])).await?;
-        }
+        self.unless_dialog(&context, async {
+            // Focus and select all of the field, then replace the selection.
+            self.input(&context, r, "fill", json!([])).await?;
+            if text.is_empty() {
+                let delete = [
+                    json!({ "type": "keyDown", "value": "\u{E017}" }),
+                    json!({ "type": "keyUp", "value": "\u{E017}" }),
+                ];
+                return self.keys(&context, delete.to_vec()).await;
+            }
+            self.input(&context, r, "type", json!([text])).await
+        })
+        .await?;
         let (number, issued) = self.number(&context, r)?;
         match self.dom(&context, "value", json!(number)).await? {
             ValueResult::Ok { value } => Ok(value),
@@ -987,16 +1059,26 @@ impl Context for FirefoxContext {
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
         let context = self.context(tab)?;
         let (number, issued) = self.number(&context, r)?;
-        match self
-            .dom(&context, "select_option", json!([number, option]))
-            .await?
-        {
+        let choose = self.dom(&context, "select_option", json!([number, option]));
+        match self.unless_dialog(&context, choose).await? {
             SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
             SelectResult::Stale => Err(stale(r, issued)),
             SelectResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
         }
+    }
+
+    async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        Ok(self.identified_dialog(tab).await?.map(|(_, dialog)| dialog))
+    }
+
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
+        self.open_dialog(tab)
+    }
+
+    async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+        self.answer(tab, accept, text).await
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
