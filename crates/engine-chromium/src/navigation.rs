@@ -173,7 +173,9 @@ impl Shared {
             return Ok(());
         };
         match reply?.get("errorText").and_then(Value::as_str) {
-            None => Ok(()),
+            // No page to show (a 204, a download): the page stays, as in a
+            // browser.
+            None | Some("net::ERR_ABORTED") => Ok(()),
             Some(error) => Err(EngineError::NavigationFailed(format!("{url}: {error}"))),
         }
     }

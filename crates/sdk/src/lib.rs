@@ -166,6 +166,9 @@ pub struct WatchedDialogState {
     /// input to this one, and what is sent after it, waits until then.
     /// False from a service that does not say.
     pub opening: bool,
+    /// The tab loads: as `opening`, or the page it shows has not finished.
+    /// A service that does not say gives `opening`.
+    pub loading: bool,
 }
 
 pub use clast_browser_protocol::{
@@ -1411,11 +1414,13 @@ impl Client {
                 driving,
                 right_click,
                 opening,
+                loading,
             }) => Ok(WatchedDialogState {
                 dialog,
                 driving,
                 right_click,
                 opening,
+                loading: loading || opening,
             }),
             Ok(other) => Err(unexpected(other)),
             Err(Error::Rejected(body))

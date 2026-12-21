@@ -338,6 +338,120 @@ async fn an_address_loads_reloads_stops_and_reports_a_quick_failure() {
     );
 }
 
+/// #496: a load the page starts itself, here by a link to a server that
+/// never answers, holds no input sent after it, whether it came before or
+/// after Chromium reported the load.
+#[tokio::test]
+async fn input_after_a_link_to_a_silent_server_is_not_held() {
+    use std::time::{Duration, Instant};
+    let origin = silent_server().await;
+    let (_chromium, context, tab) = open().await;
+    let page = format!(
+        "data:text/html,<a href='{origin}/silent' style='display:block;height:100vh'>go</a>"
+    );
+    context.navigate(&tab, &page).await.unwrap();
+    for wait_for_the_report in [false, true] {
+        let click = DriveInput::Click {
+            at: [50.0, 50.0],
+            count: 1,
+        };
+        context.drive(&tab, &click).await.unwrap();
+        if wait_for_the_report {
+            until_opening(&context, &tab, true).await;
+        }
+        for (step, input) in [
+            DriveInput::Move {
+                at: [60.0, 60.0],
+                pressed: false,
+            },
+            DriveInput::Down {
+                at: [60.0, 60.0],
+                count: 1,
+            },
+            DriveInput::Up {
+                at: [60.0, 60.0],
+                count: 1,
+            },
+            DriveInput::Key("a".parse().unwrap()),
+            DriveInput::Text("b".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let began = Instant::now();
+            let sent = tokio::time::timeout(Duration::from_secs(5), context.drive(&tab, &input));
+            let sent = sent.await;
+            assert!(
+                matches!(sent, Ok(Ok(_))),
+                "{wait_for_the_report} {step}: {sent:?}"
+            );
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "{wait_for_the_report} {step}: {:?}",
+                began.elapsed()
+            );
+        }
+        assert!(context.opening(&tab).await.unwrap());
+        context.drive(&tab, &DriveInput::Stop).await.unwrap();
+        until_opening(&context, &tab, false).await;
+    }
+}
+
+/// #496: an address that answers no page (204) while the page before still
+/// streams ends the wait for another page, and the page's own loading
+/// shows until its stream ends.
+#[tokio::test]
+async fn a_no_content_answer_during_a_streaming_page_ends_the_wait() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (end_stream, ended) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut ended = ended.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                if request[..read].starts_with(b"GET /stream ") {
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncache-control: no-store\r\nconnection: close\r\n\r\n<p>streaming</p>";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&[b' '; 2048]).await;
+                    let _ = ended.wait_for(|e| *e).await;
+                    let _ = socket.write_all(b"<p>done</p>").await;
+                } else {
+                    let none =
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(none.as_bytes()).await;
+                }
+            });
+        }
+    });
+    let (_chromium, context, tab) = open().await;
+    let stream = DriveInput::Navigate(format!("{origin}/stream"));
+    context.drive(&tab, &stream).await.unwrap();
+    until_opening(&context, &tab, false).await;
+    assert!(context.loading(&tab).await.unwrap(), "the page streams");
+    // No page is no failure, as in a browser.
+    let none = DriveInput::Navigate(format!("{origin}/none"));
+    assert_eq!(context.drive(&tab, &none).await.unwrap(), Driven::Done);
+    until_opening(&context, &tab, false).await;
+    assert!(
+        context.loading(&tab).await.unwrap(),
+        "the page still streams"
+    );
+    end_stream.send_replace(true);
+    let finished = async {
+        while context.loading(&tab).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+        .await
+        .expect("the stream ends the loading");
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, format!("{origin}/stream"));
+}
+
 /// #408: a capture under way when a history step replaces the page gets no
 /// answer from Chromium. It must not hold up the input after it.
 #[tokio::test]
@@ -365,4 +479,107 @@ async fn a_history_step_during_a_capture_holds_nothing_up() {
             "round {round}: {took:?}, {forward:?}"
         );
     }
+}
+
+/// A server that takes requests and never answers.
+async fn silent_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    origin
+}
+
+/// Drives `input`, which must be answered within a second.
+async fn at_once(context: &ChromiumContext, tab: &TabId, input: DriveInput) -> Driven {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        context.drive(tab, &input),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{input:?} was held"))
+    .unwrap()
+}
+
+async fn until_page_has(context: &ChromiumContext, tab: &TabId, want: &str) {
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = context.snapshot(tab).await.unwrap().text;
+        if text.contains(want) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no {want:?} in {text}");
+}
+
+/// #496: a chord whose first key leaves for a server that never answers
+/// frees the tab, which a hand back needs, and its keys do not stay down.
+#[tokio::test]
+async fn a_chord_that_leaves_for_a_silent_server_frees_the_tab() {
+    let origin = silent_server().await;
+    let (_chromium, context, tab) = open().await;
+    let page = format!(
+        "data:text/html,<p id=p></p><script>let down=new Set;const show=()=>p.textContent='down '+down.size;
+        onkeydown=e=>{{down.add(e.code);show();location='{origin}/silent'}};
+        onkeyup=e=>{{down.delete(e.code);show()}}</script>"
+    );
+    context.navigate(&tab, &page).await.unwrap();
+    for _ in 0..5 {
+        let chord = DriveInput::Key("Control+Alt+Shift+k".parse().unwrap());
+        at_once(&context, &tab, chord).await;
+        until_opening(&context, &tab, true).await;
+        let freed = context.forget_refs(&tab);
+        tokio::time::timeout(std::time::Duration::from_secs(1), freed)
+            .await
+            .expect("the tab is free")
+            .unwrap();
+        at_once(&context, &tab, DriveInput::Stop).await;
+        until_opening(&context, &tab, false).await;
+        until_page_has(&context, &tab, "down 0").await;
+    }
+}
+
+/// #496: the text that commits a composition is dropped while another page
+/// is on its way, and the composition does not stay in this one.
+#[tokio::test]
+async fn a_commit_dropped_during_a_load_leaves_no_composition() {
+    let origin = silent_server().await;
+    let (_chromium, context, tab) = open().await;
+    let page = "data:text/html,<input id=i><p id=p></p><script>
+        i.focus();setInterval(()=>p.textContent='value ['+i.value+']',10)</script>";
+    context.navigate(&tab, page).await.unwrap();
+    let compose = DriveInput::Compose {
+        text: "half".into(),
+        selection: None,
+    };
+    at_once(&context, &tab, compose).await;
+    until_page_has(&context, &tab, "value [half]").await;
+    let silent = DriveInput::Navigate(format!("{origin}/silent"));
+    context.drive(&tab, &silent).await.unwrap();
+    until_opening(&context, &tab, true).await;
+    at_once(&context, &tab, DriveInput::Text("whole".into())).await;
+    at_once(&context, &tab, DriveInput::Stop).await;
+    until_opening(&context, &tab, false).await;
+    until_page_has(&context, &tab, "value []").await;
+}
+
+/// #496: a cut whose deletion makes the page leave still gives its text.
+#[tokio::test]
+async fn a_cut_that_makes_the_page_leave_gives_its_text() {
+    let origin = silent_server().await;
+    let (_chromium, context, tab) = open().await;
+    let page = format!(
+        "data:text/html,<input id=i value=precious><script>
+        i.focus();i.select();i.oninput=()=>location='{origin}/silent'</script>"
+    );
+    context.navigate(&tab, &page).await.unwrap();
+    let cut = at_once(&context, &tab, DriveInput::Copy { cut: true }).await;
+    assert_eq!(cut, Driven::Text("precious".into()));
+    until_opening(&context, &tab, true).await;
+    at_once(&context, &tab, DriveInput::Stop).await;
 }

@@ -266,11 +266,61 @@ impl Composer {
     }
 }
 
+/// A field of the window that typing goes to.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Field {
+    /// The prompt of the page dialog with this id.
+    Prompt(u64),
+    /// The address, in the edit with this number.
+    Address(u64),
+    Page,
+    /// A field of a tab the window no longer watches. Typing never goes there.
+    OtherTab,
+}
+
+/// The field an input method composes in. It does not know when the person
+/// moves to another field mid-composition, and may commit there later: what
+/// it sends goes to the field it started in, or nowhere.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Composition(Option<Field>);
+
+#[cfg(any(test, target_os = "linux"))]
+impl Composition {
+    /// Whether an edit of the input method may go to `now`, the field
+    /// typing goes to. `ends`: the edit commits or cancels; an edit refused
+    /// so ends the composition all the same.
+    pub(crate) fn admits(&mut self, now: Option<Field>, ends: bool) -> bool {
+        let left = self.left_behind(now);
+        if left && ends {
+            self.0 = None;
+        }
+        !left
+    }
+
+    /// Whether the input method still composes for a field other than `now`,
+    /// as far as it has said.
+    pub(crate) fn left_behind(&self, now: Option<Field>) -> bool {
+        self.0.is_some_and(|started| Some(started) != now)
+    }
+
+    /// The edit went to `now`, and leaves a composition there or none.
+    pub(crate) fn composed(&mut self, now: Option<Field>, composing: bool) {
+        self.0 = now.filter(|_| composing);
+    }
+
+    /// The window watches another tab: a composition stays with the old one.
+    pub(crate) fn switch_tab(&mut self) {
+        self.0 = self.0.map(|_| Field::OtherTab);
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         ops::Range,
         time::{Duration, Instant},
     };
@@ -282,6 +332,8 @@ pub(crate) mod dialogs {
         dialog: Option<u64>,
         ready_at: Option<Instant>,
         keys: HashMap<String, bool>,
+        /// The keys pressed in the page and not released since.
+        page_keys: HashSet<String>,
         button_press: Option<bool>,
     }
 
@@ -295,6 +347,7 @@ pub(crate) mod dialogs {
             self.button_press = None;
             // Until release, repeats still belong to the previous input context.
             self.keys.values_mut().for_each(|allowed| *allowed = false);
+            self.page_keys.clear();
         }
 
         pub(crate) fn show(&mut self, now: Instant) -> Option<Instant> {
@@ -320,13 +373,17 @@ pub(crate) mod dialogs {
 
         pub(crate) fn key_up(&mut self, key: &str) {
             self.keys.remove(key);
+            self.page_keys.remove(key);
         }
 
+        /// Whether a key does not go to the page: a repeat does only if its
+        /// press went there too, not to a dialog or another tab.
         pub(crate) fn blocks_page_key(&mut self, key: &str, held: bool) -> bool {
             if !held {
                 self.key_up(key);
+                self.page_keys.insert(key.to_owned());
             }
-            self.keys.contains_key(key)
+            self.keys.contains_key(key) || !self.page_keys.contains(key)
         }
 
         pub(crate) fn press_button(&mut self, accept: bool, enabled: bool) {
@@ -662,6 +719,26 @@ pub(crate) mod dialogs {
             assert!(!input.ready(next_deadline));
         }
 
+        /// #455: a key held while the person switches tabs and takes control
+        /// again does not repeat into the new tab. The switch starts over
+        /// with a new `DialogInput`.
+        #[test]
+        fn a_key_repeats_only_into_the_page_it_was_pressed_in() {
+            let mut input = DialogInput::default();
+            assert!(!input.blocks_page_key("down", false));
+            assert!(!input.blocks_page_key("down", true));
+
+            input = DialogInput::default();
+            assert!(input.blocks_page_key("down", true));
+            input.key_up("down");
+            assert!(!input.blocks_page_key("down", false));
+            assert!(!input.blocks_page_key("down", true));
+
+            input.track(Some(1));
+            input.track(None);
+            assert!(input.blocks_page_key("down", true), "a dialog came between");
+        }
+
         #[test]
         fn reading_keys_scroll_every_kind_and_horizontal_keys_edit_the_prompt() {
             for kind in [
@@ -720,6 +797,41 @@ pub(crate) mod dialogs {
 mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
+
+    /// #496: a commit the input method sends after the person moved from
+    /// the address to a prompt goes nowhere, and the next composition
+    /// starts in the prompt.
+    #[test]
+    fn an_input_method_edit_reaches_only_the_field_it_started_in() {
+        let (address, prompt) = (Some(Field::Address(1)), Some(Field::Prompt(7)));
+        let mut composition = Composition::default();
+        assert!(composition.admits(address, false));
+        composition.composed(address, true);
+        assert!(composition.admits(address, false), "it goes on there");
+        // The person moved on: the marks for the address go nowhere, and
+        // so does the commit, which ends that composition.
+        assert!(!composition.left_behind(address) && composition.left_behind(prompt));
+        assert!(!composition.admits(prompt, false));
+        assert!(!composition.admits(prompt, true));
+        assert!(!composition.left_behind(prompt), "its end arrived");
+        assert!(composition.admits(prompt, false));
+        composition.composed(prompt, true);
+        assert!(!composition.admits(Some(Field::Page), true));
+        // A new edit of the address is another field.
+        composition.composed(address, true);
+        assert!(!composition.admits(Some(Field::Address(2)), true));
+        // A commit without a composition goes where typing goes.
+        assert!(composition.admits(Some(Field::Page), true));
+        composition.composed(Some(Field::Page), false);
+        assert!(composition.admits(None, true));
+        // After a switch the page is another one, though typing goes to a
+        // page again. The next composition is that page's.
+        composition.composed(Some(Field::Page), true);
+        composition.switch_tab();
+        assert!(!composition.admits(Some(Field::Page), false));
+        assert!(!composition.admits(Some(Field::Page), true));
+        assert!(composition.admits(Some(Field::Page), false));
+    }
 
     /// The German layout's "Grüße ^ä" as macOS's input method reports it:
     /// ü and ß are keys of their own; ^ is a dead key, shown as a

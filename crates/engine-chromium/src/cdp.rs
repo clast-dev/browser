@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::Duration;
 
@@ -87,13 +87,15 @@ type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>
 type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 
 /// The loader of the document the main frame waits for, if it waits.
-type Opening = Arc<Mutex<Option<String>>>;
+type Opening = Arc<watch::Sender<Option<String>>>;
 
 struct Tracked {
     /// The main frame's id: the target's.
     main: String,
     revision: Arc<AtomicU64>,
     opening: Opening,
+    /// The main frame loads: a document on its way, or the one it shows.
+    loading: Arc<AtomicBool>,
     dialog: watch::Sender<Option<Shown>>,
     passwords: Arc<Mutex<Passwords>>,
 }
@@ -256,11 +258,13 @@ impl Cdp {
     ) -> Revision {
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
-        let opening = Opening::default();
+        let opening = Opening::new(watch::channel(None).0);
+        let loading = Arc::<AtomicBool>::default();
         let tracked = Tracked {
             main: main.to_owned(),
             revision: value.clone(),
             opening: opening.clone(),
+            loading: loading.clone(),
             dialog,
             passwords,
         };
@@ -268,6 +272,7 @@ impl Cdp {
         Revision {
             value,
             opening,
+            loading,
             shown,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
@@ -295,6 +300,7 @@ impl Cdp {
 pub struct Revision {
     value: Arc<AtomicU64>,
     opening: Opening,
+    loading: Arc<AtomicBool>,
     shown: watch::Receiver<Option<Shown>>,
     session: String,
     revisions: Revisions,
@@ -308,7 +314,24 @@ impl Revision {
     /// Whether the main frame is loading another document that has not
     /// replaced this one yet.
     pub fn opening(&self) -> bool {
-        lock(&self.opening).is_some()
+        self.opening.borrow().is_some()
+    }
+
+    /// Whether the main frame loads: another document, or the one it shows
+    /// until that has finished, as a browser shows its stop button.
+    pub fn loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed) || self.opening()
+    }
+
+    /// Resolves once the main frame starts loading another document, at
+    /// once if it already does.
+    pub fn opened(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut opening = self.opening.subscribe();
+        async move {
+            // The sender lives as long as the tab: a tab that goes away
+            // takes its input with it.
+            let _ = opening.wait_for(Option::is_some).await;
+        }
     }
 
     /// The session's open dialog now, and every change of it. Set when
@@ -720,10 +743,14 @@ fn read_loop(
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
                 // An earlier load that commits now ends no later one.
                 let loader = frame.get("loaderId").and_then(Value::as_str);
-                let mut opening = lock(&tracked.opening);
-                if loader.is_none() || opening.as_deref() == loader {
-                    *opening = None;
-                }
+                tracked.opening.send_if_modified(|opening| {
+                    let ends =
+                        opening.is_some() && (loader.is_none() || opening.as_deref() == loader);
+                    if ends {
+                        *opening = None;
+                    }
+                    ends
+                });
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
             }
@@ -739,7 +766,8 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(ended)
             {
                 tracked.dialog.send_replace(None);
-                *lock(&tracked.opening) = None;
+                tracked.opening.send_replace(None);
+                tracked.loading.store(false, Ordering::Relaxed);
             }
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
@@ -750,12 +778,29 @@ fn read_loop(
                         let kind = params["navigationType"].as_str();
                         if !matches!(kind, Some("sameDocument" | "historySameDocument")) {
                             let loader = params["loaderId"].as_str().unwrap_or_default();
-                            *lock(&tracked.opening) = Some(loader.to_owned());
+                            tracked.opening.send_replace(Some(loader.to_owned()));
                         }
+                    }
+                    "Page.frameStartedLoading" if in_main => {
+                        tracked.loading.store(true, Ordering::Relaxed);
                     }
                     // Stopped, or the answer was no page.
                     "Page.frameStoppedLoading" if in_main => {
-                        *lock(&tracked.opening) = None;
+                        tracked.opening.send_replace(None);
+                        tracked.loading.store(false, Ordering::Relaxed);
+                    }
+                    // The awaited document's request ended without one: a
+                    // 204, a download, a block. The frame stops loading only
+                    // once the page before has, which may still stream.
+                    "Network.loadingFailed" => {
+                        let request = params["requestId"].as_str();
+                        tracked.opening.send_if_modified(|opening| {
+                            let ends = opening.is_some() && opening.as_deref() == request;
+                            if ends {
+                                *opening = None;
+                            }
+                            ends
+                        });
                     }
                     "Page.javascriptDialogOpening" => {
                         next_dialog += 1;
@@ -1226,6 +1271,23 @@ mod tests {
         assert!(!after("Page.frameNavigated", this));
         start("T", "reload");
         assert!(!after("Inspector.targetCrashed", json!({})));
+
+        // #496: a request for the awaited document that ends without one
+        // (a 204) ends the wait while the page before still loads; another
+        // request's end does not.
+        let loading = |method: &str| {
+            after(method, json!({"frameId": "T"}));
+            tab.loading()
+        };
+        assert!(loading("Page.frameStartedLoading"));
+        start("T", "differentDocument");
+        assert!(after(
+            "Network.loadingFailed",
+            json!({"requestId": "other"})
+        ));
+        assert!(!after("Network.loadingFailed", json!({"requestId": "L2"})));
+        assert!(tab.loading(), "the page before still loads");
+        assert!(!loading("Page.frameStoppedLoading"));
     }
 
     /// The reader keeps each session's open dialog, so a subscriber that
