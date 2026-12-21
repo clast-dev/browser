@@ -684,22 +684,50 @@ async fn titled(context: &FirefoxContext, tab: &TabId, title: &str) {
 async fn a_press_let_go_outside_clicks_nothing() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let page = "data:text/html,<body style='margin:0'>\
-        <button style='width:300px;height:200px' onclick='n.textContent=++c'>Buy</button>\
-        <p>Bought: <b id=n>0</b></p><script>c=0</script>";
-    let tab = context.open_tab(Some(page)).await.unwrap();
+    let button = "<button style='width:300px;height:200px' \
+        onclick='parent.postMessage(1,`*`)'>Buy</button>";
+    let framed = format!(
+        "<iframe style='border:0;width:400px;height:300px' \
+        srcdoc=\"<body style='margin:0'>{button}\"></iframe>"
+    );
+    for shop in [button, &framed] {
+        lets_go_quietly(&context, shop).await;
+    }
+}
+
+async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
+    let page = format!(
+        "data:text/html,<body style='margin:0'>{shop}\
+        <p>Bought: <b id=n>0</b></p><script>c=0;onmessage=()=>n.textContent=++c</script>"
+    );
+    let tab = context.open_tab(Some(&page)).await.unwrap();
     let at = [50.0, 50.0];
-    send(&context, &tab, DriveInput::Down { at, count: 1 }).await;
+    send(context, &tab, DriveInput::Down { at, count: 1 }).await;
     let out = [-1.0, -1.0];
     let away = DriveInput::Move {
         at: out,
         pressed: true,
     };
-    send(&context, &tab, away).await;
-    send(&context, &tab, DriveInput::Up { at: out, count: 0 }).await;
-    until(&context, &tab, "\"0\"").await;
-    press(&context, &tab, at, 1).await;
-    until(&context, &tab, "\"1\"").await;
+    send(context, &tab, away).await;
+    send(context, &tab, DriveInput::Up { at: out, count: 0 }).await;
+    until(context, &tab, "\"0\"").await;
+    press(context, &tab, at, 1).await;
+    until(context, &tab, "\"1\"").await;
+}
+
+/// A touchpad scrolls by fractions of a pixel.
+#[tokio::test]
+async fn small_scrolls_add_up() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<body style='height:5000px'><p id=n style='position:fixed'></p>\\
+        <script>onscroll=()=>n.textContent='at '+Math.round(scrollY)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    for _ in 0..40 {
+        let wheel = DriveInput::Wheel([50.0, 50.0], [0.0, 0.25]);
+        send(&context, &tab, wheel).await;
+    }
+    until(&context, &tab, "at 10").await;
 }
 
 #[tokio::test]

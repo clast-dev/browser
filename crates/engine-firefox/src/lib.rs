@@ -109,6 +109,8 @@ struct Page {
     requests: VecDeque<NetworkRequest>,
     /// Where the person's button went down, while it is.
     pressed: Option<[f64; 2]>,
+    /// What the person scrolled that made no whole pixel yet.
+    scrolled: [f64; 2],
 }
 
 impl Page {

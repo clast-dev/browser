@@ -113,11 +113,16 @@ impl FirefoxContext {
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
                 self.set_pressed(context, None);
-                let quiet = self.read::<Value>(context, SWALLOW).await;
-                self.mouse(context, *at, &[button("pointerUp", 0)]).await?;
-                if quiet.is_ok() {
-                    self.read::<Value>(context, UNSWALLOW).await?;
+                // The release may land in a frame, whose events stay there.
+                let documents = self.documents(context);
+                for document in &documents {
+                    let _ = self.read::<Value>(document, SWALLOW).await;
                 }
+                let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
+                for document in &documents {
+                    let _ = self.read::<Value>(document, UNSWALLOW).await;
+                }
+                released?;
             }
             DriveInput::Up { at, count } => {
                 let armed = self.arm(context, popups, false).await;
@@ -158,12 +163,13 @@ impl FirefoxContext {
             }
             DriveInput::Wheel([x, y], [dx, dy]) => {
                 let [x, y] = self.inside(context, [*x, *y]).await?;
+                let [dx, dy] = self.whole_pixels(context, [*dx, *dy]);
                 let scroll = json!({
                     "type": "scroll",
                     "x": x as i64,
                     "y": y as i64,
-                    "deltaX": dx.round() as i64,
-                    "deltaY": dy.round() as i64,
+                    "deltaX": dx,
+                    "deltaY": dy,
                 });
                 self.act(context, "wheel", vec![scroll]).await?;
             }
@@ -261,6 +267,20 @@ impl FirefoxContext {
         std::mem::replace(&mut page.pressed, at)
     }
 
+    /// The whole pixels to scroll by, all BiDi takes; the rest is kept for
+    /// the next scroll, as a touchpad sends many small ones.
+    fn whole_pixels(&self, context: &str, delta: [f64; 2]) -> [i64; 2] {
+        let mut tabs = lock(&self.tabs);
+        let Some(page) = tabs.0.get_mut(context) else {
+            return delta.map(|d| d as i64);
+        };
+        [0, 1].map(|axis| {
+            let owed = page.scrolled[axis] + delta[axis];
+            page.scrolled[axis] = owed.fract();
+            owed.trunc() as i64
+        })
+    }
+
     async fn act(&self, context: &str, device: &str, actions: Vec<Value>) -> Result<()> {
         let id = format!("person-{device}");
         let source = json!({ "type": device, "id": id, "actions": actions });
@@ -314,15 +334,19 @@ impl FirefoxContext {
         self.read::<Value>(context, &call).await.map(drop)
     }
 
+    /// The browsing contexts of the tab and of its frames.
+    fn documents(&self, context: &str) -> Vec<String> {
+        let tabs = lock(&self.tabs);
+        let frames = tabs.1.iter().filter(|(_, top)| *top == context);
+        std::iter::once(context.to_owned())
+            .chain(frames.map(|(frame, _)| frame.clone()))
+            .collect()
+    }
+
     /// The browsing context the focus is in: the tab's, or that of a
     /// cross-origin frame its sandbox does not reach.
     async fn focused(&self, context: &str) -> String {
-        let frames: Vec<String> = {
-            let tabs = lock(&self.tabs);
-            let of_tab = tabs.1.iter().filter(|(_, top)| *top == context);
-            of_tab.map(|(frame, _)| frame.clone()).collect()
-        };
-        for candidate in std::iter::once(context.to_owned()).chain(frames) {
+        for candidate in self.documents(context) {
             if self.read(&candidate, HOLDS_FOCUS).await.unwrap_or(false) {
                 return candidate;
             }
