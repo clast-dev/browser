@@ -20,7 +20,8 @@ mod system {
         let _ = std::fs::remove_file(path);
         let listener = Listener::bind(path)?;
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
-        std::fs::set_permissions(path, mode)?;
+        std::fs::set_permissions(path, mode)
+            .map_err(|e| io::Error::new(e.kind(), format!("socket mode: {e}")))?;
         Ok(listener)
     }
 
@@ -65,13 +66,27 @@ mod system {
     /// How long a client waits while the service makes room for it.
     const BUSY_WITHIN: Duration = Duration::from_secs(5);
 
-    /// The pipe for `path`. Paths differing in case name one file.
+    /// The pipe for `path`. Paths differing in case name one file, and so do
+    /// `C:\dir` and `\\?\C:\dir`.
     fn pipe_name(path: &Path) -> io::Result<OsString> {
         let path = std::path::absolute(path)?;
         let path = path.as_os_str().to_string_lossy().to_lowercase();
+        let path = match path.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+        };
         let hash = Sha256::digest(path.as_bytes());
         let hash: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!(r"\\.\pipe\clast-browser-{hash}").into())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn one_path_names_one_pipe() {
+        let pipe = |path: &str| pipe_name(Path::new(path)).unwrap();
+        assert_eq!(pipe(r"C:\Dir\b.sock"), pipe(r"\\?\c:\dir\B.sock"));
+        assert_eq!(pipe(r"\\host\s\b.sock"), pipe(r"\\?\UNC\host\s\b.sock"));
+        assert_ne!(pipe(r"C:\dir\a.sock"), pipe(r"C:\dir\b.sock"));
     }
 
     #[derive(Debug)]

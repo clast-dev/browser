@@ -643,11 +643,11 @@ fn detached(
     why: &str,
 ) -> Result<()> {
     use std::io::Write;
+    let [how, end] = process::DETACHED;
     writeln!(
         log,
-        "{STARTED} {} {} ({why})",
-        daemon.display(),
-        process::DETACHED
+        "{STARTED} {} {how} ({why}), so it ends with {end}",
+        daemon.display()
     )?;
     let mut cmd = std::process::Command::new(daemon);
     cmd.args(args)

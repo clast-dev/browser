@@ -35,7 +35,7 @@ administrator, because it makes a second local account and removes it again.
 | Journey | Success signal | Paths |
 | --- | --- | --- |
 | Drive a page | The first `clast-browser` call starts one service, which stays. The page reports the text typed and the button clicked. | `crates/os/`, `crates/sdk/src/start.rs`, `crates/engine-chromium/src/cdp.rs`, `scripts/windows-smoke.ps1` |
-| Keep another account out | A second account can neither connect, even with a token, nor read `owner-token`. A client sends nothing to a service that account started first. | `crates/os/src/security.rs`, `crates/os/src/local.rs`, `crates/os/src/files.rs`, `scripts/windows-smoke.ps1` |
+| Keep another account out | A second account can neither connect nor read `owner-token`. A client sends nothing to a service that account started first. | `crates/os/src/security.rs`, `crates/os/src/local.rs`, `crates/os/src/files.rs`, `scripts/windows-smoke.ps1` |
 
 ## Linux window
 

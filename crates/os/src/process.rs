@@ -5,12 +5,12 @@ use std::io;
 #[cfg(unix)]
 use std::process::{Child, Command};
 
-/// What [`spawn_detached`] does and what still ends the process with its
-/// caller, for a log.
+/// For a log: how [`spawn_detached`] starts a process, and what still ends
+/// the process with its caller.
 #[cfg(unix)]
-pub const DETACHED: &str = "with setsid, so it ends with the caller's cgroup";
+pub const DETACHED: [&str; 2] = ["with setsid", "the caller's cgroup"];
 #[cfg(windows)]
-pub const DETACHED: &str = "detached, so it ends with a job of the caller that keeps its processes";
+pub const DETACHED: [&str; 2] = ["detached", "a job of the caller that keeps its processes"];
 
 /// Starts `command` in its own session, so it leaves the caller's terminal
 /// and process group.
@@ -60,8 +60,8 @@ mod windows {
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess,
-        PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     fn inherit(handle: HANDLE, on: bool) -> io::Result<()> {
@@ -96,7 +96,8 @@ mod windows {
         }
     }
 
-    /// Starts `command` with `handles`, under the numbers they have here.
+    /// Starts `command` with `handles`, under the numbers they have here, and
+    /// without the console window a console program would open.
     pub fn spawn_with(command: &mut Command, handles: &[BorrowedHandle]) -> io::Result<Child> {
         // Two at once would each get the other's handles too.
         static ONE: Mutex<()> = Mutex::new(());
@@ -104,7 +105,7 @@ mod windows {
         let started = handles
             .iter()
             .try_for_each(|h| inherit(h.as_raw_handle(), true))
-            .and_then(|()| command.spawn());
+            .and_then(|()| command.creation_flags(CREATE_NO_WINDOW).spawn());
         for handle in handles {
             let _ = inherit(handle.as_raw_handle(), false);
         }

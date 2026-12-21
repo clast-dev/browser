@@ -486,8 +486,15 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
     // Each session's Chromium keeps its site data in a profile of its own
     // (#48). Profiles left by a daemon that did not end its browsers go
     // first, under the state directory's lock.
-    let profiles = args.state_dir.join("chromium-profiles");
-    remove_profiles(&profiles)?;
+    let all_profiles = args.state_dir.join("chromium-profiles");
+    match remove_profiles(&all_profiles) {
+        // A scanner or a dying browser may still hold a file. This run's
+        // profiles are in a directory of their own, and its end or the next
+        // start tries again.
+        Err(e) if cfg!(windows) => eprintln!("clast-browserd: {e}"),
+        removed => removed?,
+    }
+    let profiles = all_profiles.join(&crate::random_hex()[..8]);
     let launch_profiles = profiles.clone();
     let launch = move |session: &str| {
         let (installer, mut opts) = (installer.clone(), opts.clone());
@@ -551,7 +558,10 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         .create_new(true)
         .private()
         .open(&token_path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, owner_token.as_bytes()))
+        .and_then(|mut f| {
+            files::check_private(&f)?;
+            std::io::Write::write_all(&mut f, owner_token.as_bytes())
+        })
         .map_err(|e| format!("owner token: {e}"))?;
 
     let listener = match inherited {
@@ -566,7 +576,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         }
         None => {
             let listener = local::listen(&args.socket)
-                .map_err(|e| format!("listen on {}: {e}", args.socket.display()))?;
+                .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
             eprintln!("clast-browserd: listening on {}", args.socket.display());
             listener
         }
@@ -627,7 +637,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
     service.flush_journal().await;
     // The sessions end with the daemon, and their logins leave the disk.
     service.close_browsers().await;
-    if let Err(e) = remove_profiles(&profiles) {
+    if let Err(e) = remove_profiles(&all_profiles) {
         eprintln!("clast-browserd: {e}");
     }
     result

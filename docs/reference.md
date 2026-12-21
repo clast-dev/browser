@@ -784,6 +784,9 @@ clast-browser tabs
 clast-browser close "$tab"
 ```
 
+In PowerShell, set the token with
+`$env:CLAST_BROWSER_TOKEN = (clast-browser workspace) -replace '.*='`.
+
 Use `clast-browser workspace --engine chromium` to select Chromium explicitly.
 A replay that creates its own workspace accepts the same option as
 `clast-browser run NAME --engine chromium`.

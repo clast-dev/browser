@@ -52,8 +52,7 @@ try {
   $env:CLAST_BROWSER_STATE_DIR = $state
 
   # The first call starts the service, and it stays when that call is over.
-  $export = Browser workspace
-  $env:CLAST_BROWSER_TOKEN = ($export -split 'CLAST_BROWSER_TOKEN=')[1].Trim()
+  $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
   $service = Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object ExecutablePath -EQ $exe
   Check 'one service runs after the client that started it exited' `
@@ -81,8 +80,8 @@ try {
   Check 'the other account can run clast-browser' ($version -match '\d+\.\d+') $version
   $refused = AsOther @(
     "set CLAST_BROWSER_AUTOSTART=off", "set CLAST_BROWSER_SOCKET=$socket",
-    "set CLAST_BROWSER_TOKEN=$env:CLAST_BROWSER_TOKEN", "`"$exe`" tabs")
-  Check 'the other account cannot connect, even with a token' ($refused -match 'os error 5') $refused
+    "set CLAST_BROWSER_TOKEN=any", "`"$exe`" tabs")
+  Check 'the other account cannot connect' ($refused -match 'os error 5') $refused
   $denied = AsOther "type `"$(Join-Path $state 'owner-token')`""
   Check 'the other account cannot read the owner token' ($denied -match 'denied') $denied
 

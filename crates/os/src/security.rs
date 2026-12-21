@@ -159,8 +159,6 @@ fn code(error: u32) -> io::Result<()> {
 /// An account other than this user, administrators and the system that owns
 /// `path` or has access to it. `None` when there is none.
 pub(crate) fn stranger(path: &Path) -> io::Result<Option<String>> {
-    let user = user()?;
-    let trusted = |sid: &str| [user, SYSTEM, ADMINISTRATORS].contains(&sid);
     let name = wide(path.as_os_str());
     let (mut owner, mut list) = (null_mut(), null_mut::<ACL>());
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -177,9 +175,40 @@ pub(crate) fn stranger(path: &Path) -> io::Result<Option<String>> {
             &mut descriptor,
         )
     })?;
-    // `owner` and `list` point into it.
     let _free = Local(descriptor);
-    // SAFETY: a successful call set `owner`.
+    // SAFETY: a successful call set both, within `descriptor`.
+    unsafe { stranger_in(owner, list) }
+}
+
+/// [`stranger`] for the file that is open, whatever its path names now.
+pub(crate) fn stranger_to(file: &impl AsRawHandle) -> io::Result<Option<String>> {
+    let (mut owner, mut list) = (null_mut(), null_mut::<ACL>());
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: an open handle and valid out-pointers.
+    code(unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut list,
+            null_mut(),
+            &mut descriptor,
+        )
+    })?;
+    let _free = Local(descriptor);
+    // SAFETY: a successful call set both, within `descriptor`.
+    unsafe { stranger_in(owner, list) }
+}
+
+/// # Safety
+///
+/// `owner` is a valid SID, and `list` null or a valid access list.
+unsafe fn stranger_in(owner: PSID, list: *const ACL) -> io::Result<Option<String>> {
+    let user = user()?;
+    let trusted = |sid: &str| [user, SYSTEM, ADMINISTRATORS].contains(&sid);
+    // SAFETY: the caller's promise.
     let owner = unsafe { text_of(owner) }?;
     if !trusted(&owner) {
         return Ok(Some(owner));

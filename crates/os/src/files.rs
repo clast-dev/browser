@@ -35,6 +35,14 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
         .create(dir)
 }
 
+/// Call before writing a secret to a new [`Private::private`] file. Unix set
+/// its mode as it was made. Windows gave it the access list of whatever
+/// directory the path named then, which this checks on the open file.
+#[cfg(unix)]
+pub fn check_private(_: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether `dir` is a real directory this user owns, not a symlink to one.
 #[cfg(unix)]
 pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
@@ -76,16 +84,21 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         created => created?,
     }
-    match crate::security::stranger(dir)? {
-        None => Ok(()),
-        Some(who) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is open to another account ({who}); use a directory only you can open",
-                dir.display()
-            ),
-        )),
-    }
+    refuse(crate::security::stranger(dir)?, &dir.display().to_string())
+}
+
+#[cfg(windows)]
+pub fn check_private(file: &File) -> io::Result<()> {
+    refuse(crate::security::stranger_to(file)?, "the new file")
+}
+
+#[cfg(windows)]
+fn refuse(stranger: Option<String>, what: &str) -> io::Result<()> {
+    let Some(who) = stranger else { return Ok(()) };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{what} is open to another account ({who}); use a directory only you can open"),
+    ))
 }
 
 /// Whether `dir` is a real directory only this user can open, not a link.
@@ -134,5 +147,10 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         assert!(refused.to_string().contains("S-1-1-0"), "{refused}");
         assert!(!is_own_dir(&dir).unwrap());
+        let open = File::create(dir.join("secret")).unwrap();
+        assert!(check_private(&open).is_err());
+        let private = root.path().join("private");
+        create_private_dir(&private).unwrap();
+        check_private(&File::create(private.join("secret")).unwrap()).unwrap();
     }
 }
