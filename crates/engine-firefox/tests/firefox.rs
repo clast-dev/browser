@@ -1090,3 +1090,43 @@ async fn a_busy_frame_is_not_left_armed() {
     let context = firefox.create_context().await.unwrap();
     frame_popups::a_busy_frame_is_not_left_armed(&context).await;
 }
+
+#[tokio::test]
+async fn composed_text_shows_until_it_is_committed_or_cancelled() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = "data:text/html,<body style='margin:0'><input style='width:200px;height:40px' autofocus>\
+               <p contenteditable style='margin:60px 0 0'>Edit </p>\
+               <script>const root = document.documentElement;\
+               new MutationObserver(() => {document.title = root.children.length})\
+               .observe(root, {childList: true})</script>";
+    let tab = context.open_tab(Some(url)).await.unwrap();
+    let shot = || async {
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap();
+        shot.png
+    };
+    let compose = |text: &str| DriveInput::Compose {
+        text: text.into(),
+        selection: None,
+    };
+    for (at, name) in [([50.0, 20.0], "textbox"), ([10.0, 110.0], "Edit")] {
+        press(&context, &tab, at, 1).await;
+        send(&context, &tab, compose("かんじ")).await;
+        let page = context.snapshot(&tab).await.unwrap().text;
+        assert!(page.contains(name) && !page.contains("かんじ"), "{page}");
+        let first = shot().await;
+        send(&context, &tab, compose("漢字漢字漢字")).await;
+        assert!(
+            first != shot().await,
+            "{name}: the text shown did not change"
+        );
+        send(&context, &tab, DriveInput::Text("漢字".into())).await;
+        until(&context, &tab, "漢字").await;
+    }
+    // Cancelled: nothing stays in the page.
+    press(&context, &tab, [50.0, 20.0], 1).await;
+    send(&context, &tab, compose("ない")).await;
+    titled(&context, &tab, "3").await;
+    send(&context, &tab, compose("")).await;
+    titled(&context, &tab, "2").await;
+}

@@ -123,6 +123,8 @@ struct Page {
     scrolled: [f64; 2],
     /// The browsing contexts armed for the input being sent.
     armed: Vec<String>,
+    /// The browsing context that shows the text the person composes.
+    composing: Option<String>,
     /// Where the person's popup is open: its browsing context.
     popup_in: Option<String>,
     /// How many of the person's input actions were sent.

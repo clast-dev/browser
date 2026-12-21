@@ -85,6 +85,56 @@ const INSERT: &str = "((text) => {
     doc.execCommand('insertText', false, text);
 })";
 
+/// Called with the text an input method composes and its segment, in UTF-16
+/// units: shows it at the focused field, in the top layer, until [`COMPOSED`].
+/// The page's own content stays as it is until the text is committed, and the
+/// closed shadow root keeps the text from the page and from snapshots.
+const COMPOSE: &str = "((text, start, end) => {
+    globalThis.clastComposed?.remove();
+    let el = document.activeElement;
+    for (;;) {
+        const inner = el?.shadowRoot?.activeElement ?? el?.contentDocument?.activeElement;
+        if (!inner) break;
+        el = inner;
+    }
+    if (!el) return;
+    const doc = el.ownerDocument;
+    const view = doc.defaultView;
+    const selection = doc.getSelection();
+    // A field does not tell where its caret is.
+    const caret = 'value' in el || !selection.rangeCount
+        ? null : selection.getRangeAt(0).getClientRects()[0];
+    const at = caret ?? el.getBoundingClientRect();
+    const host = globalThis.clastComposed = doc.createElement('div');
+    host.popover = 'manual';
+    const show = doc.createElement('span');
+    const marked = doc.createElement('b');
+    marked.textContent = text.slice(start, end);
+    show.append(text.slice(0, start), marked, text.slice(end));
+    host.attachShadow({ mode: 'closed' }).append(show);
+    const font = view.getComputedStyle(el);
+    const style = (el, values) => {
+        for (const [name, value] of Object.entries(values)) el.style.setProperty(name, value, 'important');
+    };
+    style(host, {
+        all: 'initial', display: 'block', position: 'fixed', margin: '0', padding: '2px 6px',
+        border: '1px solid #444', background: '#fff', color: '#111', 'white-space': 'pre',
+        'font-family': font.fontFamily, 'font-size': font.fontSize, 'line-height': '1.4',
+        'text-decoration': 'underline', 'pointer-events': 'none',
+    });
+    style(marked, { 'font-weight': 'normal', background: '#cde' });
+    doc.documentElement.append(host);
+    host.showPopover();
+    const box = host.getBoundingClientRect();
+    const below = at.bottom + box.height <= view.innerHeight;
+    style(host, {
+        left: Math.max(0, Math.min(at.left, view.innerWidth - box.width)) + 'px',
+        top: Math.max(0, below ? at.bottom : at.top - box.height) + 'px',
+    });
+})";
+
+const COMPOSED: &str = "globalThis.clastComposed?.remove()";
+
 /// Keeps the next release from clicking or dropping, until [`UNSWALLOW`].
 const SWALLOW: &str = "(() => {
     globalThis.clastSwallow ??= (event) => {
@@ -120,16 +170,18 @@ impl FirefoxContext {
         let context = &self.context(tab)?;
         // As for a Chromium tab, input to a page that is being replaced is
         // dropped; a release still lets go of the button.
-        let kept = matches!(
-            input,
-            D::Up { .. }
-                | D::Back
-                | D::Forward
-                | D::Navigate(_)
-                | D::Reload
-                | D::Stop
-                | D::Scale(_)
-        );
+        let ends = matches!(input, D::Compose { text, .. } if text.is_empty());
+        let kept = ends
+            || matches!(
+                input,
+                D::Up { .. }
+                    | D::Back
+                    | D::Forward
+                    | D::Navigate(_)
+                    | D::Reload
+                    | D::Stop
+                    | D::Scale(_)
+            );
         if !kept && self.status(tab)?.opening.is_some() {
             return Ok(match input {
                 D::Move { pressed: false, .. } => Driven::Text("default".into()),
@@ -158,6 +210,17 @@ impl FirefoxContext {
     }
 
     async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
+        let goes_on = matches!(
+            input,
+            DriveInput::Compose { .. }
+                | DriveInput::Move { .. }
+                | DriveInput::Up { .. }
+                | DriveInput::Wheel(..)
+                | DriveInput::Scale(_)
+        );
+        if !goes_on {
+            self.composed(context).await;
+        }
         match input {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
@@ -241,9 +304,22 @@ impl FirefoxContext {
             }
             // BiDi has no composition: the page gets the text once it is
             // committed. An empty one is how the window takes control.
-            DriveInput::Compose { text, .. } => {
+            DriveInput::Compose { text, selection } => {
                 if text.is_empty() {
+                    self.composed(context).await;
                     self.front(context).await?;
+                } else {
+                    let focused = self.focused(context).await;
+                    if self.composing(context).as_ref() != Some(&focused) {
+                        self.composed(context).await;
+                    }
+                    if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+                        page.composing = Some(focused.clone());
+                    }
+                    let end = text.encode_utf16().count();
+                    let [start, end] = selection.unwrap_or([end, end]);
+                    let call = format!("({COMPOSE})({}, {start}, {end})", json!(text));
+                    self.read::<Value>(&focused, &call).await?;
                 }
             }
             DriveInput::Paste(text) => {
@@ -331,6 +407,23 @@ impl FirefoxContext {
         let mut tabs = lock(&self.tabs);
         let page = tabs.0.get_mut(context)?;
         std::mem::replace(&mut page.pressed, at)
+    }
+
+    fn composing(&self, context: &str) -> Option<String> {
+        self.page(context, |page| page.composing.clone())
+            .ok()
+            .flatten()
+    }
+
+    /// Takes away the text shown by [`COMPOSE`], if any.
+    async fn composed(&self, context: &str) {
+        if let Some(document) = self.composing(context) {
+            // Gone with its document otherwise.
+            let _ = self.read::<Value>(&document, COMPOSED).await;
+            if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+                page.composing = None;
+            }
+        }
     }
 
     /// Notes whether the page's clicks are swallowed; answers what was noted.
