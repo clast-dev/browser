@@ -491,6 +491,10 @@ impl FirefoxContext {
         while let Some((document, place)) = next.take() {
             let at = json!(at.map(|at| place.point(at)));
             let call = format!("({})({id}, {fresh}, {keys}, {at})", popup::ARM);
+            // Noted first, for a dialog that cuts this short.
+            let mut documents: Vec<_> = armed.iter().map(|(d, _)| d.clone()).collect();
+            documents.push(document.clone());
+            self.set_armed(context, documents);
             let arm = self.read::<Option<[f64; 4]>>(&document, &call);
             // A page that cannot be read opens what it opens, and a frame
             // that does not answer holds up no input.
@@ -501,9 +505,14 @@ impl FirefoxContext {
                     .ok()
                     .and_then(Result::ok),
             };
-            let Some(frame) = frame else { break };
+            let Some(frame) = frame else {
+                // It may still run, once the document answers again: this runs
+                // after it, and nobody waits for it.
+                let disarm = self.read::<Value>(&document, popup::DISARM);
+                let _ = tokio::time::timeout(Duration::ZERO, disarm).await;
+                break;
+            };
             armed.push((document.clone(), place));
-            self.set_armed(context, armed.iter().map(|(d, _)| d.clone()).collect());
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {

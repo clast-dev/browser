@@ -530,3 +530,9 @@ async fn popups_in_frames_are_the_windows_to_show() {
     let (_chromium, context, _) = open().await;
     frame_popups::popups_in_frames_are_the_windows_to_show(&context).await;
 }
+
+#[tokio::test]
+async fn a_busy_frame_is_not_left_armed() {
+    let (_chromium, context, _) = open().await;
+    frame_popups::a_busy_frame_is_not_left_armed(&context).await;
+}

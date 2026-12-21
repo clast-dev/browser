@@ -42,12 +42,28 @@ async fn serve() -> u16 {
                     Some("/same-scaled") => scaled("/form"),
                     Some("/other-scaled") => scaled(&format!("http://localhost:{port}/form")),
                     Some("/other") => frame(&format!("http://localhost:{port}/form")),
+                    // Its script holds the frame for a second after a press.
+                    Some("/busy") => frame(&format!("http://localhost:{port}/busy-form")),
+                    Some("/busy-form") => "<body style='margin:0'>\
+                         <input type=color style='display:block;width:200px;height:40px'>\
+                         <button style='display:block;width:200px;height:40px'>Hold</button><script>\
+                         const say = (text) => top.postMessage(text, '*');\
+                         onclick = (e) => setTimeout(() => {\
+                             if (e.target.localName === 'input') return say(e.defaultPrevented ? 'kept' : 'free');\
+                             if (e.target.localName !== 'button') return say('beside');\
+                             say('holds');\
+                             setTimeout(() => {\
+                                 for (const end = performance.now() + 1000; performance.now() < end;);\
+                                 say('done');\
+                             }, 20);\
+                         })</script>"
+                        .to_owned(),
                     Some("/nested") => frame(&format!("http://localhost:{port}/other-back")),
                     Some("/other-back") => frame(&format!("http://127.0.0.1:{port}/form")),
                     _ => String::new(),
                 };
                 let listen = "<output>none</output><script>onmessage = (e) => \
-                              {document.querySelector('output').textContent = 'Got ' + e.data}</script>";
+                              {document.title = e.data; document.querySelector('output').textContent = 'Got ' + e.data}</script>";
                 let body = format!("{body}{listen}");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -160,4 +176,45 @@ pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
         assert_eq!(click(context, &tab, [20.0, 20.0]).await, None, "{page}");
         context.close_tab(&tab).await.unwrap();
     }
+}
+
+/// A frame that answers too late to be armed for an input keeps none of its
+/// popups closed for the next one, which may be an agent's.
+pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
+    let port = serve().await;
+    let url = format!("http://127.0.0.1:{port}/busy");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let press = |y| DriveInput::Click {
+        at: [128.0, 58.0 + y],
+        count: 1,
+    };
+    let title = || async { context.tab_info(&tab).await.unwrap().title };
+    // A press the frame answers in time, once it is painted, so that the next
+    // one finds it known.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while title().await != "beside" {
+        context.drive_popups(&tab, &press(100.0)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(std::time::Instant::now() < deadline, "no press arrived");
+    }
+    context.drive(&tab, &press(60.0)).await.unwrap();
+    // Not a snapshot, which waits for the frame.
+    while title().await != "holds" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the frame is not busy"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The frame has the focus and cannot be armed in time for this key.
+    let arrow = DriveInput::Key("ArrowDown".parse().unwrap());
+    let arrow = context.drive_popups(&tab, &arrow);
+    let _ = tokio::time::timeout(Duration::from_secs(5), arrow).await;
+    while title().await != "done" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(std::time::Instant::now() < deadline, "the frame stays busy");
+    }
+    context.drive(&tab, &press(20.0)).await.unwrap();
+    got(context, &tab, "Got free").await;
 }

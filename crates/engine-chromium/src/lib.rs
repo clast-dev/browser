@@ -2589,14 +2589,26 @@ impl Shared {
             .unwrap_or_default())
     }
 
-    /// Runs `expression` in the frame [`popup::ARM`] found in `parent`:
-    /// that frame's world, and what the expression answered.
-    async fn in_found_frame(
+    /// Runs the [`popup::ARM`] call `arm` in `world`. The guard is there
+    /// before the call is sent and its command runs after it, so a page that
+    /// takes the call late, when nobody waits for it, is disarmed too.
+    async fn arm_world(&self, tab: &Tab, world: &FrameWorld, arm: &str) -> Result<(Undo, Value)> {
+        let disarm = json!({ "expression": popup::DISARM, "contextId": world.context });
+        let undo = Undo {
+            deferred: Deferred::in_session(&self.cdp, tab, &world.session),
+            command: Some(("Runtime.evaluate", disarm)),
+        };
+        let answer = self.in_frame(tab, world, arm).await?;
+        Ok((undo, answer))
+    }
+
+    /// [`Self::arm_world`] in the frame [`popup::ARM`] found in `parent`.
+    async fn arm_found_frame(
         &self,
         tab: &Tab,
         parent: &FrameWorld,
-        expression: &str,
-    ) -> Result<(Arc<FrameWorld>, Value)> {
+        arm: &str,
+    ) -> Result<(Arc<FrameWorld>, (Undo, Value))> {
         let session = Some(parent.session.as_str());
         let group = json!({ "objectGroup": FRAME_GROUP });
         let release = "Runtime.releaseObjectGroup";
@@ -2618,15 +2630,15 @@ impl Shared {
         let frame = str_field(&node?["node"], "frameId")?;
         let known = lock_frames(tab).worlds.get(&frame).cloned();
         if let Some(world) = known
-            && let Ok(answer) = self.in_frame(tab, &world, expression).await
+            && let Ok(armed) = self.arm_world(tab, &world, arm).await
         {
-            return Ok((world, answer));
+            return Ok((world, armed));
         }
         // Not seen before, or it shows another document now.
         let world = Arc::new(self.frame_world(tab, parent, &frame).await?);
         lock_frames(tab).worlds.insert(frame, world.clone());
-        let answer = self.in_frame(tab, &world, expression).await?;
-        Ok((world, answer))
+        let armed = self.arm_world(tab, &world, arm).await?;
+        Ok((world, armed))
     }
 
     /// A new isolated world in `frame`, a frame of `parent`'s document. A
@@ -2709,17 +2721,12 @@ impl Shared {
             context: self.isolated_world(tab).await.ok()?,
         });
         let mut place = popup::Place::TAB;
-        let Ok(mut frame) = self.in_frame(tab, &world, &arm(place)).await else {
+        let Ok((mut undo, mut frame)) = self.arm_world(tab, &world, &arm(place)).await else {
             self.forget_world(tab).await;
             return None;
         };
         let mut armed = Armed::new();
         loop {
-            let disarm = json!({ "expression": popup::DISARM, "contextId": world.context });
-            let undo = Undo {
-                deferred: Deferred::in_session(&self.cdp, tab, &world.session),
-                command: Some(("Runtime.evaluate", disarm)),
-            };
             armed.push((undo, world.clone(), place));
             // The input goes to a frame of another origin.
             let Ok(at) = serde_json::from_value::<[f64; 4]>(frame) else {
@@ -2730,9 +2737,9 @@ impl Shared {
                 break;
             }
             let next = arm(place);
-            let next = self.in_found_frame(tab, &world, &next);
+            let next = self.arm_found_frame(tab, &world, &next);
             match tokio::time::timeout(FRAME_WITHIN, next).await {
-                Ok(Ok(next)) => (world, frame) = next,
+                Ok(Ok(next)) => (world, (undo, frame)) = next,
                 _ => break,
             }
         }

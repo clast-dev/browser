@@ -1083,3 +1083,10 @@ async fn a_dialog_in_a_frame_leaves_none_of_its_popups_closed() {
     context.drive(&tab, &color).await.unwrap();
     titled(&context, &tab, "button free,input free,").await;
 }
+
+#[tokio::test]
+async fn a_busy_frame_is_not_left_armed() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    frame_popups::a_busy_frame_is_not_left_armed(&context).await;
+}
