@@ -30,7 +30,7 @@ pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
 };
 pub use site_brief::describe_site_brief;
-pub use start::{Ensured, serve_args};
+pub use start::{Ensured, serve_args, socket_locked};
 
 use base64::Engine as _;
 use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
