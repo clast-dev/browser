@@ -1,0 +1,53 @@
+name: Windows spike
+
+# Evidence for #455 from a GitHub-hosted Windows runner. Spike branch only;
+# not for `main`.
+on:
+  push:
+    branches: [spike/windows-desktop]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  crates:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: What each crate needs
+        run: |
+          foreach ($c in 'protocol','cursor','avatar','engine','movie','import','sdk','engine-chromium','engine-firefox','engine-hosted','view','service','mcp','cli') {
+            $log = cargo check --locked --color never -p "clast-browser-$c" 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $errors = [regex]::Matches($log, '(?m)^error(\[E\d+\])?: .*').Value
+            "== $c exit=$code errors=$($errors.Count)"
+            $errors | Group-Object | Sort-Object Count -Descending | Select-Object -First 12 | ForEach-Object { "   $($_.Count)x $($_.Name)" }
+          }
+          exit 0
+
+  window:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo build --release --locked
+        working-directory: spikes/windows-window
+      - run: ./drive.ps1
+        working-directory: spikes/windows-window
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window
+          path: spikes/windows-window/out
+          retention-days: 14

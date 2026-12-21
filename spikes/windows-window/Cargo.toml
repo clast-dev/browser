@@ -1,0 +1,18 @@
+# Throwaway probe for #455: does the pinned GPUI show and drive a streamed
+# Chromium tab on Windows? Its own workspace, so the product never builds it.
+[workspace]
+
+[package]
+name = "windows-window-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "=0.23.1"
+futures-util = "=0.3.34"
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "runtime_shaders"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake"] }

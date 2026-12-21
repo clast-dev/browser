@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>probe</title>
+<style>body{margin:0;font:20px sans-serif;height:3000px}i{position:fixed;top:0;width:100px;height:100px;background:#000}input{position:fixed;top:120px;left:20px;font:24px sans-serif;width:360px}p{margin:200px 20px}</style>
+<i id=k style="left:0"></i><i id=m style="left:100px"></i><i id=w style="left:200px"></i>
+<input id=t autofocus><p>Streamed Chromium page: key, mouse and wheel boxes flip on input.</p>
+<script>
+const flip=e=>e.style.background=e.style.background==='rgb(255, 255, 255)'?'#000':'#fff';
+addEventListener('keydown',()=>flip(k));addEventListener('mousedown',()=>flip(m));addEventListener('wheel',()=>flip(w));t.focus();
+</script>
