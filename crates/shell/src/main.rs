@@ -62,8 +62,16 @@ fn main() {
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("The clast browser shell UI is available on macOS.");
+    if let Err(error) = clast_browser_shell::linux_watch::run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {
+    eprintln!("The clast browser shell UI is available on macOS and Linux.");
     std::process::exit(1);
 }

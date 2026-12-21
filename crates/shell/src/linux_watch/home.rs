@@ -1,0 +1,393 @@
+//! The window's start screen: the agents' sessions, those that wait for the
+//! person first. Choosing one watches it.
+
+use std::{
+    io::ErrorKind,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use clast_browser_sdk::{Endpoint, Error, SessionInfo, Tab};
+use gpui::{
+    Context, FocusHandle, SharedString, SvgRenderer, Task, Window, div, prelude::*, px, rgb,
+};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use super::strip::{canonical, clean, cut, next_poll};
+use super::{Link, WatchWindow, connect_driver};
+use crate::sessions::groups;
+use crate::status::reason;
+use crate::watched_input::connection_message;
+
+/// Longer texts an agent wrote end in an ellipsis.
+const MAX_TEXT: usize = 200;
+
+const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
+const NO_SESSIONS: &str = "No sessions yet. An agent's session shows here once it starts.";
+
+/// One session as the list shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    id: String,
+    color: u32,
+    glyph: String,
+    label: String,
+    detail: String,
+    /// What the session's agent asks the person for.
+    needs: Vec<String>,
+    /// The tab to watch: the first one that needs the person, else the one
+    /// opened last. A session without one cannot be watched.
+    tab: Option<String>,
+}
+
+/// The sessions, those that need the person first.
+fn entries(sessions: &[SessionInfo], now_ms: u64) -> Vec<Entry> {
+    let groups = groups(sessions, now_ms, &[]);
+    let mut entries: Vec<_> = groups
+        .active
+        .into_iter()
+        .chain(groups.settled)
+        .map(|row| {
+            let requests = sessions
+                .iter()
+                .find(|session| session.id == row.id)
+                .map_or(&[][..], |session| &session.human_requests);
+            let asked = requests.iter().map(|request| canonical(&request.tab));
+            let watchable: Vec<_> = row.watchable.iter().map(|tab| canonical(tab)).collect();
+            Entry {
+                tab: asked
+                    .into_iter()
+                    .find(|tab| watchable.contains(tab))
+                    .or_else(|| watchable.last().cloned()),
+                needs: requests
+                    .iter()
+                    .map(|request| {
+                        let detail = clean(request.detail.as_deref().unwrap_or_default());
+                        let needs = format!("Needs you: {}", reason(request.reason));
+                        match detail.as_str() {
+                            "" => needs,
+                            detail => format!("{needs} — {}", cut(detail, MAX_TEXT)),
+                        }
+                    })
+                    .collect(),
+                detail: format!("{} · {}", row.engine, row.detail()),
+                label: cut(&clean(&row.label), MAX_TEXT),
+                id: row.id,
+                color: row.color,
+                glyph: row.glyph,
+            }
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.needs.is_empty());
+    entries
+}
+
+/// Why there is no list, for the person.
+fn failure(error: &Error, state_dir: Option<&Path>) -> String {
+    // A service that never ran has written no owner token either.
+    let never_ran = state_dir.is_some_and(|dir| !dir.join("owner-token").exists());
+    let stopped = matches!(error, Error::Io(error) if matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+    ));
+    if never_ran || stopped {
+        NOT_RUNNING.into()
+    } else {
+        connection_message(error).map_or_else(|| error.to_string(), str::to_owned)
+    }
+}
+
+type Listing = Result<Vec<Entry>, String>;
+
+/// Reads the sessions while the start screen is open. It never starts the
+/// service. `None` until the first answer.
+async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing>>) {
+    let mut client = None;
+    let mut wait = Duration::ZERO;
+    loop {
+        tokio::select! {
+            () = updates.closed() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        let listed = timeout(Duration::from_secs(3), async {
+            connect_driver(&mut client, &endpoint)
+                .await?
+                .list_sessions()
+                .await
+        })
+        .await;
+        wait = next_poll(wait, matches!(listed, Ok(Ok(_))));
+        let listing = match listed {
+            Ok(Ok(sessions)) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |now| now.as_millis() as u64);
+                Ok(entries(&sessions, now))
+            }
+            Ok(Err(error)) => {
+                client = None;
+                Err(failure(&error, endpoint.state_dir.as_deref()))
+            }
+            Err(_) => {
+                client = None;
+                Err("The browser service does not answer.".into())
+            }
+        };
+        updates.send_if_modified(|current| {
+            let changed = current.as_ref() != Some(&listing);
+            if changed {
+                *current = Some(listing);
+            }
+            changed
+        });
+    }
+}
+
+pub(super) struct HomeWindow {
+    focus: FocusHandle,
+    endpoint: Endpoint,
+    tasks: tokio::runtime::Handle,
+    svg: SvgRenderer,
+    listing: Option<Listing>,
+    _listener: Task<()>,
+}
+
+impl HomeWindow {
+    pub(super) fn new(
+        endpoint: Endpoint,
+        tasks: tokio::runtime::Handle,
+        svg: SvgRenderer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        window.set_window_title("Clast Browser");
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let (listed, mut updates) = watch::channel(None);
+        tasks.spawn(poll_sessions(endpoint.clone(), listed));
+        let listener = cx.spawn_in(window, async move |this, window| {
+            while updates.changed().await.is_ok() {
+                let listing = updates.borrow_and_update().clone();
+                let shown = this.update_in(window, |view, _, cx| {
+                    view.listing = listing;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            focus,
+            endpoint,
+            tasks,
+            svg,
+            listing: None,
+            _listener: listener,
+        }
+    }
+
+    fn watch(&self, session: &str, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let link = Link {
+            endpoint: self.endpoint.clone(),
+            session: session.to_owned(),
+            tasks: self.tasks.clone(),
+            svg: self.svg.clone(),
+        };
+        let tab = Tab(tab.to_owned());
+        window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+    }
+
+    fn row(&self, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (session, tab) = (entry.id.clone(), entry.tab.clone());
+        div()
+            // By session, not place: a press stays with the row it began on.
+            .id(SharedString::from(format!("session:{}", entry.id)))
+            .flex_none()
+            .p_3()
+            .gap_3()
+            .flex()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if entry.needs.is_empty() {
+                0x2f3d52
+            } else {
+                0xe69f00
+            }))
+            .bg(rgb(0x1a2433))
+            .when_some(tab, |row, tab| {
+                row.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(0x263346)))
+                    .focus_visible(|row| row.bg(rgb(0x375d8c)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.watch(&session, &tab, window, cx);
+                    }))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(0x10151d))
+                    .bg(rgb(entry.color))
+                    .child(entry.glyph.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().truncate().child(entry.label.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xa9b8cc))
+                            .child(entry.detail.clone()),
+                    )
+                    .children(entry.needs.iter().map(|needs| {
+                        div()
+                            .text_sm()
+                            .whitespace_normal()
+                            .text_color(rgb(0xffc857))
+                            .child(needs.clone())
+                    })),
+            )
+    }
+}
+
+impl Render for HomeWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let message = match &self.listing {
+            None => Some("Connecting…".to_owned()),
+            Some(Err(message)) => Some(message.clone()),
+            Some(Ok(entries)) if entries.is_empty() => Some(NO_SESSIONS.to_owned()),
+            Some(Ok(_)) => None,
+        };
+        let entries = match &self.listing {
+            Some(Ok(entries)) => entries.as_slice(),
+            _ => &[],
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x10151d))
+            .text_color(rgb(0xf1f5f9))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
+                let shift = event.keystroke.modifiers.shift;
+                match event.keystroke.key.as_str() {
+                    "tab" if shift => window.focus_prev(cx),
+                    "up" => window.focus_prev(cx),
+                    "tab" | "down" => window.focus_next(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_3()
+                    .bg(rgb(0x263346))
+                    .child("Agent sessions"),
+            )
+            .children(message.map(|message| {
+                div()
+                    .p_4()
+                    .text_color(rgb(0xa9b8cc))
+                    .whitespace_normal()
+                    .child(message)
+            }))
+            .child(
+                div()
+                    .id("sessions")
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .gap_2()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .children(entries.iter().map(|entry| self.row(entry, cx))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, state: &str, tabs: &[&str], requests: &[(&str, &str)]) -> SessionInfo {
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|(tab, detail)| {
+                serde_json::json!({"tab": tab, "request": "h1", "reason": "login",
+                                   "detail": detail, "since_ms": 0})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "created_ms": 0,
+            "agents": 1,
+            "tabs": tabs.len(),
+            "provenance": "explicit",
+            "state": state,
+            "engine": "chromium",
+            "mode": "headless",
+            "open_tabs": tabs,
+            "human_requests": requests,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_that_needs_the_person_comes_first_with_its_tab_and_reason() {
+        let sessions = [
+            session("w1", "active", &["t1", "t2"], &[]),
+            session(
+                "w2",
+                "active",
+                &["t1", "t2"],
+                &[("t1", "the\nbank\u{202e}")],
+            ),
+        ];
+        let entries = entries(&sessions, 0);
+        assert_eq!(entries[0].id, "w2");
+        assert_eq!(entries[0].tab.as_deref(), Some("t1"));
+        assert_eq!(entries[0].needs, ["Needs you: sign in — the bank"]);
+        assert_eq!(entries[1].tab.as_deref(), Some("t2"), "opened last");
+        assert_eq!(entries[1].detail, "Chromium · 2 tabs");
+    }
+
+    #[test]
+    fn a_session_without_a_live_tab_is_listed_but_not_watched() {
+        let sessions = [
+            session("w1", "settled", &["t1"], &[]),
+            session("w2", "active", &[], &[]),
+        ];
+        let entries = entries(&sessions, 0);
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["w2", "w1"]);
+        assert!(entries.iter().all(|entry| entry.tab.is_none()));
+    }
+
+    #[test]
+    fn a_service_that_does_not_run_is_told_apart_from_one_that_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Error::Protocol("no owner token".into());
+        assert_eq!(failure(&missing, Some(dir.path())), NOT_RUNNING);
+        std::fs::write(dir.path().join("owner-token"), "t").unwrap();
+        assert_eq!(failure(&missing, Some(dir.path())), missing.to_string());
+        let refused = Error::Io(ErrorKind::ConnectionRefused.into());
+        assert_eq!(failure(&refused, Some(dir.path())), NOT_RUNNING);
+    }
+}
