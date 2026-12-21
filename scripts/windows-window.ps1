@@ -154,7 +154,7 @@ try {
   ClickAt 160 21
   Start-Sleep 1
   $refused = & $exe type $tab $field 'x' 2>&1 | Out-String
-  Check 'the agent is refused while the person drives' ($refused -match 'under_human_control|person') $refused
+  Check 'the agent is refused while the person drives' ($refused -match 'UnderHumanControl') $refused
 
   # The field, then all of it.
   ClickPage 220 78
