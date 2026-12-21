@@ -2344,7 +2344,16 @@ impl Shared {
     /// `busy`, even when the caller stops waiting; every key that went down
     /// is released after a failed event. No request leaves a key held, and
     /// no other call runs between a chord's events.
-    async fn press_keys(&self, tab: &Tab, key: &Chord, busy: OwnedMutexGuard<()>) -> Result<()> {
+    /// A person's key (`driven`) stops waiting for replies once the page
+    /// waits for another document, which would hold them, and the lock,
+    /// until its server answers.
+    async fn press_keys(
+        &self,
+        tab: &Tab,
+        key: &Chord,
+        busy: OwnedMutexGuard<()>,
+        driven: bool,
+    ) -> Result<()> {
         let mut shown = tab.revision.dialog();
         // Before anything is sent: a key a blocked page took would act when
         // the dialog is answered, after the caller was told it did not run.
@@ -2352,11 +2361,25 @@ impl Shared {
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let held = keys::modifiers(&lock_held(tab));
         let events = keys::events(key, cfg!(target_os = "macos"), held);
+        let opened = driven.then(|| tab.revision.opened());
+        let releases = Deferred::new(&self.cdp, tab);
         let task = tokio::spawn(async move {
             let mut busy = Some(busy);
             let mut failed = None;
+            let mut leaving = false;
+            let opened = async {
+                match opened {
+                    Some(opened) => opened.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(opened);
             for event in events {
-                if failed.is_some() && event["type"] != "keyUp" {
+                if (failed.is_some() || leaving) && event["type"] != "keyUp" {
+                    continue;
+                }
+                if leaving {
+                    releases.send(vec![("Input.dispatchKeyEvent", event)]);
                     continue;
                 }
                 let sent = cdp.call(Some(&session), "Input.dispatchKeyEvent", event);
@@ -2367,6 +2390,8 @@ impl Shared {
                 // the reply, which can time out first: Chromium drops input
                 // sent behind a blocked page, leaving the keys down.
                 let reply = tokio::select! {
+                    // The event goes out before the others are looked at.
+                    biased;
                     reply = &mut sent => reply,
                     _ = blocked(&mut shown) => {
                         busy.take();
@@ -2375,6 +2400,10 @@ impl Shared {
                             let _ = shown.wait_for(Option::is_none).await;
                         };
                         tokio::join!(sent, closed).0
+                    }
+                    () = &mut opened => {
+                        leaving = true;
+                        continue;
                     }
                 };
                 if let Err(e) = reply {
@@ -3387,7 +3416,15 @@ impl ChromiumContext {
             _ => Driven::Done,
         };
         // A release, unlike other input, must reach the page: its button or
-        // composition would stay down there.
+        // composition would stay down there. Text that commits a composition
+        // is dropped, so the composition is cancelled.
+        let composing = live.composing.load(Ordering::Relaxed);
+        let cancel = || {
+            (
+                "Input.imeSetComposition",
+                json!({ "text": "", "selectionStart": 0, "selectionEnd": 0 }),
+            )
+        };
         let release = match input {
             D::Up { at: [x, y], count } => Some((
                 "Input.dispatchMouseEvent",
@@ -3397,30 +3434,34 @@ impl ChromiumContext {
                 }),
             )),
             // Cancelling with none open would delete the selection.
-            D::Compose { text, .. }
-                if text.is_empty() && live.composing.load(Ordering::Relaxed) =>
-            {
-                Some((
-                    "Input.imeSetComposition",
-                    json!({ "text": "", "selectionStart": 0, "selectionEnd": 0 }),
-                ))
-            }
+            D::Compose { text, .. } if composing && text.is_empty() => Some(cancel()),
+            D::Text(_) if composing => Some(cancel()),
             _ => None,
         };
         if !live.revision.opening() {
+            if matches!(input, D::Copy { .. }) {
+                // Chromium holds back no copy, and a cut that deleted the
+                // selection must say its text. The key that deletes stops
+                // waiting by itself.
+                return self.send_input(tab, input, popups).await;
+            }
             let opened = live.revision.opened();
             tokio::select! {
                 driven = self.send_input(tab, input, popups) => return driven,
                 () = opened => {}
             }
+            if matches!(input, D::Compose { text, .. } if !text.is_empty()) {
+                // It may have landed, so a hand back must cancel it.
+                live.composing.store(true, Ordering::Relaxed);
+            }
         }
         if let Some((method, params)) = release {
             // Behind any input before it, which Chromium delivers in order.
             // Sent again if the one on its way had gone out: a second
-            // release of a button that is up does nothing.
+            // release of a button that is up does nothing. A page that asks
+            // before leaving gets it once that is answered.
             let _busy = live.busy.lock().await;
-            self.cdp
-                .send_and_forget(Some(&live.session), method, params);
+            self.after_dialog(&live, method, params);
             match input {
                 D::Up { .. } => live.pressed.store(false, Ordering::Relaxed),
                 _ => live.composing.store(false, Ordering::Relaxed),
@@ -3568,7 +3609,7 @@ impl ChromiumContext {
                 let code = chord.key.code.as_str();
                 let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
                 let armed = self.arm(&tab, popups && opens, false).await;
-                let pressed = self.press_keys(&tab, chord, busy).await;
+                let pressed = self.press_keys(&tab, chord, busy, true).await;
                 return self.taken(&tab, armed, pressed).await;
             }
             DriveInput::Choose { popup, index } => {
@@ -3645,7 +3686,7 @@ impl ChromiumContext {
                 };
                 if *cut && editable && !text.is_empty() {
                     let delete = "Backspace".parse().expect("a named key");
-                    match self.press_keys(&tab, &delete, busy).await {
+                    match self.press_keys(&tab, &delete, busy, true).await {
                         // The selection is gone: its text must still reach
                         // the clipboard. The dialog shows on the next input.
                         Ok(()) | Err(EngineError::DialogOpened(_)) => {}
@@ -4445,7 +4486,7 @@ impl Context for ChromiumContext {
             self.focus_for_input(&tab, r, node).await?;
         }
         tab.mark_input();
-        self.press_keys(&tab, key, busy).await
+        self.press_keys(&tab, key, busy, false).await
     }
 
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
