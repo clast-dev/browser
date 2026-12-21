@@ -5,6 +5,10 @@
 //! typed digits. Other input, an agent's or a client's that did not opt
 //! in, opens popups as before.
 
+#[path = "../../../tests/support/file_url.rs"]
+mod file_url;
+use file_url::file_url;
+
 use std::time::Duration;
 
 use clast_browser_engine::{
@@ -32,10 +36,7 @@ async fn open() -> (Chromium, ChromiumContext, TabId) {
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/drive-popups.html"
     );
-    let url = format!(
-        "file://{}",
-        std::fs::canonicalize(fixture).unwrap().display()
-    );
+    let url = file_url(fixture);
     let tab = context.open_tab(Some(&url)).await.unwrap();
     (chromium, context, tab)
 }

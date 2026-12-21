@@ -1284,7 +1284,9 @@ fn days(dir: &Path) -> io::Result<Vec<DayFile>> {
         }) else {
             continue;
         };
-        let meta = match entry.metadata() {
+        // Not the entry's own, which on Windows holds the size from before a
+        // file that is still open was written to.
+        let meta = match fs::symlink_metadata(entry.path()) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),

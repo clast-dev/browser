@@ -59,6 +59,9 @@ mod system {
     pub type ReadHalf = tokio::io::ReadHalf<Stream>;
     pub type WriteHalf = tokio::io::WriteHalf<Stream>;
 
+    /// The size of a pipe's buffer in the system.
+    const PART: usize = 64 << 10;
+
     /// How long a client waits while the service makes room for it.
     const BUSY_WITHIN: Duration = Duration::from_secs(5);
 
@@ -126,6 +129,10 @@ mod system {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            // A pipe takes any write at once and sends it in the background.
+            // In parts, a peer that stopped reading holds up the writer, as
+            // with a socket.
+            let buf = &buf[..buf.len().min(PART)];
             match self.get_mut() {
                 Self::Client(pipe) => Pin::new(pipe).poll_write(cx, buf),
                 Self::Server(pipe) => Pin::new(pipe).poll_write(cx, buf),

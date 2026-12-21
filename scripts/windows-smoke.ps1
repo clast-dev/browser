@@ -51,8 +51,9 @@ try {
   $export = Browser workspace
   $env:CLAST_BROWSER_TOKEN = ($export -split 'CLAST_BROWSER_TOKEN=')[1].Trim()
   $service = Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
-    Where-Object CommandLine -Match 'serve'
-  Check 'one service runs after the client that started it exited' (@($service).Count -eq 1) $service
+    Where-Object ExecutablePath -EQ $exe
+  Check 'one service runs after the client that started it exited' `
+    (@($service).Count -eq 1 -and $service.CommandLine -match ' serve ') ($service.CommandLine -join "`n")
 
   $page = 'data:text/html,<title>Smoke</title><input aria-label=Name><button ' +
     'onclick="document.title=1;out.textContent=''clicked for ''+document.querySelector(''input'').value">' +

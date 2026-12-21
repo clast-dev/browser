@@ -572,7 +572,7 @@ mod tests {
         let platform = platform().unwrap();
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         zip.start_file(
-            format!("chrome-headless-shell-{platform}/chrome-headless-shell"),
+            format!("chrome-headless-shell-{platform}/{EXECUTABLE}"),
             zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored),
         )
@@ -746,7 +746,7 @@ mod tests {
         // the warning is returned for printing, not raised as an error.
         let (held, warning) = ensure(cache.path(), &keys, &offline, now_unix()).unwrap();
         assert!(held.exe.ends_with(format!(
-            "chrome-headless-shell-999.0.0.1-{0}/chrome-headless-shell-{0}/chrome-headless-shell",
+            "chrome-headless-shell-999.0.0.1-{0}/chrome-headless-shell-{0}/{EXECUTABLE}",
             platform().unwrap()
         )));
         let warning = warning.expect("past the update window");

@@ -3632,10 +3632,12 @@ mod tests {
     /// #820: only a regular file is read, and never past the limit.
     #[tokio::test]
     async fn an_upload_reads_only_regular_files() {
-        let error = UploadSource::read(Path::new("/dev/zero"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("not a regular file"), "{error}");
+        #[cfg(unix)]
+        {
+            let read = UploadSource::read(Path::new("/dev/zero")).await;
+            let error = read.unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
         let dir = std::env::temp_dir().join(format!("clast-sdk-upload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.TXT");
@@ -3647,13 +3649,16 @@ mod tests {
         );
         assert_eq!(file.bytes, b"hi");
         // A FIFO with no writer is refused without blocking on its open.
-        let fifo = dir.join("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-        assert!(made.unwrap().success());
-        let read =
-            tokio::time::timeout(std::time::Duration::from_secs(5), UploadSource::read(&fifo));
-        let error = read.await.expect("no block").unwrap_err();
-        assert!(error.to_string().contains("not a regular file"), "{error}");
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), UploadSource::read(&fifo));
+            let error = read.await.expect("no block").unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(check_upload_size(MAX_UPLOAD_FILES + 1, 0).is_err());
         assert!(check_upload_size(1, MAX_UPLOAD_STAGED + 1).is_err());

@@ -68,8 +68,7 @@ async fn inspect(c: &mut Client, tab: &Tab, selector: &str) -> Inspected {
 
 fn fixture() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/inspect.html");
-    let path = std::fs::canonicalize(path).unwrap();
-    format!("file://{}", path.display())
+    crate::file_url::file_url(path)
 }
 
 #[tokio::test]

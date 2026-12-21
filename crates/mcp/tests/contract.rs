@@ -449,6 +449,10 @@ async fn an_mcp_whose_file_was_updated_asks_only_for_a_restart() {
     let file = std::fs::File::options().write(true).open(&update).unwrap();
     file.set_modified(later).unwrap();
     drop(file);
+    // Windows replaces no file that runs, but moves it.
+    if cfg!(windows) {
+        std::fs::rename(&exe, fixture.state.path().join("running")).unwrap();
+    }
     std::fs::rename(&update, &exe).unwrap();
     let file = clast_browser_sdk::exe_build(&exe).unwrap();
     let file = file.rsplit_once('+').unwrap().1;

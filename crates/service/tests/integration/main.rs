@@ -24,8 +24,12 @@ mod replay;
 mod sessions;
 mod settings;
 mod site_signin;
+// Spaces live in the Mac app, whose stand-in these tests start again on one
+// path. A Windows pipe stays taken until its last connection is gone.
+#[cfg(unix)]
 mod spaces;
 mod stats;
 mod takeover;
+// The Mac app starts these stand-ins, which are shell scripts.
 #[cfg(unix)]
 mod webkit;

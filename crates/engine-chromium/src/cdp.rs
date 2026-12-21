@@ -989,13 +989,19 @@ mod tests {
         assert_eq!(launch_failure(""), "browser exited while starting");
     }
 
-    /// `sh` rejects Chromium's arguments on stderr and exits.
+    /// `sh`, and on Windows this test program, rejects Chromium's arguments
+    /// on stderr and exits.
     #[tokio::test]
     async fn a_browser_that_exits_while_starting_says_why() {
         let opts = crate::LaunchOptions::default();
-        let launched = crate::Chromium::launch(Path::new("/bin/sh"), &opts).await;
+        let program = if cfg!(windows) {
+            std::env::current_exe().unwrap()
+        } else {
+            "/bin/sh".into()
+        };
+        let launched = crate::Chromium::launch(&program, &opts).await;
         let Err(clast_browser_engine::EngineError::Crashed(why)) = launched else {
-            panic!("sh is no browser");
+            panic!("{} is no browser", program.display());
         };
         assert!(why.contains("option"), "{why}");
     }

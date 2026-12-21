@@ -121,7 +121,8 @@ pub fn same_page(a: &str, b: &str) -> bool {
 
 /// Milliseconds on the machine-wide clock that host and service share for
 /// [`ServerMessage::HostCall`]'s `deadline_mono_ms`: `CLOCK_UPTIME_RAW` on
-/// macOS, `CLOCK_MONOTONIC` on other Unix. Every process on the machine
+/// macOS, `CLOCK_MONOTONIC` on other Unix, the unbiased interrupt time on
+/// Windows. Every process on the machine
 /// reads the same value (host and service must share a Linux time
 /// namespace), and no wall-clock step moves it. Both stop while the machine
 /// sleeps; the wall-clock deadline still counts that time. `None` where
@@ -144,8 +145,16 @@ pub fn monotonic_now_ms() -> Option<u64> {
         let ms = (now.tv_sec as u64).checked_mul(1000)? + now.tv_nsec as u64 / 1_000_000;
         Some(ms)
     }
-    #[cfg(not(unix))]
-    None
+    #[cfg(windows)]
+    {
+        let mut now = 0;
+        // SAFETY: a valid out-pointer.
+        let read = unsafe {
+            windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut now)
+        };
+        // In steps of 100 ns.
+        (read != 0).then_some(now / 10_000)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

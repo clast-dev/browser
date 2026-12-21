@@ -300,6 +300,7 @@ async fn watch_reconnect_shows_only_the_new_request_revision_in_the_same_workspa
 
     proxy.abort();
     let _ = proxy.await;
+    #[cfg(unix)]
     std::fs::remove_file(&socket).unwrap();
     person.edit_note(&edited, 2, "make it green").await.unwrap();
     let proxy = relay(&socket, service);

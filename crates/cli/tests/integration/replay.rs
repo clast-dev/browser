@@ -73,7 +73,7 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
     )
     .await;
     assert_eq!(code, 0, "{err}");
-    let path = state.join("workflows/smoke.json");
+    let path = state.join("workflows").join("smoke.json");
     assert_eq!(out, format!("{}\nsteps\t2\n", path.display()));
 
     let (code, out, err) = run(

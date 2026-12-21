@@ -5894,6 +5894,10 @@ fn str_field(v: &Value, key: &str) -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/file_url.rs"]
+mod file_url;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use clast_browser_engine::Script;
@@ -6332,10 +6336,7 @@ mod tests {
     async fn an_element_screenshot_at_device_scale_2_maps_to_css_points() {
         let (_chromium, context) = launched().await;
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/pointer.html");
-        let url = format!(
-            "file://{}",
-            std::fs::canonicalize(fixture).unwrap().display()
-        );
+        let url = file_url::file_url(fixture);
         let tab = context.open_tab(Some(&url)).await.unwrap();
         let session = context.tab(&tab).await.unwrap().session.clone();
         let metrics =

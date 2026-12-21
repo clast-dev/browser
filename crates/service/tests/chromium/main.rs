@@ -4,6 +4,8 @@
 //! below. Cargo compiles only the files listed here; `scripts/check` fails on
 //! one without a line.
 
+#[path = "../../../../tests/support/file_url.rs"]
+mod file_url;
 mod inspect;
 mod network_since;
 #[path = "../../../../tests/support/processes.rs"]

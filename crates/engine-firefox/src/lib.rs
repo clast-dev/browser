@@ -1258,15 +1258,17 @@ impl Context for FirefoxContext {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
     /// On a loaded machine Firefox listens long before its startup is done,
     /// and only then answers `session.new`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_session_may_take_longer_than_an_ordinary_call() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
