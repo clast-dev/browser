@@ -88,6 +88,18 @@ first. Choose one to watch its tab, take control and hand it back. The window
 does not start the service itself, but its connection starts one set up with
 `clast-browser install-service`. Add `-- SESSION TAB` to start on one tab.
 
+On a desktop with a status area (StatusNotifierItem), a globe there stands for
+the app. Click it to open the window. Its menu shows how many sessions are
+active and settled, lists each agent's open request for you, and has **Open
+Browser** and **Quit Clast Browser**. Choose a request to watch its tab. The
+globe turns into an orange exclamation mark while a request is open. Closing
+the window then keeps the app running; starting it again shows its window.
+This is tested with Waybar; KDE Plasma and GNOME's AppIndicator extension use
+the same protocol but are not tested yet. Each new request also sends a desktop
+notification, which opens the tab when clicked. Without a status area, closing
+the window quits, and the window's list is where requests show. A window started
+with `SESSION TAB` has no globe and quits when closed.
+
 ## Run on macOS
 
 From the repository root, build the service and open the shell. Agents can use this

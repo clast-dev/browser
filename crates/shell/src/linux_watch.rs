@@ -4,7 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use clast_browser_sdk::{
     Tab, WatchedDialog, WatchedDialogState,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
+    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
     SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
@@ -25,15 +25,18 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
+mod background;
 mod home;
 mod popup;
 mod strip;
 
 use address::{AddressBar, Shortcut};
+use background::Background;
 use home::HomeWindow;
 use strip::StripTab;
 
 use crate::drive::OpenPopup;
+use crate::instance::{Claim, Request, claim};
 use crate::popup_panel::passes_open_popup;
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
@@ -62,26 +65,37 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let endpoint = Endpoint::from_env()?;
+    // One app per service has the status item: a later launch hands over and
+    // exits. A launch on one tab is a window of its own.
+    let instance = match watched {
+        Some(_) => None,
+        None => match claim(&claimed(&endpoint.socket), Request::Open { activate: true }) {
+            Ok(Claim::Handed) => return Ok(()),
+            Ok(Claim::First(instance)) => Some(instance),
+            Err(error) => {
+                eprintln!("{error}; starting without a status item");
+                None
+            }
+        },
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
+    let launches = instance.and_then(|instance| {
+        let _entered = runtime.enter();
+        instance
+            .serve()
+            .inspect_err(|error| eprintln!("could not take later launches: {error}"))
+            .ok()
+    });
     let result = Rc::new(RefCell::new(Ok(())));
     let startup = result.clone();
     let tasks = runtime.handle().clone();
     gpui_platform::linux(WindowingModes::WAYLAND).run(move |cx| {
+        cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
-        let options = WindowOptions {
-            app_id: Some("clast-browser".into()),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(960.0), px(650.0)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(420.0), px(260.0))),
-            window_decorations: Some(WindowDecorations::Server),
-            ..Default::default()
-        };
+        let options = window_options(cx);
         let opened = match watched {
             Some((session, tab)) => {
                 let link = Link {
@@ -95,11 +109,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .map(drop)
             }
-            None => cx
-                .open_window(options, move |window, cx| {
+            None => {
+                let home = (endpoint.clone(), tasks.clone(), svg.clone());
+                cx.open_window(options, move |window, cx| {
+                    let (endpoint, tasks, svg) = home;
                     cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, window, cx))
                 })
-                .map(drop),
+                .map(|window| {
+                    if let Some(launches) = launches {
+                        let background = Background {
+                            endpoint,
+                            tasks,
+                            svg,
+                            window: window.into(),
+                            requests: Vec::new(),
+                        };
+                        background.start(launches, cx);
+                    }
+                })
+            }
         };
         if let Err(error) = opened {
             *startup.borrow_mut() = Err(error.into());
@@ -107,6 +135,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     result.replace(Ok(()))
+}
+
+/// The path the app claims for the service on `socket`. [`claim`] replaces
+/// the extension, and `a.sock` and `a.alt` are two services.
+fn claimed(socket: &Path) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".window");
+    path.into()
+}
+
+fn window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        app_id: Some("clast-browser".into()),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(960.0), px(650.0)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(420.0), px(260.0))),
+        window_decorations: Some(WindowDecorations::Server),
+        ..Default::default()
+    }
 }
 
 /// What reaches the tabs of one session.
@@ -756,6 +806,13 @@ struct WatchWindow {
 impl WatchWindow {
     fn new(link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title("Clast Browser — Watched tab");
+        // The app can outlive the window, and gpui drops a closed window's
+        // view only seconds later. The person's control ends right here.
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |view, cx| view.detach(window, cx)).ok();
+            true
+        });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let (listed, tab_updates) = watch::channel(None);
@@ -965,9 +1022,21 @@ impl WatchWindow {
         }
     }
 
-    /// Goes back to the list of sessions. Like a switch to another tab, it
-    /// never hands control back by itself.
-    fn show_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Watches `target`, a session's tab, or goes back to the list of
+    /// sessions. Like a switch to another tab, it never hands control back
+    /// by itself.
+    fn leave_for(
+        &mut self,
+        target: Option<(String, Tab)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let watched = target.as_ref().is_some_and(|(session, tab)| {
+            *session == self.link.session && *tab == self.tab && self.ended.is_none()
+        });
+        if watched {
+            return;
+        }
         self.hand_back_offer = None;
         self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
             (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
@@ -976,9 +1045,19 @@ impl WatchWindow {
                 self.detach(window, cx);
                 let endpoint = self.link.endpoint.clone();
                 let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
-                window.replace_root(cx, |window, cx| {
-                    HomeWindow::new(endpoint, tasks, svg, window, cx)
-                });
+                if let Some((session, tab)) = target {
+                    let link = Link {
+                        endpoint,
+                        session,
+                        tasks,
+                        svg,
+                    };
+                    window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+                } else {
+                    window.replace_root(cx, |window, cx| {
+                        HomeWindow::new(endpoint, tasks, svg, window, cx)
+                    });
+                }
                 return;
             }
         };
@@ -1779,7 +1858,7 @@ impl Render for WatchWindow {
                     .bg(rgb(0x465269))
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.show_sessions(window, cx);
+                        view.leave_for(None, window, cx);
                     }))
                     .child("Sessions"),
             )

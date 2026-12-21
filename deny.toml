@@ -44,6 +44,8 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.9
+# A public-domain dedication, permissive like CC0-1.0 and 0BSD above.
+exceptions = [{ crate = "ksni", allow = ["Unlicense"] }]
 
 [licenses.private]
 # The workspace's own crates are not published to crates.io yet.

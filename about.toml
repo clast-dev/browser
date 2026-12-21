@@ -52,3 +52,7 @@ license = "Apache-2.0 AND ISC"
 path = "LICENSE-LUCIDE"
 license = "ISC"
 checksum = "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
+
+# A public-domain dedication, as deny.toml allows for this crate.
+[ksni]
+accepted = ["Unlicense"]
