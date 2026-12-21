@@ -121,12 +121,45 @@ struct Page {
     pressed: Option<[f64; 2]>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
+    /// How many of the person's input actions were sent.
+    sent: u64,
     dialog: watch::Sender<Option<Shown>>,
+    /// The document that is to replace this one.
+    opening: Option<Opening>,
+    /// The document has not finished loading.
+    unfinished: bool,
     /// The page's clicks are swallowed, as a release outside it needs.
     swallowing: bool,
 }
 
+struct Opening {
+    /// Its BiDi navigation id.
+    navigation: String,
+    url: String,
+}
+
+/// What a tab shows and does, as Firefox last reported it.
+pub struct Status {
+    pub url: String,
+    pub revision: u64,
+    /// The open dialog, with a number no other dialog has.
+    pub dialog: Option<(u64, Dialog)>,
+    /// The address of the document that is to replace the page.
+    pub opening: Option<String>,
+    /// The page has not finished loading.
+    pub unfinished: bool,
+}
+
 impl Page {
+    /// The navigation `event` names ended without a new document; whether
+    /// that is the one the tab waits for.
+    fn keeps(&mut self, event: &Value) -> bool {
+        let ended = event["navigation"].as_str();
+        self.opening
+            .take_if(|opening| ended == Some(&opening.navigation))
+            .is_some()
+    }
+
     fn was_issued(&self, number: u64) -> bool {
         self.issued.iter().any(|range| range.contains(&number))
     }
@@ -137,7 +170,7 @@ pub struct Firefox {
     bidi: Arc<Bidi>,
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
-    dialogs: Arc<Notify>,
+    changes: Arc<Notify>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
     /// The BiDi server's loopback port.
@@ -226,13 +259,12 @@ impl Firefox {
 
         let tabs = Arc::new(Mutex::new(Tabs::default()));
         let events = tabs.clone();
-        let dialogs = Arc::new(Notify::new());
-        let changed = dialogs.clone();
+        let changes = Arc::new(Notify::new());
+        let changed = changes.clone();
         let bidi = Bidi::connect(
             &ws,
             Box::new(move |method, params| {
-                record(&mut lock(&events), method, params);
-                if method.starts_with("browsingContext.userPrompt") {
+                if record(&mut lock(&events), method, params) {
                     changed.notify_one();
                 }
             }),
@@ -258,7 +290,7 @@ impl Firefox {
             bidi: Arc::new(bidi),
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
-            dialogs,
+            changes,
             exited,
             pid,
             ports: [port],
@@ -332,7 +364,11 @@ user_pref("browser.sessionhistory.max_total_viewers", 0);
 "#;
 
 const EVENTS: &[&str] = &[
+    "browsingContext.navigationStarted",
     "browsingContext.navigationCommitted",
+    "browsingContext.navigationFailed",
+    "browsingContext.downloadWillBegin",
+    "browsingContext.load",
     "browsingContext.historyUpdated",
     "browsingContext.fragmentNavigated",
     "browsingContext.contextCreated",
@@ -352,10 +388,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Applies one BiDi event to the tab it names. Only top-level browsing
+/// Applies one BiDi event to the tab it names; whether that changed its
+/// document, its dialog or what it loads. Only top-level browsing
 /// contexts are tabs; a frame's console and network entries and its dialogs go
 /// to its tab, and its navigations change nothing there.
-fn record(tabs: &mut Tabs, method: &str, p: &Value) {
+fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
     let context = p["context"]
         .as_str()
         .or_else(|| p["source"]["context"].as_str())
@@ -381,7 +418,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                 );
                 tabs.2.push((user_context.to_owned(), context.to_owned()));
             }
-            return;
+            return false;
         }
         "browsingContext.contextDestroyed" => {
             tabs.0.remove(context);
@@ -393,7 +430,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                 close_dialog(page, context);
             }
             tabs.1.retain(|_, frame| frame.top != context);
-            return;
+            return false;
         }
         _ => {}
     }
@@ -405,7 +442,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
     let top_level = tabs.0.contains_key(context);
     let frame_url = tabs.1.get(context).map(|frame| frame.url.clone());
     let Some(page) = tabs.top(context).and_then(|top| tabs.0.get_mut(&top)) else {
-        return;
+        return false;
     };
     match method {
         // The tab's URL stays whole: a snapshot compares it with the
@@ -413,14 +450,36 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
         "browsingContext.navigationCommitted" if top_level => {
             page.revision += 1;
             page.url = p["url"].as_str().unwrap_or_default().to_owned();
+            // Firefox's own pages, such as its error page, may never report
+            // that they loaded.
+            page.unfinished = !page.url.starts_with("about:");
+            page.opening = None;
             // A dialog cannot outlive its document.
             page.dialog.send_replace(None);
+            return true;
+        }
+        "browsingContext.navigationStarted" if top_level => {
+            page.opening = Some(Opening {
+                navigation: text(&p["navigation"]),
+                url: text(&p["url"]),
+            });
+            return true;
+        }
+        "browsingContext.navigationFailed" | "browsingContext.downloadWillBegin" if top_level => {
+            return page.keeps(p);
+        }
+        "browsingContext.load" if top_level => {
+            return std::mem::take(&mut page.unfinished);
         }
         "browsingContext.userPromptOpened" => {
             let url = frame_url.as_deref().unwrap_or(&page.url);
             page.dialog.send_replace(shown_of(context, url, p));
+            return true;
         }
-        "browsingContext.userPromptClosed" => close_dialog(page, context),
+        "browsingContext.userPromptClosed" => {
+            close_dialog(page, context);
+            return true;
+        }
         "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" if top_level => {
             page.url = p["url"].as_str().unwrap_or_default().to_owned();
         }
@@ -462,11 +521,20 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                     messages: None,
                 },
             );
+            // Firefox does not report the start of a load of the address it
+            // stopped loading before, only its request.
+            if top_level && page.opening.is_none() && p["navigation"].is_string() {
+                page.opening = Some(Opening {
+                    navigation: text(&p["navigation"]),
+                    url: text(&request["url"]),
+                });
+                return true;
+            }
         }
         "network.responseStarted" | "network.responseCompleted" | "network.fetchError" => {
             let id = p["request"]["request"].as_str().unwrap_or_default();
             let Some(entry) = page.requests.iter_mut().rev().find(|r| r.id == id) else {
-                return;
+                return false;
             };
             if method == "network.fetchError" {
                 entry.failure = Some(text(&p["errorText"]));
@@ -475,9 +543,15 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) {
                 entry.status = response["status"].as_u64().map(|s| s as u16);
                 entry.mime_type = response["mimeType"].as_str().map(bounded);
             }
+            // A page stays when the server has none to show instead, which
+            // Firefox reports only as this response, or when its request
+            // ended. (A request that failed brings an error page.)
+            let none = matches!(entry.status, Some(204 | 205)) || entry.failure.is_some();
+            return none && page.keeps(p);
         }
         _ => {}
     }
+    false
 }
 
 /// Forgets the dialog the document of `context` had open.
@@ -544,7 +618,7 @@ impl Engine for Firefox {
             bidi: self.bidi.clone(),
             tabs: self.tabs.clone(),
             next_ref: self.next_ref.clone(),
-            dialogs: self.dialogs.clone(),
+            changes: self.changes.clone(),
             user_context,
             opened: Mutex::default(),
         })
@@ -559,7 +633,7 @@ pub struct FirefoxContext {
     bidi: Arc<Bidi>,
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
-    dialogs: Arc<Notify>,
+    changes: Arc<Notify>,
     user_context: String,
     /// This context's tabs in the order they opened: service tab id and
     /// BiDi browsing context, and the counter for the next id.
@@ -680,9 +754,23 @@ impl FirefoxContext {
             .collect()
     }
 
-    /// Resolves once a page opened a dialog or one closed.
-    pub async fn dialog_changed(&self) {
-        self.dialogs.notified().await;
+    /// Resolves once a [`Status`] changed.
+    pub async fn changed(&self) {
+        self.changes.notified().await;
+    }
+
+    pub fn status(&self, tab: &TabId) -> Result<Status> {
+        self.page(&self.context(tab)?, |page| Status {
+            url: page.url.clone(),
+            revision: page.revision,
+            dialog: page
+                .dialog
+                .borrow()
+                .as_ref()
+                .map(|d| (d.id, d.dialog.clone())),
+            opening: page.opening.as_ref().map(|opening| opening.url.clone()),
+            unfinished: page.unfinished,
+        })
     }
 
     /// The tab id the service knows a browsing context by.
@@ -1074,7 +1162,16 @@ impl Context for FirefoxContext {
     }
 
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
-        self.open_dialog(tab)
+        Ok(self.status(tab)?.dialog)
+    }
+
+    async fn opening(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.status(tab)?.opening.is_some())
+    }
+
+    async fn loading(&self, tab: &TabId) -> Result<bool> {
+        let status = self.status(tab)?;
+        Ok(status.opening.is_some() || status.unfinished)
     }
 
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {

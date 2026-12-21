@@ -936,6 +936,48 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
     assert!(text.contains("false"), "{text}");
 }
 
+/// A person who opens an address that never answers can stop it, or hand the
+/// tab back at once.
+#[tokio::test]
+async fn a_person_sees_that_a_tab_loads_and_stops_it() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let never = never_answers().await;
+    let token = service.owner_token();
+    let mut person = Client::connect(&service.socket, &token).await.unwrap();
+    let grant = person.create_firefox_workspace().await.unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = format!("{base}/counter.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let state = person.watched_dialog(session, &tab).await.unwrap();
+    assert!(!state.opening && !state.loading, "{state:?}");
+
+    for stop in [true, false] {
+        let started = Instant::now();
+        let go = DriveInput::Navigate { url: never.clone() };
+        person.drive(session, &tab, go).await.unwrap();
+        loop {
+            let state = person.watched_dialog(session, &tab).await.unwrap();
+            if state.opening && state.loading {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{state:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if stop {
+            person.drive(session, &tab, DriveInput::Stop).await.unwrap();
+            let state = person.watched_dialog(session, &tab).await.unwrap();
+            assert!(!state.opening && !state.loading, "{state:?}");
+        }
+        person.drive_end(session, &tab).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "it waited");
+        let text = agent.snapshot(&tab).await.unwrap().content.text;
+        assert!(text.contains("Count: 0"), "{text}");
+    }
+}
+
 /// Firefox does not say whether a tab can go back: it is asked, and a tab with
 /// nowhere to go stays with its agent.
 #[tokio::test]

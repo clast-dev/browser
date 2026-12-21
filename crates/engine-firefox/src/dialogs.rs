@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use clast_browser_engine::{Dialog, DialogKind, EngineError, Result, TabId, popup};
+use clast_browser_engine::{Dialog, DialogKind, EngineError, Result, TabId};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -55,13 +55,6 @@ pub(crate) fn shown_of(context: &str, url: &str, p: &Value) -> Option<Shown> {
 }
 
 impl FirefoxContext {
-    /// The dialog open in `tab`, with a number no other dialog has.
-    pub fn open_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
-        let shown = self.shown(&self.context(tab)?)?;
-        let open = shown.borrow().as_ref().map(|s| (s.id, s.dialog.clone()));
-        Ok(open)
-    }
-
     fn shown(&self, context: &str) -> Result<watch::Receiver<Option<Shown>>> {
         self.page(context, |page| page.dialog.subscribe())
     }
@@ -94,10 +87,7 @@ impl FirefoxContext {
         };
         tokio::select! {
             biased;
-            dialog = opened => {
-                self.each_document(context, popup::DISARM).await;
-                Err(EngineError::DialogOpened(dialog))
-            }
+            dialog = opened => Err(EngineError::DialogOpened(dialog)),
             done = work => done,
         }
     }

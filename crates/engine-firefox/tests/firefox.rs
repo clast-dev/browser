@@ -918,3 +918,113 @@ async fn a_frame_of_another_origin_in_a_shadow_root_takes_edits_and_double_click
     let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
     assert_eq!(copied, Driven::Text("one".into()));
 }
+
+/// Serves `/page`, links to a `/204` and to a `/never` that gets no answer,
+/// and `/slow`, a page whose image never comes.
+async fn slow_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let body = match request.split(' ').nth(1) {
+                    Some("/page") => {
+                        "<body style='margin:0'><style>a, button {display: block; height: 40px}</style>\
+                         <a href=/204>Nothing</a><a href=/never>Never</a>\
+                         <button onclick=\"this.textContent += '!'\">Count</button>"
+                    }
+                    Some("/slow") => "<body>Slow<img src=/never>",
+                    Some("/204") => "",
+                    _ => return std::future::pending().await,
+                };
+                let status = if body.is_empty() {
+                    "204 No Content"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    origin
+}
+
+/// Waits until the tab says it is `opening` another page and `loading`.
+async fn loads(context: &FirefoxContext, tab: &TabId, opening: bool, loading: bool) {
+    let wanted = (opening, loading);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = (
+            context.opening(tab).await.unwrap(),
+            context.loading(tab).await.unwrap(),
+        );
+        if now == wanted {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{now:?}, not {wanted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
+    let base = slow_server().await;
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = format!("{base}/page");
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    loads(&context, &tab, false, false).await;
+    let click = |y| DriveInput::Click {
+        at: [10.0, y],
+        count: 1,
+    };
+
+    // The page stays while the server says nothing, and takes no input.
+    let started = std::time::Instant::now();
+    let never = DriveInput::Navigate(format!("{base}/never"));
+    send(&context, &tab, never).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+    loads(&context, &tab, true, true).await;
+    send(&context, &tab, click(100.0)).await;
+    send(&context, &tab, DriveInput::Stop).await;
+    loads(&context, &tab, false, false).await;
+    send(&context, &tab, click(100.0)).await;
+    let text = until(&context, &tab, "Count!").await;
+    assert!(!text.contains("Count!!"), "{text}");
+
+    // The same from a link; a newer load takes the place of the first.
+    let started = std::time::Instant::now();
+    send(&context, &tab, click(60.0)).await;
+    loads(&context, &tab, true, true).await;
+    let slow = DriveInput::Navigate(format!("{base}/slow"));
+    send(&context, &tab, slow).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+    loads(&context, &tab, false, true).await;
+    until(&context, &tab, "Slow").await;
+    send(&context, &tab, DriveInput::Stop).await;
+    loads(&context, &tab, false, false).await;
+
+    // A server without a page to show leaves the one there is.
+    context.navigate(&tab, &page).await.unwrap();
+    send(&context, &tab, click(10.0)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    loads(&context, &tab, false, false).await;
+    send(&context, &tab, click(100.0)).await;
+    until(&context, &tab, "Count!").await;
+
+    // Nor does a page that cannot load count as loading.
+    let refused = DriveInput::Navigate("http://127.0.0.1:1/".into());
+    let _ = context.drive_popups(&tab, &refused).await;
+    loads(&context, &tab, false, false).await;
+}

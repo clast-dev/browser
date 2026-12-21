@@ -100,9 +100,9 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
   weeks, so two releases behind; Chromium's window is the same). Each start
   prints the warning to the service log and still runs. Bump `FIREFOX_RELEASED`
   with the version.
-- The host reports what a tab did when its next call arrives (a new document,
-  URL or title), not the moment it happens, and the engine has no history, so
-  `can_go_back` and `can_go_forward` stay false.
+- The host reports a new document, a load and a dialog as they happen, but an
+  address or title the page changes itself only when its next call arrives. The
+  engine has no history, so `can_go_back` and `can_go_forward` stay false.
 
 ## A person at the tab
 
@@ -123,8 +123,7 @@ What differs from Chromium:
   `click` events report a `detail` of 1.
 - A menu or color picker inside a frame does not show in the window. Chromium
   tabs have the same limit.
-- The window does not learn that a page is loading, so it offers no Stop. A
-  page that cannot load shows Firefox's own error page.
+- A page that cannot load shows Firefox's own error page.
 
 ## Bumping
 
