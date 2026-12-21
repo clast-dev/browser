@@ -1090,3 +1090,96 @@ async fn a_busy_frame_is_not_left_armed() {
     let context = firefox.create_context().await.unwrap();
     frame_popups::a_busy_frame_is_not_left_armed(&context).await;
 }
+
+#[tokio::test]
+async fn composed_text_shows_until_it_is_committed_or_cancelled() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = "data:text/html,<body style='margin:0'><input style='width:200px;height:40px' autofocus>\
+               <p contenteditable style='margin:60px 0 0'>Edit </p>\
+               <script>const root = document.documentElement;\
+               new MutationObserver(() => {document.title = root.children.length})\
+               .observe(root, {childList: true})</script>";
+    let tab = context.open_tab(Some(url)).await.unwrap();
+    let shot = || async {
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap();
+        shot.png
+    };
+    let compose = |text: &str| DriveInput::Compose {
+        text: text.into(),
+        selection: None,
+    };
+    for (at, name) in [([50.0, 20.0], "textbox"), ([10.0, 110.0], "Edit")] {
+        press(&context, &tab, at, 1).await;
+        send(&context, &tab, compose("かんじ")).await;
+        let page = context.snapshot(&tab).await.unwrap().text;
+        assert!(page.contains(name) && !page.contains("かんじ"), "{page}");
+        let first = shot().await;
+        send(&context, &tab, compose("漢字漢字漢字")).await;
+        assert!(
+            first != shot().await,
+            "{name}: the text shown did not change"
+        );
+        send(&context, &tab, DriveInput::Text("漢字".into())).await;
+        until(&context, &tab, "漢字").await;
+    }
+    // Cancelled: nothing stays in the page.
+    press(&context, &tab, [50.0, 20.0], 1).await;
+    send(&context, &tab, compose("ない")).await;
+    titled(&context, &tab, "3").await;
+    send(&context, &tab, compose("")).await;
+    titled(&context, &tab, "2").await;
+}
+
+/// The preview follows its field, and goes when the text that ends the
+/// composition is dropped because another page is on its way.
+#[tokio::test]
+async fn composed_text_follows_its_field_and_ends_with_a_dropped_commit() {
+    let base = slow_server().await;
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    // The title: how many elements the root has, and for a third one whether
+    // it shows and how far under the field it is.
+    let url = "data:text/html,<body style='margin:0;height:5000px'>\
+               <input style='display:block;margin-top:300px;width:200px;height:40px'><script>\
+               const root = document.documentElement;\
+               const tell = () => requestAnimationFrame(() => {\
+                   const shown = root.children[2];\
+                   const under = shown && Math.round(shown.getBoundingClientRect().top\
+                       - document.querySelector('input').getBoundingClientRect().bottom);\
+                   document.title = root.children.length\
+                       + (shown ? ' ' + getComputedStyle(shown).visibility + ' ' + under : '');\
+               });\
+               new MutationObserver(tell).observe(root, {childList: true});\
+               onscroll = () => {\
+                   tell();\
+                   if (scrollY > 900) setTimeout(() => {location.href = 'BASE/never'}, 500);\
+               }</script>";
+    let url = url.replace("BASE", &base);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    press(&context, &tab, [50.0, 320.0], 1).await;
+    let compose = DriveInput::Compose {
+        text: "kana".into(),
+        selection: None,
+    };
+    send(&context, &tab, compose).await;
+    titled(&context, &tab, "3 visible 0").await;
+    let wheel = |dy| DriveInput::Wheel([400.0, 200.0], [0.0, dy]);
+    send(&context, &tab, wheel(100.0)).await;
+    titled(&context, &tab, "3 visible 0").await;
+    send(&context, &tab, wheel(1000.0)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let title = context.tab_info(&tab).await.unwrap().title;
+        if title.starts_with("3 hidden") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{title}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The page itself leaves once it lies there, and gets no answer.
+    loads(&context, &tab, true, true).await;
+    send(&context, &tab, DriveInput::Text("kana".into())).await;
+    titled(&context, &tab, "2").await;
+}

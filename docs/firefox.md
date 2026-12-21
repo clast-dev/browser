@@ -116,8 +116,10 @@ from its back/forward cache, so the engine turns that cache off.
 
 What differs from Chromium:
 
-- An input method's text reaches the page once it is committed. The page does
-  not show it while it is composed.
+- An input method's text reaches the page once it is committed. Until then the
+  engine shows it at the field; the page gets no composition events.
+- HTML5 drag and drop does not work: headless Firefox ends the drag as soon as
+  it starts. Dragging with mouse events does.
 - Firefox counts a double-click only within one BiDi call. The engine sends the
   `dblclick` event itself (`isTrusted` false) and selects the word, and both
   `click` events report a `detail` of 1.
