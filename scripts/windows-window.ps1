@@ -266,7 +266,8 @@ try {
   Capture '6-menu-asks'
   Write-Host $menu
   Check 'the menu opens and quits too' ($menu -match 'Open Browser' -and $menu -match 'Quit Clast Browser') $menu
-  [Desk]::Press(0x28); [Desk]::Press(0x0D)   # down to the first entry: the request
+  # Down past the status, which the keys reach too, to the request.
+  [Desk]::Press(0x28); [Desk]::Press(0x28); [Desk]::Press(0x0D)
   $script:window = Await 'the request opens the window' { AppWindow }
   Await 'the window shows the tab that asked' { FindPage } | Out-Null
   Capture '7-window-from-request'
