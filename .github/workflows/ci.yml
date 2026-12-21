@@ -156,18 +156,31 @@ jobs:
           key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs') }}
 
       - name: Lint
-        run: cargo clippy --workspace --exclude clast-browser-shell --exclude clast-browser-bench --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude clast-browser-bench --all-targets --locked -- -D warnings
 
       - name: Pinned Chromium
         timeout-minutes: 10
         run: cargo run -q --locked --bin clast-browser -- serve --install
 
       - name: Build and test
-        run: cargo test --workspace --exclude clast-browser-shell --exclude clast-browser-bench --locked --no-fail-fast
+        run: cargo test --workspace --exclude clast-browser-bench --locked --no-fail-fast
 
       - name: Drive a page, and keep another account out
         if: success() || failure()
         run: ./scripts/windows-smoke.ps1
+
+      - name: Watch and drive a tab in the window
+        if: success() || failure()
+        timeout-minutes: 5
+        run: ./scripts/windows-window.ps1
+
+      - name: Upload the window's captures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-window
+          path: target/windows-window
+          retention-days: 14
 
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.

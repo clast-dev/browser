@@ -213,9 +213,10 @@ impl WatchWindow {
         let allowed = self.dialog_input.key_down(key, event.is_held, true);
         let named = matches!(key, "enter" | "escape" | "tab" | "backspace" | "delete");
         // Printable keys go on to the input handler, which composes too.
+        // AltGr counts as Ctrl and Alt on Windows.
         if allowed
             && !named
-            && !modifiers.control
+            && (!modifiers.control || event.prefer_character_input)
             && !modifiers.platform
             && stroke.key_char.is_some()
         {

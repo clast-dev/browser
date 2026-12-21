@@ -267,7 +267,7 @@ impl Composer {
 }
 
 /// A field of the window that typing goes to.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Field {
     /// The prompt of the page dialog with this id.
@@ -282,11 +282,11 @@ pub(crate) enum Field {
 /// The field an input method composes in. It does not know when the person
 /// moves to another field mid-composition, and may commit there later: what
 /// it sends goes to the field it started in, or nowhere.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Composition(Option<Field>);
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 impl Composition {
     /// Whether an edit of the input method may go to `now`, the field
     /// typing goes to. `ends`: the edit commits or cancels; an edit refused
@@ -316,7 +316,7 @@ impl Composition {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 pub(crate) mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
     use std::{
@@ -532,7 +532,7 @@ pub(crate) mod dialogs {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         pub(crate) fn text(&self) -> &str {
             &self.text
         }

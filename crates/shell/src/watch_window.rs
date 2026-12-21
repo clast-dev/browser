@@ -1,5 +1,6 @@
-//! The Linux window: the agents' sessions, and one watched Chromium or
-//! Firefox tab.
+//! The window on Linux and Windows: the agents' sessions, and one watched
+//! Chromium or Firefox tab. Only its start and the item in the desktop's
+//! status area differ between the two.
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,7 +20,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
     SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, WindowingModes, canvas, div, fill, img, point, prelude::*, px, rgb, size,
+    WindowOptions, canvas, div, fill, img, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -60,6 +61,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         (Some(session), Some(tab), None) => Some((session, Tab(strip::canonical(&tab)))),
         _ => return Err("Usage: clast-browser-shell [SESSION TAB]".into()),
     };
+    #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("Clast Browser's window requires a native Wayland session.".into());
     }
@@ -92,7 +94,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let result = Rc::new(RefCell::new(Ok(())));
     let startup = result.clone();
     let tasks = runtime.handle().clone();
-    gpui_platform::linux(WindowingModes::WAYLAND).run(move |cx| {
+    #[cfg(target_os = "linux")]
+    let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND);
+    #[cfg(windows)]
+    let app = gpui_platform::application();
+    app.run(move |cx| {
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);
@@ -1189,7 +1195,7 @@ impl WatchWindow {
         let allowed = self
             .dialog_input
             .key_down(&stroke.key, event.is_held, allowed);
-        // Printable keys still go to the local input handler on Wayland.
+        // Printable keys still go to the local input handler.
         match dialog_key(kind, &stroke.key, modifiers.control, plain) {
             Some(DialogKey::ScrollLine(lines)) => {
                 self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
@@ -2001,6 +2007,11 @@ impl Render for WatchWindow {
                 if !view.can_reach_page() {
                     return;
                 }
+                // Windows reports AltGr as Ctrl and Alt, so its characters
+                // look like chords.
+                if event.prefer_character_input {
+                    return;
+                }
                 match key_input(&event.keystroke) {
                     Some(KeyInput::Drive(input)) => view.input(input),
                     Some(KeyInput::Copy { cut }) => {
@@ -2074,14 +2085,8 @@ impl Render for WatchWindow {
                     }))
                     .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
                         if let Some([x, y]) = view.at(event.position, false) {
-                            let [delta_x, delta_y] = match event.delta {
-                                ScrollDelta::Pixels(delta) => {
-                                    [-f64::from(delta.x), -f64::from(delta.y)]
-                                }
-                                ScrollDelta::Lines(delta) => {
-                                    [-f64::from(delta.x) * 40.0, -f64::from(delta.y) * 40.0]
-                                }
-                            };
+                            let css = view.frame.as_ref().map_or([0.; 2], |frame| frame.css);
+                            let [delta_x, delta_y] = wheel_delta(event.delta, css);
                             if delta_x != 0.0 || delta_y != 0.0 {
                                 view.input(DriveInput::Wheel {
                                     x,
@@ -2190,6 +2195,18 @@ fn point_on_frame(
     }
 }
 
+/// How far a turn of the wheel scrolls a page of the size `css`. Windows can
+/// be set to scroll a screen at a time, which arrives as billions of lines.
+fn wheel_delta(delta: ScrollDelta, css: [f64; 2]) -> [f64; 2] {
+    match delta {
+        ScrollDelta::Pixels(delta) => [-f64::from(delta.x), -f64::from(delta.y)],
+        ScrollDelta::Lines(delta) => [
+            (-f64::from(delta.x) * 40.).clamp(-css[0], css[0]),
+            (-f64::from(delta.y) * 40.).clamp(-css[1], css[1]),
+        ],
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum KeyInput {
     Drive(DriveInput),
@@ -2233,7 +2250,7 @@ fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
             key: format!("{control}{alt}{shift}{name}"),
         }));
     }
-    // Let Wayland hand printable keys to the input handler, including
+    // Let the system hand printable keys to the input handler, including
     // a finished dead-key composition or an input method's ASCII commit.
     None
 }
@@ -2291,7 +2308,18 @@ mod tests {
     }
 
     #[test]
-    fn wayland_keys_send_page_chords_and_leave_text_to_the_input_handler() {
+    fn a_wheel_set_to_a_screen_at_a_time_scrolls_one_page() {
+        let css = [1280., 720.];
+        let lines = |y| ScrollDelta::Lines(point(0., y));
+        assert_eq!(wheel_delta(lines(-3.), css), [0., 120.]);
+        assert_eq!(wheel_delta(lines(-(u32::MAX as f32)), css), [0., 720.]);
+        assert_eq!(wheel_delta(lines(u32::MAX as f32), css), [0., -720.]);
+        let pixels = ScrollDelta::Pixels(point(px(0.), px(-900.)));
+        assert_eq!(wheel_delta(pixels, css), [0., 900.]);
+    }
+
+    #[test]
+    fn keys_send_page_chords_and_leave_text_to_the_input_handler() {
         let shifted_left = Keystroke {
             key: "left".into(),
             key_char: None,

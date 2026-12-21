@@ -656,6 +656,11 @@ The service, CLI and MCP server run on x86-64 Windows. `clast-browser stats`
 shows no processor time or memory there, and Firefox workspaces and
 `install-service` are not available.
 
+`cargo run --locked -p clast-browser-shell` opens the window there, the same one
+as on Linux: the agents' sessions, and one watched Chromium tab to take over and
+hand back. Its icon in the taskbar's notification area lists the agents'
+requests. No release asset or installer holds the window for Windows yet.
+
 Start the daemon on those paths, then build the clients:
 
 ```sh

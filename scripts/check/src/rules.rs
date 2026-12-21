@@ -89,6 +89,8 @@ const LICENSES: u8 = 4;
 const CHECKER: u8 = 8;
 /// The file exists for macOS only, so the real app is tried there.
 const MAC_ONLY: u8 = 16;
+/// Linux and Windows compile the file and a Mac does not.
+const NOT_MAC: u8 = 32;
 
 /// Why `path` needs its checks, which of the flags above it needs, and the
 /// window programs it selects.
@@ -159,6 +161,7 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
                 .iter()
                 .filter(|(_, _, files)| files.split_whitespace().any(|f| f == source));
             let os = match *krate {
+                "shell" if source.starts_with("shell/watch_window") => NOT_MAC,
                 "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
                 "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
                 | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
@@ -206,7 +209,7 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
     for change in changes {
         let (why, needs, windows) = rule(&change.path, programs);
         plan.mac |= needs & MAC != 0 || change.mac_gated;
-        plan.linux |= change.linux_gated;
+        plan.linux |= needs & NOT_MAC != 0 || change.linux_gated;
         plan.app |= needs & APP != 0;
         plan.mac_only |= needs & MAC_ONLY != 0;
         plan.licenses |= needs & LICENSES != 0;
@@ -388,6 +391,15 @@ mod tests {
             let plan = plan_for(&[path]);
             assert!(plan.app && plan.windows.is_empty(), "{path}");
             assert_eq!(plan.mac, split(&plan, LINUX).1 == ["macos"], "{path}");
+        }
+        // The window of Linux and Windows is not tried on a Mac.
+        for path in [
+            "crates/shell/src/watch_window.rs",
+            "crates/shell/src/watch_window/background/windows.rs",
+        ] {
+            let plan = plan_for(&[path]);
+            assert!(plan.app && plan.linux && !plan.mac, "{path}");
+            assert!(!plan.mac_only, "{path}");
         }
         for path in [
             "new-thing/file.txt",

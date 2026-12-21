@@ -1,3 +1,6 @@
+// Started from the desktop, a console program would open a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(target_os = "macos")]
 fn main() {
     use clast_browser_shell::instance::{Claim, Request, claim};
@@ -62,16 +65,24 @@ fn main() {
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
-    if let Err(error) = clast_browser_shell::linux_watch::run() {
+    if let Err(error) = clast_browser_shell::watch_window::run() {
+        // Shows the error in the terminal the app was started from. Not
+        // earlier: closing that terminal would end the app.
+        // SAFETY: no pointers. Without a parent's console the call only fails.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
         eprintln!("{error}");
         std::process::exit(1);
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn main() {
-    eprintln!("The clast browser shell UI is available on macOS and Linux.");
+    eprintln!("The clast browser shell UI is available on macOS, Linux and Windows.");
     std::process::exit(1);
 }

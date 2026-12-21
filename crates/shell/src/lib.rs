@@ -1,27 +1,26 @@
 //! Browser chrome state and its SDK session.
-#![cfg(unix)]
 
 pub mod address_prefix;
+#[cfg(unix)]
 pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]
 mod clip;
-// Linux uses only its popup rules. The Mac build still finds dead code here.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-#[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
+// The watched window uses only its popup rules. The Mac build still finds dead code here.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 mod drive;
 pub mod history;
 #[cfg(target_os = "macos")]
 pub mod install;
 pub mod instance;
+#[cfg(unix)]
 pub mod launch;
-#[cfg(target_os = "linux")]
-pub mod linux_watch;
 pub mod login;
 pub mod logins;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 mod popup_panel;
 pub mod search;
 pub mod search_engines;
@@ -39,7 +38,9 @@ mod sleep;
 pub mod status;
 pub mod suggest;
 pub mod update;
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "linux", windows))]
+pub mod watch_window;
+#[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
 mod watched_input;
 #[cfg(any(target_os = "macos", test))]
 mod window_frame;

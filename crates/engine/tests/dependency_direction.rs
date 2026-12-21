@@ -6,7 +6,7 @@
 //! forwards calls to an app, so those types are its interface.
 //! The engine side knows nothing about the socket protocol, the service or
 //! the SDK, and the SDK reaches the browser only through the protocol. Any of
-//! them may use `os`.
+//! them, and the shell, may use `os`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -94,6 +94,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-cursor",
             "clast-browser-avatar",
             "clast-browser-movie",
+            "clast-browser-os",
             // The shell reads a Chrome profile when the person requests import.
             "clast-browser-import",
         ],

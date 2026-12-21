@@ -5,18 +5,17 @@
 //! lock on `browser.shell.lock` for its lifetime and listens on
 //! `browser.shell.sock` beside it. A later launch that finds the lock held
 //! connects to that socket, writes its request as one line and waits for
-//! `ok`. The lock, not the socket file, decides who runs, so a socket left
-//! behind by a crashed shell is replaced instead of answered.
+//! `ok`. On Windows the path names a pipe instead ([`local`]). The lock, not
+//! the socket file, decides who runs, so a socket left behind by a crashed
+//! shell is replaced instead of answered.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use clast_browser_os::{files::create_private_dir, local};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 /// How long a later launch waits for the running shell to listen and answer.
@@ -198,20 +197,22 @@ pub enum Claim {
 /// The running shell's hold on its directory.
 #[derive(Debug)]
 pub struct Instance {
-    listener: UnixListener,
+    socket: PathBuf,
     _lock: File,
 }
 
 impl Instance {
-    /// Forwards each later launch's request to the returned receiver. Must be
-    /// called inside a Tokio runtime.
+    /// Listens for later launches and forwards each one's request to the
+    /// returned receiver. Must be called inside a Tokio runtime.
     pub fn serve(self) -> std::io::Result<mpsc::UnboundedReceiver<Request>> {
-        self.listener.set_nonblocking(true)?;
-        let listener = tokio::net::UnixListener::from_std(self.listener)?;
+        let listener = local::listen(&self.socket)?;
         let (requests, received) = mpsc::unbounded_channel();
-        let lock = self._lock;
+        let lock = Arc::new(self._lock);
         tokio::spawn(async move {
-            let _lock = lock;
+            // The lock goes last. The next shell takes it and listens at
+            // once, which fails on Windows while any pipe is open here.
+            let lock = lock;
+            let listener = listener;
             while !requests.is_closed() {
                 let Ok((stream, _)) = listener.accept().await else {
                     // Out of descriptors or an aborted connection: keep the
@@ -220,7 +221,9 @@ impl Instance {
                     continue;
                 };
                 let requests = requests.clone();
+                let lock = lock.clone();
                 tokio::spawn(async move {
+                    let _lock = lock;
                     let within = HANDOFF_TIMEOUT + REMOVE_WITHIN;
                     let _ = tokio::time::timeout(within, answer(stream, &requests)).await;
                 });
@@ -231,10 +234,10 @@ impl Instance {
 }
 
 async fn answer(
-    stream: tokio::net::UnixStream,
+    stream: impl AsyncRead + AsyncWrite,
     requests: &mpsc::UnboundedSender<Request>,
 ) -> std::io::Result<()> {
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
     tokio::io::AsyncReadExt::take(tokio::io::BufReader::new(read), MAX_LINE as u64)
         .read_line(&mut line)
@@ -260,11 +263,13 @@ async fn answer(
         },
         None => "unknown request\n",
     };
-    write.write_all(reply.as_bytes()).await
+    write.write_all(reply.as_bytes()).await?;
+    write.flush().await
 }
 
 /// Becomes the shell for the service on `service_socket`, or hands `request`
-/// to the shell already running for it.
+/// to the shell already running for it. Blocks, so never call it from a
+/// Tokio task.
 pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceError> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -272,11 +277,7 @@ pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceE
     };
     if let Some(dir) = service_socket.parent() {
         // As private as the service makes it, which may start later.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io(dir))?;
+        create_private_dir(dir).map_err(io(dir))?;
     }
     let lock_path = service_socket.with_extension("shell.lock");
     let socket = service_socket.with_extension("shell.sock");
@@ -304,26 +305,28 @@ pub fn claim(service_socket: &Path, request: Request) -> Result<Claim, InstanceE
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    match std::fs::remove_file(&socket) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(io(&socket)(error));
-        }
-        _ => {}
-    }
-    let listener = UnixListener::bind(&socket).map_err(io(&socket))?;
     Ok(Claim::First(Instance {
-        listener,
+        socket,
         _lock: lock,
     }))
 }
 
 fn send(socket: &Path, request: &Request) -> std::io::Result<String> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
-    writeln!(stream, "{}", request.line())?;
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
-    Ok(reply.trim_end().to_owned())
+    let exchange = async {
+        let mut stream = local::Stream::connect(socket).await?;
+        stream
+            .write_all(format!("{}\n", request.line()).as_bytes())
+            .await?;
+        let mut reply = String::new();
+        tokio::io::BufReader::new(stream)
+            .read_line(&mut reply)
+            .await?;
+        Ok(reply.trim_end().to_owned())
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { tokio::time::timeout(HANDOFF_TIMEOUT, exchange).await? })
 }
 
 #[cfg(test)]
@@ -414,7 +417,7 @@ mod tests {
     async fn forget_is_answered_once_the_store_is_removed() {
         use tokio::io::AsyncReadExt as _;
         for (removed, expected) in [(true, "gone\n"), (false, "kept\n")] {
-            let (mut service, shell) = tokio::net::UnixStream::pair().unwrap();
+            let (mut service, shell) = tokio::io::duplex(1024);
             let (requests, mut received) = mpsc::unbounded_channel();
             let store = "0f".repeat(16);
             service
@@ -439,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn a_line_cut_off_at_the_limit_is_refused() {
         use tokio::io::AsyncReadExt as _;
-        let (mut launch, shell) = tokio::net::UnixStream::pair().unwrap();
+        let (mut launch, shell) = tokio::io::duplex(1024);
         let (requests, mut received) = mpsc::unbounded_channel();
         // Its first MAX_LINE bytes alone would parse as a host request.
         let line = format!("host {}\n", "a".repeat(2 * MAX_LINE));
@@ -480,16 +483,16 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_socket_left_by_a_crashed_shell_is_replaced() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_left_by_a_crashed_shell_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let service = dir.path().join("browser.sock");
         // A bound socket nobody accepts on, with no lock held.
-        drop(UnixListener::bind(dir.path().join("browser.shell.sock")).unwrap());
-        assert!(matches!(
-            claim(&service, Request::Background).unwrap(),
-            Claim::First(_)
-        ));
+        drop(local::Listener::bind(dir.path().join("browser.shell.sock")).unwrap());
+        let Claim::First(first) = claim(&service, Request::Background).unwrap() else {
+            panic!("no shell runs");
+        };
+        first.serve().unwrap();
     }
 
     #[test]
