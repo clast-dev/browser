@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::strip::{canonical, clean, cut, next_poll};
-use super::{Link, WatchWindow, connect_driver};
+use super::{Link, WatchWindow, connect_driver, scrollbar};
 use crate::sessions::groups;
 use crate::status::reason;
 use crate::watched_input::connection_message;
@@ -183,17 +183,20 @@ pub(super) struct HomeWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     listing: Option<Listing>,
-    /// The session the keys chose.
+    /// The session the keys chose, at first the one just left.
     selected: Option<String>,
     scroll: ScrollHandle,
     _listener: Task<()>,
 }
 
 impl HomeWindow {
+    /// `left` is the session the person comes back from. The list marks it
+    /// and the keys go on from it.
     pub(super) fn new(
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
+        left: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -227,7 +230,7 @@ impl HomeWindow {
             tasks,
             svg,
             listing: None,
-            selected: None,
+            selected: left,
             scroll: ScrollHandle::new(),
             _listener: listener,
         }
@@ -382,16 +385,22 @@ impl Render for HomeWindow {
             }))
             .child(
                 div()
-                    .id("sessions")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .p_4()
-                    .gap_2()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(self.entries().iter().map(|entry| self.row(entry, cx))),
+                    .child(
+                        div()
+                            .id("sessions")
+                            .size_full()
+                            .p_4()
+                            .gap_2()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(self.entries().iter().map(|entry| self.row(entry, cx))),
+                    )
+                    .child(scrollbar(self.scroll.clone())),
             )
     }
 }

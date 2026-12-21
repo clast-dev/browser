@@ -113,7 +113,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let home = (endpoint.clone(), tasks.clone(), svg.clone());
                 cx.open_window(options, move |window, cx| {
                     let (endpoint, tasks, svg) = home;
-                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, window, cx))
+                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx))
                 })
                 .map(|window| {
                     if let Some(launches) = launches {
@@ -1054,8 +1054,9 @@ impl WatchWindow {
                     };
                     window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
                 } else {
+                    let left = Some(self.link.session.clone());
                     window.replace_root(cx, |window, cx| {
-                        HomeWindow::new(endpoint, tasks, svg, window, cx)
+                        HomeWindow::new(endpoint, tasks, svg, left, window, cx)
                     });
                 }
                 return;
@@ -1560,7 +1561,7 @@ impl WatchWindow {
                                         .whitespace_normal()
                                         .child(message),
                                 )
-                                .child(message_scrollbar(scroll))
+                                .child(scrollbar(scroll))
                         }))
                         .children(
                             truncated.then(|| {
@@ -1668,7 +1669,7 @@ fn line_field(
         )
 }
 
-fn message_scrollbar(scroll: ScrollHandle) -> impl IntoElement {
+fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
