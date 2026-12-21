@@ -80,7 +80,8 @@ function Capture($name) {
 }
 
 function Browser {
-  $answer = & $exe @args 2>&1 | Out-String
+  # Notes for the person go to the error stream and stay out of the answer.
+  $answer = & $exe @args | Out-String
   if ($LASTEXITCODE -ne 0) { throw "clast-browser $args exited ${LASTEXITCODE}: $answer" }
   $answer.Trim()
 }
@@ -132,6 +133,7 @@ try {
   [void][Desk]::SetProcessDPIAware()
   $env:CLAST_BROWSER_STATE_DIR = $state
   $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$(Join-Path $repo 'fixtures')`""
+  Await 'the fixture is served' { Test-Connection 127.0.0.1 -TcpPort $port -Quiet } | Out-Null
   $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
   $tab = Browser open "http://127.0.0.1:$port/linux-watch.html"
   $page = Browser snapshot $tab

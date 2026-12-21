@@ -37,6 +37,19 @@ administrator, because it makes a second local account and removes it again.
 | Drive a page | The first `clast-browser` call starts one service, which stays. The page reports the text typed and the button clicked. | `crates/os/`, `crates/sdk/src/start.rs`, `crates/engine-chromium/src/cdp.rs`, `scripts/windows-smoke.ps1` |
 | Keep another account out | A second account can neither connect nor read `owner-token`. A client sends nothing to a service that account started first. | `crates/os/src/security.rs`, `crates/os/src/local.rs`, `crates/os/src/files.rs`, `scripts/windows-smoke.ps1` |
 
+## Windows window
+
+The window on Windows is the one of the next section. Only its start and the
+taskbar icon are its own. CI runs `scripts/windows-window.ps1`, which drives it
+with the system's mouse and keyboard and keeps captures and times as the
+`windows-window` artifact.
+
+| Journey | Success signal | Paths |
+| --- | --- | --- |
+| Take over and hand back | Pick the session with the keys and take control: the agent gets `under_human_control`. On a German layout type `hi`, AltGr for `@€{}`, `äü` and a dead acute with e: the page has each once. Resize the window and turn the wheel: the page scrolls. After Hand back the agent edits the same tab. | `crates/shell/src/watch_window.rs`, `crates/shell/src/watch_window/address.rs`, `crates/shell/src/watched_input.rs`, `scripts/windows-window.ps1` |
+| Hear from an agent with the window closed | Close the window: the taskbar icon stays. Run `request-human TAB login "Sign in"`: a notification comes, the icon turns orange and its menu lists the request. A click on the icon opens the window. Starting the app again shows the running one's window. Quit from the menu removes the icon. With notifications or the icon off, the window's list still shows the request. | `crates/shell/src/watch_window/background.rs`, `crates/shell/src/watch_window/background/windows.rs`, `crates/shell/src/instance.rs`, `crates/shell/src/main.rs`, `scripts/windows-window.ps1` |
+| Compose with an input method | With the Japanese input method, type `nihon` in the page and commit: the composition shows in the field and the result appears once. | `crates/shell/src/watch_window.rs`, `crates/shell/src/watched_input.rs` |
+
 ## Linux window
 
 Serve `fixtures/` on loopback. Open `linux-watch.html` in a Chromium workspace
