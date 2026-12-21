@@ -1,8 +1,13 @@
 <!doctype html><meta charset=utf-8><title>probe</title>
-<style>body{margin:0;font:20px sans-serif;height:3000px}i{position:fixed;top:0;width:100px;height:100px;background:#000}input{position:fixed;top:120px;left:20px;font:24px sans-serif;width:360px}p{margin:200px 20px}</style>
+<style>body{margin:0;font:20px sans-serif;height:3000px}i{position:fixed;top:0;width:100px;height:100px;background:#000}input,b{position:fixed;left:20px;font:24px sans-serif}input{top:120px;width:560px}b{top:170px}p{margin:230px 20px}</style>
 <i id=k style="left:0"></i><i id=m style="left:100px"></i><i id=w style="left:200px"></i>
-<input id=t autofocus><p>Streamed Chromium page: key, mouse and wheel boxes flip on input.</p>
+<input id=t autofocus><b id=c></b><p>Streamed Chromium page: boxes change on key, mouse and scroll.</p>
 <script>
+const n={input:0,mouse:0,wheel:0},show=()=>c.textContent=JSON.stringify(n);
 const flip=e=>e.style.background=e.style.background==='rgb(255, 255, 255)'?'#000':'#fff';
-addEventListener('keydown',()=>flip(k));addEventListener('mousedown',()=>flip(m));addEventListener('wheel',()=>flip(w));t.focus();
+addEventListener('input',()=>{n.input++;flip(k);show()});
+addEventListener('mousedown',()=>{n.mouse++;flip(m);show()});
+addEventListener('wheel',()=>{n.wheel++;show()});
+addEventListener('scroll',()=>{w.style.background=scrollY>0?'#fff':'#000'});
+show();t.focus();
 </script>

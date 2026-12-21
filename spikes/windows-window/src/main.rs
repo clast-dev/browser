@@ -1,14 +1,15 @@
 //! Probe: one GPUI window showing a CDP screencast and sending input back.
 //! Usage: probe WS_URL. Prints one JSON line per observation.
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use gpui::{
-    Bounds, Context, FocusHandle, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollEvent, Task, Window,
-    WindowBounds, WindowOptions, canvas, div, img, prelude::*, px, rgb, size,
+    Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Image, ImageFormat,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
+    ScrollEvent, Task, UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img,
+    prelude::*, px, rgb, size,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -33,7 +34,10 @@ struct Probe {
 fn lit(image: &RenderImage, x: usize) -> bool {
     let width = image.size(0).width.0 as usize;
     let at = (50 * width + x) * 4;
-    image.as_bytes(0).and_then(|b| b.get(at)).is_some_and(|v| *v > 128)
+    image
+        .as_bytes(0)
+        .and_then(|b| b.get(at))
+        .is_some_and(|v| *v > 128)
 }
 
 fn log(value: Value) {
@@ -62,7 +66,9 @@ impl Probe {
             && shown.height.0 as u32 == h
         {
             self.resize = None;
-            log(json!({"event": "resize", "ms": start.elapsed().as_secs_f64() * 1e3, "to": [w, h]}));
+            log(
+                json!({"event": "resize", "ms": start.elapsed().as_secs_f64() * 1e3, "to": [w, h]}),
+            );
         }
         if let Some(old) = self.frame.replace(image) {
             cx.drop_image(old, Some(window));
@@ -78,13 +84,19 @@ impl Probe {
     fn mouse(&mut self, kind: &str, at: Point<Pixels>, extra: Value) {
         let (x, y) = self.page(at);
         let mut event = json!({"type": kind, "x": x, "y": y});
-        event.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let _ = self.send.send(("Input.dispatchMouseEvent", event));
     }
 
     fn fit(&mut self) {
         let bounds = self.viewport.get();
-        let to = (f32::from(bounds.size.width) as u32, f32::from(bounds.size.height) as u32);
+        let to = (
+            f32::from(bounds.size.width) as u32,
+            f32::from(bounds.size.height) as u32,
+        );
         if to != self.sent_size && to.0 > 0 && to.1 > 0 {
             self.sent_size = to;
             self.resize = Some((Instant::now(), to.0, to.1));
@@ -99,6 +111,8 @@ impl Probe {
 impl Render for Probe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = self.viewport.clone();
+        let view = cx.entity();
+        let focus = self.focus.clone();
         cx.on_next_frame(window, |this, _, _| this.fit());
         div()
             .size_full()
@@ -107,17 +121,12 @@ impl Render for Probe {
             .bg(rgb(0x202124))
             .text_color(rgb(0xffffff))
             .track_focus(&self.focus)
+            // Printable keys come as text through the input handler below.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
                 if this.waiting[0].is_none() {
                     this.waiting[0] = Some(Instant::now());
                 }
-                let text = event.keystroke.key_char.clone().unwrap_or_default();
-                let key = json!({"type": "keyDown", "key": event.keystroke.key, "text": text});
-                let _ = this.send.send(("Input.dispatchKeyEvent", key));
-                let _ = this.send.send((
-                    "Input.dispatchKeyEvent",
-                    json!({"type": "keyUp", "key": event.keystroke.key}),
-                ));
+                log(json!({"event": "keydown", "key": event.keystroke.key, "char": event.keystroke.key_char}));
             }))
             .child(div().h(px(BAR)).p_2().child("Windows probe: streamed Chromium tab"))
             .child(
@@ -149,11 +158,89 @@ impl Render for Probe {
                         img(frame).size_full().object_fit(ObjectFit::Contain)
                     }))
                     .child(
-                        canvas(|_, _, _| {}, move |bounds, (), _, _| viewport.set(bounds))
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, cx| {
+                                viewport.set(bounds);
+                                let handler = ElementInputHandler::new(bounds, view.clone());
+                                window.handle_input(&focus, handler, cx);
+                            },
+                        )
                             .absolute()
                             .size_full(),
                     ),
             )
+    }
+}
+
+impl EntityInputHandler for Probe {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        Some(String::new())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        log(json!({"event": "text", "text": text}));
+        let _ = self.send.send(("Input.insertText", json!({"text": text})));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        log(json!({"event": "composing", "text": text}));
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -228,7 +315,9 @@ fn main() {
                             Image::from_bytes(ImageFormat::Jpeg, bytes).to_image_data(svg.clone());
                         let Ok(image) = decoded else { continue };
                         if this
-                            .update_in(cx, |this: &mut Probe, window, cx| this.show(image, window, cx))
+                            .update_in(cx, |this: &mut Probe, window, cx| {
+                                this.show(image, window, cx)
+                            })
                             .is_err()
                         {
                             return;

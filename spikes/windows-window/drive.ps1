@@ -46,7 +46,8 @@ foreach ($i in 1..20) { [U]::mouse_event(2, 0, 0, 0, 0); [U]::mouse_event(4, 0, 
 [U]::mouse_event(2, 0, 0, 0, 0); [U]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 400
 foreach ($i in 1..60) { $k = [byte](65 + ($i % 26)); [U]::keybd_event($k, 0, 0, 0); [U]::keybd_event($k, 0, 2, 0); Start-Sleep -Milliseconds 130 }
 Capture 'typed'
-foreach ($i in 1..20) { [U]::mouse_event(0x800, 0, 0, -120, 0); Start-Sleep -Milliseconds 200 }
+# One notch down, then up again: the page's box follows its scroll position.
+foreach ($i in 1..20) { [U]::mouse_event(0x800, 0, 0, $(if ($i % 2) { -120 } else { 120 }), 0); Start-Sleep -Milliseconds 400 }
 Capture 'scrolled'
 foreach ($s in @(@(700,500),@(1000,700),@(800,560),@(960,640),@(720,520),@(900,600))) {
   [void][U]::SetWindowPos($h, 0, 20, 20, $s[0], $s[1], 4); Start-Sleep -Milliseconds 700
@@ -59,5 +60,7 @@ $summary = foreach ($e in 'key','mouse','wheel','resize') {
   $v = @($rows | Where-Object event -eq $e | ForEach-Object { [double]$_.ms } | Sort-Object)
   if ($v.Count) { '{0,-7} n={1,-3} median={2:N0} ms  p95={3:N0} ms  max={4:N0} ms' -f $e, $v.Count, $v[[int][math]::Floor(($v.Count-1)*0.5)], $v[[int][math]::Ceiling(($v.Count-1)*0.95)], $v[-1] } else { "$e n=0" }
 }
-$summary; $rows | Where-Object event -notin 'key','mouse','wheel','resize' | ConvertTo-Json -Compress
+$summary; $rows | Where-Object event -in 'window','cdp-error','cdp-ended' | ConvertTo-Json -Compress
+"typed text: $(-join ($rows | Where-Object event -eq 'text' | ForEach-Object text))"
+$rows | Where-Object event -eq 'keydown' | Select-Object -First 2 | ConvertTo-Json -Compress
 Get-Content "$out/stderr.txt" | Select-Object -Last 20

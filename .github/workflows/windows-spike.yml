@@ -14,25 +14,6 @@ defaults:
     shell: pwsh
 
 jobs:
-  crates:
-    runs-on: windows-2025
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - name: What each crate needs
-        run: |
-          foreach ($c in 'protocol','cursor','avatar','engine','movie','import','sdk','engine-chromium','engine-firefox','engine-hosted','view','service','mcp','cli') {
-            $log = cargo check --locked --color never -p "clast-browser-$c" 2>&1 | Out-String
-            $code = $LASTEXITCODE
-            $errors = [regex]::Matches($log, '(?m)^error(\[E\d+\])?: .*').Value
-            "== $c exit=$code errors=$($errors.Count)"
-            $errors | Group-Object | Sort-Object Count -Descending | Select-Object -First 12 | ForEach-Object { "   $($_.Count)x $($_.Name)" }
-          }
-          exit 0
-
   window:
     runs-on: windows-2025
     timeout-minutes: 20
