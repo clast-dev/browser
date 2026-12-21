@@ -765,7 +765,7 @@ struct WatchWindow {
     /// Why the last choice in the tab strip did nothing.
     strip_notice: Option<&'static str>,
     /// The tab that choice was for, when handing back would let it through.
-    hand_back_offer: Option<String>,
+    hand_back_offer: Option<StripTab>,
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
@@ -857,6 +857,15 @@ impl WatchWindow {
                 if this
                     .update_in(window, |view, _, cx| {
                         view.tabs = tabs;
+                        let gone = view
+                            .hand_back_offer
+                            .as_ref()
+                            .is_some_and(|tab| view.listed(&tab.id).is_none());
+                        // Not under a press: the page moves when the row goes.
+                        // The release clears it then.
+                        if gone && view.press.is_none() {
+                            view.clear_strip_notice();
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -939,7 +948,7 @@ impl WatchWindow {
             }
             strip::Switch::HandBackFirst => {
                 self.strip_notice = Some("Hand back control before watching another tab.");
-                self.hand_back_offer = Some(tab.id.clone());
+                self.hand_back_offer = Some(tab.clone());
                 cx.notify();
                 return;
             }
@@ -1662,9 +1671,8 @@ impl Render for WatchWindow {
             );
         let offer = self
             .hand_back_offer
-            .as_deref()
-            .filter(|_| driving && !ended && self.pending.is_none())
-            .and_then(|id| self.listed(id));
+            .as_ref()
+            .filter(|_| driving && !ended && self.pending.is_none());
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
         let toolbar_row = div()
@@ -1742,8 +1750,12 @@ impl Render for WatchWindow {
                         .bg(rgb(0x375d8c))
                         .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.after_hand_back = Some(target.clone());
-                            view.change_control(window, cx);
+                            // Control can end between the press and this
+                            // click, which would then take it.
+                            if view.control.driving {
+                                view.after_hand_back = Some(target.clone());
+                                view.change_control(window, cx);
+                            }
                         }))
                         .child(format!("Hand back and watch {}", tab.label)),
                 )
