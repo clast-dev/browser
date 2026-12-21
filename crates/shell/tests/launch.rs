@@ -135,6 +135,34 @@ async fn two_shells_starting_at_once_share_one_daemon() {
     Session::connect(&endpoint).await.unwrap();
 }
 
+/// #518: a service that exits closes its socket first and holds its locks
+/// until its browsers are closed.
+#[tokio::test]
+async fn a_shell_starting_during_a_shutdown_starts_a_service_after_it() {
+    let state = tempfile::tempdir().unwrap();
+    let locks = ["lock", "browser.sock.lock"].map(|name| {
+        let file = std::fs::File::create(state.path().join(name)).unwrap();
+        file.try_lock().unwrap();
+        file
+    });
+    let endpoint = endpoint(state.path());
+    let daemon = daemon::build_daemon();
+    let exited = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(locks);
+    };
+    let (service, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(ensure_service(&endpoint, || Ok(daemon)), exited)
+    })
+    .await
+    .expect("the shell waits for a service nobody starts");
+    let Service::Started(pid) = service.unwrap() else {
+        panic!("expected a started daemon");
+    };
+    let _started = Started(pid);
+    Session::connect(&endpoint).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_daemon_on_another_socket_fails_the_start_at_once() {
     let (_daemon, serving) = daemon::start().await;

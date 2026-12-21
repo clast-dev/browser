@@ -221,6 +221,16 @@ fn old_service(socket: &Path, status: Value, stop: Value) -> Arc<Mutex<Vec<Value
     seen
 }
 
+/// Stands in for a service that is shutting down: it holds the locks a
+/// service holds until it has exited.
+fn hold_locks(state: &Path) -> [std::fs::File; 2] {
+    ["lock", "browser.sock.lock"].map(|name| {
+        let file = std::fs::File::create(state.join(name)).unwrap();
+        file.try_lock().unwrap();
+        file
+    })
+}
+
 fn types(seen: &Mutex<Vec<Value>>) -> Vec<String> {
     seen.lock()
         .unwrap()
@@ -276,6 +286,55 @@ async fn an_old_service_without_sessions_is_replaced() {
         .expect("asked the old service to stop");
     assert_eq!(stop["token"], "old-owner");
     assert_eq!(starts(state, ""), 1, "started its own");
+    exits_unused(state).await;
+}
+
+/// #518: a service that exits closes its socket first and holds its locks
+/// until its browsers are closed. A service started before that exits at once.
+#[tokio::test]
+async fn clients_that_call_during_an_idle_exit_start_one_service_after_it() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    let locks = hold_locks(state);
+    let clients = tokio::spawn(futures_join(
+        (0..2)
+            .map(|_| cli(state, &daemon, &["sessions", "list"]).output())
+            .collect(),
+    ));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(starts(state, ""), 0, "started under the old service's lock");
+    drop(locks);
+    for out in clients.await.unwrap() {
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    assert_eq!(starts(state, ""), 1);
+    exits_unused(state).await;
+}
+
+#[tokio::test]
+async fn a_replaced_service_has_exited_before_the_new_one_starts() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    std::fs::write(state.join("owner-token"), "old-owner").unwrap();
+    let locks = hold_locks(state);
+    let seen = old_service(
+        &state.join("browser.sock"),
+        json!({ "type": "status", "protocol_min": 1, "protocol_max": 1, "build": "old", "sessions": [] }),
+        json!({ "type": "stopping" }),
+    );
+    let client = tokio::spawn(cli(state, &daemon, &["sessions", "list"]).output());
+    wait_for("the client to stop the old service", async || {
+        types(&seen).contains(&"stop".to_owned())
+    })
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(starts(state, ""), 0, "started under the old service's lock");
+    drop(locks);
+    let out = client.await.unwrap().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(starts(state, ""), 1);
     exits_unused(state).await;
 }
 
