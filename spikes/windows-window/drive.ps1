@@ -50,13 +50,18 @@ foreach ($i in 1..20) { [U]::mouse_event(2, 0, 0, 0, 0); [U]::mouse_event(4, 0, 
 [U]::mouse_event(2, 0, 0, 0, 0); [U]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 400
 foreach ($i in 1..60) { $k = [byte](65 + ($i % 26)); [U]::keybd_event($k, 0, 0, 0); [U]::keybd_event($k, 0, 2, 0); Start-Sleep -Milliseconds 130 }
 Capture 'typed'
+node "$PSScriptRoot/cdp.mjs" state 9333
 # One notch down, then up again: the page's box follows its scroll position.
 foreach ($i in 1..20) { [U]::mouse_event(0x800, 0, 0, $(if ($i % 2) { -120 } else { 120 }), 0); Start-Sleep -Milliseconds 400 }
 Capture 'scrolled'
+node "$PSScriptRoot/cdp.mjs" state 9333
 foreach ($s in @(@(700,500),@(1000,700),@(800,560),@(960,640),@(720,520),@(900,600))) {
   [void][U]::SetWindowPos($h, 0, 20, 20, $s[0], $s[1], 4); Start-Sleep -Milliseconds 700
 }
 Capture 'resized'
+$r = Start-Process $chrome -PassThru -ArgumentList '--remote-debugging-port=9334','--remote-allow-origins=*',"--user-data-dir=$env:RUNNER_TEMP\replay-profile",$page
+node "$PSScriptRoot/cdp.mjs" replay 9334
+Stop-Process -Id $r.Id -Force -ErrorAction SilentlyContinue
 $p.Refresh(); "probe alive: $(-not $p.HasExited)"
 Stop-Process -Id $p.Id, $c.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500
 $rows = Get-Content "$out/log.jsonl" | ConvertFrom-Json

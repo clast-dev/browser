@@ -132,6 +132,7 @@ impl Render for Probe {
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .relative()
                     .on_mouse_down(
                         MouseButton::Left,

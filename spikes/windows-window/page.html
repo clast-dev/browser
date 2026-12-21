@@ -9,5 +9,6 @@ addEventListener('input',()=>{n.input++;flip(k);show()});
 addEventListener('mousedown',()=>{n.mouse++;flip(m);show()});
 addEventListener('wheel',()=>{n.wheel++;show()});
 addEventListener('scroll',()=>{w.style.background=scrollY>0?'#fff':'#000'});
+const last=[];for(const e of ['mousedown','mouseup','focusin','focusout','input','wheel'])addEventListener(e,v=>last.push([e,v.target.id||v.target.nodeName,v.clientX,v.clientY]),true);
 show();t.focus();
 </script>
