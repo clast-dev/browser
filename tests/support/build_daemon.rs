@@ -30,7 +30,9 @@ pub fn build_daemon() -> PathBuf {
 /// Links `built` to a name Cargo does not write, in the same directory: the
 /// daemon looks for the Mac app beside itself.
 pub fn keep(built: &Path) -> std::io::Result<PathBuf> {
-    let kept = built.with_file_name("clast-browserd-for-tests");
+    // Windows starts `name.exe`, if there is one, for a `name` without it.
+    let name = format!("clast-browserd-for-tests{}", std::env::consts::EXE_SUFFIX);
+    let kept = built.with_file_name(name);
     let new = built.with_file_name(format!("clast-browserd-for-tests.{}", std::process::id()));
     let _ = std::fs::remove_file(&new);
     std::fs::hard_link(built, &new)?;
