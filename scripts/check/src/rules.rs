@@ -98,6 +98,8 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
     let parts: Vec<&str> = path.split('/').collect();
     let mut windows = Vec::new();
     let (why, needs) = match parts.as_slice() {
+        // The Mac app embeds this file and installs it when an agent connects.
+        ["skills", "clast-browser", "SKILL.md"] => ("installed agent skill", MAC | MAC_ONLY | APP),
         _ if path.ends_with(".md")
             || matches!(parts[0], "docs" | "LICENSE" | "NOTICE" | ".gitignore") =>
         {
@@ -372,6 +374,13 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
+    }
+
+    #[test]
+    fn the_skill_installed_by_the_shell_needs_app_proof() {
+        let plan = plan_for(&["skills/clast-browser/SKILL.md"]);
+        assert!(plan.app && plan.mac_only);
+        assert_eq!(split(&plan, LINUX).1, ["macos"]);
     }
 
     #[test]
