@@ -8172,6 +8172,53 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
 }
 
+/// #546: a tab a click opened whose page alerts at once is listed, its
+/// events come in order from the opening, and its dialog can be answered.
+#[tokio::test]
+async fn a_tab_whose_page_alerts_on_load_is_listed_and_its_dialog_answered() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-dialog.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    ws.click(&opener, &ref_of(&page.content.text, "Open alerting popup"))
+        .await
+        .unwrap();
+    let alerted = |e: &Event| {
+        matches!(e, Event::DialogOpened { tab, dialog }
+            if *tab != opener.0 && dialog.message.text == "popup says hi")
+    };
+    let seen = events_until(&mut events, alerted).await;
+    let Some(Event::DialogOpened { tab: popup, .. }) = seen.last() else {
+        unreachable!()
+    };
+    let mine = |e: &Event| match e {
+        Event::TabOpened { tab, .. }
+        | Event::NavigationStarted { tab, .. }
+        | Event::NavigationCommitted { tab, .. } => tab == popup,
+        _ => false,
+    };
+    let mut popup_events = seen.iter().filter(|e| mine(e));
+    assert!(
+        matches!(popup_events.next(), Some(Event::TabOpened { .. })),
+        "tab_opened comes first: {seen:#?}"
+    );
+    let target = |e: &Event| matches!(e, Event::NavigationCommitted { url, .. } if url.ends_with("/popup-dialog-target.html"));
+    assert!(
+        popup_events.any(target),
+        "its first page commits after: {seen:#?}"
+    );
+
+    let tabs = ws.list_tabs().await.unwrap();
+    let listed = tabs.iter().find(|t| t.tab.0 == *popup).unwrap();
+    assert_eq!(listed.opener.as_ref(), Some(&opener), "{tabs:?}");
+    ws.answer_dialog(&listed.tab, true, None).await.unwrap();
+    let after = ws.snapshot(&listed.tab).await.unwrap().content.text;
+    assert!(after.contains("Popup loaded"), "{after}");
+}
+
 /// #534: a page that opens a tab and closes itself in one click leaves
 /// that tab listed, naming the closed page as its opener.
 #[tokio::test]
