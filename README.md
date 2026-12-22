@@ -48,6 +48,18 @@ On x86-64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04, install the
 newest build. A server also needs a few
 [system packages and a sandbox step](docs/releases.md#linux-prerequisites).
 
+With Homebrew, install the newest nightly from the
+[clast-dev tap](https://github.com/clast-dev/homebrew-tap). Homebrew asks you
+to trust a formula from a tap outside its own first.
+
+```sh
+brew trust --formula clast-dev/tap/clast-browser-nightly
+brew install clast-dev/tap/clast-browser@nightly
+```
+
+Without Homebrew, the install script takes the newest release, or else the
+newest alpha or nightly.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
 ```
@@ -55,8 +67,8 @@ curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/inst
 On a Mac, the app includes the command. Other systems can
 [build it from source](docs/reference.md#quickstart).
 
-With `clast-browser` on your `PATH` (the installer puts it in `~/.local/bin`),
-run the command for your agent.
+With `clast-browser` on your `PATH` (Homebrew's `bin`, or `~/.local/bin` for
+the script), run the command for your agent.
 
 ```sh
 claude mcp add clast-browser -- clast-browser mcp --engine chromium
