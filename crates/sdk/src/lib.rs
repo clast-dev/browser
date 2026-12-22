@@ -21,6 +21,7 @@ pub mod host;
 mod site_brief;
 mod start;
 mod unit;
+mod v4;
 pub use clast_browser_protocol::settings;
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
@@ -31,6 +32,7 @@ pub use endpoint::{
 };
 pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args, socket_locked};
+pub use v4::{MultiplexClient, MultiplexReply, MultiplexResponse};
 
 use base64::Engine as _;
 use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
@@ -50,7 +52,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
-use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage};
+use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
@@ -75,8 +77,10 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+pub use clast_browser_protocol::{Op, Reply};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{exe_build, older_build};
+use v4::MuxStream;
 
 pub use clast_browser_protocol::{
     AgentContext, AgentInfo, PeerProcess, PidCheck, SESSION_COLORS, SILHOUETTES, SessionIdentity,
@@ -473,17 +477,12 @@ pub enum Evidence {
     Screenshot(Screenshot),
 }
 
-/// One authenticated connection. Requests run one at a time; open another
-/// connection with the same token for concurrent work in one workspace.
+/// The sequential SDK API. Use [Self::connect_negotiated] and
+/// [Self::multiplex] to also run concurrent calls on the connection.
 pub struct Client {
-    reader: BufReader<ReadHalf>,
-    writer: WriteHalf,
-    next_id: u64,
+    transport: Transport,
     role: Role,
-    /// Set while a request waits for its response. Still set when the next
-    /// request starts means a caller dropped the previous one mid-flight
-    /// (a timeout or `select!`): its response may still be on the wire, so
-    /// this connection can no longer pair replies with requests.
+    /// A v3 call dropped mid-flight leaves its response on the wire.
     in_flight: bool,
     /// The notice that came with the last response, if any.
     notice: Option<Notice>,
@@ -491,6 +490,47 @@ pub struct Client {
     close_reason: Option<CloseReason>,
     /// The action id the next request carries ([`Client::set_action`]).
     action: Option<String>,
+}
+
+enum Transport {
+    V3(Sequential),
+    V4(MultiplexClient),
+}
+
+struct Sequential {
+    reader: BufReader<ReadHalf>,
+    writer: WriteHalf,
+    next_id: u64,
+    partial: Vec<u8>,
+}
+
+impl Sequential {
+    async fn send(&mut self, msg: &ClientMessage) -> Result<()> {
+        let mut line = serde_json::to_vec(msg).map_err(|e| Error::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        Ok(())
+    }
+
+    async fn send_request(&mut self, op: Op, action: Option<String>) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&ClientMessage::Request { id, action, op })
+            .await?;
+        Ok(id)
+    }
+
+    async fn read(&mut self) -> Result<Option<ServerMessage>> {
+        // The partial line stays here if a caller drops a pending stream read.
+        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.partial);
+        serde_json::from_slice(&line).map(Some).map_err(|e| {
+            let line = String::from_utf8_lossy(&line);
+            Error::Protocol(format!("{e}: {line}"))
+        })
+    }
 }
 
 impl Client {
@@ -517,12 +557,36 @@ impl Client {
         }
     }
 
+    /// Connect using the sequential v3 protocol.
     pub async fn connect(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
         let hello = ClientMessage::Hello {
             protocol: PROTOCOL_VERSION,
             token: token.to_owned(),
         };
         Self::open(socket, hello).await
+    }
+
+    /// Prefer v4. A service that explicitly rejects protocol 4 is retried
+    /// with v3 on a fresh socket. [Self::multiplex] reports whether v4 was
+    /// selected. The sequential methods work with either version.
+    pub async fn connect_negotiated(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
+        let socket = socket.as_ref();
+        match MultiplexClient::negotiate(socket, token).await? {
+            Some(client) => {
+                let role = client.role().clone();
+                Ok(Self::new(Transport::V4(client), role))
+            }
+            None => Self::connect(socket, token).await,
+        }
+    }
+
+    /// The multiplexing capability negotiated for this connection, if any.
+    /// Clone the handle to keep using it independently of this client.
+    pub fn multiplex(&self) -> Option<&MultiplexClient> {
+        match &self.transport {
+            Transport::V4(client) => Some(client),
+            Transport::V3(_) => None,
+        }
     }
 
     /// [`Client::connect`], then [`Client::report_context`]. A service from
@@ -553,24 +617,31 @@ impl Client {
 
     async fn open(socket: impl AsRef<Path>, hello: ClientMessage) -> Result<Self> {
         let (read, writer) = Stream::connect(socket).await?.into_split();
-        let mut client = Self {
+        let mut wire = Sequential {
             reader: BufReader::new(read),
             writer,
             next_id: 1,
-            role: Role::Owner,
+            partial: Vec::new(),
+        };
+        wire.send(&hello).await?;
+        let role = match wire.read().await? {
+            Some(ServerMessage::Welcome { role }) => role,
+            Some(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
+            other => return Err(Error::Protocol(format!("expected welcome, got {other:?}"))),
+        };
+        Ok(Self::new(Transport::V3(wire), role))
+    }
+
+    fn new(transport: Transport, role: Role) -> Self {
+        Self {
+            transport,
+            role,
             in_flight: false,
             notice: None,
             identity: None,
             close_reason: None,
             action: None,
-        };
-        client.send(&hello).await?;
-        match client.recv().await? {
-            ServerMessage::Welcome { role } => client.role = role,
-            ServerMessage::Rejected { error } => return Err(Error::Rejected(error)),
-            other => return Err(Error::Protocol(format!("expected welcome, got {other:?}"))),
         }
-        Ok(client)
     }
 
     pub fn role(&self) -> &Role {
@@ -581,7 +652,12 @@ impl Client {
     /// listener on macOS can still identify its service manager.
     #[cfg(target_os = "macos")]
     pub fn peer_pid(&self) -> Option<u32> {
-        u32::try_from(self.writer.as_ref().peer_cred().ok()?.pid()?).ok()
+        match &self.transport {
+            Transport::V3(wire) => {
+                u32::try_from(wire.writer.as_ref().peer_cred().ok()?.pid()?).ok()
+            }
+            Transport::V4(client) => client.peer_pid(),
+        }
     }
 
     /// The notice the last request's response carried, such as
@@ -1907,19 +1983,20 @@ impl Client {
     /// on Chromium carries [`Screenshot::element`].
     pub async fn screenshot_of(&mut self, tab: &Tab, area: Area) -> Result<Screenshot> {
         match self
-            .request(Op::Screenshot {
+            .request_reply(Op::Screenshot {
                 tab: tab.0.clone(),
                 area,
             })
             .await?
         {
-            Reply::Screenshot {
+            MultiplexReply::Screenshot(shot) => Ok(shot),
+            MultiplexReply::Reply(Reply::Screenshot {
                 png_base64,
                 revision,
                 element,
                 note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture),
-            other => Err(unexpected(other)),
+            }) => Screenshot::decode(png_base64, revision, element, note_capture),
+            MultiplexReply::Reply(other) => Err(unexpected(other)),
         }
     }
 
@@ -2179,21 +2256,19 @@ impl Client {
         }
     }
 
-    /// Turns this connection into the workspace's event stream: tabs
-    /// opened and closed, navigations, titles, load states and the notices
-    /// any connection's responses carry, in order, from this call on. Keep
-    /// another connection for requests. A subscriber that falls behind gets
-    /// [`Event::Lagged`] and should read the state again.
+    /// Open the workspace's event stream for tabs, navigations, titles, load
+    /// states and notices. A subscriber that falls behind gets [`Event::Lagged`]
+    /// and should read the state again. On v4, [MultiplexClient::subscribe]
+    /// opens a subscription while keeping the client available for requests.
     pub async fn subscribe(mut self) -> Result<Subscription> {
+        if let Some(client) = self.stream_client()? {
+            return client.subscribe().await;
+        }
         self.done(Op::Subscribe).await?;
-        Ok(Subscription {
-            reader: self.reader,
-            partial: Vec::new(),
-            _writer: self.writer,
-        })
+        Ok(Subscription(StreamTransport::V3(self.into_sequential())))
     }
 
-    /// Owner only: turns this connection into a live view of `tab` in the
+    /// Owner only: opens a live view of `tab` in the
     /// headless session `session` (#9). [`Watch::next`] returns the tab's
     /// viewport each time the page changes, at most `view.watch_fps` times
     /// a second (`view.drive_fps` while [`Client::drive`] drives it); a
@@ -2202,16 +2277,15 @@ impl Client {
     /// while watched. Dropping the [`Watch`] unwatches. A hosted session
     /// answers [`ErrorCode::Unsupported`].
     pub async fn watch(mut self, session: &str, tab: &Tab) -> Result<Watch> {
+        if let Some(client) = self.stream_client()? {
+            return client.watch(session, tab).await;
+        }
         let op = Op::Watch {
             session: session.to_owned(),
             tab: tab.0.clone(),
         };
         self.done(op).await?;
-        Ok(Watch {
-            reader: self.reader,
-            partial: Vec::new(),
-            _writer: self.writer,
-        })
+        Ok(Watch(StreamTransport::V3(self.into_sequential())))
     }
 
     /// Owner only: registers this connection as the profile host, the app
@@ -2221,14 +2295,14 @@ impl Client {
     /// a time: while another is registered this answers
     /// [`ErrorCode::HostTaken`].
     pub async fn attach_profile(mut self) -> Result<ProfileHost> {
+        if let Some(client) = self.stream_client()? {
+            return client.attach_profile().await;
+        }
         match self.request(Op::AttachProfile).await? {
             Reply::Profile { store } => Ok(ProfileHost {
                 store,
-                reader: self.reader,
-                writer: self.writer,
-                partial: Vec::new(),
-                next_id: self.next_id,
-                events: std::collections::VecDeque::new(),
+                transport: StreamTransport::V3(self.into_sequential()),
+                events: Default::default(),
             }),
             other => Err(unexpected(other)),
         }
@@ -2357,21 +2431,15 @@ impl Client {
         }
     }
 
-    /// Turns this connection into one agent's note claims, under `holder`,
+    /// Opens one agent's note claims stream under `holder`,
     /// the name the person sees. Needs the `events` capability.
     pub async fn note_claims(mut self, holder: &str) -> Result<NoteClaims> {
+        if let Some(client) = self.stream_client()? {
+            return client.note_claims(holder).await;
+        }
         let holder = holder.to_owned();
         self.done(Op::NoteClaims { holder }).await?;
-        Ok(NoteClaims {
-            reader: self.reader,
-            writer: self.writer,
-            partial: Vec::new(),
-            next_id: self.next_id,
-            events: std::collections::VecDeque::new(),
-            in_flight: false,
-            identity: None,
-            close_reason: None,
-        })
+        Ok(NoteClaims::new(StreamTransport::V3(self.into_sequential())))
     }
 
     /// Compatibility path for older daemons or a legacy-locked request.
@@ -2464,8 +2532,35 @@ impl Client {
     }
 
     async fn request(&mut self, op: Op) -> Result<Reply> {
+        self.request_reply(op).await.map(MultiplexReply::into_reply)
+    }
+
+    fn stream_client(&self) -> Result<Option<&MultiplexClient>> {
+        let client = self.multiplex();
+        if client.is_some() && self.action.is_some() {
+            return Err(Error::Protocol("a stream cannot carry an action id".into()));
+        }
+        Ok(client)
+    }
+
+    fn into_sequential(self) -> Sequential {
+        match self.transport {
+            Transport::V3(wire) => wire,
+            Transport::V4(_) => unreachable!("v4 streams use the multiplex client"),
+        }
+    }
+
+    async fn request_reply(&mut self, op: Op) -> Result<MultiplexReply> {
         self.identity = None;
         self.close_reason = None;
+        if let Transport::V4(client) = &self.transport {
+            self.notice = None;
+            let reply = client.request_with_action(op, self.action.take()).await?;
+            self.notice = reply.notice;
+            self.identity = reply.identity;
+            self.close_reason = reply.close_reason;
+            return reply.result;
+        }
         if self.in_flight {
             self.action = None;
             return Err(Error::Protocol(
@@ -2477,83 +2572,83 @@ impl Client {
         self.notice = None;
         let reply = self.exchange(op).await;
         self.in_flight = false;
-        reply
+        reply.map(MultiplexReply::Reply)
     }
 
     async fn exchange(&mut self, op: Op) -> Result<Reply> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let action = self.action.take();
-        self.send(&ClientMessage::Request { id, action, op })
-            .await?;
-        match self.recv().await? {
-            ServerMessage::Response {
+        let Transport::V3(wire) = &mut self.transport else {
+            unreachable!("v4 requests are multiplexed");
+        };
+        let id = wire.send_request(op, self.action.take()).await?;
+        match wire.read().await? {
+            Some(ServerMessage::Response {
                 id: got,
                 result,
                 notice,
                 identity,
                 close_reason,
-            } if got == id => {
+            }) if got == id => {
                 self.notice = notice;
                 self.identity = identity;
                 self.close_reason = close_reason;
-                match result {
-                    Outcome::Ok(Reply::DialogOpen { dialog }) => {
-                        Err(Error::DialogOpened(Box::new(dialog)))
-                    }
-                    Outcome::Ok(reply) => Ok(reply),
-                    Outcome::Err(body) => Err(Error::Service(body)),
-                }
+                reply_result(result)
             }
-            ServerMessage::Rejected { error } => Err(Error::Rejected(error)),
+            Some(ServerMessage::Rejected { error }) => Err(Error::Rejected(error)),
+            None => Err(Error::Protocol("service closed the connection".into())),
             other => Err(Error::Protocol(format!("unexpected message {other:?}"))),
         }
     }
+}
 
-    async fn send(&mut self, msg: &ClientMessage) -> Result<()> {
-        let mut line = serde_json::to_vec(msg).map_err(|e| Error::Protocol(e.to_string()))?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await?;
-        Ok(())
+fn reply_result(result: Outcome) -> Result<Reply> {
+    match result {
+        Outcome::Ok(Reply::DialogOpen { dialog }) => Err(Error::DialogOpened(Box::new(dialog))),
+        Outcome::Ok(reply) => Ok(reply),
+        Outcome::Err(body) => Err(Error::Service(body)),
     }
+}
 
-    async fn recv(&mut self) -> Result<ServerMessage> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line).await? == 0 {
-            return Err(Error::Protocol("service closed the connection".into()));
+enum StreamTransport {
+    V3(Sequential),
+    V4(MuxStream),
+}
+
+impl StreamTransport {
+    async fn next_event(&mut self) -> Result<Option<Event>> {
+        match self {
+            Self::V4(stream) => stream.next_event().await,
+            Self::V3(wire) => match wire.read().await? {
+                None => Ok(None),
+                Some(ServerMessage::Event { event }) => Ok(Some(event)),
+                Some(other) => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
+            },
         }
-        serde_json::from_str(&line).map_err(|e| Error::Protocol(format!("{e}: {line}")))
+    }
+
+    async fn close(self) -> Result<()> {
+        match self {
+            Self::V4(stream) => stream.close().await,
+            Self::V3(_) => Ok(()),
+        }
     }
 }
 
-/// A workspace's event stream, from [`Client::subscribe`]. Dropping it
-/// ends the subscription.
-pub struct Subscription {
-    reader: BufReader<ReadHalf>,
-    /// The part of the next line read so far. Kept here so a cancelled
-    /// [`Subscription::next`] loses nothing.
-    partial: Vec<u8>,
-    /// Kept open: the service ends the stream when this side closes.
-    _writer: WriteHalf,
-}
+/// A workspace's event stream. Dropping it ends the subscription.
+pub struct Subscription(StreamTransport);
 
 impl Subscription {
-    /// The next event; `None` once the service closed the stream.
-    /// Cancellation safe: a `select!` may drop it and call it again.
+    fn multiplexed(stream: MuxStream) -> Self {
+        Self(StreamTransport::V4(stream))
+    }
+
+    /// The next event, or `None` when the stream ends. Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<Event>> {
-        // `read_until` keeps what it read in `partial` when cancelled.
-        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
-            return Ok(None);
-        }
-        let line = std::mem::take(&mut self.partial);
-        let message = serde_json::from_slice(&line).map_err(|e| {
-            let line = String::from_utf8_lossy(&line);
-            Error::Protocol(format!("{e}: {line}"))
-        })?;
-        match message {
-            ServerMessage::Event { event } => Ok(Some(event)),
-            other => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
-        }
+        self.0.next_event().await
+    }
+
+    /// End the subscription. On v4, wait for the service to end the stream.
+    pub async fn close(self) -> Result<()> {
+        self.0.close().await
     }
 }
 
@@ -2561,17 +2656,25 @@ impl Subscription {
 /// it unregisters.
 pub struct ProfileHost {
     store: String,
-    reader: BufReader<ReadHalf>,
-    /// The service ends the registration when this side closes.
-    writer: WriteHalf,
-    /// The part of the next line read so far, kept across a cancelled read.
-    partial: Vec<u8>,
-    next_id: u64,
-    /// Events that arrived while an answer waited for its reply.
+    transport: StreamTransport,
+    /// v3 events that arrived while an answer waited for its reply.
     events: std::collections::VecDeque<Event>,
 }
 
 impl ProfileHost {
+    fn multiplexed(store: String, stream: MuxStream) -> Self {
+        Self {
+            store,
+            transport: StreamTransport::V4(stream),
+            events: Default::default(),
+        }
+    }
+
+    /// Unregister the profile host. On v4, wait for the stream to end.
+    pub async fn close(self) -> Result<()> {
+        self.transport.close().await
+    }
+
     /// The persistent WebKit data store the service names for the profile:
     /// 32 hex digits, the same after a service restart.
     pub fn store(&self) -> &str {
@@ -2585,11 +2688,7 @@ impl ProfileHost {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
-        match self.message().await? {
-            None => Ok(None),
-            Some(ServerMessage::Event { event }) => Ok(Some(event)),
-            Some(other) => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
-        }
+        self.transport.next_event().await
     }
 
     /// Approves a site sign-in request for `scope` with the site's
@@ -2649,32 +2748,33 @@ impl ProfileHost {
         .await
     }
 
-    /// Returns once the service has closed the connection, which ends the
-    /// registration. Cancellation safe.
+    /// Returns once the service has ended the registration. Cancellation safe.
     pub async fn closed(&mut self) {
-        while self
-            .reader
-            .read_until(b'\n', &mut self.partial)
-            .await
-            .is_ok_and(|n| n > 0)
-        {
-            self.partial.clear();
+        match &mut self.transport {
+            StreamTransport::V4(stream) => {
+                let _ = stream.closed().await;
+            }
+            StreamTransport::V3(wire) => {
+                while wire
+                    .reader
+                    .read_until(b'\n', &mut wire.partial)
+                    .await
+                    .is_ok_and(|n| n > 0)
+                {
+                    wire.partial.clear();
+                }
+            }
         }
     }
 
     async fn exchange(&mut self, op: Op) -> Result<()> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = ClientMessage::Request {
-            id,
-            action: None,
-            op,
+        let wire = match &mut self.transport {
+            StreamTransport::V4(stream) => return stream.request(op).await?.result.map(|_| ()),
+            StreamTransport::V3(wire) => wire,
         };
-        let mut line = serde_json::to_vec(&request).map_err(|e| Error::Protocol(e.to_string()))?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await?;
+        let id = wire.send_request(op, None).await?;
         loop {
-            match self.message().await? {
+            match wire.read().await? {
                 None => return Err(Error::Protocol("service closed the connection".into())),
                 Some(ServerMessage::Event { event }) => self.events.push_back(event),
                 Some(ServerMessage::Response {
@@ -2691,29 +2791,10 @@ impl ProfileHost {
             }
         }
     }
-
-    async fn message(&mut self) -> Result<Option<ServerMessage>> {
-        // `read_until` keeps what it read in `partial` when cancelled.
-        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
-            return Ok(None);
-        }
-        let line = std::mem::take(&mut self.partial);
-        serde_json::from_slice(&line).map(Some).map_err(|e| {
-            let line = String::from_utf8_lossy(&line);
-            Error::Protocol(format!("{e}: {line}"))
-        })
-    }
 }
 
 /// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
-pub struct Watch {
-    reader: BufReader<ReadHalf>,
-    /// The part of the next line read so far, kept across a cancelled
-    /// [`Watch::next`].
-    partial: Vec<u8>,
-    /// Kept open: the service ends the watch when this side closes.
-    _writer: WriteHalf,
-}
+pub struct Watch(StreamTransport);
 
 /// One frame of a [`Watch`]: the tab's viewport.
 #[derive(Debug, Clone, PartialEq)]
@@ -2732,19 +2813,27 @@ pub struct WatchFrame {
 }
 
 impl Watch {
+    fn multiplexed(stream: MuxStream) -> Self {
+        Self(StreamTransport::V4(stream))
+    }
+
+    /// Stop watching. On v4, wait for the service to end the stream.
+    pub async fn close(self) -> Result<()> {
+        self.0.close().await
+    }
+
     /// The next frame of the tab's viewport, one whose image or address
     /// differs from the one before. The tab closing or its session ending is the error the last
     /// capture met ([`ErrorCode::UnknownTab`] for a closed tab); `None` once
     /// the service closed the connection. Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<WatchFrame>> {
-        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
+        let wire = match &mut self.0 {
+            StreamTransport::V4(stream) => return stream.next_frame().await,
+            StreamTransport::V3(wire) => wire,
+        };
+        let Some(message) = wire.read().await? else {
             return Ok(None);
-        }
-        let line = std::mem::take(&mut self.partial);
-        let message = serde_json::from_slice(&line).map_err(|e| {
-            let line = String::from_utf8_lossy(&line);
-            Error::Protocol(format!("{e}: {line}"))
-        })?;
+        };
         match message {
             ServerMessage::Frame {
                 png_base64,
@@ -2776,13 +2865,8 @@ impl Watch {
 /// tabs, and read what happens to them in order with the replies. The
 /// claims end when this is dropped.
 pub struct NoteClaims {
-    reader: BufReader<ReadHalf>,
-    writer: WriteHalf,
-    /// The part of the next line read so far, kept across a cancelled
-    /// [`NoteClaims::next`].
-    partial: Vec<u8>,
-    next_id: u64,
-    /// Events that arrived while a claim or release waited for its reply.
+    transport: StreamTransport,
+    /// v3 events that arrived while a claim or release waited for its reply.
     events: std::collections::VecDeque<Event>,
     /// Set while a claim or release waits; still set means one was dropped
     /// mid-flight and replies can no longer be paired.
@@ -2793,6 +2877,25 @@ pub struct NoteClaims {
 }
 
 impl NoteClaims {
+    fn new(transport: StreamTransport) -> Self {
+        Self {
+            transport,
+            events: Default::default(),
+            in_flight: false,
+            identity: None,
+            close_reason: None,
+        }
+    }
+
+    fn multiplexed(stream: MuxStream) -> Self {
+        Self::new(StreamTransport::V4(stream))
+    }
+
+    /// Release all claims. On v4, wait for the service to end the stream.
+    pub async fn close(self) -> Result<()> {
+        self.transport.close().await
+    }
+
     /// Takes the tab's notes. Changes on it arrive from [`NoteClaims::next`]
     /// after this returns. Another agent's claim fails with
     /// [`ErrorCode::Claimed`] naming it.
@@ -2823,14 +2926,21 @@ impl NoteClaims {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
-        match self.message().await? {
-            None => Ok(None),
-            Some(ServerMessage::Event { event }) => Ok(Some(event)),
-            Some(other) => Err(Error::Protocol(format!("expected an event, got {other:?}"))),
-        }
+        self.transport.next_event().await
     }
 
     async fn exchange(&mut self, op: Op) -> Result<()> {
+        let wire = match &mut self.transport {
+            StreamTransport::V4(stream) => {
+                self.identity = None;
+                self.close_reason = None;
+                let reply = stream.request(op).await?;
+                self.identity = reply.identity;
+                self.close_reason = reply.close_reason;
+                return reply.result.map(|_| ());
+            }
+            StreamTransport::V3(wire) => wire,
+        };
         if self.in_flight {
             return Err(Error::Protocol(
                 "an earlier claim or release was cancelled before its reply; connect again".into(),
@@ -2839,18 +2949,9 @@ impl NoteClaims {
         self.in_flight = true;
         self.identity = None;
         self.close_reason = None;
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = ClientMessage::Request {
-            id,
-            action: None,
-            op,
-        };
-        let mut line = serde_json::to_vec(&request).map_err(|e| Error::Protocol(e.to_string()))?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await?;
+        let id = wire.send_request(op, None).await?;
         loop {
-            match self.message().await? {
+            match wire.read().await? {
                 None => return Err(Error::Protocol("service closed the connection".into())),
                 Some(ServerMessage::Event { event }) => self.events.push_back(event),
                 Some(ServerMessage::Response {
@@ -2874,18 +2975,6 @@ impl NoteClaims {
                 }
             }
         }
-    }
-
-    async fn message(&mut self) -> Result<Option<ServerMessage>> {
-        // `read_until` keeps what it read in `partial` when cancelled.
-        if self.reader.read_until(b'\n', &mut self.partial).await? == 0 && self.partial.is_empty() {
-            return Ok(None);
-        }
-        let line = std::mem::take(&mut self.partial);
-        serde_json::from_slice(&line).map(Some).map_err(|e| {
-            let line = String::from_utf8_lossy(&line);
-            Error::Protocol(format!("{e}: {line}"))
-        })
     }
 }
 
@@ -3670,11 +3759,12 @@ mod tests {
     async fn a_cancelled_next_keeps_the_partial_line() {
         let (ours, mut theirs) = pair().await;
         let (read, writer) = ours.into_split();
-        let mut sub = Subscription {
+        let mut sub = Subscription(StreamTransport::V3(Sequential {
             reader: BufReader::new(read),
             partial: Vec::new(),
-            _writer: writer,
-        };
+            writer,
+            next_id: 1,
+        }));
         let line = br#"{"type":"event","event":{"kind":"tab_closed","tab":"t1"}}"#;
         let (head, tail) = line.split_at(20);
         theirs.write_all(head).await.unwrap();

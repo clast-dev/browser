@@ -1,0 +1,691 @@
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
+use clast_browser_protocol::v4::{
+    ClientMessage, IMAGE_HEADER_LEN, ImageHeader, ImageKind, Outcome, PROTOCOL_VERSION,
+    ServerMessage,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use super::{
+    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, NoteClaims, Notice, Op, ProfileHost,
+    Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Watch, WatchFrame,
+    reply_result, unexpected,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// One cloneable handle to an authenticated v4 connection.
+/// Get one with [Client::multiplex](super::Client::multiplex).
+#[derive(Clone)]
+pub struct MultiplexClient {
+    role: Role,
+    commands: mpsc::Sender<Command>,
+    routes: Routes,
+    #[cfg(target_os = "macos")]
+    peer_pid: Option<u32>,
+}
+
+/// A reply and its request-local metadata, including when the operation failed.
+#[derive(Debug)]
+pub struct MultiplexResponse {
+    pub result: Result<MultiplexReply>,
+    pub identity: Option<ReplyIdentity>,
+    pub close_reason: Option<CloseReason>,
+    pub notice: Option<Notice>,
+}
+
+#[derive(Debug)]
+pub enum MultiplexReply {
+    Reply(Reply),
+    Screenshot(Screenshot),
+}
+
+impl MultiplexReply {
+    pub(super) fn into_reply(self) -> Reply {
+        match self {
+            Self::Reply(reply) => reply,
+            Self::Screenshot(shot) => {
+                use base64::Engine as _;
+                Reply::Screenshot {
+                    png_base64: base64::engine::general_purpose::STANDARD.encode(shot.png),
+                    revision: shot.revision,
+                    element: shot.element,
+                    note_capture: shot.note_capture,
+                }
+            }
+        }
+    }
+}
+
+impl MultiplexClient {
+    // None means the service explicitly refused version 4.
+    pub(super) async fn negotiate(socket: &Path, token: &str) -> Result<Option<Self>> {
+        let socket = Stream::connect(socket).await?;
+        #[cfg(target_os = "macos")]
+        let peer_pid = clast_browser_os::local::peer_pid(&socket);
+        let (reader, mut writer) = socket.into_split();
+        let mut reader = BufReader::new(reader);
+        let hello = super::ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        writer
+            .write_all(&json_line(serde_json::to_vec(&hello))?)
+            .await?;
+        let mut line = Vec::new();
+        read_line(&mut reader, &mut line).await?;
+        if let Ok(super::ServerMessage::Rejected { error }) = serde_json::from_slice(&line) {
+            if error.code == ErrorCode::BadRequest
+                && (error.message == "protocol 4 unsupported"
+                    || error.message.starts_with("protocol 4 unsupported,"))
+            {
+                return Ok(None);
+            }
+            return Err(Error::Rejected(error));
+        }
+        let welcome = serde_json::from_slice(&line).map_err(|e| Error::Protocol(e.to_string()))?;
+        let ServerMessage::Welcome {
+            protocol: PROTOCOL_VERSION,
+            role,
+        } = welcome
+        else {
+            return Err(Error::Protocol("expected protocol 4 welcome".into()));
+        };
+        let (commands, rx) = mpsc::channel(96);
+        let routes = Routes::default();
+        tokio::spawn(run(reader, writer, rx, routes.clone()));
+        Ok(Some(Self {
+            role,
+            commands,
+            routes,
+            #[cfg(target_os = "macos")]
+            peer_pid,
+        }))
+    }
+
+    pub fn role(&self) -> &Role {
+        &self.role
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn peer_pid(&self) -> Option<u32> {
+        self.peer_pid
+    }
+
+    /// Run a call alongside other requests and streams. Dropping this future
+    /// cancels a call that was sent. Cancellation cannot undo completed changes.
+    /// Use the stream methods to open streams.
+    ///
+    /// The outer error is a transport or local error. Service errors are in
+    /// the response alongside the identity, close reason and notice.
+    pub async fn request(&self, op: Op) -> Result<MultiplexResponse> {
+        self.request_with_action(op, None).await
+    }
+
+    /// As [Self::request], with an optional receipt id (see [super::Client::set_action]).
+    pub async fn request_with_action(
+        &self,
+        op: Op,
+        action: Option<String>,
+    ) -> Result<MultiplexResponse> {
+        if matches!(
+            op,
+            Op::Subscribe | Op::Watch { .. } | Op::NoteClaims { .. } | Op::AttachProfile
+        ) {
+            return Err(Error::Protocol(
+                "use the SDK stream method for this operation".into(),
+            ));
+        }
+        let (_call, reply) = self.submit(op, action, None)?;
+        self.response(reply).await
+    }
+
+    /// Capture the viewport, full page or an element as raw PNG bytes.
+    pub async fn screenshot_of(&self, tab: &Tab, area: Area) -> Result<Screenshot> {
+        match self
+            .request(Op::Screenshot {
+                tab: tab.0.clone(),
+                area,
+            })
+            .await?
+            .result?
+        {
+            MultiplexReply::Screenshot(shot) => Ok(shot),
+            MultiplexReply::Reply(reply) => Err(unexpected(reply)),
+        }
+    }
+
+    pub async fn subscribe(&self) -> Result<Subscription> {
+        let (stream, reply) = self.open(Op::Subscribe, StreamKind::Subscription).await?;
+        expect_done(reply)?;
+        Ok(Subscription::multiplexed(stream))
+    }
+
+    /// Owner only. A slow consumer receives the newest available frame.
+    pub async fn watch(&self, session: &str, tab: &Tab) -> Result<Watch> {
+        let op = Op::Watch {
+            session: session.to_owned(),
+            tab: tab.0.clone(),
+        };
+        let (stream, reply) = self.open(op, StreamKind::Watch).await?;
+        expect_done(reply)?;
+        Ok(Watch::multiplexed(stream))
+    }
+
+    /// Open the connection's note claims stream. Claims last until it ends.
+    pub async fn note_claims(&self, holder: &str) -> Result<NoteClaims> {
+        let op = Op::NoteClaims {
+            holder: holder.to_owned(),
+        };
+        let (stream, reply) = self.open(op, StreamKind::ReliableEvents).await?;
+        expect_done(reply)?;
+        Ok(NoteClaims::multiplexed(stream))
+    }
+
+    /// Owner only. Register as the profile host until this stream ends.
+    pub async fn attach_profile(&self) -> Result<ProfileHost> {
+        let (stream, reply) = self
+            .open(Op::AttachProfile, StreamKind::ReliableEvents)
+            .await?;
+        match reply.into_reply() {
+            Reply::Profile { store } => Ok(ProfileHost::multiplexed(store, stream)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn open(&self, op: Op, kind: StreamKind) -> Result<(MuxStream, MultiplexReply)> {
+        let inbox = Arc::new(Inbox::default());
+        let (call, reply) = self.submit(op, None, Some((kind, inbox.clone())))?;
+        let reply = self.response(reply).await?.result?;
+        Ok((
+            MuxStream {
+                call,
+                inbox,
+                client: self.clone(),
+            },
+            reply,
+        ))
+    }
+
+    fn submit(
+        &self,
+        op: Op,
+        action: Option<String>,
+        stream: Option<(StreamKind, Arc<Inbox>)>,
+    ) -> Result<(Call, oneshot::Receiver<MultiplexResponse>)> {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(reason) = &routes.failure {
+            return Err(connection_lost(reason));
+        }
+        let id = routes.next_id;
+        routes.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Protocol("request ids exhausted".into()))?;
+        let line = json_line(serde_json::to_vec(&ClientMessage::Request {
+            id,
+            action,
+            op,
+        }))?;
+        if line.len() > 1 << 20 {
+            return Err(Error::Protocol(
+                "request line exceeds the service limit".into(),
+            ));
+        }
+        // Reserve room for cancellation in the same FIFO as the request.
+        let cancel = self
+            .commands
+            .clone()
+            .try_reserve_owned()
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => busy(),
+                mpsc::error::TrySendError::Closed(_) => connection_lost("writer closed"),
+            })?;
+        self.commands
+            .try_send(Command::Request(line))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => busy(),
+                mpsc::error::TrySendError::Closed(_) => connection_lost("writer closed"),
+            })?;
+        let (reply, rx) = oneshot::channel();
+        routes.entries.insert(
+            id,
+            Entry {
+                reply: Some(reply),
+                stream,
+                cancel: Some(cancel),
+            },
+        );
+        Ok((
+            Call {
+                id,
+                routes: self.routes.clone(),
+            },
+            rx,
+        ))
+    }
+
+    async fn response(
+        &self,
+        rx: oneshot::Receiver<MultiplexResponse>,
+    ) -> Result<MultiplexResponse> {
+        rx.await.map_err(|_| {
+            let routes = self.routes.lock().unwrap();
+            connection_lost(
+                routes
+                    .failure
+                    .as_deref()
+                    .unwrap_or("response channel closed"),
+            )
+        })
+    }
+}
+
+fn expect_done(reply: MultiplexReply) -> Result<()> {
+    match reply.into_reply() {
+        Reply::Done => Ok(()),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn busy() -> Error {
+    Error::Service(ErrorBody {
+        code: ErrorCode::Busy,
+        message: "too many queued calls or open streams".into(),
+    })
+}
+
+fn connection_lost(reason: &str) -> Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("connection lost: {reason}"),
+    )
+    .into()
+}
+
+fn json_line(bytes: serde_json::Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut line = bytes.map_err(|e| Error::Protocol(e.to_string()))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+enum Command {
+    Request(Vec<u8>),
+    Cancel(u64),
+}
+
+type Routes = Arc<Mutex<Dispatch>>;
+
+struct Dispatch {
+    next_id: u64,
+    entries: HashMap<u64, Entry>,
+    failure: Option<String>,
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: HashMap::new(),
+            failure: None,
+        }
+    }
+}
+
+struct Entry {
+    reply: Option<oneshot::Sender<MultiplexResponse>>,
+    stream: Option<(StreamKind, Arc<Inbox>)>,
+    cancel: Option<mpsc::OwnedPermit<Command>>,
+}
+
+impl Entry {
+    fn cancel(&mut self, id: u64) {
+        if let Some(permit) = self.cancel.take() {
+            permit.send(Command::Cancel(id));
+        }
+    }
+}
+
+struct Call {
+    id: u64,
+    routes: Routes,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if let Some(mut entry) = self.routes.lock().unwrap().entries.remove(&self.id) {
+            entry.cancel(self.id);
+        }
+    }
+}
+
+pub(super) struct MuxStream {
+    call: Call,
+    inbox: Arc<Inbox>,
+    client: MultiplexClient,
+}
+
+impl MuxStream {
+    pub(super) async fn request(&self, op: Op) -> Result<MultiplexResponse> {
+        if !self
+            .call
+            .routes
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&self.call.id)
+        {
+            return Err(Error::Protocol("stream has ended".into()));
+        }
+        self.client.request(op).await
+    }
+
+    pub(super) async fn next_event(&self) -> Result<Option<Event>> {
+        match self.inbox.next().await? {
+            Some(Item::Event(event)) => Ok(Some(event)),
+            None => Ok(None),
+            _ => Err(Error::Protocol("expected a stream event".into())),
+        }
+    }
+
+    pub(super) async fn next_frame(&self) -> Result<Option<WatchFrame>> {
+        match self.inbox.next().await? {
+            Some(Item::Frame(frame)) => Ok(Some(frame)),
+            None => Ok(None),
+            _ => Err(Error::Protocol("expected a watch frame".into())),
+        }
+    }
+
+    pub(super) async fn close(self) -> Result<()> {
+        if let Some(entry) = self
+            .call
+            .routes
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&self.call.id)
+        {
+            entry.cancel(self.call.id);
+        }
+        self.closed().await
+    }
+
+    pub(super) async fn closed(&self) -> Result<()> {
+        while self.inbox.next().await?.is_some() {}
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Subscription,
+    ReliableEvents,
+    Watch,
+}
+
+enum Item {
+    Event(Event),
+    Frame(WatchFrame),
+}
+
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<Buffered>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct Buffered {
+    items: VecDeque<(Item, usize)>,
+    bytes: usize,
+    missed: u64,
+    end: Option<Option<Error>>,
+}
+
+impl Inbox {
+    fn event(&self, event: Event, bytes: usize, lossy: bool) -> bool {
+        const MAX_EVENTS: usize = 64;
+        const MAX_EVENT_BYTES: usize = 8 << 20;
+        let mut state = self.state.lock().unwrap();
+        if state.missed > 0
+            || state.items.len() >= MAX_EVENTS
+            || bytes > MAX_EVENT_BYTES - state.bytes
+        {
+            if !lossy {
+                return false;
+            }
+            let missed = match event {
+                Event::Lagged { missed } => missed.unwrap_or(1),
+                _ => 1,
+            };
+            state.missed = state.missed.saturating_add(missed);
+        } else {
+            state.bytes += bytes;
+            state.items.push_back((Item::Event(event), bytes));
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    fn frame(&self, frame: WatchFrame) {
+        let mut state = self.state.lock().unwrap();
+        state.items.clear();
+        state.items.push_back((Item::Frame(frame), 0));
+        self.ready.notify_one();
+    }
+
+    fn end(&self, error: Option<Error>, discard: bool) {
+        let mut state = self.state.lock().unwrap();
+        if discard {
+            state.items.clear();
+            state.bytes = 0;
+            state.missed = 0;
+        }
+        state.end = Some(error);
+        self.ready.notify_one();
+    }
+
+    async fn next(&self) -> Result<Option<Item>> {
+        loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some((item, bytes)) = state.items.pop_front() {
+                    state.bytes -= bytes;
+                    return Ok(Some(item));
+                }
+                if state.missed > 0 {
+                    let missed = std::mem::take(&mut state.missed);
+                    return Ok(Some(Item::Event(Event::Lagged {
+                        missed: Some(missed),
+                    })));
+                }
+                if let Some(end) = &mut state.end {
+                    return end.take().map_or(Ok(None), Err);
+                }
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
+async fn run(
+    mut reader: BufReader<ReadHalf>,
+    mut writer: WriteHalf,
+    mut commands: mpsc::Receiver<Command>,
+    routes: Routes,
+) {
+    let result = tokio::select! {
+        read = receive(&mut reader, &routes) => read,
+        write = send(&mut writer, &mut commands) => write,
+    };
+    let reason = result
+        .err()
+        .map_or_else(|| "writer closed".into(), |e| e.to_string());
+    let mut routes = routes.lock().unwrap();
+    routes.failure = Some(reason.clone());
+    for entry in routes.entries.drain().map(|(_, entry)| entry) {
+        if let Some((_, inbox)) = entry.stream {
+            inbox.end(Some(connection_lost(&reason)), true);
+        }
+    }
+}
+
+async fn send(writer: &mut WriteHalf, commands: &mut mpsc::Receiver<Command>) -> Result<()> {
+    while let Some(command) = commands.recv().await {
+        let line = match command {
+            Command::Request(line) => line,
+            Command::Cancel(id) => json_line(serde_json::to_vec(&ClientMessage::Cancel { id }))?,
+        };
+        writer.write_all(&line).await?;
+    }
+    Ok(())
+}
+
+async fn read_line(reader: &mut BufReader<ReadHalf>, line: &mut Vec<u8>) -> io::Result<()> {
+    const MAX_REPLY_LINE: u64 = 128 << 20;
+    line.clear();
+    reader.take(MAX_REPLY_LINE).read_until(b'\n', line).await?;
+    if line.ends_with(b"\n") {
+        return Ok(());
+    }
+    let kind = if line.len() as u64 == MAX_REPLY_LINE {
+        io::ErrorKind::InvalidData
+    } else {
+        io::ErrorKind::UnexpectedEof
+    };
+    Err(io::Error::new(
+        kind,
+        "incomplete or oversized service message",
+    ))
+}
+
+async fn read_image(
+    reader: &mut BufReader<ReadHalf>,
+    kind: ImageKind,
+    id: u64,
+) -> io::Result<Vec<u8>> {
+    let mut header = [0; IMAGE_HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+    let header = ImageHeader::decode(&header)?;
+    if header.kind != kind || header.id != id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image does not match its metadata",
+        ));
+    }
+    let mut image = vec![0; header.payload_len()];
+    reader.read_exact(&mut image).await?;
+    Ok(image)
+}
+
+async fn receive(reader: &mut BufReader<ReadHalf>, routes: &Routes) -> Result<()> {
+    let mut line = Vec::new();
+    loop {
+        read_line(reader, &mut line).await?;
+        match serde_json::from_slice(&line).map_err(|e| Error::Protocol(e.to_string()))? {
+            ServerMessage::Response {
+                id,
+                result,
+                identity,
+                close_reason,
+                notice,
+            } => {
+                let result = match result {
+                    Outcome::Ok(reply) => {
+                        reply_result(super::Outcome::Ok(reply)).map(MultiplexReply::Reply)
+                    }
+                    Outcome::Err(error) => Err(Error::Service(error)),
+                    Outcome::Screenshot {
+                        revision,
+                        element,
+                        note_capture,
+                    } => {
+                        let png = read_image(reader, ImageKind::Screenshot, id).await?;
+                        Ok(MultiplexReply::Screenshot(Screenshot {
+                            png,
+                            revision,
+                            element,
+                            note_capture,
+                        }))
+                    }
+                };
+                let mut routes = routes.lock().unwrap();
+                if let Some(entry) = routes.entries.get_mut(&id) {
+                    let reply = entry.reply.take();
+                    if entry.stream.is_none() || result.is_err() {
+                        routes.entries.remove(&id);
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(MultiplexResponse {
+                            result,
+                            identity,
+                            close_reason,
+                            notice,
+                        });
+                    }
+                }
+            }
+            ServerMessage::Event { stream_id, event } => {
+                let mut routes = routes.lock().unwrap();
+                if let Some((kind, inbox)) = routes
+                    .entries
+                    .get(&stream_id)
+                    .and_then(|e| e.stream.as_ref())
+                {
+                    if *kind == StreamKind::Watch {
+                        return Err(Error::Protocol("event sent to a watch".into()));
+                    }
+                    if !inbox.event(event, line.len(), *kind == StreamKind::Subscription) {
+                        inbox.end(
+                            Some(Error::Protocol("stream event buffer limit exceeded".into())),
+                            true,
+                        );
+                        routes.entries.remove(&stream_id).unwrap().cancel(stream_id);
+                    }
+                }
+            }
+            ServerMessage::Frame {
+                stream_id,
+                revision,
+                format,
+                css_width,
+                css_height,
+                url,
+                ..
+            } => {
+                let image = read_image(reader, ImageKind::Watch, stream_id).await?;
+                let routes = routes.lock().unwrap();
+                if let Some((kind, inbox)) = routes
+                    .entries
+                    .get(&stream_id)
+                    .and_then(|e| e.stream.as_ref())
+                {
+                    if *kind != StreamKind::Watch {
+                        return Err(Error::Protocol("frame sent to an event stream".into()));
+                    }
+                    inbox.frame(WatchFrame {
+                        image,
+                        format,
+                        revision,
+                        css_size: css_width.zip(css_height).map(|(w, h)| [w, h]),
+                        url,
+                    });
+                }
+            }
+            ServerMessage::StreamEnd { stream_id, error } => {
+                let mut routes = routes.lock().unwrap();
+                if let Some((_, inbox)) = routes.entries.remove(&stream_id).and_then(|e| e.stream) {
+                    inbox.end(error.map(Error::Service), false);
+                }
+            }
+            ServerMessage::Welcome { .. } => {
+                return Err(Error::Protocol("unexpected v4 welcome".into()));
+            }
+        }
+    }
+}
