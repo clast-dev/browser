@@ -267,8 +267,10 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    ephemeral Blacksmith runners, never on a self-hosted runner.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit. A nightly replaces a
-   tag or draft of its own name that a failed run left behind.
+   instead of moving the release to another commit. A nightly deletes a
+   draft of its own name that a failed run left behind and reuses such a
+   tag when it names the same commit. It never deletes a tag or a published
+   nightly.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
 4. It runs no native window test; some depend on the desktop session's window

@@ -83,7 +83,7 @@ jobs:
             nightly)
               short=$(git rev-parse --short HEAD)
               # Skip only a complete nightly of this commit: a failed publish
-              # can leave a draft or a tag alone, which this run replaces.
+              # can leave a draft or a tag alone, which this run replaces or reuses.
               # Every page, since nightlies are never deleted: one number per page.
               assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[]
                 | select(.draft | not)
@@ -110,7 +110,7 @@ jobs:
           # An early answer, to save the builds; publish creates the tag
           # atomically. Any lookup error other than 404 stops the run. A
           # nightly tag that exists was left by a failed run of this commit
-          # today; publish replaces it.
+          # today; publish reuses it.
           if [ "$CHANNEL" = nightly ]; then
             :
           elif out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
@@ -366,17 +366,16 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
-          # A nightly draft, or a tag without a release, with this name was
-          # left by a failed run of the same commit today: replace it. A
-          # published nightly is never deleted; the check below stops the run.
+          # A failed nightly run of this commit today can leave a draft and a
+          # tag with this name. Delete only the draft, by id; the tag is
+          # reused below. No tag and no published nightly is deleted: the
+          # check below stops the run on a published one.
           if [ "$CHANNEL" = nightly ]; then
-            if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1); then
-              if [ "$out" = true ]; then
-                gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
-              fi
-            elif [[ $out == *"release not found"* ]]; then
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1 || true
-            fi
+            drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
+            for id in $drafts; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+            done
           fi
           # Drafts are visible only to a token that can write, so check here.
           # Any error other than "not found" stops the run.
@@ -389,8 +388,14 @@ jobs:
           fi
           # Create the tag at the checked commit first: this fails if anyone
           # created it meanwhile, where `gh release create --target` would
-          # silently use their tag and commit instead.
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          # silently use their tag and commit instead. A nightly reuses the
+          # tag a failed run left, only when it names this commit.
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
+          if [ "$CHANNEL" = nightly ] && [ "$tagged" = "$SHA" ]; then
+            echo "Reusing the tag $TAG at $SHA."
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          fi
           flags=()
           [ "$CHANNEL" != release ] && flags+=(--prerelease)
           # Upload to a draft first, so a failed upload never leaves a public
