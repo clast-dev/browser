@@ -3320,6 +3320,9 @@ const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 /// opener closed right after opening it still names that opener.
 const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
 
+/// A popup heard being made ([`Opens::created`]).
+type Created = (u64, String, String, Instant, Option<Option<TabId>>);
+
 /// What [`ChromiumContext::adopt_popups`] heard, in the order the browser
 /// sent it.
 #[derive(Default)]
@@ -3329,8 +3332,11 @@ struct Opens {
     /// Each `Page.windowOpen`: its number, the opener's session, and
     /// whether a click or key allowed it.
     opens: Vec<(u64, String, bool, Instant)>,
-    /// Each popup a page made: its number, its target and its opener's.
-    created: Vec<(u64, String, String, Instant)>,
+    /// Each popup a page made: its number, its target, its opener's, when
+    /// it was heard, and its opener once decided (`Some(None)`: refused).
+    /// Kept until the scan's decision holds or the browser stops listing
+    /// it, since the browser may list it with no opener by then.
+    created: Vec<Created>,
     /// Tabs seen live, by target: their id and session.
     known: HashMap<String, (TabId, String, Instant)>,
 }
@@ -3355,6 +3361,7 @@ impl Opens {
                         target.to_owned(),
                         opener.to_owned(),
                         Instant::now(),
+                        None,
                     ));
                 }
                 true
@@ -3370,13 +3377,18 @@ impl Opens {
 
     /// Whether popup `target` was heard being made.
     fn heard(&self, target: &str) -> bool {
-        (self.created.iter()).any(|(_, created, _, _)| created == target)
+        (self.created.iter()).any(|(_, created, ..)| created == target)
+    }
+
+    /// Forgets popup `target` once its decision holds: adopted, or closed.
+    fn settle(&mut self, target: &str) {
+        self.created.retain(|(_, created, ..)| created != target);
     }
 
     /// The popups of `context` a `Target.getTargets` `reply` lists that are
     /// not `seen`; `seen` keeps only targets still listed.
     fn undecided(
-        &self,
+        &mut self,
         reply: &Value,
         context: &str,
         seen: &mut HashSet<String>,
@@ -3400,14 +3412,19 @@ impl Opens {
             present.insert(target);
         }
         seen.retain(|target| present.contains(target));
+        // One heard after this reply is listed by the next.
+        let now = Instant::now();
+        self.created.retain(|(_, target, _, at, _)| {
+            present.contains(target) || now.duration_since(*at) < POPUP_HEARD_FOR
+        });
         Ok(popups)
     }
 
     /// Where `target` came among the popups heard; last when not heard.
     fn order(&self, target: &str) -> u64 {
         (self.created.iter())
-            .find(|(_, created, _, _)| created == target)
-            .map_or(u64::MAX, |(n, _, _, _)| *n)
+            .find(|(_, created, ..)| created == target)
+            .map_or(u64::MAX, |(n, ..)| *n)
     }
 
     /// The opener of popup `target` when a click or key allowed it. Chromium
@@ -3416,11 +3433,21 @@ impl Opens {
     /// so the popup takes its opener's last open before it. An open no
     /// popup followed is never the last before a later popup's own. A popup
     /// not heard (after a lag) or whose opener was never seen live is not
-    /// allowed.
+    /// allowed. Asked again, as after a failed close, it answers the same.
     fn allowed(&mut self, target: &str) -> Option<TabId> {
-        let i = (self.created.iter()).position(|(_, created, _, _)| created == target)?;
-        let (n, _, opener, _) = self.created.remove(i);
-        let (id, session, _) = self.known.get(&opener)?.clone();
+        let i = (self.created.iter()).position(|(_, created, ..)| created == target)?;
+        if let Some(decided) = &self.created[i].4 {
+            return decided.clone();
+        }
+        let decided = self.pair(self.created[i].0, &self.created[i].2.clone());
+        self.created[i].4 = Some(decided.clone());
+        decided
+    }
+
+    /// The opener `opener` of a popup heard as event `n`, if the open
+    /// before it was allowed.
+    fn pair(&mut self, n: u64, opener: &str) -> Option<TabId> {
+        let (id, session, _) = self.known.get(opener)?.clone();
         let (j, _) = (self.opens.iter().enumerate())
             .filter(|(_, (m, from, _, _))| *from == session && *m < n)
             .max_by_key(|(_, (m, _, _, _))| *m)?;
@@ -3432,8 +3459,6 @@ impl Opens {
         let now = Instant::now();
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
         self.opens
-            .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
-        self.created
             .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
         self.known
             .retain(|_, (_, _, at)| fresh(at, OPENER_KNOWN_FOR));
@@ -3613,6 +3638,7 @@ impl ChromiumContext {
         popups.sort_by_key(|target| opens.order(target));
         for target in popups {
             if self.tab_of_target(&target).await.is_some() {
+                opens.settle(&target);
                 seen.insert(target);
                 continue;
             }
@@ -3642,6 +3668,7 @@ impl ChromiumContext {
                     .await
                     .is_ok();
             if closed {
+                opens.settle(&target);
                 seen.insert(target);
             } else {
                 again = true;
@@ -7391,6 +7418,26 @@ mod tests {
         let popups = opens.undecided(&reply, "c", &mut seen).unwrap();
         assert_eq!(popups, ["report"]);
         assert_eq!(seen, HashSet::from(["listed".to_owned()]));
+
+        // Heard long ago, still listed, still undecided: still a popup.
+        opens.created[0].3 -= POPUP_HEARD_FOR * 2;
+        opens.forget_old();
+        let popups = opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert_eq!(popups, ["report"]);
+        // Its decision holds when asked again, as after a failed close.
+        assert_eq!(opens.allowed("report"), None);
+        assert_eq!(opens.allowed("report"), None);
+        opens.settle("report");
+        assert!(!opens.heard("report"));
+        // Once the browser no longer lists it, an old one goes.
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "brief", "openerId": "launcher" } }),
+        });
+        opens.created[0].3 -= POPUP_HEARD_FOR * 2;
+        opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert!(!opens.heard("brief"));
     }
 
     /// #534: a popup still names its opener in the next browser.
