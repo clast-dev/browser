@@ -18,6 +18,8 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+#[cfg(feature = "recording")]
+mod recording;
 mod site_brief;
 mod start;
 mod unit;
@@ -30,6 +32,8 @@ pub use clast_browser_protocol::{
 pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
 };
+#[cfg(feature = "recording")]
+pub use recording::Recorder;
 pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args, socket_locked};
 pub use v4::{MultiplexClient, MultiplexReply, MultiplexResponse};
@@ -2097,45 +2101,6 @@ impl Client {
     pub async fn site_brief(&mut self, tab: &Tab) -> Result<SiteBrief> {
         match self.request(Op::SiteBrief { tab: tab.0.clone() }).await? {
             Reply::SiteBrief(brief) => Ok(*brief),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Starts a performance trace of the tab (`chromium.*`: Chromium only;
-    /// other engines answer [`ErrorCode::Unsupported`]).
-    pub async fn chromium_trace_start(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::ChromiumTraceStart { tab: tab.0.clone() })
-            .await
-    }
-
-    /// Stops the tab's trace: load timings, long tasks and the largest
-    /// contributors, plus the path of the raw trace on the service's machine.
-    pub async fn chromium_trace_stop(&mut self, tab: &Tab) -> Result<TraceSummary> {
-        match self
-            .request(Op::ChromiumTraceStop { tab: tab.0.clone() })
-            .await?
-        {
-            Reply::Trace(summary) => Ok(summary),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Starts recording the tab as a video (`chromium.*`: Chromium only;
-    /// other engines answer [`ErrorCode::Unsupported`]). A tab records once
-    /// at a time; closing it discards the recording.
-    pub async fn chromium_record_start(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::ChromiumRecordStart { tab: tab.0.clone() })
-            .await
-    }
-
-    /// Stops the tab's recording: its duration, frame count and the path of
-    /// the `.mov` file on the service's machine.
-    pub async fn chromium_record_stop(&mut self, tab: &Tab) -> Result<Recording> {
-        match self
-            .request(Op::ChromiumRecordStop { tab: tab.0.clone() })
-            .await?
-        {
-            Reply::Recording(recording) => Ok(recording),
             other => Err(unexpected(other)),
         }
     }

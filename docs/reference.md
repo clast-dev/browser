@@ -1774,11 +1774,11 @@ It also hides some harmless values, such as a paging token.
 
 ## Performance traces
 
-`chromium.trace_start` and `chromium.trace_stop` (SDK: `chromium_trace_start`,
-`chromium_trace_stop`) trace one tab around whatever the client does in
-between. Other engines answer `unsupported`. Chromium runs one trace in the
-whole browser, so a second start, from any workspace, answers `busy` until the
-first stops or its tab closes. The stop returns a summary: load timings from
+`chromium.trace_start` and `chromium.trace_stop` (SDK, feature `recording`:
+`recording().chromium_trace_start`, `chromium_trace_stop`) trace one tab
+around whatever the client does in between. Other engines answer
+`unsupported`. Chromium runs one trace in the whole browser, so a second
+start, from any workspace, answers `busy` until the first stops or its tab closes. The stop returns a summary: load timings from
 the main frame's last navigation, main-thread tasks over 50 ms named by the
 function or work that took most of each, and the five largest kinds of
 main-thread work. The raw trace goes to `<state-dir>/traces/` (mode 0600; each
@@ -1790,11 +1790,11 @@ over 128 MiB fails; trace a shorter action.
 
 ## Recordings
 
-`chromium.record_start` and `chromium.record_stop` (SDK: `chromium_record_start`,
-`chromium_record_stop`) record one tab as a video around whatever the client
-does in between. Other engines answer `unsupported`. Each tab records once at a
-time; a second start on the same tab answers `busy`, while other tabs and
-workspaces record at the same time. The video is a QuickTime movie (`.mov`) of
+`chromium.record_start` and `chromium.record_stop` (SDK, feature `recording`:
+`recording().chromium_record_start`, `chromium_record_stop`) record one tab
+as a video around whatever the client does in between. Other engines answer
+`unsupported`. Each tab records once at a time; a second start on the same
+tab answers `busy`, while other tabs and workspaces record at the same time. The video is a QuickTime movie (`.mov`) of
 the JPEG frames Chromium's screencast sends, each shown until the page next
 painted, so a still page adds nothing and the movie lasts from the start to the
 stop. QuickTime Player, VLC, mpv and ffmpeg play it; browsers do not play JPEG

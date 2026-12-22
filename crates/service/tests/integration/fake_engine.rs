@@ -142,13 +142,17 @@ async fn operations_the_engine_lacks_are_unsupported() {
     let err = ws.inspect(&tab, target, None, None).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     // An engine-specific (`chromium.*`) operation on another engine.
-    let err = ws.chromium_trace_start(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_start(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    let err = ws
+        .recording()
+        .chromium_record_start(&tab)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_record_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
 }
 
