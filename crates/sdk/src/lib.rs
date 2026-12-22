@@ -52,7 +52,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
-pub use clast_browser_protocol::{Capability, Op, Reply, WorkspaceCapabilities};
+pub use clast_browser_protocol::{Capability, Op, Reply, Viewport, WorkspaceCapabilities};
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
@@ -1393,6 +1393,15 @@ impl Client {
         self.done(Op::Navigate {
             tab: tab.0.clone(),
             url: url.to_owned(),
+        })
+        .await
+    }
+
+    /// Set the tab's CSS viewport and device pixel ratio. Pass `None` to reset.
+    pub async fn set_viewport(&mut self, tab: &Tab, viewport: Option<Viewport>) -> Result<()> {
+        self.done(Op::SetViewport {
+            tab: tab.0.clone(),
+            viewport,
         })
         .await
     }

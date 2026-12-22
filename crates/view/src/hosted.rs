@@ -1419,6 +1419,9 @@ impl HostedViews {
             HostOp::Drive { .. } | HostOp::Viewport => {
                 return Err(EngineError::Unsupported(Capability::Drive));
             }
+            HostOp::SetViewport { .. } => {
+                return Err(EngineError::Unsupported(Capability::SetViewport));
+            }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
             | HostOp::ReleasePointer

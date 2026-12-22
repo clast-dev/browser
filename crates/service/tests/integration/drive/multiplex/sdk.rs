@@ -114,6 +114,17 @@ async fn both_sdk_clients_query_workspace_capabilities() {
 }
 
 #[tokio::test]
+async fn set_viewport_is_unsupported_without_an_engine_capability() {
+    within(async {
+        let env = start().await;
+        let v4 = connect(&env, &env.token).await;
+        let error = v4.set_viewport(&env.tab, None).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unsupported));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sdk_workspace_overlaps_calls_events_and_binary_screenshots() {
     within(async {
         let env = start().await;

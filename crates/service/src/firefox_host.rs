@@ -442,6 +442,10 @@ impl Session {
             HostOp::Navigate { url } => {
                 ctx.navigate(&page, url).await.map(|()| HostResult::Done)?
             }
+            HostOp::SetViewport { viewport } => {
+                ctx.set_viewport(&page, *viewport).await?;
+                HostResult::Done
+            }
             HostOp::Snapshot {
                 root,
                 show_revealed_passwords,

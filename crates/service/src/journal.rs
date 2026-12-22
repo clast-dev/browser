@@ -540,6 +540,7 @@ impl Pending {
                 event.url = journal_url(url, journal.settings.full_urls);
                 "navigate"
             }
+            Op::SetViewport { .. } => "set_viewport",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps
