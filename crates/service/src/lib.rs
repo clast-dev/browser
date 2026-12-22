@@ -2020,7 +2020,12 @@ impl<E: Engine> Service<E> {
                         let e = "a note_claims connection takes only requests";
                         return reject(write, ErrorCode::BadRequest, e).await;
                     }
-                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                    Err(e) => {
+                        if reply_malformed_request(write, e).await? {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                 };
                 agent_called(grant);
                 let tab = match &op {
@@ -2214,7 +2219,7 @@ impl<E: Engine> Service<E> {
                 )
                 .await;
             }
-            Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+            Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e.message).await,
             None => return Ok(()),
         };
         // A grant revoked between the lookup and here has no watch left.
@@ -2494,7 +2499,12 @@ impl<E: Engine> Service<E> {
                     let e = "host replies and events belong on a host connection";
                     return reject(&mut write, ErrorCode::BadRequest, e).await;
                 }
-                Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+                Err(e) => {
+                    if reply_malformed_request(&mut write, e).await? {
+                        continue;
+                    }
+                    return Ok(());
+                }
             };
             agent_called(grant);
             // With an action id these fall through to its refusal below.
@@ -6673,7 +6683,12 @@ impl<E: Engine> Service<E> {
                         let e = "a profile host connection takes only requests, with no action id";
                         return reject(write, ErrorCode::BadRequest, e).await;
                     }
-                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                    Err(e) => {
+                        if reply_malformed_request(write, e).await? {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                 };
                 let result = self.profile_answer(op);
                 let reply = ServerMessage::Response {
@@ -7453,7 +7468,7 @@ async fn read_message(
     reader: &mut BufReader<ReadHalf>,
     ahead: &mut Vec<u8>,
     max: u64,
-) -> std::io::Result<Option<Result<ClientMessage, String>>> {
+) -> std::io::Result<Option<Result<ClientMessage, MalformedMessage>>> {
     let mut line = std::mem::take(ahead);
     match line.iter().position(|&b| b == b'\n') {
         Some(end) => *ahead = line.split_off(end + 1),
@@ -7469,11 +7484,69 @@ async fn read_message(
         return Ok(None);
     }
     if !line.ends_with(b"\n") && line.len() as u64 >= max {
-        return Ok(Some(Err(format!("message longer than {max} bytes"))));
+        return Ok(Some(Err(MalformedMessage {
+            request_id: None,
+            message: format!("message longer than {max} bytes"),
+        })));
     }
-    Ok(Some(
-        serde_json::from_slice(&line).map_err(|e| format!("malformed message: {e}")),
-    ))
+    Ok(Some(decode_message(&line)))
+}
+
+struct MalformedMessage {
+    request_id: Option<u64>,
+    message: String,
+}
+
+fn decode_message<M: serde::de::DeserializeOwned>(line: &[u8]) -> Result<M, MalformedMessage> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Envelope {
+        Request {
+            id: u64,
+            #[serde(rename = "action")]
+            _action: Option<String>,
+            #[serde(rename = "op")]
+            _op: serde::de::IgnoredAny,
+        },
+    }
+
+    serde_json::from_slice(line).map_err(|error| {
+        let request_id = match serde_json::from_slice(line) {
+            Ok(Envelope::Request { id, .. }) => Some(id),
+            Err(_) => None,
+        };
+        MalformedMessage {
+            request_id,
+            message: format!("malformed message: {error}"),
+        }
+    })
+}
+
+fn malformed_operation() -> ErrorBody {
+    err(ErrorCode::BadRequest, "unknown or malformed operation")
+}
+
+/// Returns whether the request could be answered without closing the socket.
+async fn reply_malformed_request(
+    write: &mut WriteHalf,
+    malformed: MalformedMessage,
+) -> std::io::Result<bool> {
+    let Some(id) = malformed.request_id else {
+        reject(write, ErrorCode::BadRequest, malformed.message).await?;
+        return Ok(false);
+    };
+    send(
+        write,
+        &ServerMessage::Response {
+            id,
+            result: Outcome::Err(malformed_operation()),
+            identity: None,
+            notice: None,
+            close_reason: None,
+        },
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The first line of `buf`, taken out of it, if it holds a whole one.
