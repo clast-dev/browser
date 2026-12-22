@@ -999,6 +999,8 @@ struct Scaled {
 #[derive(Default)]
 struct ViewportSizing {
     explicit: Option<Viewport>,
+    /// A dialog can cut off the reply after Chromium receives the change.
+    unsure: bool,
     automatic: Option<Scaled>,
     /// Window size before the override, unless a view supplies a newer one.
     initial_css: [f64; 2],
@@ -2613,10 +2615,10 @@ impl Shared {
 
     async fn override_viewport(&self, tab: &Tab, explicit: Option<Viewport>) -> Result<()> {
         let mut sizing = tab.sizing.lock().await;
-        if sizing.explicit == explicit {
+        if sizing.explicit == explicit && !sizing.unsure {
             return Ok(());
         }
-        if sizing.explicit.is_none() {
+        if sizing.explicit.is_none() && !sizing.unsure {
             let [width, height, ..] = self.viewport_sample(tab).await?;
             sizing.initial_css = [width, height];
         }
@@ -2631,8 +2633,10 @@ impl Shared {
             .map(|scaled| scaled.css)
             .or(view)
             .unwrap_or(sizing.initial_css);
+        sizing.unsure = true;
         self.set_density(tab, scaled, false).await?;
         sizing.explicit = explicit;
+        sizing.unsure = false;
         self.viewport_becomes(tab, css).await?;
         if scaled.is_none() {
             let [_, _, _, _, scale, _] = self.viewport_sample(tab).await?;
@@ -5964,9 +5968,11 @@ async fn stream_frames(
         // the one the override was set for.
         // A frame the override painted can still arrive after it ended,
         // with its device size: it is dropped while that size differs.
-        if let (Some(was), None) = (was_scaled, scaled) {
-            let css = owed.map_or(was.css, |resized| resized.css);
-            unscaling = Some((css, tokio::time::Instant::now() + UNSCALE_WAIT));
+        if let Some(resized) = owed {
+            known = Some(resized.css);
+            unscaling = Some((resized.css, tokio::time::Instant::now() + UNSCALE_WAIT));
+        } else if let (Some(was), None) = (was_scaled, scaled) {
+            unscaling = Some((was.css, tokio::time::Instant::now() + UNSCALE_WAIT));
         }
         was_scaled = scaled;
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
@@ -5994,20 +6000,20 @@ async fn stream_frames(
                     frame = Value::Null;
                 }
                 _ => {
-                    unscaling = None;
+                    if owed.is_none() {
+                        unscaling = None;
+                    }
                     known = Some([width, height]);
                 }
             }
+        } else if owed.is_some() {
+            frame = Value::Null;
         }
         if let Some(at) = painted_at(&frame) {
             painted = Some(painted.map_or(at, |was: f64| was.max(at)));
         }
-        if let Some(resized) = owed {
-            known = Some(resized.css);
-            // A screencast frame of the size before can still arrive.
-            unscaling = Some((resized.css, tokio::time::Instant::now() + UNSCALE_WAIT));
-        }
         let css = scaled.map(|scaled| scaled.css).or(known);
+        let mut resize_waits_for_release = false;
         let shot = match scaled.or(owed) {
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
@@ -6016,7 +6022,9 @@ async fn stream_frames(
                 let captured = live.revision.get();
                 // A density change that went first decides again.
                 let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
-                match live.pressed.load(Ordering::Relaxed) || current != scaled {
+                let pressed = live.pressed.load(Ordering::Relaxed);
+                resize_waits_for_release = pressed && current == scaled && owed.is_some();
+                match pressed || current != scaled {
                     true => None,
                     // The capture runs on, holding the lock, until the
                     // browser answers, even when the stream stops waiting
@@ -6080,7 +6088,7 @@ async fn stream_frames(
         if shot.is_some() {
             owed = None;
         }
-        if unchanged > 0 || owed.is_some() {
+        if unchanged > 0 || (owed.is_some() && !resize_waits_for_release) {
             continue;
         }
         let jpeg = shot.or_else(|| {
@@ -7240,6 +7248,47 @@ mod tests {
             assert!(Instant::now() < deadline, "no dialog opened");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_viewport_change_resends_the_last_confirmed_value() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let confirmed = Viewport::new(393, 852, 3.0);
+        context.set_viewport(&tab, Some(confirmed)).await.unwrap();
+        let page = context.tab(&tab).await.unwrap();
+
+        // Model Chromium having applied a change for which the engine has
+        // no acknowledgement. A real dialog then refuses the set request.
+        context
+            .call(
+                &page,
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 640, "height": 480, "deviceScaleFactor": 2, "mobile": false }),
+            )
+            .await
+            .unwrap();
+        context
+            .viewport_becomes(&page, [640.0, 480.0])
+            .await
+            .unwrap();
+        context.cdp.send_and_forget(
+            Some(&page.session),
+            "Runtime.evaluate",
+            json!({ "expression": "alert('resize')" }),
+        );
+        until_dialog(&context, &tab).await;
+        let refused = context
+            .set_viewport(&tab, Some(Viewport::new(640, 480, 2.0)))
+            .await;
+        assert!(matches!(refused, Err(EngineError::DialogOpen(_))));
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [640.0, 480.0, 2.0]);
+
+        context.set_viewport(&tab, Some(confirmed)).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [393.0, 852.0, 3.0]);
     }
 
     /// A key refused under a dialog is never sent: it must not reach the
