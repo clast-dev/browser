@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
@@ -24,9 +24,11 @@ use tokio::sync::{oneshot, watch};
 
 use crate::identity;
 use crate::spaces::Admission;
+use crate::tab_lifecycle::SharedTab;
 
 /// How long a person has to answer a join request.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const SHARE_CODE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// How long a "this time" grant lasts with no connection holding it.
 pub(crate) const THIS_TIME_IDLE: Duration = Duration::from_secs(2 * 60);
@@ -62,9 +64,23 @@ struct State {
     next_request: u64,
     pending: HashMap<u64, Pending>,
     grants: HashMap<String, Issued>,
+    share_host: Option<u64>,
+    shares: HashMap<[u8; 32], Share>,
     /// Host connections subscribed to the workspace's events: the only
     /// ones that see a request.
     host_subscribers: usize,
+}
+
+struct Share {
+    scope: SharedTab,
+    deadline: Instant,
+    expires: SystemTime,
+}
+
+impl Share {
+    fn live(&self) -> bool {
+        Instant::now() < self.deadline && SystemTime::now() < self.expires
+    }
 }
 
 /// A waiting request: who asks, and the channel its answer goes to.
@@ -94,6 +110,7 @@ struct Issued {
     /// Issued under the profile rule: in a profile window, by the person.
     profile: bool,
     digest: [u8; 32],
+    tab: Option<String>,
     revoked: watch::Sender<bool>,
     /// Wall-clock times: a Mac's monotonic clock stops while it sleeps,
     /// and "this time" counts the hours the person lived through.
@@ -122,6 +139,7 @@ impl Issued {
             scope,
             profile,
             digest,
+            tab: None,
             revoked: watch::channel(false).0,
             issued_at: now,
             held: 0,
@@ -251,7 +269,7 @@ impl Pairing {
         let ended: Vec<String> = st
             .grants
             .iter()
-            .filter(|(_, g)| !g.profile)
+            .filter(|(_, g)| !g.profile && g.tab.is_none())
             .map(|(id, _)| id.clone())
             .collect();
         ended
@@ -514,6 +532,88 @@ impl Pairing {
         Ok(recorded)
     }
 
+    pub(crate) fn tab_share_host(&self, host: u64) -> Vec<[u8; 32]> {
+        let mut st = self.state();
+        st.share_host = Some(host);
+        end_tab_shares(&mut st, None)
+    }
+
+    pub(crate) fn tab_share_host_gone(&self, host: u64) -> Vec<[u8; 32]> {
+        let mut st = self.state();
+        if st.share_host != Some(host) {
+            return Vec::new();
+        }
+        st.share_host = None;
+        end_tab_shares(&mut st, None)
+    }
+
+    pub(crate) fn share_tab(
+        &self,
+        scope: SharedTab,
+        digest: [u8; 32],
+        ttl: Duration,
+    ) -> Result<u64, ErrorBody> {
+        let mut st = self.state();
+        if st.share_host.is_none() {
+            return Err(body(
+                ErrorCode::Forbidden,
+                "tab sharing requires a live WebKit host",
+            ));
+        }
+        let tab = scope.root.as_str();
+        if st.grants.values().any(|g| g.tab.as_deref() == Some(tab)) {
+            return Err(body(ErrorCode::Busy, "this tab is already shared"));
+        }
+        st.shares
+            .retain(|_, share| share.scope.root != tab && share.live());
+        let expires = SystemTime::now() + ttl;
+        let expires_at = expires
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        st.shares.insert(
+            digest,
+            Share {
+                scope,
+                deadline: Instant::now() + ttl,
+                expires,
+            },
+        );
+        Ok(expires_at)
+    }
+
+    pub(crate) fn has_live_share(&self, digest: &[u8; 32]) -> bool {
+        self.state().shares.get(digest).is_some_and(Share::live)
+    }
+
+    /// Consumes the approval and records the grant under the same lock as
+    /// a replacement, stop, tab close, or host disconnect.
+    pub(crate) fn claim_tab(
+        &self,
+        digest: &[u8; 32],
+        mint: impl FnOnce() -> Approval,
+    ) -> Option<(SharedTab, Approval)> {
+        let mut st = self.state();
+        let share = st.shares.remove(digest)?;
+        if !share.live() {
+            return None;
+        }
+        let approval = mint();
+        let who = Requester {
+            name: "Shared tab agent".into(),
+            project: None,
+            own_space: false,
+            role: JoinRole::Tab,
+        };
+        let mut issued = Issued::new(&st.grants, who, None, false, approval.digest);
+        issued.tab = Some(share.scope.root.clone());
+        st.grants.insert(approval.grant.clone(), issued);
+        Some((share.scope, approval))
+    }
+
+    pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
+        end_tab_shares(&mut self.state(), Some(tab))
+    }
+
     /// A connection holding grant `id`, with a receiver that turns true
     /// when the grant ends; `None` once it has.
     /// A "this time" grant past its end counts as ended even before its
@@ -532,7 +632,8 @@ impl Pairing {
             agent: JournalAgent {
                 grant: id.to_owned(),
                 name: issued.who.name.clone(),
-                role: (issued.who.role == JoinRole::App).then_some(JoinRole::App),
+                role: matches!(issued.who.role, JoinRole::App | JoinRole::Tab)
+                    .then_some(issued.who.role),
             },
             revoked: issued.revoked.subscribe(),
         })
@@ -611,6 +712,7 @@ impl Pairing {
                 own_space: false,
                 mark: Some(g.mark.clone()),
                 role: g.who.role,
+                tab: g.tab.clone(),
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));
@@ -659,6 +761,22 @@ impl Pairing {
             })
             .collect())
     }
+}
+
+fn end_tab_shares(st: &mut State, tab: Option<&str>) -> Vec<[u8; 32]> {
+    let matches = |root: &str| tab.is_none_or(|tab| tab == root);
+    st.shares.retain(|_, share| !matches(&share.scope.root));
+    let mut ended = Vec::new();
+    st.grants.retain(|_, grant| {
+        if grant.tab.as_deref().is_some_and(matches) {
+            grant.revoked.send_replace(true);
+            ended.push(grant.digest);
+            false
+        } else {
+            true
+        }
+    });
+    ended
 }
 
 /// Counts a host subscriber for as long as it lives. When the last one
@@ -768,6 +886,7 @@ fn check_request(who: &Requester) -> Result<(), ErrorBody> {
                 "only the owner issues app grants",
             ));
         }
+        JoinRole::Tab => return Err(body(ErrorCode::BadRequest, "claim a code to join a tab")),
         JoinRole::Unknown => return Err(body(ErrorCode::BadRequest, "unknown join role")),
     }
     let Some(project) = &who.project else {

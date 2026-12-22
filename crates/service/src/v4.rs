@@ -204,7 +204,8 @@ impl<'a, E: Engine> Connection<'a, E> {
 
         match (&op, grant, &action) {
             (Op::Subscribe | Op::NoteClaims { .. }, Grant::Workspace(w, access), None)
-                if service.caps(w).contains(&Capability::Events) =>
+                if service.caps(w).contains(&Capability::Events)
+                    && (matches!(op, Op::Subscribe) || grant.tab_scope().is_none()) =>
             {
                 if !self.stream_room() {
                     return self.refuse(id, stream_limit());
@@ -236,7 +237,7 @@ impl<'a, E: Engine> Connection<'a, E> {
                     output.reliable(response(id, Outcome::Ok(Reply::Done), identity)?)?;
                     self.start(id, Kind::Stream, async move {
                         let _listening = listening;
-                        subscription(id, host, events, output).await?;
+                        subscription(id, grant.event_view(), events, output).await?;
                         Ok(Finished::End(None))
                     });
                 }
@@ -428,9 +429,12 @@ enum Lane {
 
 impl Lane {
     fn for_op<C>(grant: &Grant<C>, op: &mut Op) -> Option<Self> {
-        // A stop or dialog answer may be what lets the running call return.
+        // These requests must run while another call on the tab is pending.
         let session = match op {
-            Op::Stop { .. } | Op::AnswerDialog { .. } | Op::WatchedDialog { .. } => return None,
+            Op::Stop { .. }
+            | Op::StopSharing { .. }
+            | Op::AnswerDialog { .. }
+            | Op::WatchedDialog { .. } => return None,
             Op::WatchClip { session, .. } if grant.can_watch(session) => return Some(Self::Clip),
             Op::Drive { session, .. }
             | Op::DriveEnd { session, .. }
@@ -510,16 +514,18 @@ impl Drop for ClaimScope<'_> {
 
 async fn subscription(
     id: u64,
-    host: bool,
+    view: EventView<'_>,
     mut events: broadcast::Receiver<Recorded>,
     output: &Output,
 ) -> io::Result<()> {
     let mut space = output.space.subscribe();
     loop {
         let missed = match events.recv().await {
-            Ok(record) if !visible_event(host, &record.event) => continue,
             Ok(record) => {
-                if output.subscription(event_packet(id, record.event)?) {
+                let Some(event) = view.filter(record.event) else {
+                    continue;
+                };
+                if output.subscription(event_packet(id, event)?) {
                     continue;
                 }
                 1
@@ -530,12 +536,7 @@ async fn subscription(
         // While output is full the bounded broadcast cursor tracks any
         // further drops. The marker must go before this stream's next event.
         loop {
-            if output.subscription(event_packet(
-                id,
-                Event::Lagged {
-                    missed: Some(missed),
-                },
-            )?) {
+            if output.subscription(event_packet(id, view.lagged(missed))?) {
                 break;
             }
             let _ = space.changed().await;
@@ -805,6 +806,41 @@ fn overloaded() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let view = EventView {
+            host: false,
+            tab: Some(TabScope {
+                share: &share,
+                tabs: &tabs,
+            }),
+        };
+        let (sender, events) = broadcast::channel(1);
+        let event = Recorded {
+            event: Event::TabClosed {
+                tab: "other".into(),
+            },
+            exit: None,
+        };
+        assert!(sender.send(event.clone()).is_ok());
+        assert!(sender.send(event).is_ok());
+        drop(sender);
+
+        let output = Output::default();
+        subscription(1, view, events, &output).await.unwrap();
+        let message: Message = serde_json::from_slice(&output.pop().unwrap().line).unwrap();
+        assert_eq!(
+            message,
+            Message::Event {
+                stream_id: 1,
+                event: Event::Lagged { missed: None },
+            }
+        );
+        assert!(output.pop().is_none());
+    }
 
     #[test]
     fn reliable_queue_bounds_count_and_bytes() {

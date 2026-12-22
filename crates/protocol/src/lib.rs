@@ -1528,6 +1528,11 @@ pub enum Role {
     App {
         workspace: String,
     },
+    /// An agent admitted to one shared tab and its descendants.
+    Tab {
+        workspace: String,
+        tab: String,
+    },
     /// A connection that sent [`ClientMessage::Pair`].
     Pairing,
     #[serde(other)]
@@ -2352,6 +2357,18 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
         role: JoinRole,
     },
+    /// Host only: creates a single-use code for a tab in its window.
+    ShareTab {
+        tab: String,
+    },
+    /// Pairing only: exchanges a live share code for a tab grant.
+    ClaimTab {
+        code: SecretValue,
+    },
+    /// Host only: cancels the tab's code and revokes its grant.
+    StopSharing {
+        tab: String,
+    },
     /// Host only: lets agents ask to join this workspace under `title` (the
     /// shell window's), or stops that when absent. It lasts as long as this
     /// connection; while it is closed, pending requests end `host_gone`.
@@ -2949,6 +2966,9 @@ pub struct GrantEntry {
     pub mark: Option<AgentMark>,
     #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
     pub role: JoinRole,
+    /// The shared tab, for a tab grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
 }
 
 /// How a joined agent looks to the person. The service assigns it when the
@@ -2998,6 +3018,8 @@ pub enum JoinRole {
     Feature,
     /// An app that watches and drives the workspace it was issued for.
     App,
+    /// An agent that claimed a shared tab.
+    Tab,
     #[serde(other)]
     Unknown,
 }
@@ -4177,6 +4199,11 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// A single-use code and its expiry in Unix milliseconds.
+    TabShared {
+        code: SecretValue,
+        expires_at: u64,
+    },
     /// Answers [`Op::WorkspaceCapabilities`].
     WorkspaceCapabilities(WorkspaceCapabilities),
     ClipTarget {
@@ -5298,6 +5325,8 @@ pub struct ErrorBody {
 pub enum ErrorCode {
     /// Missing, unknown or wrong-kind token, or a request before `hello`.
     Unauthorized,
+    /// A tab share code is unknown, used, expired or no longer valid.
+    InvalidCode,
     /// The token is valid but its role may not run this operation.
     Forbidden,
     /// Unsupported protocol version or a malformed message.
