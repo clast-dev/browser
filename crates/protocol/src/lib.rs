@@ -1267,6 +1267,9 @@ pub enum Event {
         /// It asks for its project's own space instead of this window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own_space: bool,
+        /// Who asks: name it when asking the person.
+        #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
+        role: JoinRole,
     },
     /// Host subscribers only: a join request ended.
     JoinEnded {
@@ -1502,7 +1505,8 @@ pub enum Notice {
 /// open pages. A workspace token, or a grant a person approved, reaches
 /// exactly one workspace as an agent. A host token reaches the same
 /// workspace for the person: only it can attach as the workspace's host,
-/// take a tab over, and admit or revoke agents.
+/// take a tab over, and admit or revoke agents. A feature's grant reaches
+/// one workspace's tabs as the feature ([`JoinRole::Feature`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Role {
@@ -1511,6 +1515,9 @@ pub enum Role {
         workspace: String,
     },
     Host {
+        workspace: String,
+    },
+    Feature {
         workspace: String,
     },
     /// A connection that sent [`ClientMessage::Pair`].
@@ -2318,6 +2325,10 @@ pub enum Op {
     /// that asks the person; the reply names the space. It needs a
     /// `project`, and a service that reaches no Mac app answers
     /// [`ErrorCode::Unsupported`].
+    ///
+    /// A [`JoinRole::Feature`] always asks the person, whatever
+    /// `sessions.auto_allow_join` or an "always for this project" approval
+    /// says, and cannot ask for its own space.
     RequestJoin {
         workspace: String,
         name: String,
@@ -2327,6 +2338,8 @@ pub enum Op {
         project: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own_space: bool,
+        #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
+        role: JoinRole,
     },
     /// Host only: lets agents ask to join this workspace under `title` (the
     /// shell window's), or stops that when absent. It lasts as long as this
@@ -2355,6 +2368,11 @@ pub enum Op {
         /// what the agent asked for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         own_space: Option<bool>,
+        /// The role the person approved, as the request named it: approving
+        /// a [`JoinRole::Feature`] request needs it, so a host that shows
+        /// every request as an agent's cannot let a feature in.
+        #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
+        role: JoinRole,
     },
     /// Host only: the grants the person approved that are still valid.
     ListGrants,
@@ -2894,6 +2912,8 @@ pub struct GrantEntry {
     /// space, and from a service that assigns none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<AgentMark>,
+    #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
+    pub role: JoinRole,
 }
 
 /// How a joined agent looks to the person. The service assigns it when the
@@ -2929,6 +2949,26 @@ pub enum JoinScope {
     Project,
     #[serde(other)]
     Unknown,
+}
+
+/// Who asks to join ([`Op::RequestJoin`]), and so what its grant reaches.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinRole {
+    /// An agent: its grant connects as [`Role::Workspace`].
+    #[default]
+    Agent,
+    /// A feature, a program of its own such as a bug reporter that works
+    /// with the agent's tabs: its grant connects as [`Role::Feature`].
+    Feature,
+    #[serde(other)]
+    Unknown,
+}
+
+impl JoinRole {
+    pub fn is_agent(&self) -> bool {
+        *self == JoinRole::Agent
+    }
 }
 
 /// Why a join request ended ([`Event::JoinEnded`]).
@@ -4158,6 +4198,10 @@ pub enum Reply {
         /// would let the agent into the window instead.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own_spaces: bool,
+        /// The service knows [`JoinRole::Feature`]; an older one would
+        /// admit a feature as an agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        features: bool,
     },
     /// The person approved: connect with `token`, which works until the
     /// grant is revoked or the workspace ends.
@@ -6174,6 +6218,7 @@ mod tests {
             name: "agent".into(),
             project: None,
             own_space: false,
+            role: JoinRole::Agent,
         };
         let line = serde_json::to_string(&join).unwrap();
         assert_eq!(
@@ -6186,11 +6231,37 @@ mod tests {
             name: "agent".into(),
             project: Some("/p".into()),
             own_space: true,
+            role: JoinRole::Agent,
         };
         let line = serde_json::to_string(&own).unwrap();
         assert_eq!(
             line,
             r#"{"op":"request_join","workspace":"w1","name":"agent","project":"/p","own_space":true}"#
+        );
+        // #528: a feature names its role; an older peer's role is unknown.
+        let feature = Op::RequestJoin {
+            workspace: "w1".into(),
+            name: "reporter".into(),
+            project: None,
+            own_space: false,
+            role: JoinRole::Feature,
+        };
+        let line = serde_json::to_string(&feature).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"request_join","workspace":"w1","name":"reporter","role":"feature"}"#
+        );
+        let newer: JoinRole = serde_json::from_str(r#""someday""#).unwrap();
+        assert_eq!(newer, JoinRole::Unknown);
+        let welcome = ServerMessage::Welcome {
+            role: Role::Feature {
+                workspace: "w1".into(),
+            },
+        };
+        let line = serde_json::to_string(&welcome).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"welcome","role":{"kind":"feature","workspace":"w1"}}"#
         );
         // #105: scopes, projects and profile windows are optional on the
         // wire, so older peers keep decoding each other.
@@ -6199,6 +6270,7 @@ mod tests {
             allow: true,
             scope: Some(JoinScope::ThisTime),
             own_space: None,
+            role: JoinRole::Agent,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(

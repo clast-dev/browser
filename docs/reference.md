@@ -352,7 +352,7 @@ Every workspace is a session. `list_sessions` (owner only) shows each one's
 id, created time, last agent call, connected agents, open tabs, `state` and
 provenance: `mcp_auto` for a workspace the MCP server made itself because no
 token was configured, else `explicit`. Connected agents are open connections
-holding the agent token or a join grant; the person's app does not count.
+holding the agent token or an agent's join grant; the person's app and features do not count.
 
 ```sh
 clast-browser sessions list             # id state provenance agents tabs created last_call glyph color worktree branch needs
@@ -2501,6 +2501,43 @@ token and survives reconnects until revoked, unless its scope ends it first:
 `own_space`. Revoking one cuts its agents off and leaves the space.
 
 "This time" counts wall-clock time, including while the Mac sleeps.
+
+#### A feature in an agent's workspace
+
+A feature is a program of its own, such as a bug reporter, that works with
+the tabs of an agent's workspace. It asks to join like an agent, with
+`request_join{workspace, name, role: "feature"}` (SDK:
+`Client::request_feature_join`), and its grant connects with the role
+`feature`. The person is always asked: neither `sessions.auto_allow_join`
+nor an "always for this project" approval admits a feature, a feature
+cannot be approved "always" (`bad_request`), and it never gets an own
+space. The window's prompt and the menu bar name it "The feature …", and
+**Manage Approved Agents** lists it with "Feature". `join_requested` and
+`list_grants` carry `role: "feature"`; the field is absent for an agent. The
+host approves a feature with `answer_join{request, allow: true, role:
+"feature"}` (SDK: `Client::allow_join_in` with `JoinRole::Feature`): an approval that does not
+name the request's role is `bad_request`, so an older app that shows every
+request as an agent's cannot let a feature in. A service that knows features
+says `features: true` in `list_joinable`; an older one would admit a feature
+as an agent, so the SDK checks first and answers `unsupported`.
+
+Revoking a feature's grant closes its connections and event streams, and a
+reconnect with its token is `unauthorized`; the workspace's agents keep
+working. The roles only limit mistakes. They do not protect against a
+malicious program running as the same user, which can read the owner token.
+
+| Operation | Owner | Host | Agent | Feature |
+| --- | --- | --- | --- | --- |
+| Create workspaces, list sessions, settings, history | yes | - | - | - |
+| Tabs: open, read, act, list, subscribe | - | yes | yes | yes |
+| Take a tab over, record a clip | - | yes | - | - |
+| Make joinable, answer joins, list and revoke grants | - | yes | - | - |
+| Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - |
+| Fill a saved login (`fill_login`) | - | - | approved grant only | - |
+
+The agent column covers the workspace token, a resumed token and an
+approved grant. A pairing connection only lists joinable workspaces, opens
+the browser and asks to join.
 
 A window on the person's profile advertises with
 `set_joinable{title, profile: true}` (SDK: `Client::set_profile_joinable`).

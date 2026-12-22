@@ -388,7 +388,9 @@ async fn drive(
             return Ok(None);
         }
         let workspace = match session.requests.role() {
-            Role::Workspace { workspace } | Role::Host { workspace } => Some(workspace.clone()),
+            Role::Workspace { workspace }
+            | Role::Host { workspace }
+            | Role::Feature { workspace } => Some(workspace.clone()),
             Role::Owner | Role::Pairing => None,
         };
         if updates
@@ -605,8 +607,8 @@ async fn drive(
                         }
                     }
                     match event {
-                        SessionEvent::Browser(Event::JoinRequested { request, name, project, own_space }) => {
-                            Update::Pairing(PairingUpdate::Requested { request, name, project, own_space })
+                        SessionEvent::Browser(Event::JoinRequested { request, name, project, own_space, role }) => {
+                            Update::Pairing(PairingUpdate::Requested { request, name, project, own_space, role })
                         }
                         SessionEvent::Browser(Event::JoinEnded { request, .. }) => {
                             Update::Pairing(PairingUpdate::Ended(request))
@@ -4299,6 +4301,7 @@ mod tests {
                         name: "MCP agent".into(),
                         project: None,
                         own_space: false,
+                        role: Default::default(),
                     }),
                     window,
                     cx,
@@ -4317,6 +4320,7 @@ mod tests {
                 allow: true,
                 scope: None,
                 own_space: false,
+                ..
             }))
         ));
         cx.update(|window, cx| {
@@ -4661,6 +4665,7 @@ mod tests {
                     name: "MCP agent".into(),
                     project: Some("/work/app".into()),
                     own_space: false,
+                    role: Default::default(),
                 };
                 shell.update(Update::Pairing(requested), window, cx);
             });
@@ -4687,6 +4692,7 @@ mod tests {
                 allow: true,
                 scope: Some(JoinScope::Project),
                 own_space,
+                ..
             })) if own_space == offered
         ));
     }

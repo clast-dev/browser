@@ -51,7 +51,7 @@ pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
-    GrantEntry, JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
+    GrantEntry, JoinEnd, JoinRole, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
     MAX_EXTRACT_BYTES, MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer,
     NoteCapture, NoteCaptureTarget, NoteImage, NoteMarkers, NoteRound, NoteStatus, Notice,
     Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState, Snapshot, SnapshotScope,
@@ -356,6 +356,8 @@ pub struct JoinableList {
     pub workspaces: Vec<Joinable>,
     /// Whether the service knows [`Client::request_own_space`].
     pub own_spaces: bool,
+    /// Whether the service knows [`Client::request_feature_join`].
+    pub features: bool,
 }
 
 /// What [`Client::request_site_signin`] copied: `copied` cookies the
@@ -951,10 +953,12 @@ impl Client {
                 host_connected,
                 workspaces,
                 own_spaces,
+                features,
             } => Ok(JoinableList {
                 host_connected,
                 workspaces,
                 own_spaces,
+                features,
             }),
             other => Err(unexpected(other)),
         }
@@ -982,7 +986,29 @@ impl Client {
         name: &str,
         project: Option<&str>,
     ) -> Result<JoinGrant> {
-        self.join(workspace, name, project, false).await
+        self.join(workspace, name, project, false, JoinRole::Agent)
+            .await
+    }
+
+    /// Pairing only: asks the person to let the feature `name`, a program
+    /// that works with the agent's tabs, join `workspace`. Its grant
+    /// connects as [`Role::Feature`] and sees the same tab ids as the
+    /// workspace's agents. The person is always asked, also when agents
+    /// join without asking. A service too old to know features would
+    /// admit it as an agent, so it is not asked: [`ErrorCode::Unsupported`].
+    pub async fn request_feature_join(&mut self, workspace: &str, name: &str) -> Result<JoinGrant> {
+        match self.list_joinable().await {
+            Ok(list) if list.features => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Unsupported,
+                    message: "the running browser service is too old to let a feature join".into(),
+                }));
+            }
+        }
+        self.join(workspace, name, None, false, JoinRole::Feature)
+            .await
     }
 
     /// Pairing only: asks, through the window `workspace`, for `project`'s
@@ -999,7 +1025,8 @@ impl Client {
         project: &str,
     ) -> Result<JoinGrant> {
         self.knows_own_spaces().await?;
-        self.join(workspace, name, Some(project), true).await
+        self.join(workspace, name, Some(project), true, JoinRole::Agent)
+            .await
     }
 
     /// Fails with [`ErrorCode::Unsupported`] on a service that would ignore
@@ -1022,12 +1049,14 @@ impl Client {
         name: &str,
         project: Option<&str>,
         own_space: bool,
+        role: JoinRole,
     ) -> Result<JoinGrant> {
         let op = Op::RequestJoin {
             workspace: workspace.to_owned(),
             name: name.to_owned(),
             project: project.map(str::to_owned),
             own_space,
+            role,
         };
         match self.request(op).await? {
             Reply::Joined {
@@ -1092,6 +1121,7 @@ impl Client {
             allow,
             scope: None,
             own_space: None,
+            role: JoinRole::Agent,
         })
         .await
     }
@@ -1104,6 +1134,7 @@ impl Client {
             allow: true,
             scope: Some(scope),
             own_space: None,
+            role: JoinRole::Agent,
         })
         .await
     }
@@ -1113,11 +1144,17 @@ impl Client {
     /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
     /// too old to know spaces would let the agent into the window, so the
     /// request stays unanswered there: [`ErrorCode::Unsupported`].
+    ///
+    /// `role` must be the request's: the service refuses an approval that
+    /// names another, so only a host that showed the person a feature as a
+    /// feature can let it in. For a feature `own_space` must be false and
+    /// `scope` this time or none (until revoked); the service refuses others.
     pub async fn allow_join_in(
         &mut self,
         request: u64,
         scope: Option<JoinScope>,
         own_space: bool,
+        role: JoinRole,
     ) -> Result<()> {
         if own_space {
             self.knows_own_spaces().await?;
@@ -1127,6 +1164,7 @@ impl Client {
             allow: true,
             scope,
             own_space: Some(own_space),
+            role,
         })
         .await
     }
@@ -3525,6 +3563,7 @@ mod tests {
                         host_connected: true,
                         workspaces: vec![],
                         own_spaces: false,
+                        features: false,
                     }),
                     identity: None,
                     close_reason: None,
@@ -3539,10 +3578,16 @@ mod tests {
         let refused = client.request_own_space("w1", "agent", "/a").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // Nor does the person's window put an agent in one there.
-        let refused = client.allow_join_in(1, None, true).await;
+        let refused = client.allow_join_in(1, None, true, JoinRole::Agent).await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        // #528: it would admit a feature as an agent, so none asks either.
+        let refused = client.request_feature_join("w1", "reporter").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         drop(client);
-        assert_eq!(asked.await.unwrap(), ["list_joinable", "list_joinable"]);
+        assert_eq!(
+            asked.await.unwrap(),
+            ["list_joinable", "list_joinable", "list_joinable"]
+        );
     }
 
     /// #820: only a regular file is read, and never past the limit.

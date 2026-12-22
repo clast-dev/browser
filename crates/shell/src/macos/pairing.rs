@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinScope, LoginField, Result, SigninEntry,
-    SigninKind, SigninScope,
+    Client, Endpoint, Error, ErrorCode, GrantEntry, JoinRole, JoinScope, LoginField, Result,
+    SigninEntry, SigninKind, SigninScope,
 };
 use gpui::{AnyElement, App, Context, Div, SharedString, Window, div, prelude::*};
 use gpui_component::{
@@ -30,6 +30,8 @@ pub(super) enum PairingCommand {
         scope: Option<JoinScope>,
         /// The project's own space, not this window.
         own_space: bool,
+        /// The role the prompt showed: a feature's approval names it.
+        role: JoinRole,
     },
     ListGrants,
     Revoke(String),
@@ -60,10 +62,12 @@ impl PairingCommand {
                 allow,
                 scope,
                 own_space,
+                role,
             } => {
-                let answered = match allow {
-                    true => client.allow_join_in(request, scope, own_space).await,
-                    false => client.answer_join(request, false).await,
+                let answered = if allow {
+                    client.allow_join_in(request, scope, own_space, role).await
+                } else {
+                    client.answer_join(request, false).await
                 };
                 match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {
@@ -122,6 +126,7 @@ pub(super) enum PairingUpdate {
         name: String,
         project: Option<String>,
         own_space: bool,
+        role: JoinRole,
     },
     Ended(u64),
     AnswerFailed {
@@ -156,10 +161,27 @@ struct Request {
     /// Where an approval puts the agent: its project's own space, or this
     /// window. What it asked for until the person picks.
     own_space: bool,
+    role: JoinRole,
     answering: bool,
     /// The question asked outside the window too, where the person does not
     /// see its prompt: for the place the agent asked for.
     outside: Option<bool>,
+}
+
+impl Request {
+    /// Who asks, as the person reads it: a feature says it is one.
+    fn asker(&self) -> String {
+        match self.role {
+            JoinRole::Feature => format!("The feature {}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// An agent's request may be approved "always" or for its own space; a
+    /// feature's never is.
+    fn offers_project(&self) -> bool {
+        self.project.is_some() && self.role.is_agent()
+    }
 }
 
 #[derive(Default)]
@@ -187,11 +209,13 @@ impl PairingUi {
                 name,
                 project,
                 own_space,
+                role,
             } => self.pending.push_back(Request {
                 id: request,
                 name,
                 project,
                 own_space,
+                role,
                 answering: false,
                 outside: None,
             }),
@@ -247,7 +271,7 @@ impl PairingUi {
                 Some(Alert::join(
                     workspace.to_owned(),
                     join,
-                    &request.name,
+                    &request.asker(),
                     project,
                 ))
             })
@@ -338,6 +362,7 @@ impl Shell {
             allow,
             scope,
             own_space: self.pairing.pending[at].own_space,
+            role: self.pairing.pending[at].role,
         };
         if self.send(answer, cx) {
             self.pairing.pending[at].answering = true;
@@ -387,7 +412,7 @@ impl Shell {
     pub(super) fn pick_space(&mut self, request: u64, own_space: bool, cx: &mut Context<Self>) {
         if let Some(current) = self.pairing.pending.front_mut()
             && current.id == request
-            && current.project.is_some()
+            && current.offers_project()
         {
             current.own_space = own_space;
             cx.notify();
@@ -432,7 +457,7 @@ impl Shell {
         };
         // A space belongs to a project and keeps its logins only where a
         // profile does: otherwise there is no choice.
-        let places = (joining.project.is_some() && super::profile::available()).then(|| {
+        let places = (joining.offers_project() && super::profile::available()).then(|| {
             div()
                 .flex()
                 .items_center()
@@ -455,14 +480,14 @@ impl Shell {
         });
         let bar = prompt_bar(
             cx,
-            format!("{} wants to use this browser", joining.name),
+            format!("{} wants to use this browser", joining.asker()),
             joining.project.clone(),
             "join-project",
         )
         .when(places.is_some(), |bar| bar.border_b_0());
         let bar = bar
             .child(button("deny-join", "Deny", false, None))
-            .when(joining.project.is_some(), |prompt| {
+            .when(joining.offers_project(), |prompt| {
                 prompt.child(
                     div()
                         .flex_shrink_0()
@@ -854,6 +879,8 @@ fn grant_lasts(entry: &GrantEntry) -> String {
     };
     if entry.own_space {
         format!("{lasts} · Own space")
+    } else if entry.role == JoinRole::Feature {
+        format!("{lasts} · Feature")
     } else {
         lasts
     }
@@ -895,6 +922,7 @@ mod tests {
             name: "agent".into(),
             project: None,
             own_space: false,
+            role: JoinRole::Agent,
         });
         ui.pending[0].answering = true;
         let shown = ui.update(PairingUpdate::AnswerFailed {
@@ -934,6 +962,7 @@ mod tests {
             project: project.map(str::to_owned),
             own_space: false,
             mark: None,
+            role: JoinRole::Agent,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -952,6 +981,44 @@ mod tests {
         assert_eq!(allow_label(true), "Allow this time");
     }
 
+    /// #528: the person sees that a feature asks, and is offered neither
+    /// "always for this project" nor a space for it.
+    #[test]
+    fn a_feature_request_names_its_role() {
+        let mut ui = PairingUi::default();
+        for (request, role) in [(1, JoinRole::Agent), (2, JoinRole::Feature)] {
+            ui.update(PairingUpdate::Requested {
+                request,
+                name: "Bug reporter".into(),
+                project: Some("/work/app".into()),
+                own_space: false,
+                role,
+            });
+        }
+        let (agent, feature) = (&ui.pending[0], &ui.pending[1]);
+        assert_eq!(agent.asker(), "Bug reporter");
+        assert!(agent.offers_project());
+        assert_eq!(feature.asker(), "The feature Bug reporter");
+        assert!(!feature.offers_project());
+        ui.pending.iter_mut().for_each(|r| r.outside = Some(false));
+        let alerts = ui.asked_outside("w1");
+        assert_eq!(
+            alerts[1].text,
+            "The feature Bug reporter wants to use this browser"
+        );
+
+        let entry = GrantEntry {
+            grant: "g1".into(),
+            name: "Bug reporter".into(),
+            scope: None,
+            project: None,
+            own_space: false,
+            mark: None,
+            role: JoinRole::Feature,
+        };
+        assert_eq!(grant_lasts(&entry), "Until revoked · Feature");
+    }
+
     #[test]
     fn reopening_the_agent_list_waits_for_fresh_grants() {
         let mut ui = PairingUi::default();
@@ -962,6 +1029,7 @@ mod tests {
             project: None,
             own_space: false,
             mark: None,
+            role: JoinRole::Agent,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

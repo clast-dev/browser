@@ -356,6 +356,7 @@ impl ShownWorkspace {
                 name,
                 project,
                 own_space,
+                ..
             } => {
                 assert_eq!(own_space, own);
                 assert_eq!(name, "test", "MCP clientInfo names the requester");

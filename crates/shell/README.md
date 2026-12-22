@@ -19,6 +19,11 @@ approval for 2 minutes, or 24 hours at most. **Always for this project**,
 offered when the agent reported a project, also lets that project's later
 agents join this window with only the notice.
 
+A feature, a program of its own that works with the agents' tabs such as a
+bug reporter, always asks, whatever the setting says. The prompt names it
+"The feature …" and offers neither **Always for this project** nor its own
+space.
+
 **File → Manage Approved Agents** lists the grants for this window, with how
 long each lasts, and lets you revoke them. Revoking one "always" grant ends
 that project's approval. **File → Copy Workspace Token** is available for
