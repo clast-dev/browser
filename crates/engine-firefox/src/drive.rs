@@ -18,6 +18,11 @@ const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
 const FRAME_WITHIN: Duration = Duration::from_millis(250);
+/// How long a document armed for an input gets to see it and to hand over the
+/// popup it kept closed. It answered the arming, so it is not stuck, but a
+/// loaded machine can take longer than [`FRAME_WITHIN`]; a [`popup::TAKE`]
+/// cut short still runs there and loses the popup.
+const ARMED_WITHIN: Duration = Duration::from_secs(2);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
@@ -681,11 +686,11 @@ impl FirefoxContext {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };
-            let _ = tokio::time::timeout(FRAME_WITHIN, reached).await;
+            let _ = tokio::time::timeout(ARMED_WITHIN, reached).await;
         }
         for (document, place) in armed {
             let taken = self.read(&document, popup::TAKE);
-            let taken = tokio::time::timeout(FRAME_WITHIN, taken).await;
+            let taken = tokio::time::timeout(ARMED_WITHIN, taken).await;
             if let Ok(Ok(taken)) = taken
                 && let Some(popup) = popup::parse(&taken, place)
             {
