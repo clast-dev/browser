@@ -52,6 +52,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
+pub use clast_browser_protocol::{Capability, Op, Reply, WorkspaceCapabilities};
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
@@ -77,7 +78,6 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
-pub use clast_browser_protocol::{Op, Reply};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{exe_build, older_build};
 use v4::MuxStream;
@@ -1283,6 +1283,26 @@ impl Client {
                 can_go_back,
                 can_go_forward,
             }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Ask which capabilities the caller's workspace supports.
+    pub async fn workspace_capabilities(&mut self) -> Result<WorkspaceCapabilities> {
+        self.request_capabilities(None).await
+    }
+
+    /// Ask which capabilities a named session supports. Owner only.
+    pub async fn session_capabilities(&mut self, session: &str) -> Result<WorkspaceCapabilities> {
+        self.request_capabilities(Some(session.to_owned())).await
+    }
+
+    async fn request_capabilities(
+        &mut self,
+        session: Option<String>,
+    ) -> Result<WorkspaceCapabilities> {
+        match self.request(Op::WorkspaceCapabilities { session }).await? {
+            Reply::WorkspaceCapabilities(caps) => Ok(caps),
             other => Err(unexpected(other)),
         }
     }

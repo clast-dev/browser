@@ -995,6 +995,7 @@ dependencies = [
 name = "clast-browser-engine"
 version = "0.1.0"
 dependencies = [
+ "clast-browser-protocol",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -1,12 +1,12 @@
 //! #608's dependency direction, checked on the workspace's real graph:
-//! `mcp, cli, bench, shell → sdk → protocol ← service → engine`. The backends
-//! depend on `engine`. Native views host WebKit and personal Chromium,
+//! `mcp, cli, bench, shell → sdk → protocol ← engine ← service`. The backends
+//! depend on `engine`, which uses the protocol's `Capability` type.
+//! Native views host WebKit and personal Chromium,
 //! and draw the agent cursor with `cursor`, which depends on none of them.
 //! The hosted backend (#676) also speaks the host messages of `protocol`: it
 //! forwards calls to an app, so those types are its interface.
-//! The engine side knows nothing about the socket protocol, the service or
-//! the SDK, and the SDK reaches the browser only through the protocol. Any of
-//! them, and the shell, may use `os`.
+//! The SDK reaches the browser only through the protocol. The service and
+//! the SDK may use `os`, as may the shell and browser backends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -17,7 +17,7 @@ use serde_json::Value;
 /// kind (normal, build and dev).
 const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
-    ("clast-browser-engine", &[]),
+    ("clast-browser-engine", &["clast-browser-protocol"]),
     // The operating system's parts (#515) know no other crate.
     ("clast-browser-os", &[]),
     ("clast-browser-movie", &["clast-browser-os"]),

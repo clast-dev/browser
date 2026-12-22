@@ -2,6 +2,7 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 
+use clast_browser_engine::{Engine, fake::DrivingEngine};
 use clast_browser_sdk::{
     Area, Client, Error, ErrorCode, Event, MultiplexClient, MultiplexReply, Op, Reply,
     Subscription, Watch,
@@ -57,6 +58,59 @@ async fn request(client: &MultiplexClient, op: Op) -> Reply {
         MultiplexReply::Reply(reply) => reply,
         other => panic!("expected a non-image reply, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn both_sdk_clients_query_workspace_capabilities() {
+    within(async {
+        let env = start().await;
+        let expected = DrivingEngine(env.log.clone()).capabilities();
+        let mut v3 = env.agent().await;
+        let v4 = connect(&env, &env.token).await;
+        assert_eq!(
+            v3.workspace_capabilities().await.unwrap().capabilities,
+            expected
+        );
+        assert_eq!(
+            v4.workspace_capabilities().await.unwrap().capabilities,
+            expected
+        );
+
+        let mut owner_v3 = env.owner().await;
+        let owner_v4 = connect(&env, &env.owner).await;
+        assert_eq!(
+            owner_v3
+                .session_capabilities(&env.session)
+                .await
+                .unwrap()
+                .capabilities,
+            expected
+        );
+        assert_eq!(
+            owner_v4
+                .session_capabilities(&env.session)
+                .await
+                .unwrap()
+                .capabilities,
+            expected
+        );
+        assert_eq!(
+            v4.session_capabilities(&env.session)
+                .await
+                .unwrap_err()
+                .code(),
+            Some(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            owner_v3
+                .session_capabilities("missing")
+                .await
+                .unwrap_err()
+                .code(),
+            Some(ErrorCode::UnknownSession)
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -448,6 +448,19 @@ async fn a_firefox_workspace_is_not_a_connected_shell() {
 }
 
 #[tokio::test]
+async fn firefox_workspace_reports_its_declared_capabilities() {
+    use clast_browser_sdk::Capability;
+
+    let service = Service::start().await;
+    let mut client = service.firefox_workspace().await;
+    let reply = client.workspace_capabilities().await.unwrap();
+    let mut expected = clast_browser_engine_firefox::CAPABILITIES.to_vec();
+    // The hosted context also owns these capabilities.
+    expected.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
+    assert_eq!(reply.capabilities, expected);
+}
+
+#[tokio::test]
 async fn an_operation_firefox_lacks_answers_unsupported() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;

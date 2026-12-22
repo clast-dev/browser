@@ -49,7 +49,7 @@ use clast_browser_protocol::{
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
 };
-use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer};
+use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer, WorkspaceCapabilities};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
@@ -2972,6 +2972,18 @@ impl<E: Engine> Service<E> {
                 };
                 return (reply, None);
             }
+            (
+                Grant::Owner,
+                Op::WorkspaceCapabilities {
+                    session: Some(session),
+                },
+            ) => {
+                let reply = self
+                    .find_session(&session)
+                    .await
+                    .and_then(|entry| self.workspace_capabilities(&entry));
+                return (reply, None);
+            }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
@@ -3158,6 +3170,7 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(..),
                 Op::ListSessions
                 | Op::ListSessionTabs { .. }
+                | Op::WorkspaceCapabilities { session: Some(_) }
                 | Op::EndSession { .. }
                 | Op::CancelEnd { .. }
                 | Op::ReviveSession { .. }
@@ -3190,6 +3203,9 @@ impl<E: Engine> Service<E> {
             // close; they run nothing more.
             (Grant::Workspace(w, _), _) if w.session.is_closed() => {
                 return (Err(err(ErrorCode::Unauthorized, "invalid token")), None);
+            }
+            (Grant::Workspace(w, _), Op::WorkspaceCapabilities { session: None }) => {
+                return (self.workspace_capabilities(w), None);
             }
             (Grant::Workspace(_, Access::Host), Op::ListDevServers) => {
                 // The service listens only on a Unix socket. Leave out any
@@ -3858,6 +3874,7 @@ impl<E: Engine> Service<E> {
             | Op::Stats
             | Op::ListSessions
             | Op::ListSessionTabs { .. }
+            | Op::WorkspaceCapabilities { .. }
             | Op::Watch { .. }
             | Op::WatchClip { .. }
             | Op::AttachProfile
@@ -5557,13 +5574,32 @@ impl<E: Engine> Service<E> {
     /// host can have, so its calls answer `host_unavailable` rather than
     /// `unsupported`.
     fn caps(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Cow<'static, [Capability]> {
+        self.declared_capabilities(ws)
+            .unwrap_or(Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES))
+    }
+
+    fn declared_capabilities(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+    ) -> Option<Cow<'static, [Capability]>> {
         match &ws.hosted {
-            None => Cow::Borrowed(self.capabilities),
-            Some(h) => h.capabilities().map_or(
-                Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES),
-                Cow::Owned,
-            ),
+            None => Some(Cow::Borrowed(self.capabilities)),
+            Some(h) => h.capabilities().map(Cow::Owned),
         }
+    }
+
+    fn workspace_capabilities(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+    ) -> Result<Reply, ErrorBody> {
+        self.declared_capabilities(ws)
+            .map(|caps| Reply::WorkspaceCapabilities(WorkspaceCapabilities::new(caps.into_owned())))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::HostUnavailable,
+                    "workspace has no connected host",
+                )
+            })
     }
 
     /// How long a host gets to answer a call, and how long one that missed
@@ -8753,6 +8789,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
@@ -8860,6 +8897,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
@@ -8944,6 +8982,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile

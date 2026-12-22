@@ -13,9 +13,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+mod capability;
 pub mod settings;
 mod site_brief;
 pub mod v4;
+pub use capability::Capability;
 pub use site_brief::*;
 
 /// Bumped on any incompatible change to the messages below. Version 3 adds
@@ -1612,6 +1614,12 @@ pub enum Op {
     },
     /// The workspace's open tabs, in the order they were opened.
     ListTabs,
+    /// Ask which capabilities the workspace supports. Only the owner may
+    /// name a session. A hosted workspace needs a connected host.
+    WorkspaceCapabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
     /// How many of the workspace's tabs are loaded, against its cap.
     Usage,
     /// Closes the tab. Its id is never reused.
@@ -4052,6 +4060,8 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// Answers [`Op::WorkspaceCapabilities`].
+    WorkspaceCapabilities(WorkspaceCapabilities),
     ClipTarget {
         reference: String,
         revision: u64,
@@ -5141,6 +5151,18 @@ impl Untrusted {
             o = self.origin,
             t = self.text,
         )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct WorkspaceCapabilities {
+    pub capabilities: Vec<Capability>,
+}
+
+impl WorkspaceCapabilities {
+    pub fn new(capabilities: Vec<Capability>) -> Self {
+        Self { capabilities }
     }
 }
 
