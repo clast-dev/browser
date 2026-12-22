@@ -14,8 +14,8 @@ pub enum Prefix {
     Search(Arc<Fields>),
 }
 
-pub(crate) const LIST_TITLE: &str = "Address bar prefixes";
-pub(crate) const LIST_HINT: &str = "Choose an engine for a new tab or search Settings.";
+pub const LIST_TITLE: &str = "Address bar prefixes";
+pub const LIST_HINT: &str = "Choose an engine for a new tab or search Settings.";
 
 impl Prefix {
     /// The prefixes everyone has.

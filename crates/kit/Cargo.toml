@@ -1,0 +1,26 @@
+[package]
+name = "clast-browser-kit"
+description = "UI-free browser chrome logic: page input, address bar and saved logins, built on the SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# `tests/dependencies.rs` keeps windowing and native UI crates out of here.
+[dependencies]
+clast-browser-import.workspace = true
+clast-browser-sdk.workspace = true
+roxmltree = "=0.21.3"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+url = "=2.5.9"
+
+[dev-dependencies]
+tempfile.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true

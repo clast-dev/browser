@@ -22,6 +22,7 @@ clast-browser-engine-firefox = { path = "crates/engine-firefox" }
 clast-browser-engine-hosted = { path = "crates/engine-hosted" }
 clast-browser-engine-webkit = { path = "crates/engine-webkit" }
 clast-browser-import = { path = "crates/import" }
+clast-browser-kit = { path = "crates/kit" }
 clast-browser-mcp = { path = "crates/mcp" }
 clast-browser-movie = { path = "crates/movie" }
 clast-browser-os = { path = "crates/os" }

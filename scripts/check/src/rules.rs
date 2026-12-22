@@ -164,7 +164,7 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
                 "shell" if source.starts_with("shell/watch_window") => NOT_MAC,
                 "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
                 "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
-                | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
+                | "import" | "kit" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
                 _ => MAC | LICENSES,
             };
             let manifest = if rest == ["Cargo.toml"] { LICENSES } else { 0 };
