@@ -1815,8 +1815,8 @@ requests. Events come in order, from the subscribe on:
   to load closes it again (`tab_closed`). A tab a page opened (a
   `target="_blank"` link or `window.open`) comes this way too, though its
   first page may have started loading already, so that page's navigation
-  events can be missing; `list_tabs` names the tab that opened it in
-  `opener`. In Chromium a page
+  events can be missing. In Chromium, `list_tabs` names the tab that opened
+  it in `opener`; other engines leave `opener` out for now. In Chromium a page
   opens a tab only from a click or key press, one per input; others are
   closed unlisted.
 - `tab_closed`.

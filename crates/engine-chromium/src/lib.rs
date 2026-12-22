@@ -3308,36 +3308,44 @@ impl Shared {
     }
 }
 
-/// How long adoption remembers a `Page.windowOpen` or a new popup
-/// ([`ChromiumContext::adopt_popups`]); the popup follows its open within
+/// How long adoption remembers a new popup until a scan decides on it
+/// ([`ChromiumContext::adopt_popups`]); the scan follows within
 /// milliseconds.
 const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 
-/// What [`ChromiumContext::adopt_popups`] heard, oldest first.
+/// The pause before [`ChromiumContext::adopt_popups`] scans again.
+const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
+
+/// What [`ChromiumContext::adopt_popups`] heard.
 #[derive(Default)]
 struct Opens {
-    /// Each `Page.windowOpen`: the opener's session, and whether a click or
-    /// key allowed it.
-    opens: Vec<(String, bool, Instant)>,
-    /// Each popup a page made, in the order the browser made them.
-    created: Vec<(String, Instant)>,
+    /// Whether a click or key allowed the last `Page.windowOpen`, until a
+    /// popup takes it.
+    open: Option<bool>,
+    /// Each popup a page made, with whether its open was allowed.
+    created: Vec<(String, bool, Instant)>,
 }
 
 impl Opens {
     /// Takes in `e`; true when it made a popup, which a scan decides on.
+    /// Chromium sends a popup's `Page.windowOpen` on the opener's session
+    /// right before its `Target.targetCreated`, so the popup takes the open
+    /// heard last; an open no popup followed is dropped with it.
     fn hear(&mut self, e: &cdp::Event) -> bool {
         match (e.method.as_str(), &e.session) {
-            ("Page.windowOpen", Some(session)) => {
-                let allowed = e.params["userGesture"] == true;
-                self.opens.push((session.clone(), allowed, Instant::now()));
+            ("Page.windowOpen", Some(_)) => {
+                self.open = Some(e.params["userGesture"] == true);
                 false
             }
             ("Target.targetCreated", None) => {
                 let info = &e.params["targetInfo"];
+                let open = self.open.take();
                 if info["openerId"].is_string()
                     && let Some(target) = info["targetId"].as_str()
                 {
-                    self.created.push((target.to_owned(), Instant::now()));
+                    let allowed = open.unwrap_or(false);
+                    self.created
+                        .push((target.to_owned(), allowed, Instant::now()));
                 }
                 true
             }
@@ -3345,29 +3353,16 @@ impl Opens {
         }
     }
 
+    /// Whether a click or key allowed popup `target`; false for one not
+    /// heard, such as after a lag.
+    fn allowed(&self, target: &str) -> bool {
+        (self.created.iter()).any(|(created, allowed, _)| created == target && *allowed)
+    }
+
     fn forget_old(&mut self) {
         let now = Instant::now();
-        self.opens
-            .retain(|(_, _, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
         self.created
-            .retain(|(_, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
-    }
-
-    /// Where `target` came in the order the browser made popups.
-    fn order(&self, target: &str) -> usize {
-        (self.created.iter())
-            .position(|(created, _)| created == target)
-            .unwrap_or(usize::MAX)
-    }
-
-    /// Whether the opener's next open, in the order the pages asked, was
-    /// allowed; it pairs with the next popup of that opener, so a popup
-    /// takes the allowance of its own open, not of another's.
-    fn allowed(&mut self, session: &str) -> bool {
-        match self.opens.iter().position(|(from, _, _)| from == session) {
-            Some(i) => self.opens.remove(i).1,
-            None => false,
-        }
+            .retain(|(_, _, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
     }
 }
 
@@ -3493,8 +3488,11 @@ impl ChromiumContext {
                 };
                 // Dropped before the next wait, so the context can go.
                 let live = ChromiumContext(shared);
-                // A failed scan is made up by the next.
-                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut opens).await {}
+                // A failed scan is made up by the next; a popup that may
+                // have come meanwhile, or failed to close, by another soon.
+                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut opens).await {
+                    tokio::time::sleep(POPUP_RESCAN_AFTER).await;
+                }
             }
         });
         Ok(())
@@ -3519,8 +3517,8 @@ impl ChromiumContext {
             .await
             .map_err(engine)?;
         // The pipe sent each listed popup's events before this reply: take
-        // the ones still queued, or a popup made during the scan would find
-        // no open to pair with.
+        // the ones still queued, or a popup made during the scan would be
+        // refused as not heard.
         let mut again = false;
         loop {
             match discovery.events.try_recv() {
@@ -3550,14 +3548,13 @@ impl ChromiumContext {
             present.insert(target);
         }
         seen.retain(|target| present.contains(target));
-        popups.sort_by_key(|(target, _)| opens.order(target));
         for (target, opener) in popups {
             if self.tab_of_target(&target).await.is_some() {
                 seen.insert(target);
                 continue;
             }
             let opener = match self.tab_of_target(&opener).await {
-                Some((opener, session)) if opens.allowed(&session) => Some(opener),
+                Some((opener, _)) if opens.allowed(&target) => Some(opener),
                 _ => None,
             };
             let registered = match opener {
@@ -3579,6 +3576,8 @@ impl ChromiumContext {
                     .is_ok();
             if closed {
                 seen.insert(target);
+            } else {
+                again = true;
             }
         }
         opens.forget_old();
@@ -7225,8 +7224,9 @@ mod tests {
         (chromium, context)
     }
 
-    /// #534: each popup takes the allowance of its own open, however the
-    /// browser lists them: a click's second `window.open` gets none.
+    /// #534: each popup takes the allowance of its own open: a click's
+    /// second `window.open` gets none, and an open no popup followed
+    /// allows nothing later.
     #[test]
     fn a_popup_pairs_with_its_own_open() {
         let event = |session: Option<&str>, method: &str, params: Value| cdp::Event {
@@ -7253,14 +7253,17 @@ mod tests {
         assert!(opens.hear(&created("one")));
         assert!(!opens.hear(&open(false)));
         assert!(opens.hear(&created("two")));
+        // An allowed open whose popup never came, then a refused one's.
+        assert!(!opens.hear(&open(true)));
+        assert!(!opens.hear(&open(false)));
+        assert!(opens.hear(&created("three")));
+        assert!(opens.hear(&created("unheard")));
 
-        let mut listed = vec!["two", "one"];
-        listed.sort_by_key(|target| opens.order(target));
-        assert_eq!(listed, ["one", "two"]);
-        assert!(opens.allowed("s1"), "one");
-        assert!(!opens.allowed("s1"), "two");
-        assert!(!opens.allowed("s1"), "no third open");
-        assert!(!opens.allowed("s2"), "another page's open is its own");
+        for (target, allowed) in [("two", false), ("one", true), ("three", false)] {
+            assert_eq!(opens.allowed(target), allowed, "{target}");
+        }
+        assert!(!opens.allowed("unheard"), "a popup with no open of its own");
+        assert!(!opens.allowed("lagged"), "a popup not heard at all");
     }
 
     /// #534: a popup still names its opener in the next browser.
