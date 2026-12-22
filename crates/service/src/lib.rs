@@ -91,6 +91,7 @@ mod spaces;
 mod tab_lifecycle;
 mod traffic;
 mod uploads;
+mod v4;
 mod webkit_host;
 mod workflow;
 
@@ -1575,15 +1576,7 @@ impl<E: Engine> Service<E> {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
-                        Ok(Recorded {
-                            event:
-                                Event::JoinRequested { .. }
-                                | Event::JoinEnded { .. }
-                                | Event::Joined { .. }
-                                | Event::PairedTabOpened { .. }
-                                | Event::TabAgent { .. },
-                            ..
-                        }) if !host => continue,
+                        Ok(ref e) if !visible_event(host, &e.event) => continue,
                         Ok(e) => e.event,
                         Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -1699,7 +1692,7 @@ impl<E: Engine> Service<E> {
                 revision,
                 ..
             } => Ok(WatchFrame {
-                image: png_base64,
+                image: WatchImage::Encoded(Arc::new(png_base64)),
                 revision,
                 format: FrameFormat::Png,
                 css_size: None,
@@ -1763,7 +1756,7 @@ impl<E: Engine> Service<E> {
     async fn watch_stream(
         &self,
         conn: u64,
-        mut watching: Watching<Ctx<E::Context>>,
+        watching: Watching<Ctx<E::Context>>,
         reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
         write: &mut WriteHalf,
@@ -1771,6 +1764,40 @@ impl<E: Engine> Service<E> {
         if !ahead.is_empty() {
             return Ok(());
         }
+        let watched = self.watch_frames(conn, watching, async |tab, mut latest| {
+            while latest.changed().await.is_ok() {
+                let next = latest.borrow_and_update().clone();
+                let message = match next {
+                    Ok(frame) => ServerMessage::Frame {
+                        tab: tab.to_owned(),
+                        png_base64: frame.image.base64(),
+                        revision: frame.revision,
+                        format: frame.format,
+                        css_width: frame.css_size.map(|s| s[0]),
+                        css_height: frame.css_size.map(|s| s[1]),
+                        url: frame.url,
+                    },
+                    Err(error) => return send(write, &ServerMessage::WatchEnded { error }).await,
+                };
+                send(write, &message).await?;
+            }
+            Ok(())
+        });
+        tokio::select! {
+            sent = watched => sent,
+            read = reader.read_buf(ahead) => read.map(drop),
+        }
+    }
+
+    async fn watch_frames<T>(
+        &self,
+        conn: u64,
+        mut watching: Watching<Ctx<E::Context>>,
+        deliver: impl AsyncFnOnce(
+            &str,
+            tokio::sync::watch::Receiver<Result<WatchFrame, ErrorBody>>,
+        ) -> T,
+    ) -> T {
         let file = settings::File::read(&self.files_dir).unwrap_or_default();
         let period = |key, default| {
             let fps = match settings::resolve(key, None, None, &file) {
@@ -1787,7 +1814,7 @@ impl<E: Engine> Service<E> {
             .first
             .take()
             .expect("a started watch has its first frame");
-        let mut last = first.image.clone();
+        let mut last = Some(first.image.clone());
         let mut url = first.url.clone();
         // Only `deliver` writes, so the end never cuts into a frame being
         // written: it replaces any unsent frame and goes out after the one
@@ -1829,7 +1856,7 @@ impl<E: Engine> Service<E> {
                 };
                 if let Some(mut stream) = stream {
                     // The first frame after the hand back is new.
-                    last.clear();
+                    last = None;
                     changes = None;
                     stream.mark_changed();
                     loop {
@@ -1904,7 +1931,8 @@ impl<E: Engine> Service<E> {
                 }
                 let frame = self.watch_frame(&watching, conn).await;
                 captured = tokio::time::Instant::now();
-                if !matches!(&frame, Ok(frame) if frame.image == last) {
+                let same_image = matches!(&frame, Ok(frame) if last.as_ref() == Some(&frame.image));
+                if !same_image {
                     changes = None;
                 } else if changes.is_none()
                     && counts_changes
@@ -1919,9 +1947,9 @@ impl<E: Engine> Service<E> {
                     }
                 }
                 match frame {
-                    Ok(frame) if frame.image != last || frame.url != url => {
+                    Ok(frame) if !same_image || frame.url != url => {
                         unchanged = 0;
-                        last.clone_from(&frame.image);
+                        last = Some(frame.image.clone());
                         url.clone_from(&frame.url);
                         let frame = self.measured(&watching, frame).await;
                         frames.send_modify(|next| *next = Ok(frame));
@@ -1937,33 +1965,9 @@ impl<E: Engine> Service<E> {
                 }
             }
         };
-        let deliver = async {
-            loop {
-                if latest.changed().await.is_err() {
-                    return Ok::<(), std::io::Error>(());
-                }
-                let next = latest.borrow_and_update().clone();
-                let message = match next {
-                    Ok(frame) => ServerMessage::Frame {
-                        tab: watching.tab.clone(),
-                        png_base64: frame.image,
-                        revision: frame.revision,
-                        format: frame.format,
-                        css_width: frame.css_size.map(|s| s[0]),
-                        css_height: frame.css_size.map(|s| s[1]),
-                        url: frame.url,
-                    },
-                    Err(error) => {
-                        return send(write, &ServerMessage::WatchEnded { error }).await;
-                    }
-                };
-                send(write, &message).await?;
-            }
-        };
         tokio::select! {
-            () = capture => Ok(()),
-            sent = deliver => sent,
-            read = reader.read_buf(ahead) => read.map(drop),
+            () = capture => unreachable!("watch capture waits for delivery after publishing its end"),
+            sent = deliver(&watching.tab, latest) => sent,
         }
     }
 
@@ -2076,33 +2080,13 @@ impl<E: Engine> Service<E> {
             // the changes before it.
             let mut more = false;
             for _ in 0..CLAIM_BATCH {
-                let Recorded { event, exit } =
-                    match received.take().map_or_else(|| events.try_recv(), Ok) {
-                        Ok(e) => e,
-                        Err(broadcast::error::TryRecvError::Lagged(n)) => Recorded::lagged(n),
-                        Err(broadcast::error::TryRecvError::Empty) => break,
-                        Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
-                    };
-                let claims = &w.events.claims;
-                let closed =
-                    |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
-                let out: Vec<Event> = match event {
-                    Event::NoteChanged {
-                        tab: Some(ref tab), ..
-                    } if claims.holds(conn, tab) => {
-                        vec![event]
-                    }
-                    Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
-                    Event::BrowserExited { .. } => {
-                        closed(exit.map_or_else(Vec::new, |n| claims.take_exit(conn, n))).collect()
-                    }
-                    // The ends whose events the lag lost are told now.
-                    Event::Lagged { .. } => std::iter::once(event)
-                        .chain(closed(claims.take_all(conn)))
-                        .collect(),
-                    _ => Vec::new(),
+                let record = match received.take().map_or_else(|| events.try_recv(), Ok) {
+                    Ok(e) => e,
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => Recorded::lagged(n),
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
                 };
-                for event in out {
+                for event in claim_events(&w.events.claims, conn, record) {
                     if !send_watching(write, reader, ahead, &ServerMessage::Event { event }).await?
                     {
                         return Ok(());
@@ -2166,18 +2150,21 @@ impl<E: Engine> Service<E> {
         let Ok(hello) = hello.await else {
             return reject(&mut write, ErrorCode::Unauthorized, "no hello in time").await;
         };
+        let mut multiplex = false;
         let grant = match hello? {
             Some(Ok(ClientMessage::Hello { protocol, token })) => {
-                if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
+                let Some(version) = clast_browser_protocol::v4::Version::negotiate(protocol) else {
                     return reject(
                         &mut write,
                         ErrorCode::BadRequest,
                         format!(
-                            "protocol {protocol} unsupported, service speaks {PROTOCOL_MIN} to {PROTOCOL_VERSION}"
+                            "protocol {protocol} unsupported, service speaks {PROTOCOL_MIN} to {}",
+                            clast_browser_protocol::v4::PROTOCOL_VERSION
                         ),
                     )
                     .await;
-                }
+                };
+                multiplex = version == clast_browser_protocol::v4::Version::V4;
                 match self.grants.read().await.get(&digest(&token)).cloned() {
                     Some(g) => g,
                     None => {
@@ -2209,7 +2196,7 @@ impl<E: Engine> Service<E> {
                 let sessions = self.session_ids().await;
                 let status = ServerMessage::Status {
                     protocol_min: PROTOCOL_MIN,
-                    protocol_max: PROTOCOL_VERSION,
+                    protocol_max: clast_browser_protocol::v4::PROTOCOL_VERSION,
                     build: lock(&self.build).clone(),
                     sessions,
                 };
@@ -2289,13 +2276,23 @@ impl<E: Engine> Service<E> {
             }
             _ => None,
         };
-        send(&mut write, &ServerMessage::Welcome { role }).await?;
+        if multiplex {
+            v4::welcome(&mut write, role).await?;
+        } else {
+            send(&mut write, &ServerMessage::Welcome { role }).await?;
+        }
         let conn = self
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         lock(&self.peers).insert(conn, peer);
         let agent = held.as_ref().map(|held| held.agent.clone());
-        let requests = self.requests(&grant, conn, agent, reader, ahead, write);
+        let requests = async {
+            if multiplex {
+                Box::pin(self.requests_v4(&grant, conn, agent, reader, write)).await
+            } else {
+                Box::pin(self.requests(&grant, conn, agent, reader, ahead, write)).await
+            }
+        };
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
@@ -2481,7 +2478,7 @@ impl<E: Engine> Service<E> {
     ) -> std::io::Result<()> {
         let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, mut op, action) = match msg {
+            let (id, op, action) = match msg {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
@@ -2526,14 +2523,8 @@ impl<E: Engine> Service<E> {
                 && action.is_none()
                 && self.caps(w).contains(&Capability::Events)
             {
-                let result = if holder.trim().is_empty() || holder.len() > claims::MAX_HOLDER {
-                    Outcome::Err(ErrorBody {
-                        code: ErrorCode::BadRequest,
-                        message: format!("a holder is a name of 1 to {} bytes", claims::MAX_HOLDER),
-                    })
-                } else {
-                    Outcome::Ok(Reply::Done)
-                };
+                let result = validate_holder(holder)
+                    .map_or_else(Outcome::Err, |()| Outcome::Ok(Reply::Done));
                 let refused = matches!(result, Outcome::Err(_));
                 // Subscribed before the reply, so no event after it is lost.
                 let events = w.events.sender.subscribe();
@@ -2559,13 +2550,7 @@ impl<E: Engine> Service<E> {
             {
                 // Registered first: only the host reads or creates the store's
                 // name, so two first attaches never write different names.
-                let registered = match self.profile.register(conn) {
-                    Some(registered) => match profile::store(&self.files_dir) {
-                        Ok(store) => Ok((registered, store)),
-                        Err(e) => Err(err(ErrorCode::Engine, &format!("profile store: {e}"))),
-                    },
-                    None => Err(err(ErrorCode::HostTaken, "the profile already has a host")),
-                };
+                let registered = self.register_profile(conn);
                 let result = match &registered {
                     Ok((_, store)) => Outcome::Ok(Reply::Profile {
                         store: store.clone(),
@@ -2584,9 +2569,7 @@ impl<E: Engine> Service<E> {
                     continue;
                 };
                 // An app runs now: it removes what was deleted without one.
-                if let Some(service) = self.me.upgrade() {
-                    tokio::spawn(async move { service.forget_deleted(true).await });
-                }
+                self.profile_started();
                 // Registered until the app hangs up.
                 let (to_host, events) = tokio::sync::mpsc::unbounded_channel();
                 let _attached = self.signins.attach(to_host);
@@ -2668,172 +2651,186 @@ impl<E: Engine> Service<E> {
                     .watch_stream(conn, watching, &mut reader, &mut ahead, &mut write)
                     .await;
             }
-            // A client that hangs up has given up on the reply: drop the
-            // request, which releases its tab locks, instead of running it
-            // to completion or timeout. Bytes it sends meanwhile are kept
-            // for the next message, so the watch never stops.
-            let tab = tab_of(&mut op).map(|t| canonical_tab(t));
-            let sent_as = action.clone();
-            // The receipt starts before the call and, should the client hang
-            // up, records it as unknown wherever it stood.
-            let receipt = match (action.as_ref(), grant) {
-                (None, _) => Ok(None),
-                (Some(action), Grant::Workspace(w, _)) => w
-                    .receipts
-                    .begin(action.clone(), &op, *lock(&self.receipt_limits))
-                    .map(Some),
-                (Some(_), _) => Err(err(
-                    ErrorCode::BadRequest,
-                    "action ids name a workspace's changes",
-                )),
-            };
-            // The workspace an owner's replay runs in, whose journal records it.
-            let replay_ws = match (grant, &op) {
-                (Grant::Owner, Op::RunSaved { session, .. }) => {
-                    self.find_session(session).await.ok()
-                }
-                _ => None,
-            };
-            let audit = match grant {
-                Grant::Owner if self.journal.recording() && replay_ws.is_some() => {
-                    let w = replay_ws.as_ref().expect("checked");
-                    journal::Pending::new(
-                        &self.journal,
-                        &w.events.journal,
-                        &w.id,
-                        tab.as_deref(),
-                        &op,
-                        None,
-                        None,
-                    )
-                }
-                Grant::Workspace(w, access)
-                    if *access != Access::Host
-                        && self.journal.recording()
-                        && receipt.is_ok()
-                        && receipts::takes_action(&op) =>
-                {
-                    let retained = tab.as_deref().and_then(|t| w.events.tab_secrets.typed(t));
-                    journal::Pending::new(
-                        &self.journal,
-                        &w.events.journal,
-                        &w.id,
-                        tab.as_deref(),
-                        &op,
-                        action,
-                        retained,
-                    )
-                    .map(|pending| pending.by(agent.clone()))
-                }
-                Grant::Workspace(w, Access::Host)
-                    if self.journal.recording() && receipt.is_ok() =>
-                {
-                    if let Some(secrets) = workflow_secrets(&op) {
-                        w.events.journal.remember_secrets(secrets.values());
-                    }
-                    None
-                }
-                _ => None,
-            };
-            // The history counts the commits it causes as its caller's (#97).
-            let running = match (grant, &replay_ws) {
-                (Grant::Workspace(w, access), _) if receipts::takes_action(&op) => {
-                    let by = match access {
-                        Access::Host | Access::Owner => history::By::Person,
-                        _ => history::By::Agent(w.id.clone()),
-                    };
-                    Some(w.events.history.call(tab.as_deref(), by))
-                }
-                (Grant::Owner, Some(w)) => {
-                    Some(w.events.history.call(tab.as_deref(), history::By::Person))
-                }
-                _ => None,
-            };
-            let dispatched = Dispatch {
-                action: receipt.as_ref().ok().and(sent_as),
-                describe: audit.is_some(),
-                ..Dispatch::default()
-            };
-            let (mut result, notice, pending) = match receipt {
-                Err(refused) => (Err(refused), None, None),
-                Ok(pending) => {
-                    let run = self.run(grant, conn, op, &dispatched);
-                    tokio::pin!(run);
-                    let (result, notice) = loop {
-                        tokio::select! {
-                            done = &mut run => break done,
-                            read = reader.read_buf(&mut ahead) => match read {
-                                Ok(0) | Err(_) => return Ok(()),
-                                Ok(_) if ahead.len() as u64 > MAX_LINE => {
-                                    let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
-                                    return reject(&mut write, ErrorCode::BadRequest, e).await;
-                                }
-                                Ok(_) => {}
-                            },
-                        }
-                    };
-                    (result, notice, pending)
-                }
-            };
-            // The tab an open, or a replay with no tab, made is its caller's.
-            let made = match &result {
-                Ok(Reply::Tab { tab }) => Some(tab),
-                Ok(Reply::Workflow(report)) => report.tab.as_ref(),
-                _ => None,
-            };
-            if let (Some(running), Some(tab)) = (&running, made) {
-                running.opened(tab);
-            }
-            // A call refused before it reached the engine caused no commit.
-            match running {
-                Some(running) if !dispatched.reached.load(Ordering::Relaxed) => running.cancel(),
-                running => drop(running),
-            }
-            let retained = match (grant, &audit, tab.as_deref()) {
-                (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
-                _ => None,
-            };
-            let (identity, close_reason) = match grant {
-                Grant::Workspace(w, _) => {
-                    let (identity, reason) = self.reply_identity(w, tab, &mut result);
-                    (Some(identity), reason)
-                }
-                Grant::Owner => (self.created_identity(&result).await, None),
-                Grant::Pairing => (None, None),
-            };
-            if let Some(pending) = pending {
-                pending.finish(&result, dispatched.reached.load(Ordering::Relaxed));
-            }
-            let audited = match grant {
-                Grant::Workspace(w, _) => Some(w),
-                _ => replay_ws.as_ref(),
-            };
-            if let (Some(w), Some(mut audit)) = (audited, audit) {
-                if let Some(described) = lock(&dispatched.described).take() {
-                    audit.describe(described);
-                }
-                if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
-                    self.journal.append(event).await;
-                }
-            }
-            let result = match result {
-                Ok(reply) => Outcome::Ok(reply),
-                Err(body) => Outcome::Err(body),
-            };
-            if let (Some(notice), Grant::Workspace(w, _)) = (&notice, grant) {
-                let notice = streamed_notice(notice);
-                w.events.send(Event::Notice { notice });
-            }
-            let response = ServerMessage::Response {
-                id,
-                result,
-                notice,
-                identity,
-                close_reason,
+            let io = (&mut reader, &mut ahead, &mut write);
+            let Some(response) = self
+                .respond(grant, conn, &agent, (id, op, action), Some(io))
+                .await?
+            else {
+                return Ok(());
             };
             send(&mut write, &response).await?;
         }
         Ok(())
+    }
+
+    async fn respond(
+        &self,
+        grant: &Grant<Ctx<E::Context>>,
+        conn: u64,
+        agent: &Option<JournalAgent>,
+        (id, mut op, action): (u64, Op, Option<String>),
+        v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
+    ) -> std::io::Result<Option<ServerMessage>> {
+        let tab = tab_of(&mut op).map(|t| canonical_tab(t));
+        let sent_as = action.clone();
+        // The receipt starts before the call and, should the client hang
+        // up, records it as unknown wherever it stood.
+        let receipt = match (action.as_ref(), grant) {
+            (None, _) => Ok(None),
+            (Some(action), Grant::Workspace(w, _)) => w
+                .receipts
+                .begin(action.clone(), &op, *lock(&self.receipt_limits))
+                .map(Some),
+            (Some(_), _) => Err(err(
+                ErrorCode::BadRequest,
+                "action ids name a workspace's changes",
+            )),
+        };
+        // The workspace an owner's replay runs in, whose journal records it.
+        let replay_ws = match (grant, &op) {
+            (Grant::Owner, Op::RunSaved { session, .. }) => self.find_session(session).await.ok(),
+            _ => None,
+        };
+        let audit = match grant {
+            Grant::Owner if self.journal.recording() && replay_ws.is_some() => {
+                let w = replay_ws.as_ref().expect("checked");
+                journal::Pending::new(
+                    &self.journal,
+                    &w.events.journal,
+                    &w.id,
+                    tab.as_deref(),
+                    &op,
+                    None,
+                    None,
+                )
+            }
+            Grant::Workspace(w, access)
+                if *access != Access::Host
+                    && self.journal.recording()
+                    && receipt.is_ok()
+                    && receipts::takes_action(&op) =>
+            {
+                let retained = tab.as_deref().and_then(|t| w.events.tab_secrets.typed(t));
+                journal::Pending::new(
+                    &self.journal,
+                    &w.events.journal,
+                    &w.id,
+                    tab.as_deref(),
+                    &op,
+                    action,
+                    retained,
+                )
+                .map(|pending| pending.by(agent.clone()))
+            }
+            Grant::Workspace(w, Access::Host) if self.journal.recording() && receipt.is_ok() => {
+                if let Some(secrets) = workflow_secrets(&op) {
+                    w.events.journal.remember_secrets(secrets.values());
+                }
+                None
+            }
+            _ => None,
+        };
+        // The history counts the commits it causes as its caller's (#97).
+        let running = match (grant, &replay_ws) {
+            (Grant::Workspace(w, access), _) if receipts::takes_action(&op) => {
+                let by = match access {
+                    Access::Host | Access::Owner => history::By::Person,
+                    _ => history::By::Agent(w.id.clone()),
+                };
+                Some(w.events.history.call(tab.as_deref(), by))
+            }
+            (Grant::Owner, Some(w)) => {
+                Some(w.events.history.call(tab.as_deref(), history::By::Person))
+            }
+            _ => None,
+        };
+        let dispatched = Dispatch {
+            action: receipt.as_ref().ok().and(sent_as),
+            describe: audit.is_some(),
+            ..Dispatch::default()
+        };
+        let (mut result, notice, pending) = match receipt {
+            Err(refused) => (Err(refused), None, None),
+            Ok(pending) => {
+                let run = self.run(grant, conn, op, &dispatched);
+                tokio::pin!(run);
+                let (result, notice) = if let Some((reader, ahead, write)) = v3_io {
+                    loop {
+                        tokio::select! {
+                            done = &mut run => break done,
+                            read = reader.read_buf(ahead) => match read {
+                                Ok(0) | Err(_) => return Ok(None),
+                                Ok(_) if ahead.len() as u64 > MAX_LINE => {
+                                    let e = format!("more than {MAX_LINE} bytes sent ahead of a reply");
+                                    reject(write, ErrorCode::BadRequest, e).await?;
+                                    return Ok(None);
+                                }
+                                Ok(_) => {}
+                            },
+                        }
+                    }
+                } else {
+                    run.await
+                };
+                (result, notice, pending)
+            }
+        };
+        // The tab an open, or a replay with no tab, made is its caller's.
+        let made = match &result {
+            Ok(Reply::Tab { tab }) => Some(tab),
+            Ok(Reply::Workflow(report)) => report.tab.as_ref(),
+            _ => None,
+        };
+        if let (Some(running), Some(tab)) = (&running, made) {
+            running.opened(tab);
+        }
+        // A call refused before it reached the engine caused no commit.
+        match running {
+            Some(running) if !dispatched.reached.load(Ordering::Relaxed) => running.cancel(),
+            running => drop(running),
+        }
+        let retained = match (grant, &audit, tab.as_deref()) {
+            (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
+            _ => None,
+        };
+        let (identity, close_reason) = match grant {
+            Grant::Workspace(w, _) => {
+                let (identity, reason) = self.reply_identity(w, tab, &mut result);
+                (Some(identity), reason)
+            }
+            Grant::Owner => (self.created_identity(&result).await, None),
+            Grant::Pairing => (None, None),
+        };
+        if let Some(pending) = pending {
+            pending.finish(&result, dispatched.reached.load(Ordering::Relaxed));
+        }
+        let audited = match grant {
+            Grant::Workspace(w, _) => Some(w),
+            _ => replay_ws.as_ref(),
+        };
+        if let (Some(w), Some(mut audit)) = (audited, audit) {
+            if let Some(described) = lock(&dispatched.described).take() {
+                audit.describe(described);
+            }
+            if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
+                self.journal.append(event).await;
+            }
+        }
+        let result = match result {
+            Ok(reply) => Outcome::Ok(reply),
+            Err(body) => Outcome::Err(body),
+        };
+        if let (Some(notice), Grant::Workspace(w, _)) = (&notice, grant) {
+            let notice = streamed_notice(notice);
+            w.events.send(Event::Notice { notice });
+        }
+        Ok(Some(ServerMessage::Response {
+            id,
+            result,
+            notice,
+            identity,
+            close_reason,
+        }))
     }
 
     async fn created_identity(&self, result: &Result<Reply, ErrorBody>) -> Option<ReplyIdentity> {
@@ -6566,6 +6563,54 @@ impl<E: Engine> Service<E> {
         });
     }
 
+    fn register_profile(&self, conn: u64) -> Result<(profile::Registered<'_>, String), ErrorBody> {
+        let registered = self
+            .profile
+            .register(conn)
+            .ok_or_else(|| err(ErrorCode::HostTaken, "the profile already has a host"))?;
+        let store = profile::store(&self.files_dir)
+            .map_err(|e| err(ErrorCode::Engine, &format!("profile store: {e}")))?;
+        Ok((registered, store))
+    }
+
+    fn profile_started(&self) {
+        if let Some(service) = self.me.upgrade() {
+            tokio::spawn(async move { service.forget_deleted(true).await });
+        }
+    }
+
+    fn profile_answer(&self, op: Op) -> Outcome {
+        let answer = match op {
+            Op::AnswerSiteSignin {
+                request,
+                allow,
+                scope,
+                cookies,
+            } => self.signins.answer(request, allow, scope, cookies),
+            Op::AnswerLoginFill {
+                request,
+                allow,
+                scope,
+                username,
+            } => self.signins.answer_login(request, allow, scope, username),
+            _ => {
+                return Outcome::Err(err(
+                    ErrorCode::BadRequest,
+                    "a profile host connection takes only answer_site_signin and answer_login_fill",
+                ));
+            }
+        };
+        match answer {
+            Ok(this_time) => {
+                if let Some(approval) = this_time {
+                    self.end_this_time_signin(approval);
+                }
+                Outcome::Ok(Reply::Done)
+            }
+            Err(e) => Outcome::Err(e),
+        }
+    }
+
     /// Serves the registered profile host (#106): site sign-in requests go
     /// out to it as events, and its answers come in as requests. Ends when
     /// it hangs up.
@@ -6593,40 +6638,7 @@ impl<E: Engine> Service<E> {
                     }
                     Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
                 };
-                let result = match op {
-                    Op::AnswerSiteSignin {
-                        request,
-                        allow,
-                        scope,
-                        cookies,
-                    } => match self.signins.answer(request, allow, scope, cookies) {
-                        Ok(this_time) => {
-                            if let Some(approval) = this_time {
-                                self.end_this_time_signin(approval);
-                            }
-                            Outcome::Ok(Reply::Done)
-                        }
-                        Err(e) => Outcome::Err(e),
-                    },
-                    Op::AnswerLoginFill {
-                        request,
-                        allow,
-                        scope,
-                        username,
-                    } => match self.signins.answer_login(request, allow, scope, username) {
-                        Ok(this_time) => {
-                            if let Some(approval) = this_time {
-                                self.end_this_time_signin(approval);
-                            }
-                            Outcome::Ok(Reply::Done)
-                        }
-                        Err(e) => Outcome::Err(e),
-                    },
-                    _ => Outcome::Err(err(
-                        ErrorCode::BadRequest,
-                        "a profile host connection takes only answer_site_signin and answer_login_fill",
-                    )),
-                };
+                let result = self.profile_answer(op);
                 let reply = ServerMessage::Response {
                     id,
                     result,
@@ -7254,6 +7266,48 @@ impl<E: Engine> Service<E> {
 }
 
 /// Records a request from an agent's connection as its session's last call.
+fn validate_holder(holder: &str) -> Result<(), ErrorBody> {
+    if holder.trim().is_empty() || holder.len() > claims::MAX_HOLDER {
+        return Err(ErrorBody {
+            code: ErrorCode::BadRequest,
+            message: format!("a holder is a name of 1 to {} bytes", claims::MAX_HOLDER),
+        });
+    }
+    Ok(())
+}
+
+fn visible_event(host: bool, event: &Event) -> bool {
+    host || !matches!(
+        event,
+        Event::JoinRequested { .. }
+            | Event::JoinEnded { .. }
+            | Event::Joined { .. }
+            | Event::PairedTabOpened { .. }
+            | Event::TabAgent { .. }
+    )
+}
+
+fn claim_events(
+    claims: &claims::Claims,
+    conn: u64,
+    Recorded { event, exit }: Recorded,
+) -> Vec<Event> {
+    let closed = |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
+    match event {
+        Event::NoteChanged {
+            tab: Some(ref tab), ..
+        } if claims.holds(conn, tab) => vec![event],
+        Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
+        Event::BrowserExited { .. } => {
+            closed(exit.map_or_else(Vec::new, |n| claims.take_exit(conn, n))).collect()
+        }
+        Event::Lagged { .. } => std::iter::once(event)
+            .chain(closed(claims.take_all(conn)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn agent_called<C>(grant: &Grant<C>) {
     if let Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) = grant {
         w.session.called();
@@ -7452,11 +7506,10 @@ struct Watching<C> {
     first: Option<WatchFrame>,
 }
 
-/// One frame of a watch, as [`ServerMessage::Frame`] sends it.
+/// One viewport image shared by capture, the latest slot and the writer.
 #[derive(Clone)]
 struct WatchFrame {
-    /// The image, base64.
-    image: String,
+    image: WatchImage,
     revision: u64,
     format: FrameFormat,
     css_size: Option<[f64; 2]>,
@@ -7464,10 +7517,35 @@ struct WatchFrame {
     url: Option<String>,
 }
 
+#[derive(Clone, PartialEq)]
+enum WatchImage {
+    Encoded(Arc<String>),
+    Raw(Arc<Vec<u8>>),
+}
+
+impl WatchImage {
+    fn base64(self) -> String {
+        match self {
+            Self::Encoded(encoded) => Arc::unwrap_or_clone(encoded),
+            Self::Raw(bytes) => base64::engine::general_purpose::STANDARD.encode(&*bytes),
+        }
+    }
+
+    fn bytes(self) -> std::io::Result<Arc<Vec<u8>>> {
+        match self {
+            Self::Encoded(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map(Arc::new)
+                .map_err(std::io::Error::other),
+            Self::Raw(bytes) => Ok(bytes),
+        }
+    }
+}
+
 impl WatchFrame {
     fn streamed(frame: clast_browser_engine::StreamFrame, url: Option<String>) -> Self {
         Self {
-            image: base64::engine::general_purpose::STANDARD.encode(frame.jpeg),
+            image: WatchImage::Raw(Arc::new(frame.jpeg)),
             revision: frame.revision,
             format: FrameFormat::Jpeg,
             css_size: Some(frame.css_size),

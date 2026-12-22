@@ -46,11 +46,13 @@ pub(crate) struct Signins {
     state: Mutex<State>,
 }
 
+type HostEvents = Box<dyn Fn(Event) + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     /// The registered profile host's registration number, and where its
     /// events go.
-    host: Option<(u64, mpsc::UnboundedSender<Event>)>,
+    host: Option<(u64, HostEvents)>,
     next_host: u64,
     next_request: u64,
     pending: HashMap<u64, Pending>,
@@ -265,9 +267,18 @@ impl Signins {
 
     /// The registered profile host takes requests through `events`.
     pub(crate) fn attach(&self, events: mpsc::UnboundedSender<Event>) -> Attached<'_> {
+        self.attach_events(move |event| {
+            let _ = events.send(event);
+        })
+    }
+
+    pub(crate) fn attach_events(
+        &self,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Attached<'_> {
         let mut st = self.state();
         st.next_host += 1;
-        st.host = Some((st.next_host, events));
+        st.host = Some((st.next_host, Box::new(events)));
         Attached(self)
     }
 
@@ -800,7 +811,7 @@ fn this_time_end(
 
 fn notify(st: &State, event: Event) {
     if let Some((_, events)) = &st.host {
-        let _ = events.send(event);
+        events(event);
     }
 }
 
