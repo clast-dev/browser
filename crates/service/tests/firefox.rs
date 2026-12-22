@@ -12,9 +12,23 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
+
+mod viewport;
+
+#[tokio::test]
+async fn firefox_sets_and_resets_only_the_requested_tabs_viewport() {
+    let service = Service::start().await;
+    let token = service.firefox_token().await;
+    let mut client = Client::connect_negotiated(&service.socket, &token)
+        .await
+        .unwrap();
+    assert!(client.multiplex().is_some());
+    viewport::exercise(&mut client).await;
+}
 
 /// How many tests run at once. Ten Firefox starts together on a loaded
 /// machine took up to 79 s each, longer than the service waits for one.
@@ -77,7 +91,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_firefox_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
             .await
             .unwrap();
         assert_eq!(grant.host_token, "", "no client hosts this workspace");
@@ -371,7 +385,7 @@ async fn concurrent_keyed_creates_share_one_started_firefox() {
             .await
             .unwrap();
         let grant = owner
-            .create_keyed_firefox_workspace("one-key")
+            .create_keyed_workspace("one-key", WorkspaceOptions::new(WorkspaceEngine::Firefox))
             .await
             .unwrap();
         let mut agent = Client::connect(&service.socket, &grant.token)
@@ -482,7 +496,7 @@ async fn an_operation_firefox_lacks_answers_unsupported() {
         .await
         .unwrap_err();
     assert_eq!(pointer.code(), Some(ErrorCode::Unsupported), "{pointer}");
-    let trace = ws.chromium_trace_start(&tab).await.unwrap_err();
+    let trace = ws.recording().chromium_trace_start(&tab).await.unwrap_err();
     assert_eq!(trace.code(), Some(ErrorCode::Unsupported), "{trace}");
 }
 
@@ -775,7 +789,7 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
     let grant = owner()
         .await
         .unwrap()
-        .create_firefox_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
         .await
         .unwrap();
     let session = &grant.workspace;
@@ -889,7 +903,10 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
     let service = Service::start().await;
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -957,7 +974,10 @@ async fn a_person_sees_that_a_tab_loads_and_stops_it() {
     let never = never_answers().await;
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -998,7 +1018,10 @@ async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
     let (service, base) = (Service::start().await, fixtures().await);
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await

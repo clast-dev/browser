@@ -10,6 +10,7 @@
 mod clip;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
+mod viewport;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,8 +20,35 @@ use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
     EvidenceKind, JournalDay, Level, LoadState, NetworkFilter, Notice, Role, SecretValue,
     SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::test]
+async fn chromium_sets_and_resets_only_the_requested_tabs_viewport() {
+    let service = Service::launch_sized(Some("800x600@2"), |_| {}).await;
+    viewport::exercise(&mut service.workspace().await).await;
+}
+
+#[tokio::test]
+async fn invalid_viewport_values_are_bad_requests() {
+    use clast_browser_sdk::Viewport;
+
+    let service = Service::start().await;
+    let mut client = service.workspace().await;
+    let tab = client.open_tab(None).await.unwrap();
+    for viewport in [
+        Viewport::new(0, 800, 1.0),
+        Viewport::new(800, 8193, 1.0),
+        Viewport::new(800, 600, 0.0),
+        Viewport::new(800, 600, -1.0),
+        Viewport::new(800, 600, 4.1),
+        Viewport::new(3000, 4000, 3.0),
+    ] {
+        let error = client.set_viewport(&tab, Some(viewport)).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::BadRequest), "{viewport:?}");
+    }
+}
 
 /// A running service in its own temporary state directory.
 struct Service {
@@ -85,7 +113,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         Client::connect(&self.socket, &grant.token).await.unwrap()
@@ -96,7 +124,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         let events = Client::connect(&self.socket, &grant.token).await.unwrap();
@@ -329,7 +357,7 @@ async fn a_disconnected_clients_navigation_frees_its_tab() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut ws = Client::connect(&service.socket, &grant.token)
@@ -381,7 +409,7 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut ws = Client::connect(&service.socket, &grant.token)
@@ -399,19 +427,21 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
             .collect()
     };
     for _ in 0..16 {
-        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.recording().chromium_trace_start(&tab).await.unwrap();
         ws.click(&tab, &button).await.unwrap();
-        ws.chromium_trace_stop(&tab).await.unwrap();
+        ws.recording().chromium_trace_stop(&tab).await.unwrap();
     }
 
     // Hang up at growing delays until one lands inside a stop: after the
     // service started it, before it answered.
     for delay in (1..=40).map(|i| Duration::from_millis(i * 2)) {
-        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.recording().chromium_trace_start(&tab).await.unwrap();
         ws.click(&tab, &button).await.unwrap();
         let before = traces();
         assert_eq!(before.len(), 16);
-        if let Ok(reply) = tokio::time::timeout(delay, ws.chromium_trace_stop(&tab)).await {
+        if let Ok(reply) =
+            tokio::time::timeout(delay, ws.recording().chromium_trace_stop(&tab)).await
+        {
             reply.unwrap();
             continue; // answered: not a hang-up
         }
@@ -433,7 +463,7 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
         let Ok(saved) = saved else {
             // The request may have been dropped before the daemon took it.
             // End that trace before trying again, and surface any stop error.
-            ws.chromium_trace_stop(&tab).await.unwrap();
+            ws.recording().chromium_trace_stop(&tab).await.unwrap();
             continue;
         };
         let raw: serde_json::Value =
@@ -594,7 +624,10 @@ async fn journal_records_only_the_agent_fill_and_click_and_omits_the_value() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut host = Client::connect(&service.socket, &grant.host_token)
         .await
         .unwrap();
@@ -660,7 +693,10 @@ async fn journal_targets_carry_label_text_and_test_id() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -737,7 +773,10 @@ async fn journal_scrubs_a_workflow_secret_from_another_tab_after_close() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut host = Client::connect(&service.socket, &grant.host_token)
         .await
         .unwrap();
@@ -795,7 +834,10 @@ async fn journal_uses_a_scoped_snapshot_for_the_click_target_and_page() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -1226,7 +1268,7 @@ async fn a_dialog_returns_at_once_refuses_changes_and_is_answered() {
     let info = ws.tab_info(&tab).await.unwrap();
     assert!(info.url.ends_with("/dialogs.html"), "{}", info.url);
     assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
-    assert!(ws.console(&tab, None).await.is_ok());
+    assert!(ws.inspect().console(&tab, None).await.is_ok());
 
     // Dismissing is a cancel: the page sees false, and never saw the
     // refused click.
@@ -1388,7 +1430,7 @@ async fn a_held_key_is_released_in_the_page_when_its_holder_leaves_under_a_dialo
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut holder = Client::connect(&service.socket, &grant.token)
@@ -1437,7 +1479,7 @@ async fn a_held_pointer_is_released_in_the_page_when_its_holder_leaves_under_a_d
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut holder = Client::connect(&service.socket, &grant.token)
@@ -1487,7 +1529,7 @@ async fn a_picker_that_leaves_under_a_dialog_is_cancelled_after_the_answer() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut picker = Client::connect(&service.socket, &grant.token)
@@ -1771,7 +1813,7 @@ async fn held_keys_shape_later_keys_and_a_disconnect_leaves_none_down() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = || Client::connect(&service.socket, &grant.token);
@@ -2073,7 +2115,7 @@ async fn stop_ends_a_navigation_that_never_loads() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut loading = Client::connect(&service.socket, &grant.token)
@@ -2469,7 +2511,7 @@ async fn a_page_that_redirects_itself_finishes_loading() {
 async fn wait_for_console(ws: &mut Client, tab: &Tab, message: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let log = ws.console(tab, None).await.unwrap();
+            let log = ws.inspect().console(tab, None).await.unwrap();
             if log.messages.iter().any(|entry| entry.text.text == message) {
                 return;
             }
@@ -2602,6 +2644,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let failed = loop {
         let failed = ws
+            .inspect()
             .network(
                 &tab,
                 NetworkFilter {
@@ -2613,6 +2656,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
             .unwrap()
             .requests;
         let thrown = ws
+            .inspect()
             .console(&tab, Some(Level::Error))
             .await
             .unwrap()
@@ -2629,7 +2673,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     assert_eq!(failed[0].url, format!("{base}/missing.json"));
     assert_eq!(failed[0].status, Some(404));
 
-    let log = ws.console(&tab, None).await.unwrap();
+    let log = ws.inspect().console(&tab, None).await.unwrap();
     assert!(!log.missed_events);
     let all = log.messages;
     let lines: Vec<_> = all
@@ -2647,9 +2691,15 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     assert!(lines[3].1.contains("thrown from evidence"), "{lines:?}");
     assert_eq!(all[0].text.origin, base, "console text is page text");
 
-    let errors = ws.console(&tab, Some(Level::Error)).await.unwrap().messages;
+    let errors = ws
+        .inspect()
+        .console(&tab, Some(Level::Error))
+        .await
+        .unwrap()
+        .messages;
     assert_eq!(errors.len(), 2, "only errors: {errors:?}");
     let warnings = ws
+        .inspect()
         .console(&tab, Some(Level::Warning))
         .await
         .unwrap()
@@ -2665,6 +2715,7 @@ async fn a_response_body_is_page_text_cut_to_the_size_asked() {
     let url = format!("{base}/evidence.html");
     let tab = ws.open_tab(Some(&url)).await.unwrap();
     let doc = ws
+        .inspect()
         .network(
             &tab,
             NetworkFilter {
@@ -2681,18 +2732,27 @@ async fn a_response_body_is_page_text_cut_to_the_size_asked() {
         ("Document", Some(200))
     );
 
-    let full = ws.response_body(&tab, &doc[0].id, None).await.unwrap();
+    let full = ws
+        .inspect()
+        .response_body(&tab, &doc[0].id, None)
+        .await
+        .unwrap();
     let text = full.text.expect("an HTML body is text");
     assert!(!full.truncated && text.text.contains("boom from evidence"));
     assert_eq!(text.origin, base);
 
-    let cut = ws.response_body(&tab, &doc[0].id, Some(15)).await.unwrap();
+    let cut = ws
+        .inspect()
+        .response_body(&tab, &doc[0].id, Some(15))
+        .await
+        .unwrap();
     assert!(cut.truncated);
     assert_eq!(cut.text.unwrap().text, "<!doctype html>");
 
     // An id from another tab, or none at all, is refused.
     let other = ws.open_tab(None).await.unwrap();
     let err = ws
+        .inspect()
         .response_body(&other, &doc[0].id, None)
         .await
         .unwrap_err();
@@ -2709,10 +2769,14 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
         .await
         .unwrap();
 
-    ws.chromium_trace_start(&tab).await.unwrap();
+    ws.recording().chromium_trace_start(&tab).await.unwrap();
     // #48: another session traces at the same time, in its own browser.
     let theirs = other.open_tab(None).await.unwrap();
-    other.chromium_trace_start(&theirs).await.unwrap();
+    other
+        .recording()
+        .chromium_trace_start(&theirs)
+        .await
+        .unwrap();
     // A cross-site navigation moves the tab to a new renderer process.
     let base = base.replace("127.0.0.1", "localhost");
     let page = format!("{base}/longtask.html");
@@ -2726,7 +2790,7 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     ws.click(&tab, &ref_of(&snap.content.text, "Spin"))
         .await
         .unwrap();
-    let trace = ws.chromium_trace_stop(&tab).await.unwrap();
+    let trace = ws.recording().chromium_trace_stop(&tab).await.unwrap();
 
     let long = trace
         .long_tasks
@@ -2776,9 +2840,13 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     }
 
     // A stop without a start fails; the other session's trace ends apart.
-    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
-    let theirs = other.chromium_trace_stop(&theirs).await.unwrap();
+    let theirs = other
+        .recording()
+        .chromium_trace_stop(&theirs)
+        .await
+        .unwrap();
     let raw = std::fs::read_to_string(&theirs.file).unwrap();
     assert!(!raw.contains("deliberateLongTask"), "{}", theirs.file);
 }
@@ -2794,10 +2862,14 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     let add = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
 
     let before = Instant::now();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     let started = Instant::now();
     // One recording per tab.
-    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    let err = ws
+        .recording()
+        .chromium_record_start(&tab)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2805,7 +2877,7 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let stopping = Instant::now();
-    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    let rec = ws.recording().chromium_record_stop(&tab).await.unwrap();
     let after = Instant::now();
 
     // As long as the recording ran: at least from the start's reply to the
@@ -2870,10 +2942,10 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     }
 
     // A stop without a recording fails; a new one can start.
-    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_record_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
     // Closing a tab discards its recording and the unfinished file.
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     let dir = service.state.path().join("state/recordings");
     let count = || std::fs::read_dir(&dir).unwrap().count();
     assert_eq!(count(), 2, "the finished movie and the one being written");
@@ -2981,10 +3053,10 @@ async fn a_tab_being_traced_is_never_unloaded() {
         .open_tab(Some(&format!("{base}/counter.html")))
         .await
         .unwrap();
-    ws.chromium_trace_start(&tab).await.unwrap();
+    ws.recording().chromium_trace_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     // Unloading would have closed the traced session and lost the trace.
-    ws.chromium_trace_stop(&tab).await.unwrap();
+    ws.recording().chromium_trace_stop(&tab).await.unwrap();
     assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
     // Once the trace stopped, the tab unloads like any other.
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3007,10 +3079,10 @@ async fn a_tab_being_recorded_is_never_unloaded() {
         .open_tab(Some(&format!("{base}/counter.html")))
         .await
         .unwrap();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     // Unloading would have ended the screencast and discarded the movie.
-    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    let rec = ws.recording().chromium_record_stop(&tab).await.unwrap();
     assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
     assert!(rec.duration_ms >= 3000, "{rec:?}");
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3157,7 +3229,7 @@ async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = || Client::connect(&service.socket, &grant.token);
@@ -3190,9 +3262,9 @@ async fn a_tab_being_recorded_is_never_frozen() {
         .open_tab(Some(&format!("{base}/busy.html")))
         .await
         .unwrap();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    ws.chromium_record_stop(&tab).await.unwrap();
+    ws.recording().chromium_record_stop(&tab).await.unwrap();
     let snap = ws.snapshot(&tab).await.unwrap().content.text;
     assert!(heading_of(&snap).contains("Freezes: 0"), "{snap}");
 }
@@ -3452,7 +3524,7 @@ async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut busy = Client::connect(&service.socket, &grant.token)
@@ -3661,7 +3733,7 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
         since: Some(point),
         ..Default::default()
     };
-    let log = ws.network(&tab, since(&opened)).await.unwrap();
+    let log = ws.inspect().network(&tab, since(&opened)).await.unwrap();
     assert!(log.requests.iter().any(|r| r.url == url), "{log:?}");
     let cursor = log.cursor.unwrap();
     // A tab closed before the sleep keeps its id retired after it.
@@ -3705,7 +3777,7 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     assert_eq!(service.browsers().len(), 1);
     // Its record of requests started over, so no earlier point is in it.
     for point in [&opened, &cursor] {
-        let refused = ws.network(&tab, since(point)).await.unwrap_err();
+        let refused = ws.inspect().network(&tab, since(point)).await.unwrap_err();
         assert_eq!(refused.code(), Some(ErrorCode::UnknownCursor), "{refused}");
     }
 
@@ -3917,7 +3989,10 @@ async fn a_settled_session_outlives_the_idle_timers_and_revives_signed_in() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let id = grant.workspace.clone();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -3981,7 +4056,10 @@ async fn settling_leaves_a_recently_used_tab_loaded() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -4292,7 +4370,7 @@ async fn an_opened_tab_is_usable_while_its_first_page_loads() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -4365,7 +4443,7 @@ async fn a_tab_closed_during_its_reload_stays_quiet() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -4484,7 +4562,7 @@ async fn a_change_queued_in_chromium_is_refused_after_a_takeover() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = |token| Client::connect(&service.socket, token);
@@ -4531,7 +4609,7 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -4782,7 +4860,7 @@ async fn a_picked_element_is_a_ref_snapshot_and_click_accept() {
         Event::PickCancelled { tab: tab.0.clone() }
     );
     ws.pick_cancel(&tab).await.unwrap();
-    let console = ws.console(&tab, None).await.unwrap();
+    let console = ws.inspect().console(&tab, None).await.unwrap();
     assert!(console.messages.is_empty(), "{console:?}");
 }
 
@@ -5052,7 +5130,7 @@ async fn an_unloaded_tab_settles_its_pick_and_stays_unloaded() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -5718,7 +5796,7 @@ async fn a_button_held_across_calls_draws_like_a_drag_and_a_takeover_releases_it
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -5794,7 +5872,7 @@ async fn a_held_move_does_not_chase_an_element_that_follows_the_pointer() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
@@ -5834,7 +5912,7 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -5914,7 +5992,7 @@ async fn a_navigation_mid_drag_releases_the_button_and_interrupts_the_drag() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
@@ -5969,7 +6047,10 @@ async fn journaling(service: &Service) -> (Client, Client, String) {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -6454,7 +6535,10 @@ async fn reliability_of_saved_workflows() {
 
 /// A new workspace of `service`: its agent connection and session id.
 async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String) {
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -6567,7 +6651,10 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let session = grant.workspace.clone();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -6582,7 +6669,10 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
         let refused = other.watch(&session, &tab).await.err().unwrap();
         assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
     }
-    let hosted = owner.create_hosted_workspace().await.unwrap();
+    let hosted = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
@@ -8055,7 +8145,10 @@ async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -8170,6 +8263,53 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         .map(|t| t.url.rsplit('/').next().unwrap().to_owned())
         .collect();
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+}
+
+/// #546: a tab a click opened whose page alerts at once is listed, its
+/// events come in order from the opening, and its dialog can be answered.
+#[tokio::test]
+async fn a_tab_whose_page_alerts_on_load_is_listed_and_its_dialog_answered() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-dialog.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    ws.click(&opener, &ref_of(&page.content.text, "Open alerting popup"))
+        .await
+        .unwrap();
+    let alerted = |e: &Event| {
+        matches!(e, Event::DialogOpened { tab, dialog }
+            if *tab != opener.0 && dialog.message.text == "popup says hi")
+    };
+    let seen = events_until(&mut events, alerted).await;
+    let Some(Event::DialogOpened { tab: popup, .. }) = seen.last() else {
+        unreachable!()
+    };
+    let mine = |e: &Event| match e {
+        Event::TabOpened { tab, .. }
+        | Event::NavigationStarted { tab, .. }
+        | Event::NavigationCommitted { tab, .. } => tab == popup,
+        _ => false,
+    };
+    let mut popup_events = seen.iter().filter(|e| mine(e));
+    assert!(
+        matches!(popup_events.next(), Some(Event::TabOpened { .. })),
+        "tab_opened comes first: {seen:#?}"
+    );
+    let target = |e: &Event| matches!(e, Event::NavigationCommitted { url, .. } if url.ends_with("/popup-dialog-target.html"));
+    assert!(
+        popup_events.any(target),
+        "its first page commits after: {seen:#?}"
+    );
+
+    let tabs = ws.list_tabs().await.unwrap();
+    let listed = tabs.iter().find(|t| t.tab.0 == *popup).unwrap();
+    assert_eq!(listed.opener.as_ref(), Some(&opener), "{tabs:?}");
+    ws.answer_dialog(&listed.tab, true, None).await.unwrap();
+    let after = ws.snapshot(&listed.tab).await.unwrap().content.text;
+    assert!(after.contains("Popup loaded"), "{after}");
 }
 
 /// #534: a page that opens a tab and closes itself in one click leaves

@@ -13,7 +13,7 @@ use clast_browser_engine::{
     Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages, NetworkRequest,
     PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording, RequestDetails,
     ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId, TabInfo,
-    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
+    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -61,6 +61,7 @@ impl<C: Context> Context for Ctx<C> {
         list_tabs() -> Vec<(TabId, TabInfo)>;
         close_tab(tab: &TabId) -> ();
         navigate(tab: &TabId, url: &str) -> ();
+        set_viewport(tab: &TabId, viewport: Option<Viewport>) -> ();
         back(tab: &TabId) -> ();
         forward(tab: &TabId) -> ();
         reload(tab: &TabId) -> ();

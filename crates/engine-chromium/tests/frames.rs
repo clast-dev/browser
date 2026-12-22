@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Context, DriveInput, Engine, EngineError};
+use clast_browser_engine::{Context, DriveInput, Engine, EngineError, Viewport};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -346,6 +346,98 @@ async fn a_view_sets_the_viewport_and_the_density() {
     context.drive(&tab, &DriveInput::Scale(1.0)).await.unwrap();
     until_density(&context, &tab, "1").await;
     assert_eq!(context.viewport(&tab).await.unwrap(), [1400.0, 900.0]);
+}
+
+#[tokio::test]
+async fn resetting_a_headless_viewport_updates_its_stream_on_a_blank_page() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let automatic = context.viewport(&tab).await.unwrap();
+    context
+        .set_viewport(&tab, Some(Viewport::new(393, 852, 3.0)))
+        .await
+        .unwrap();
+    let mut stream = context.frames(&tab).await.unwrap();
+    let phone = stream.wait_for(|frame| {
+        frame.as_ref().is_some_and(|frame| {
+            frame.css_size == [393.0, 852.0] && jpeg_size(&frame.jpeg) == [1179.0, 2556.0]
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(10), phone)
+        .await
+        .unwrap()
+        .unwrap();
+
+    context.set_viewport(&tab, None).await.unwrap();
+    let reset = stream.wait_for(|frame| {
+        frame
+            .as_ref()
+            .is_some_and(|frame| frame.css_size == automatic && jpeg_size(&frame.jpeg) == automatic)
+    });
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(10), reset).await,
+        Ok(Ok(_))
+    ) {
+        let last = stream
+            .borrow()
+            .as_ref()
+            .map(|frame| (frame.css_size, jpeg_size(&frame.jpeg)));
+        panic!("no frame at automatic size {automatic:?}; last CSS and JPEG sizes: {last:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_resize_keeps_streaming_screencast_frames_during_a_drag() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<body style='background:blue'><script>\
+                onpointermove = event => {\
+                  if (event.buttons && event.clientX > 100) document.body.style.background = 'red'\
+                }\
+                </script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let at = [50.0, 50.0];
+    context
+        .drive(&tab, &DriveInput::Down { at, count: 1 })
+        .await
+        .unwrap();
+    let size = [700.0, 500.0];
+    context.set_view(&tab, size, 1.0).await.unwrap();
+
+    let mut stream = context.frames(&tab).await.unwrap();
+    let resized = stream.wait_for(|frame| {
+        frame
+            .as_ref()
+            .is_some_and(|frame| frame.css_size == size && jpeg_size(&frame.jpeg) == size)
+    });
+    let before = tokio::time::timeout(Duration::from_secs(10), resized)
+        .await
+        .expect("a resized frame with the button still held")
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .jpeg
+        .clone();
+
+    let at = [150.0, 100.0];
+    context
+        .drive(&tab, &DriveInput::Move { at, pressed: true })
+        .await
+        .unwrap();
+    let moved = stream.wait_for(|frame| {
+        frame.as_ref().is_some_and(|frame| {
+            frame.css_size == size && jpeg_size(&frame.jpeg) == size && frame.jpeg != before
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(10), moved)
+        .await
+        .expect("a new frame as the drag moves")
+        .unwrap();
+    context
+        .drive(&tab, &DriveInput::Up { at, count: 1 })
+        .await
+        .unwrap();
 }
 
 /// #423: a blank page paints once, so a view size that discards that

@@ -362,9 +362,14 @@ impl FirefoxContext {
             }
             DriveInput::Scale(scale) => {
                 let ratio = (*scale != 1.0).then_some(*scale);
-                let params = json!({ "context": context, "devicePixelRatio": ratio });
-                self.call("browsingContext.setViewport", params, CALL)
-                    .await?;
+                let sizing = self.page(context, |page| page.sizing.clone())?;
+                let mut sizing = sizing.lock().await;
+                if sizing.explicit.is_none() {
+                    let params = json!({ "context": context, "devicePixelRatio": ratio });
+                    self.call("browsingContext.setViewport", params, CALL)
+                        .await?;
+                }
+                sizing.automatic_scale = ratio;
             }
             DriveInput::Back => self.traverse(context, -1).await?,
             DriveInput::Forward => self.traverse(context, 1).await?,

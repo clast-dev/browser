@@ -36,7 +36,7 @@ use clast_browser_engine::{
     Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink,
     SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
     TabLifecycleEvent, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile,
-    Usage, anchor_expression, describe_expression, from_page_json, inspect_expression,
+    Usage, Viewport, anchor_expression, describe_expression, from_page_json, inspect_expression,
     parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
@@ -56,6 +56,7 @@ pub const NAME: &str = "chromium";
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
+    Capability::SetViewport,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -426,6 +427,26 @@ impl Chromium {
             profiled: opts.profile.is_some(),
             adopt_popups: opts.adopt_popups,
         };
+        if chromium.adopt_popups {
+            // New pages wait before their first script for whoever adopts
+            // them ([`ChromiumContext::adopt_popups`]), so a popup that
+            // opens a dialog at once still gets its domains enabled.
+            chromium
+                .browser
+                .cdp
+                .call(
+                    None,
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true,
+                        "filter": [{ "type": "page" }],
+                    }),
+                )
+                .await
+                .map_err(engine)?;
+        }
         if chromium.profiled {
             // The blank page the browser starts with would sit in the one
             // context, costing a renderer and showing as no tab.
@@ -679,6 +700,7 @@ struct Parked {
     /// The sessionStorage its page had, which the close erased: written
     /// back before the page's scripts run when it loads again.
     session_storage: Option<SessionStorage>,
+    viewport: Option<Viewport>,
 }
 
 /// A page's sessionStorage items and the top-level origin they belong to.
@@ -963,6 +985,7 @@ struct Tab {
     /// `None` is the tab's own. While there is one, the frame stream takes
     /// screenshots.
     scaled: std::sync::Mutex<Option<Scaled>>,
+    sizing: Mutex<ViewportSizing>,
     /// The CSS size a person's view gave the tab
     /// ([`ChromiumContext::set_view`]), which its window takes back
     /// once a density override ends.
@@ -970,7 +993,7 @@ struct Tab {
     /// The view size changed at the tab's own density: the stream takes one
     /// screenshot. Chromium drops a screencast frame the resize overtook,
     /// and a page that does not change paints no other (#423).
-    resized: AtomicBool,
+    resized: std::sync::Mutex<Option<Scaled>>,
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
@@ -991,6 +1014,16 @@ struct Tab {
 struct Scaled {
     scale: f64,
     css: [f64; 2],
+}
+
+#[derive(Default)]
+struct ViewportSizing {
+    explicit: Option<Viewport>,
+    /// A dialog can cut off the reply after Chromium receives the change.
+    unsure: bool,
+    automatic: Option<Scaled>,
+    /// Window size before the override, unless a view supplies a newer one.
+    initial_css: [f64; 2],
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the page has a dialog open.
@@ -1337,7 +1370,7 @@ impl Shared {
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let _restoring = restoring.lock().await;
-        let (info, log, loading, session_storage) = match self
+        let (info, log, loading, session_storage, viewport) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
                 Slot::Unloaded(p) => Ok((
@@ -1345,6 +1378,7 @@ impl Shared {
                     p.log.clone(),
                     p.loading.clone(),
                     p.session_storage.clone(),
+                    p.viewport,
                 )),
             })
             .await?
@@ -1370,9 +1404,12 @@ impl Shared {
         // meanwhile sends none after its `Closed` (Codex review on #673).
         let (registered, gate) = tokio::sync::oneshot::channel();
         let fresh = self
-            .attach(tab, &target, log, Some(gate), info.revision + 1)
+            .attach(tab, &target, log, Some(gate), info.revision + 1, None)
             .await?;
         let fresh = Arc::new(fresh);
+        if let Some(viewport) = viewport {
+            self.override_viewport(&fresh, Some(viewport)).await?;
+        }
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
         // Also for a blank load: the navigation the caller makes next may
@@ -1502,6 +1539,7 @@ impl Shared {
                 loading: Arc::default(),
                 closing: true,
                 session_storage: None,
+                viewport: tab.sizing.get_mut().explicit,
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -1987,17 +2025,25 @@ impl Shared {
         log: Arc<std::sync::Mutex<evidence::Log>>,
         gate: Option<tokio::sync::oneshot::Receiver<()>>,
         initial_revision: u64,
+        paused: Option<String>,
     ) -> Result<Tab> {
-        let attached = self
-            .cdp
-            .call(
-                None,
-                "Target.attachToTarget",
-                json!({ "targetId": target, "flatten": true }),
-            )
-            .await
-            .map_err(engine)?;
-        let session = str_field(&attached, "sessionId")?;
+        // A page the browser holds before its first script is already
+        // attached; it runs once the domains are enabled.
+        let session = match &paused {
+            Some(session) => session.clone(),
+            None => {
+                let attached = self
+                    .cdp
+                    .call(
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": target, "flatten": true }),
+                    )
+                    .await
+                    .map_err(engine)?;
+                str_field(&attached, "sessionId")?
+            }
+        };
         let passwords = log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2069,8 +2115,9 @@ impl Shared {
             button: Default::default(),
             after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
+            sizing: Mutex::default(),
             view_size: std::sync::Mutex::new(None),
-            resized: AtomicBool::default(),
+            resized: Default::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             restyled: Arc::default(),
@@ -2084,65 +2131,65 @@ impl Shared {
         {
             attached.push((target.to_owned(), id.clone(), tab.session.clone()));
         }
-        self.call(&tab, "Page.enable", json!({})).await?;
-        self.call(&tab, "Runtime.enable", json!({})).await?;
-        // Title changes for the watcher, from every later document.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
-        )
-        .await?;
-        // Password field values, so that replies about traffic can hide them.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
-        )
-        .await?;
-        // The element picker's report, from its own isolated world only.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": pick::BINDING, "executionContextName": pick::WORLD }),
-        )
-        .await?;
-        // Chromium keeps bodies for `response_body` within these bounds; a
-        // larger one is dropped there, so the daemon never reads it whole.
-        self.call(
-            &tab,
-            "Network.enable",
-            json!({
-                "maxResourceBufferSize": MAX_KEPT_BODY,
-                "maxTotalBufferSize": 4 * MAX_KEPT_BODY,
-                "maxPostDataSize": evidence::MAX_SENT_BODY,
-            }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.setLifecycleEventsEnabled",
-            json!({ "enabled": true }),
-        )
-        .await?;
+        let setup = [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            // Title changes for the watcher, from every later document.
+            (
+                "Runtime.addBinding",
+                json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
+            ),
+            // Password field values, so that replies about traffic can hide them.
+            (
+                "Runtime.addBinding",
+                json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
+            ),
+            // The element picker's report, from its own isolated world only.
+            (
+                "Runtime.addBinding",
+                json!({ "name": pick::BINDING, "executionContextName": pick::WORLD }),
+            ),
+            // Chromium keeps bodies for `response_body` within these bounds; a
+            // larger one is dropped there, so the daemon never reads it whole.
+            (
+                "Network.enable",
+                json!({
+                    "maxResourceBufferSize": MAX_KEPT_BODY,
+                    "maxTotalBufferSize": 4 * MAX_KEPT_BODY,
+                    "maxPostDataSize": evidence::MAX_SENT_BODY,
+                }),
+            ),
+            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+        ];
+        if paused.is_some() {
+            // A page held before its first script answers nothing until it
+            // runs, and runs once told to: send everything, resume last,
+            // then wait for the replies.
+            let resume = ("Runtime.runIfWaitingForDebugger", json!({}));
+            futures_util::future::try_join_all(
+                setup
+                    .iter()
+                    .chain([&resume])
+                    .map(|(method, params)| self.call(&tab, method, params.clone())),
+            )
+            .await?;
+        } else {
+            for (method, params) in setup {
+                self.call(&tab, method, params).await?;
+            }
+        }
         Ok(tab)
     }
 
@@ -2541,8 +2588,16 @@ impl Shared {
     /// override it had when that screenshot started once it is done, so a
     /// change sent meanwhile was undone (the page stayed at 2x after a
     /// hand back).
-    async fn set_density(&self, tab: &Tab, scaled: Option<Scaled>) -> Result<()> {
+    async fn set_density(
+        &self,
+        tab: &Tab,
+        scaled: Option<Scaled>,
+        defer_clear: bool,
+    ) -> Result<()> {
         let _capture = tab.capture.lock().await;
+        if !defer_clear {
+            clast_browser_engine::may_start()?;
+        }
         match scaled {
             Some(Scaled {
                 scale,
@@ -2570,7 +2625,9 @@ impl Shared {
                 // hand back leaves the tab at its own density regardless.
                 let method = "Emulation.clearDeviceMetricsOverride";
                 match self.call(tab, method, json!({})).await {
-                    Err(EngineError::DialogOpen(_)) => self.after_dialog(tab, method, json!({})),
+                    Err(EngineError::DialogOpen(_)) if defer_clear => {
+                        self.after_dialog(tab, method, json!({}))
+                    }
                     cleared => drop(cleared?),
                 }
                 let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
@@ -2581,6 +2638,39 @@ impl Shared {
         }
         *tab.scaled.lock().unwrap_or_else(|e| e.into_inner()) = scaled;
         tab.restyled.notify_one();
+        Ok(())
+    }
+
+    async fn override_viewport(&self, tab: &Tab, explicit: Option<Viewport>) -> Result<()> {
+        let mut sizing = tab.sizing.lock().await;
+        if sizing.explicit == explicit && !sizing.unsure {
+            return Ok(());
+        }
+        if sizing.explicit.is_none() && !sizing.unsure {
+            let [width, height, ..] = self.viewport_sample(tab).await?;
+            sizing.initial_css = [width, height];
+        }
+        let scaled = explicit
+            .map(|view| Scaled {
+                css: [f64::from(view.width), f64::from(view.height)],
+                scale: view.scale,
+            })
+            .or(sizing.automatic);
+        let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+        let css = scaled
+            .map(|scaled| scaled.css)
+            .or(view)
+            .unwrap_or(sizing.initial_css);
+        sizing.unsure = true;
+        self.set_density(tab, scaled, false).await?;
+        sizing.explicit = explicit;
+        sizing.unsure = false;
+        self.viewport_becomes(tab, css).await?;
+        if scaled.is_none() {
+            let [_, _, _, _, scale, _] = self.viewport_sample(tab).await?;
+            *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
+            tab.restyled.notify_one();
+        }
         Ok(())
     }
 
@@ -3327,6 +3417,12 @@ impl Shared {
 /// milliseconds.
 const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 
+/// How long a scan waits for the session the browser attached to a popup
+/// it holds, when the popup is listed before that event came. Past it the
+/// popup is attached to as any other page, which is right for one the
+/// browser never held.
+const POPUP_SESSION_WAIT: Duration = Duration::from_secs(1);
+
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
@@ -3353,13 +3449,51 @@ struct Opens {
     created: Vec<Created>,
     /// Tabs seen live, by target: their id and session.
     known: HashMap<String, (TabId, String, Instant)>,
+    /// The context whose pages [`Opens::paused`] and [`Opens::unwanted`]
+    /// hold; other contexts' pages are theirs to resume.
+    context: String,
+    /// Each popup of the context the browser holds before its first
+    /// script, by target: the session it attached for, and when.
+    paused: HashMap<String, (String, Instant)>,
+    /// Sessions the browser attached for pages that are no popup, and
+    /// popups nobody decided on: they wait to be resumed and let go.
+    unwanted: Vec<String>,
 }
 
 impl Opens {
-    /// Takes in `e`; true when it made a popup, which a scan decides on.
+    fn new(context: &str) -> Self {
+        Self {
+            context: context.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes in `e`; true when it made a popup, which a scan decides on,
+    /// or left a page waiting that a scan must resume.
     fn hear(&mut self, e: &cdp::Event) -> bool {
         self.next += 1;
         match (e.method.as_str(), &e.session) {
+            ("Target.attachedToTarget", None) => {
+                let info = &e.params["targetInfo"];
+                let waiting = e.params["waitingForDebugger"] == true;
+                let (Some(session), Some(target)) =
+                    (e.params["sessionId"].as_str(), info["targetId"].as_str())
+                else {
+                    return false;
+                };
+                // Sessions this service attached itself, and other
+                // contexts' pages, are not waiting on this scan.
+                if !waiting || info["browserContextId"].as_str() != Some(&self.context) {
+                    return false;
+                }
+                if info["openerId"].is_string() {
+                    let paused = (session.to_owned(), Instant::now());
+                    (self.paused).insert(target.to_owned(), paused);
+                } else {
+                    self.unwanted.push(session.to_owned());
+                }
+                true
+            }
             ("Page.windowOpen", Some(session)) => {
                 let allowed = e.params["userGesture"] == true;
                 (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
@@ -3394,9 +3528,18 @@ impl Opens {
         (self.created.iter()).any(|(_, created, ..)| created == target)
     }
 
+    /// Whether popup `target`, heard being made, may still be given the
+    /// session the browser attached to hold it: attaching to it any other
+    /// way would wait for a page that only that session can resume.
+    fn awaits_session(&self, target: &str) -> bool {
+        (self.created.iter())
+            .any(|(_, created, _, at, _)| created == target && at.elapsed() < POPUP_SESSION_WAIT)
+    }
+
     /// Forgets popup `target` once its decision holds: adopted, or closed.
     fn settle(&mut self, target: &str) {
         self.created.retain(|(_, created, ..)| created != target);
+        self.paused.remove(target);
     }
 
     /// The popups of `context` a `Target.getTargets` `reply` lists that are
@@ -3472,6 +3615,15 @@ impl Opens {
     fn forget_old(&mut self) {
         let now = Instant::now();
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
+        // A popup no decision came for must not wait for ever.
+        let unwanted = &mut self.unwanted;
+        self.paused.retain(|_, (session, at)| {
+            let keep = fresh(at, POPUP_HEARD_FOR);
+            if !keep {
+                unwanted.push(std::mem::take(session));
+            }
+            keep
+        });
         self.opens
             .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
         self.known
@@ -3537,20 +3689,26 @@ impl ChromiumContext {
     /// stretched over the view. It stays until the next call.
     pub async fn set_view(&self, tab: &TabId, css: [f64; 2], scale: f64) -> Result<()> {
         let tab = self.tab(tab).await?;
+        let mut sizing = tab.sizing.lock().await;
         let css = css.map(|side| side.round().max(1.0));
         *tab.view_size.lock().unwrap_or_else(|e| e.into_inner()) = Some(css);
         // An override names the viewport's size too, and the window keeps
         // its own under it: it takes this one when the override ends.
         let scaled = (scale != 1.0).then_some(Scaled { scale, css });
+        if sizing.explicit.is_some() {
+            sizing.automatic = scaled;
+            return Ok(());
+        }
         let was = *tab.scaled.lock().unwrap_or_else(|e| e.into_inner());
         match (was, scaled) {
             (None, None) => self.size_window(&tab, css).await?,
             _ if was == scaled => return Ok(()),
-            _ => self.set_density(&tab, scaled).await?,
+            _ => self.set_density(&tab, scaled, true).await?,
         }
+        sizing.automatic = scaled;
         self.viewport_becomes(&tab, css).await?;
         if scaled.is_none() {
-            tab.resized.store(true, Ordering::Relaxed);
+            *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
             tab.restyled.notify_one();
         }
         Ok(())
@@ -3586,9 +3744,10 @@ impl ChromiumContext {
         let mut discovery = self.discover_pages().await?;
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
         let context = Arc::downgrade(&self.0);
+        let context_id = self.context.clone();
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
-            let mut opens = Opens::default();
+            let mut opens = Opens::new(&context_id);
             loop {
                 match discovery.events.recv().await {
                     Ok(e) if opens.hear(&e) => {}
@@ -3621,6 +3780,8 @@ impl ChromiumContext {
         opens: &mut Opens,
     ) -> Result<bool> {
         use tokio::sync::broadcast::error::TryRecvError;
+        // A tab being opened waits for this before its first script.
+        self.let_go(opens).await;
         let reply = self
             .cdp
             .call(
@@ -3641,6 +3802,7 @@ impl ChromiumContext {
                 Err(_) => break,
             }
         }
+        self.let_go(opens).await;
         let seen = &mut discovery.seen;
         let mut popups = opens.undecided(&reply, &self.context, seen)?;
         let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
@@ -3664,11 +3826,23 @@ impl ChromiumContext {
                 seen.insert(target);
                 continue;
             }
-            let registered = match opens.allowed(&target) {
+            let paused = opens.paused.remove(&target).map(|(session, _)| session);
+            let allowed = opens.allowed(&target);
+            if allowed.is_some() && paused.is_none() && opens.awaits_session(&target) {
+                // Its held session is still on its way: the next scan.
+                again = true;
+                continue;
+            }
+            let registered = match allowed {
                 Some(opener) => match self.admit().await {
                     Ok(admission) => {
                         match self
-                            .register_target(target.clone(), admission, Some(opener))
+                            .register_target(
+                                target.clone(),
+                                admission,
+                                Some(opener),
+                                paused.clone(),
+                            )
                             .await
                         {
                             Ok((id, tab)) => {
@@ -3684,6 +3858,12 @@ impl ChromiumContext {
             };
             // Not allowed, no room for it, or gone already: no page stays
             // unlisted. One whose close failed is tried again next scan.
+            // A page held before its first script is let go first, or its
+            // opener may wait for it.
+            if !registered {
+                opens.unwanted.extend(paused);
+                self.let_go(opens).await;
+            }
             let closed = registered
                 || (self.cdp)
                     .call(None, "Target.closeTarget", json!({ "targetId": target }))
@@ -3697,10 +3877,31 @@ impl ChromiumContext {
             }
         }
         opens.forget_old();
+        self.let_go(opens).await;
         Ok(again)
     }
 
-    /// Run serially with open and close. A snapshot also recovers missed
+    /// Resumes the pages the browser holds before their first script that
+    /// no tab is made of, and detaches from them. A failure is a page that
+    /// is gone.
+    async fn let_go(&self, opens: &mut Opens) {
+        for session in std::mem::take(&mut opens.unwanted) {
+            let _ = (self.cdp)
+                .call(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
+                .await;
+            let _ = (self.cdp)
+                .call(
+                    None,
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": session }),
+                )
+                .await;
+        }
+    }
+
+    /// Run serially with open and close. Only for a browser that does not
+    /// adopt popups: one that does holds new pages for its adoption, and
+    /// attaching to a held page here would wait for it. A snapshot also recovers missed
     /// events. Attach to the real popup so its opener and POST data survive.
     pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
         let reply = self
@@ -3752,7 +3953,7 @@ impl ChromiumContext {
             };
             let admission = self.admit().await?;
             if let Err(error) = self
-                .register_target(target.clone(), admission, opener)
+                .register_target(target.clone(), admission, opener, None)
                 .await
             {
                 // A short-lived popup can already be gone. Still register
@@ -3772,6 +3973,7 @@ impl ChromiumContext {
         target_id: String,
         admission: Admission<'_>,
         opener: Option<TabId>,
+        paused: Option<String>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
         let mut guard = TargetGuard {
@@ -3786,7 +3988,7 @@ impl ChromiumContext {
         // Its events wait until it is announced.
         let (announced, gate) = tokio::sync::oneshot::channel();
         let tab = match self
-            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
+            .attach(&id, &target_id, Arc::default(), Some(gate), 1, paused)
             .await
         {
             Ok(tab) => Arc::new(tab),
@@ -3901,16 +4103,28 @@ impl ChromiumContext {
             return self.paste(tab, None, text).await.map(|()| Driven::Done);
         }
         if let DriveInput::Scale(scale) = input {
+            let tab = self.tab(tab).await?;
+            let mut sizing = tab.sizing.lock().await;
+            let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+            if sizing.explicit.is_some() {
+                sizing.automatic = (*scale != 1.0).then_some(Scaled {
+                    scale: *scale,
+                    css: view.unwrap_or(sizing.initial_css),
+                });
+                return Ok(Driven::Done);
+            }
             let scaled = match scale {
                 1.0 => None,
                 _ => Some(Scaled {
                     scale: *scale,
-                    css: self.viewport(tab).await?,
+                    css: {
+                        let [width, height, ..] = self.viewport_sample(&tab).await?;
+                        [width, height]
+                    },
                 }),
             };
-            let tab = self.tab(tab).await?;
-            self.set_density(&tab, scaled).await?;
-            let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+            self.set_density(&tab, scaled, true).await?;
+            sizing.automatic = scaled;
             if let (None, Some(css)) = (scaled, view) {
                 // A dialog may be open: the density still ends after it.
                 let _ = self.viewport_becomes(&tab, css).await;
@@ -4254,17 +4468,21 @@ impl Context for ChromiumContext {
         let registry = self.tabs.lock().await;
         let mut tabs = Vec::with_capacity(listed.len());
         let mut session_storage = Vec::new();
+        let mut viewports = Vec::new();
         for (id, info) in listed {
-            let next_ref = match registry.get(&id.0) {
+            let (next_ref, viewport) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
                     }
-                    p.refs.next
+                    (p.refs.next, p.viewport)
                 }
-                Some(Slot::Live(t)) => t.refs.lock().await.next,
+                Some(Slot::Live(t)) => (t.refs.lock().await.next, t.sizing.lock().await.explicit),
                 None => continue,
             };
+            if let Some(viewport) = viewport {
+                viewports.push((id.clone(), viewport));
+            }
             tabs.push((id, info, next_ref));
         }
         drop(registry);
@@ -4272,6 +4490,7 @@ impl Context for ChromiumContext {
         site_data.session_storage = session_storage;
         Ok(Carried {
             tabs,
+            viewports,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -4294,9 +4513,11 @@ impl Context for ChromiumContext {
                 .map(|(tab, origin, items)| (tab, (origin, items)))
                 .collect();
         let mut registry = self.tabs.lock().await;
+        let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
+            let viewport = viewports.remove(&id);
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
@@ -4320,6 +4541,7 @@ impl Context for ChromiumContext {
                 loading: Arc::default(),
                 closing: false,
                 session_storage,
+                viewport,
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
         }
@@ -4329,7 +4551,9 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        let (id, tab) = self.register_target(target_id, admission, None).await?;
+        let (id, tab) = self
+            .register_target(target_id, admission, None, None)
+            .await?;
         let Some(url) = url else {
             return Ok(id);
         };
@@ -4559,6 +4783,26 @@ impl Context for ChromiumContext {
             self.forget_initial_blank(&tab).await?;
         }
         Ok(())
+    }
+
+    async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
+        clast_browser_engine::may_start()?;
+        let tab = self.tab(tab).await?;
+        let busy = tab.busy.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // CDP can apply an override after its caller cancels. Keep the tab's
+        // turn through the reply so its tracked sizing matches the browser.
+        tokio::spawn(async move {
+            let _busy = busy;
+            clast_browser_engine::checking_start(
+                move || check.run(),
+                engine.override_viewport(&tab, viewport),
+            )
+            .await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {
@@ -5804,7 +6048,7 @@ async fn stream_frames(
     let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
     let mut painted = None;
     // A screenshot at the view's new size ([`Tab::resized`]), until taken.
-    let mut owed = false;
+    let mut owed: Option<Scaled> = None;
     // The CSS size `last` was sent with. A resize during a screenshot gives
     // the new picture the old size: the same picture at its own size is news.
     let mut last_css = None;
@@ -5818,7 +6062,7 @@ async fn stream_frames(
                 None => break,
             },
             () = restyled.notified() => Value::Null,
-            () = tokio::time::sleep_until(recheck), if owed || !last.is_empty() => Value::Null,
+            () = tokio::time::sleep_until(recheck), if owed.is_some() || !last.is_empty() => Value::Null,
             () = sender.closed() => break,
         };
         let Some(live) = tab.upgrade() else { break };
@@ -5833,7 +6077,20 @@ async fn stream_frames(
         }
         // Read after the frame arrived: an override is published before it
         // is sent, so a frame it painted is never taken as unscaled.
-        let scaled = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
+        let (scaled, resized) = {
+            let scaled = live.scaled.lock().unwrap_or_else(|e| e.into_inner());
+            let resized = live
+                .resized
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            (*scaled, resized)
+        };
+        owed = if scaled.is_none() {
+            resized.or(owed)
+        } else {
+            None
+        };
         // An older frame is no frame: a wakeup it came with (a release, a
         // density change) still gets its capture.
         if older(&frame, painted) {
@@ -5847,7 +6104,10 @@ async fn stream_frames(
         // the one the override was set for.
         // A frame the override painted can still arrive after it ended,
         // with its device size: it is dropped while that size differs.
-        if let (Some(was), None) = (was_scaled, scaled) {
+        if let Some(resized) = owed {
+            known = Some(resized.css);
+            unscaling = Some((resized.css, tokio::time::Instant::now() + UNSCALE_WAIT));
+        } else if let (Some(was), None) = (was_scaled, scaled) {
             unscaling = Some((was.css, tokio::time::Instant::now() + UNSCALE_WAIT));
         }
         was_scaled = scaled;
@@ -5870,31 +6130,27 @@ async fn stream_frames(
                     if tokio::time::Instant::now() < until
                         && (css != [width, height] || denser() == Some(true)) =>
                 {
-                    continue;
+                    if owed.is_none() {
+                        continue;
+                    }
+                    frame = Value::Null;
                 }
                 _ => {
-                    unscaling = None;
+                    if owed.is_none() {
+                        unscaling = None;
+                    }
                     known = Some([width, height]);
                 }
             }
+        } else if owed.is_some() {
+            frame = Value::Null;
         }
         if let Some(at) = painted_at(&frame) {
             painted = Some(painted.map_or(at, |was: f64| was.max(at)));
         }
-        // A scaled stream takes its screenshots anyway.
-        owed = (owed || live.resized.swap(false, Ordering::Relaxed)) && scaled.is_none();
-        let resized = match owed {
-            true => {
-                let css = *live.view_size.lock().unwrap_or_else(|e| e.into_inner());
-                known = css.or(known);
-                // A screencast frame of the size before can still arrive.
-                unscaling = css.map(|css| (css, tokio::time::Instant::now() + UNSCALE_WAIT));
-                css.map(|css| Scaled { scale: 1.0, css })
-            }
-            false => None,
-        };
         let css = scaled.map(|scaled| scaled.css).or(known);
-        let shot = match scaled.or(resized) {
+        let mut resize_waits_for_release = false;
+        let shot = match scaled.or(owed) {
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
                 let capturing = Arc::clone(&live.capture).lock_owned().await;
@@ -5902,7 +6158,9 @@ async fn stream_frames(
                 let captured = live.revision.get();
                 // A density change that went first decides again.
                 let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
-                match live.pressed.load(Ordering::Relaxed) || current != scaled {
+                let pressed = live.pressed.load(Ordering::Relaxed);
+                resize_waits_for_release = pressed && current == scaled && owed.is_some();
+                match pressed || current != scaled {
                     true => None,
                     // The capture runs on, holding the lock, until the
                     // browser answers, even when the stream stops waiting
@@ -5921,11 +6179,25 @@ async fn stream_frames(
                             drop(capturing);
                             let _ = done.send(shot);
                         });
-                        tokio::time::timeout(SHOT_BUDGET, shot)
-                            .await
-                            .ok()
-                            .and_then(|shot| shot.ok())
-                            .flatten()
+                        if let Some(resized) = owed {
+                            // A blank page may paint only once after reset. A
+                            // slow or stale image does not satisfy this resize.
+                            shot.await.ok().flatten().filter(|jpeg| {
+                                let fit =
+                                    f64::from(STREAM_MAX_SIDE) / resized.css[0].max(resized.css[1]);
+                                let size = resized.css.map(|side| side * resized.scale.min(fit));
+                                movie::jpeg_size(jpeg).is_some_and(|(width, height)| {
+                                    (f64::from(width) - size[0]).abs() <= 1.0
+                                        && (f64::from(height) - size[1]).abs() <= 1.0
+                                })
+                            })
+                        } else {
+                            tokio::time::timeout(SHOT_BUDGET, shot)
+                                .await
+                                .ok()
+                                .and_then(|shot| shot.ok())
+                                .flatten()
+                        }
                     }
                 }
             }
@@ -5949,8 +6221,10 @@ async fn stream_frames(
                 settled = tokio::time::Instant::now();
             }
         }
-        owed &= shot.is_none();
-        if unchanged > 0 {
+        if shot.is_some() {
+            owed = None;
+        }
+        if unchanged > 0 || (owed.is_some() && !resize_waits_for_release) {
             continue;
         }
         let jpeg = shot.or_else(|| {
@@ -6396,6 +6670,44 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    #[tokio::test]
+    async fn resetting_viewport_restores_the_latest_automatic_view() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        context.set_view(&tab, [700.0, 500.0], 2.0).await.unwrap();
+        context
+            .set_viewport(&tab, Some(Viewport::new(393, 852, 3.0)))
+            .await
+            .unwrap();
+        context.set_view(&tab, [640.0, 480.0], 1.5).await.unwrap();
+
+        let page = context.tab(&tab).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [393.0, 852.0, 3.0]);
+
+        context.set_viewport(&tab, None).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [640.0, 480.0, 1.5]);
+    }
+
+    #[tokio::test]
+    async fn explicit_viewport_survives_unloading_and_context_replacement() {
+        let (chromium, context) = launched().await;
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        let viewport = Viewport::new(400, 500, 2.0);
+        context.set_viewport(&tab, Some(viewport)).await.unwrap();
+        let other = context.open_tab(None).await.unwrap();
+        assert!(context.live_tab(&tab).await.unwrap().is_none());
+        context.close_tab(&other).await.unwrap();
+        assert_eq!(context.viewport(&tab).await.unwrap(), [400.0, 500.0]);
+
+        let carried = context.carry().await.unwrap();
+        let replacement = chromium.create_context().await.unwrap();
+        replacement.adopt_unloaded(carried).await.unwrap();
+        assert_eq!(replacement.viewport(&tab).await.unwrap(), [400.0, 500.0]);
     }
 
     #[tokio::test]
@@ -7074,6 +7386,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_unconfirmed_viewport_change_resends_the_last_confirmed_value() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let confirmed = Viewport::new(393, 852, 3.0);
+        context.set_viewport(&tab, Some(confirmed)).await.unwrap();
+        let page = context.tab(&tab).await.unwrap();
+
+        // Model Chromium having applied a change for which the engine has
+        // no acknowledgement. A real dialog then refuses the set request.
+        context
+            .call(
+                &page,
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 640, "height": 480, "deviceScaleFactor": 2, "mobile": false }),
+            )
+            .await
+            .unwrap();
+        context
+            .viewport_becomes(&page, [640.0, 480.0])
+            .await
+            .unwrap();
+        context.cdp.send_and_forget(
+            Some(&page.session),
+            "Runtime.evaluate",
+            json!({ "expression": "alert('resize')" }),
+        );
+        until_dialog(&context, &tab).await;
+        let refused = context
+            .set_viewport(&tab, Some(Viewport::new(640, 480, 2.0)))
+            .await;
+        assert!(matches!(refused, Err(EngineError::DialogOpen(_))));
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [640.0, 480.0, 2.0]);
+
+        context.set_viewport(&tab, Some(confirmed)).await.unwrap();
+        let [width, height, _, _, scale, _] = context.viewport_sample(&page).await.unwrap();
+        assert_eq!([width, height, scale], [393.0, 852.0, 3.0]);
+    }
+
     /// A key refused under a dialog is never sent: it must not reach the
     /// page when the dialog is answered, after the caller was told no.
     /// Reads and the teardown calls that stay unguarded return, rather than
@@ -7293,6 +7646,7 @@ mod tests {
                 loading: Arc::default(),
                 closing: true,
                 session_storage: None,
+                viewport: None,
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -7460,6 +7814,54 @@ mod tests {
         opens.created[0].3 -= POPUP_HEARD_FOR * 2;
         opens.undecided(&reply, "c", &mut seen).unwrap();
         assert!(!opens.heard("brief"));
+    }
+
+    /// #546: a popup of the context that the browser holds before its first
+    /// script waits for its scan; every other held page is let go.
+    #[test]
+    fn only_a_popup_of_the_context_waits_for_its_scan() {
+        let attached = |session: &str, target: &str, context: &str, opener: bool, waiting| {
+            let mut info = json!({ "targetId": target, "browserContextId": context });
+            if opener {
+                info["openerId"] = "page-a".into();
+            }
+            cdp::Event {
+                session: None,
+                method: "Target.attachedToTarget".into(),
+                params: json!({
+                    "sessionId": session, "targetInfo": info, "waitingForDebugger": waiting,
+                }),
+            }
+        };
+        let mut opens = Opens::new("c");
+        assert!(opens.hear(&attached("s1", "popup", "c", true, true)));
+        assert!(opens.hear(&attached("s2", "fresh-tab", "c", false, true)));
+        // Another context's page is its own scan's, and a session this
+        // service attached to a page that runs already is no one's to end.
+        assert!(!opens.hear(&attached("s3", "popup-elsewhere", "d", true, true)));
+        assert!(!opens.hear(&attached("s4", "own-session", "c", true, false)));
+        assert_eq!(opens.paused["popup"].0, "s1");
+        assert_eq!(opens.paused.len(), 1);
+        assert_eq!(opens.unwanted, ["s2"]);
+
+        // A popup listed before its held session came waits for it; once
+        // that wait is over, it is attached to as any page.
+        let created = |target: &str, opener: &str| cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": target, "openerId": opener } }),
+        };
+        opens.hear(&created("early", "page-a"));
+        assert!(opens.awaits_session("early"));
+        opens.created.last_mut().unwrap().3 -= POPUP_SESSION_WAIT * 2;
+        assert!(!opens.awaits_session("early"));
+        assert!(!opens.awaits_session("never-heard"));
+
+        // One no scan decided on is let go once it is old.
+        opens.paused.get_mut("popup").unwrap().1 -= POPUP_HEARD_FOR * 2;
+        opens.forget_old();
+        assert!(opens.paused.is_empty());
+        assert_eq!(opens.unwanted, ["s2", "s1"]);
     }
 
     /// #534: a tab is known to adoption from its attach on, so one that
@@ -8047,6 +8449,7 @@ mod tests {
                 loading: Arc::default(),
                 closing: true,
                 session_storage: None,
+                viewport: None,
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()

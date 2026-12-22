@@ -3306,6 +3306,20 @@ impl<E: Engine> Service<E> {
         {
             return (Err(error(EngineError::Unsupported(needed))), None);
         }
+        if let Op::SetViewport {
+            viewport: Some(viewport),
+            ..
+        } = &op
+            && !viewport.is_valid()
+        {
+            return (
+                Err(err(
+                    ErrorCode::BadRequest,
+                    "viewport sides must be 1 to 8192 CSS pixels, with scale above 0 and at most 4 and 1 to 8192 device pixels per side",
+                )),
+                None,
+            );
+        }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
         }
@@ -3973,6 +3987,10 @@ impl<E: Engine> Service<E> {
             }
             Op::Navigate { tab, url } => {
                 ws.navigate(&TabId(tab), &url).await.map_err(fail)?;
+                Ok(Reply::Done)
+            }
+            Op::SetViewport { tab, viewport } => {
+                ws.set_viewport(&TabId(tab), viewport).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Back { tab } => {
@@ -5976,6 +5994,7 @@ impl<E: Engine> Service<E> {
                 "this service starts no Firefox",
             ));
         };
+        hosted.enable_firefox_viewport();
         let exited = Arc::new(AtomicBool::new(false));
         // The host's end is the workspace's: a gone Firefox leaves nothing
         // to serve, and its calls answer `host_unavailable` meanwhile.
@@ -8840,6 +8859,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::TabInfo { tab }
         | Op::CloseTab { tab }
         | Op::Navigate { tab, .. }
+        | Op::SetViewport { tab, .. }
         | Op::Back { tab }
         | Op::Forward { tab }
         | Op::Reload { tab }
@@ -8951,6 +8971,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
 fn needs_page(op: &Op) -> Option<&str> {
     match op {
         Op::Navigate { tab, .. }
+        | Op::SetViewport { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::Snapshot { tab, .. }
@@ -9129,6 +9150,7 @@ fn capability(op: &Op) -> Option<Capability> {
         // An engine that drives but reports no dialogs answers with none.
         Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => Capability::Drive,
         Op::Navigate { .. } => Capability::Navigate,
+        Op::SetViewport { .. } => Capability::SetViewport,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
         }

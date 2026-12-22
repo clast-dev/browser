@@ -506,6 +506,7 @@ struct State {
     next_ref_epoch: u64,
     engine: Option<String>,
     host: Option<Host>,
+    firefox_viewport: bool,
     pending: HashMap<u64, Pending>,
     /// Cookies to delete from the workspace's store that no host confirmed
     /// gone yet.
@@ -631,6 +632,11 @@ impl HostedContext {
         }
     }
 
+    /// Enables the private viewport transport before the service starts Firefox.
+    pub fn enable_firefox_viewport(&self) {
+        self.shared.lock().firefox_viewport = true;
+    }
+
     /// Lists `tabs` (URL and title) as a context an earlier process had
     /// them, before any host attaches: the first one opens each by its URL.
     /// From then on a tab a new host cannot load (its site is down, the Mac
@@ -683,7 +689,12 @@ impl HostedContext {
         let (calls, queue) = mpsc::unbounded_channel();
         let mut capabilities: Vec<Capability> = declared
             .iter()
-            .filter_map(|n| declared_capability(n))
+            .filter_map(|name| {
+                if st.firefox_viewport && name == Capability::SetViewport.name() {
+                    return Some(Capability::SetViewport);
+                }
+                declared_capability(name)
+            })
             .collect();
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
@@ -1379,6 +1390,7 @@ fn needed(op: &wire::HostOp) -> Capability {
     match op {
         O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
         O::Navigate { .. } => Capability::Navigate,
+        O::SetViewport { .. } => Capability::SetViewport,
         O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
         O::Snapshot { root: None, .. } => Capability::Snapshot,
         O::Snapshot { root: Some(_), .. } => Capability::SnapshotRoot,
@@ -1932,6 +1944,17 @@ impl Context for HostedContext {
             url: url.to_owned(),
         };
         self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn set_viewport(&self, tab: &TabId, viewport: Option<wire::Viewport>) -> Result<()> {
+        if !self.shared.lock().firefox_viewport {
+            return Err(EngineError::Unsupported(Capability::SetViewport));
+        }
+        self.lacks(Capability::SetViewport)?;
+        clast_browser_engine::may_start()?;
+        self.page_call(tab, wire::HostOp::SetViewport { viewport })
+            .await
+            .map(drop)
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {

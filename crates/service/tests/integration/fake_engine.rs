@@ -129,26 +129,46 @@ async fn operations_the_engine_lacks_are_unsupported() {
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let err = ws.fill(&tab, "e1", "x").await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.console(&tab, None).await.unwrap_err();
+    let err = ws.inspect().console(&tab, None).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.request_details(&tab, "r1", None).await.unwrap_err();
+    let err = ws
+        .inspect()
+        .request_details(&tab, "r1", None)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let all = clast_browser_sdk::MessageFilter::default();
-    let err = ws.network_messages(&tab, "r1", all).await.unwrap_err();
+    let err = ws
+        .inspect()
+        .network_messages(&tab, "r1", all)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.scripts(&tab, Default::default()).await.unwrap_err();
+    let err = ws
+        .inspect()
+        .scripts(&tab, Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let target = Target::Selector("button".into());
-    let err = ws.inspect(&tab, target, None, None).await.unwrap_err();
+    let err = ws
+        .inspect()
+        .element(&tab, target, None, None)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     // An engine-specific (`chromium.*`) operation on another engine.
-    let err = ws.chromium_trace_start(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_start(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    let err = ws
+        .recording()
+        .chromium_record_start(&tab)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
-    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_record_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
 }
 

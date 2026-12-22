@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Client, ErrorCode, MessageFilter, NetworkFilter, NetworkLog, NetworkMessages, NetworkRequest,
-    Step, Tab, Target, Text, describe_messages, describe_network, new_action_id,
+    Step, Tab, Target, Text, WorkspaceEngine, WorkspaceOptions, describe_messages,
+    describe_network, new_action_id,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,7 +47,10 @@ impl Service {
         }
         let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_chromium_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             child,
@@ -132,7 +136,7 @@ async fn until_title(c: &mut Client, tab: &Tab, title: &str) {
 async fn until(c: &mut Client, tab: &Tab, filter: NetworkFilter<'_>, urls: &[&str]) -> NetworkLog {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let log = c.network(tab, filter).await.unwrap();
+        let log = c.inspect().network(tab, filter).await.unwrap();
         if urls.iter().all(|url| find(&log, url).is_some()) {
             return log;
         }
@@ -184,11 +188,17 @@ async fn requests_since_a_click_leave_out_what_came_before() {
         method,
         ..since(&saved)
     };
-    let posts = c.network(&tab, only(Some("fetch"), Some("post"))).await;
+    let posts = c
+        .inspect()
+        .network(&tab, only(Some("fetch"), Some("post")))
+        .await;
     let posts = posts.unwrap().requests;
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert!(posts[0].url.ends_with("/api/save"));
-    let none = c.network(&tab, only(Some("document"), None)).await;
+    let none = c
+        .inspect()
+        .network(&tab, only(Some("document"), None))
+        .await;
     assert_eq!(none.unwrap().requests, []);
 
     // A cursor from a document that is gone says so, and misses nothing.
@@ -206,7 +216,7 @@ async fn requests_since_a_click_leave_out_what_came_before() {
         (&tab, "never-sent"),
         (&tab, "0.0.0.0"),
     ] {
-        let refused = c.network(tab, since(point)).await.unwrap_err();
+        let refused = c.inspect().network(tab, since(point)).await.unwrap_err();
         assert_eq!(refused.code(), Some(ErrorCode::UnknownCursor), "{point}");
     }
     // The cursor is checked before the connection, which can be gone too.
@@ -214,12 +224,16 @@ async fn requests_since_a_click_leave_out_what_came_before() {
         since: Some(&cursor),
         ..Default::default()
     };
-    let refused = c.network_messages(&other, "gone", stale).await.unwrap_err();
+    let refused = c
+        .inspect()
+        .network_messages(&other, "gone", stale)
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnknownCursor), "{refused}");
 }
 
 async fn messages(c: &mut Client, tab: &Tab, id: &str, f: MessageFilter<'_>) -> NetworkMessages {
-    c.network_messages(tab, id, f).await.unwrap()
+    c.inspect().network_messages(tab, id, f).await.unwrap()
 }
 
 /// The messages once there are `count`. The page can act on a message
@@ -256,7 +270,11 @@ async fn messages_are_readable_both_ways_without_credentials() {
     for url in ["/chat", "/events"] {
         until_messages(c, &tab, &find(&log, url).unwrap().id, all, 1).await;
     }
-    let log = c.network(&tab, NetworkFilter::default()).await.unwrap();
+    let log = c
+        .inspect()
+        .network(&tab, NetworkFilter::default())
+        .await
+        .unwrap();
     let chat = find(&log, "/chat").unwrap();
     assert_eq!(
         (&*chat.resource_type, chat.status, chat.messages),
@@ -319,7 +337,11 @@ async fn messages_are_readable_both_ways_without_credentials() {
     );
 
     let whole = messages(c, &tab, &chat.id, all).await;
-    let handshake = c.request_details(&tab, &chat.id, None).await.unwrap();
+    let handshake = c
+        .inspect()
+        .request_details(&tab, &chat.id, None)
+        .await
+        .unwrap();
     assert_eq!(handshake.steps[0].status, Some(101));
     let everything = format!("{log:?}{whole:?}{stream:?}{handshake:?}");
     let everything = everything + &describe_messages(&whole) + &describe_network(&log);
@@ -330,8 +352,16 @@ async fn messages_are_readable_both_ways_without_credentials() {
 
     let page = until(c, &tab, NetworkFilter::default(), &["/?ws="]).await;
     let page = &find(&page, "/?ws=").unwrap().id;
-    let none = c.network_messages(&tab, page, all).await.unwrap_err();
+    let none = c
+        .inspect()
+        .network_messages(&tab, page, all)
+        .await
+        .unwrap_err();
     assert!(none.to_string().contains("neither a WebSocket"), "{none}");
-    let unknown = c.network_messages(&tab, "none", all).await.unwrap_err();
+    let unknown = c
+        .inspect()
+        .network_messages(&tab, "none", all)
+        .await
+        .unwrap_err();
     assert_eq!(unknown.code(), Some(ErrorCode::UnknownRequest));
 }

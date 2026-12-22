@@ -17,6 +17,11 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[features]
+# Optional modules beside the core (#535), each off by default.
+inspect = []
+recording = []
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

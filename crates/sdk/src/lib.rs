@@ -18,6 +18,10 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+#[cfg(feature = "inspect")]
+mod inspect;
+#[cfg(feature = "recording")]
+mod recording;
 mod site_brief;
 mod start;
 mod unit;
@@ -30,6 +34,10 @@ pub use clast_browser_protocol::{
 pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
 };
+#[cfg(feature = "inspect")]
+pub use inspect::Inspector;
+#[cfg(feature = "recording")]
+pub use recording::Recorder;
 pub use site_brief::describe_site_brief;
 pub use start::{Ensured, serve_args, socket_locked};
 pub use v4::{MultiplexClient, MultiplexReply, MultiplexResponse};
@@ -52,7 +60,7 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
-pub use clast_browser_protocol::{Capability, Op, Reply, WorkspaceCapabilities};
+pub use clast_browser_protocol::{Capability, Op, Reply, Viewport, WorkspaceCapabilities};
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
@@ -262,6 +270,48 @@ fn mime_of(name: &str) -> &'static str {
     }
 }
 
+/// Options for creating a workspace. The default uses the service's saved
+/// agent engine or the platform default.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct WorkspaceOptions {
+    engine: Option<WorkspaceEngine>,
+    auto_cleanup: bool,
+    show_revealed_passwords: bool,
+}
+
+impl WorkspaceOptions {
+    /// Selects an engine explicitly.
+    pub fn new(engine: WorkspaceEngine) -> Self {
+        Self {
+            engine: Some(engine),
+            ..Self::default()
+        }
+    }
+
+    /// Ends the workspace once it has been settled for `sessions.keep_settled`.
+    pub fn auto_cleanup(mut self) -> Self {
+        self.auto_cleanup = true;
+        self
+    }
+
+    /// Lets snapshots show password fields that the page has revealed as text.
+    /// Use only with test accounts.
+    pub fn show_revealed_passwords(mut self) -> Self {
+        self.show_revealed_passwords = true;
+        self
+    }
+
+    fn into_op(self, session_key: Option<&str>) -> Op {
+        Op::CreateWorkspace {
+            engine: self.engine,
+            provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
+            session_key: session_key.map(str::to_owned),
+            show_revealed_passwords: self.show_revealed_passwords.then_some(true),
+        }
+    }
+}
+
 /// A workspace created by an owner connection; hand `token` to its agents.
 /// `host_token` is the person's: it alone attaches as host, takes tabs
 /// over and admits agents.
@@ -425,7 +475,7 @@ pub struct TabSummary {
     pub opener: Option<Tab>,
 }
 
-/// Which requests [`Client::network`] returns; the default is all of them.
+/// Which requests `Inspector::network` returns; the default is all of them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkFilter<'a> {
     /// Only requests whose URL contains this text.
@@ -442,28 +492,7 @@ pub struct NetworkFilter<'a> {
     pub method: Option<&'a str>,
 }
 
-impl NetworkFilter<'_> {
-    /// What the service leaves to the client: the type and the method, which
-    /// need no more than the reply, and a service too old for `since`.
-    fn apply(&self, mut log: NetworkLog) -> Result<NetworkLog> {
-        if self.since.is_some() && log.cursor.is_none() {
-            return Err(Error::Service(ErrorBody {
-                code: ErrorCode::Unsupported,
-                message:
-                    "the running service is older than since and listed all requests; restart it"
-                        .into(),
-            }));
-        }
-        let is = |asked: Option<&str>, shown: &str| {
-            asked.is_none_or(|asked| asked.eq_ignore_ascii_case(shown))
-        };
-        log.requests
-            .retain(|r| is(self.resource_type, &r.resource_type) && is(self.method, &r.method));
-        Ok(log)
-    }
-}
-
-/// Which messages [`Client::network_messages`] returns: the newest, as many
+/// Which messages `Inspector::network_messages` returns: the newest, as many
 /// as the service's defaults allow.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MessageFilter<'a> {
@@ -689,66 +718,41 @@ impl Client {
     /// elsewhere). A WebKit grant has no client host token because the Mac
     /// app hosts it.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(None, Provenance::Explicit).await
+        self.create_workspace_on(WorkspaceOptions::default()).await
     }
 
-    /// Owner only: a new workspace on a specific engine.
-    pub async fn create_workspace_on(&mut self, engine: WorkspaceEngine) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(engine), Provenance::Explicit).await
-    }
-
-    /// Owner only: creates a test workspace whose snapshots show password
-    /// fields that the page has revealed as text.
-    pub async fn create_workspace_showing_revealed_passwords(
+    /// Owner only: a new workspace with the requested engine and settings.
+    /// For [`WorkspaceEngine::Hosted`], connect with the grant's host token
+    /// via [`host::Host::connect`]. Calls answer [`ErrorCode::HostUnavailable`]
+    /// until a host connects. Firefox and WebKit grants have no host token.
+    pub async fn create_workspace_on(
         &mut self,
-        engine: Option<WorkspaceEngine>,
+        options: WorkspaceOptions,
     ) -> Result<WorkspaceGrant> {
-        self.new_workspace_with_passwords(engine, Provenance::Explicit, Some(true))
-            .await
+        match self.request(options.into_op(None)).await? {
+            Reply::Workspace {
+                workspace,
+                token,
+                host_token,
+            } => Ok(WorkspaceGrant {
+                workspace,
+                token,
+                host_token,
+            }),
+            other => Err(unexpected(other)),
+        }
     }
 
-    /// Owner only: a new workspace in the service's shared Chromium.
-    pub async fn create_chromium_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.create_workspace_on(WorkspaceEngine::Chromium).await
-    }
-
-    /// Owner only: [`Client::create_workspace`] for a workspace the MCP
-    /// server makes because no token was configured: the service ends it
-    /// once it has been settled for `sessions.keep_settled`.
-    pub async fn create_auto_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(None, Provenance::McpAuto).await
-    }
-
-    /// Owner only: [`Client::create_auto_workspace`] for harness session
-    /// `session_key` (#926). While one made with that key is active or
-    /// settled, this resumes it instead, like [`Client::resume_session`].
-    pub async fn create_keyed_workspace(&mut self, session_key: &str) -> Result<AgentGrant> {
-        self.keyed_workspace(None, session_key).await
-    }
-
-    /// Owner only: [`Client::create_keyed_workspace`] on the pinned Firefox
-    /// ([`Client::create_firefox_workspace`]). A workspace already made with
-    /// `session_key` is resumed whatever its engine.
-    pub async fn create_keyed_firefox_workspace(
+    /// Owner only: creates an auto-cleaned workspace for harness session
+    /// `session_key` (#926). While a workspace with that key is active or
+    /// settled, it resumes that workspace with its existing settings.
+    /// Keyed workspaces cannot use [`WorkspaceEngine::Hosted`].
+    pub async fn create_keyed_workspace(
         &mut self,
         session_key: &str,
+        options: WorkspaceOptions,
     ) -> Result<AgentGrant> {
-        self.keyed_workspace(Some(WorkspaceEngine::Firefox), session_key)
-            .await
-    }
-
-    pub(crate) async fn keyed_workspace(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        session_key: &str,
-    ) -> Result<AgentGrant> {
-        let op = Op::CreateWorkspace {
-            engine,
-            provenance: Some(Provenance::McpAuto),
-            session_key: Some(session_key.to_owned()),
-            show_revealed_passwords: None,
-        };
-        match self.request(op).await? {
+        match self.request(options.into_op(Some(session_key))).await? {
             Reply::Workspace {
                 workspace, token, ..
             }
@@ -769,76 +773,6 @@ impl Client {
             Ok(other) => Err(unexpected(other)),
             Err(e) if e.code() == Some(ErrorCode::UnknownSession) => Ok(None),
             Err(e) => Err(e),
-        }
-    }
-
-    /// Owner only: a new workspace whose tabs live in an app that connects
-    /// as its host ([`host::Host::connect`]) with the grant's host token.
-    /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
-    pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Hosted), Provenance::Explicit)
-            .await
-    }
-
-    /// Owner only: [`Client::create_firefox_workspace`] for a workspace the
-    /// MCP server makes ([`Client::create_auto_workspace`]).
-    pub async fn create_auto_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::McpAuto)
-            .await
-    }
-
-    /// Owner only: a new workspace on the pinned Firefox, which the service
-    /// starts and hosts itself (Linux only; elsewhere
-    /// [`ErrorCode::Unsupported`]). The grant's `host_token` is empty: no
-    /// client hosts this workspace.
-    pub async fn create_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::Explicit)
-            .await
-    }
-
-    /// Owner only: a new workspace on WebKit with no window the person
-    /// sees, hosted by the Mac app, which the service starts windowless
-    /// when none runs (macOS only; elsewhere [`ErrorCode::Unsupported`]).
-    /// The grant's `host_token` is empty: no client hosts this workspace.
-    pub async fn create_webkit_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Webkit), Provenance::Explicit)
-            .await
-    }
-
-    pub(crate) async fn new_workspace(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        provenance: Provenance,
-    ) -> Result<WorkspaceGrant> {
-        self.new_workspace_with_passwords(engine, provenance, None)
-            .await
-    }
-
-    async fn new_workspace_with_passwords(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        provenance: Provenance,
-        show_revealed_passwords: Option<bool>,
-    ) -> Result<WorkspaceGrant> {
-        // Absent on the wire means explicit, as for clients before sessions.
-        let provenance = (provenance != Provenance::Explicit).then_some(provenance);
-        let op = Op::CreateWorkspace {
-            engine,
-            provenance,
-            session_key: None,
-            show_revealed_passwords,
-        };
-        match self.request(op).await? {
-            Reply::Workspace {
-                workspace,
-                token,
-                host_token,
-            } => Ok(WorkspaceGrant {
-                workspace,
-                token,
-                host_token,
-            }),
-            other => Err(unexpected(other)),
         }
     }
 
@@ -1448,6 +1382,15 @@ impl Client {
         .await
     }
 
+    /// Set the tab's CSS viewport and device pixel ratio. Pass `None` to reset.
+    pub async fn set_viewport(&mut self, tab: &Tab, viewport: Option<Viewport>) -> Result<()> {
+        self.done(Op::SetViewport {
+            tab: tab.0.clone(),
+            viewport,
+        })
+        .await
+    }
+
     /// Goes to the previous history entry and waits for the page.
     pub async fn back(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::Back { tab: tab.0.clone() }).await
@@ -1672,29 +1615,6 @@ impl Client {
         };
         match self.request(op).await? {
             Reply::Snapshot(s) => Ok(s),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The HTML of one element and the selectors that find it, the most
-    /// stable first, with credentials as [`REDACTED`]. A selector may match
-    /// several elements: the first is shown and the rest are counted. `None`
-    /// for `depth` or `max_bytes` uses the service's default.
-    pub async fn inspect(
-        &mut self,
-        tab: &Tab,
-        target: Target,
-        depth: Option<u32>,
-        max_bytes: Option<u64>,
-    ) -> Result<Inspected> {
-        let op = Op::Inspect {
-            tab: tab.0.clone(),
-            target,
-            depth,
-            max_bytes,
-        };
-        match self.request(op).await? {
-            Reply::Inspected(inspected) => Ok(*inspected),
             other => Err(unexpected(other)),
         }
     }
@@ -2072,166 +1992,6 @@ impl Client {
                 note_capture,
             }) => Screenshot::decode(png_base64, revision, element, note_capture),
             MultiplexReply::Reply(other) => Err(unexpected(other)),
-        }
-    }
-
-    /// Console messages and uncaught exceptions at `min_level` or above
-    /// (all when `None`), oldest first. Message text is page text.
-    pub async fn console(&mut self, tab: &Tab, min_level: Option<Level>) -> Result<ConsoleLog> {
-        match self
-            .request(Op::Console {
-                tab: tab.0.clone(),
-                min_level,
-            })
-            .await?
-        {
-            Reply::Console(log) => Ok(log),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Requests the tab made, in the order they started; see
-    /// [`NetworkFilter`].
-    pub async fn network(&mut self, tab: &Tab, filter: NetworkFilter<'_>) -> Result<NetworkLog> {
-        match self
-            .request(Op::Network {
-                tab: tab.0.clone(),
-                url_contains: filter.url_contains.map(str::to_owned),
-                failed_only: filter.failed_only,
-                since: filter.since.map(str::to_owned),
-            })
-            .await?
-        {
-            Reply::Network(log) => filter.apply(log),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Messages of the WebSocket or event stream `request` (an id from
-    /// [`Client::network`]), with credentials as [`REDACTED`]. Chromium
-    /// only: other engines answer [`ErrorCode::Unsupported`].
-    pub async fn network_messages(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        filter: MessageFilter<'_>,
-    ) -> Result<NetworkMessages> {
-        match self
-            .request(Op::NetworkMessages {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                since: filter.since.map(str::to_owned),
-                limit: filter.limit,
-                max_bytes: filter.max_bytes,
-            })
-            .await?
-        {
-            Reply::NetworkMessages(messages) => Ok(messages),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The body of `request` (an id from [`Client::network`]), at most
-    /// `max_bytes` of it; `None` uses the service's default.
-    pub async fn response_body(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        max_bytes: Option<u64>,
-    ) -> Result<ResponseBody> {
-        match self
-            .request(Op::ResponseBody {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                max_bytes,
-            })
-            .await?
-        {
-            Reply::ResponseBody(body) => Ok(body),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// What `request` (an id from [`Client::network`]) sent and got back,
-    /// redirects included, with credentials as [`REDACTED`]. Each request
-    /// body is cut to `max_bytes`; `None` uses the service's default.
-    /// Chromium only: other engines answer [`ErrorCode::Unsupported`].
-    pub async fn request_details(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        max_bytes: Option<u64>,
-    ) -> Result<RequestDetails> {
-        match self
-            .request(Op::RequestDetails {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                max_bytes,
-            })
-            .await?
-        {
-            Reply::RequestDetails(details) => Ok(*details),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The scripts of the tab's page: the list, the places that match
-    /// `query.search`, or the source of `query.script`, with credentials as
-    /// [`REDACTED`]. Chromium only: other engines answer
-    /// [`ErrorCode::Unsupported`].
-    pub async fn scripts(&mut self, tab: &Tab, query: ScriptsQuery) -> Result<PageScripts> {
-        let tab = tab.0.clone();
-        match self.request(Op::Scripts { tab, query }).await? {
-            Reply::Scripts(scripts) => Ok(*scripts),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// A read-only structural summary of the calling session's evidence for
-    /// the current origin of `tab`. Chromium supports this read.
-    pub async fn site_brief(&mut self, tab: &Tab) -> Result<SiteBrief> {
-        match self.request(Op::SiteBrief { tab: tab.0.clone() }).await? {
-            Reply::SiteBrief(brief) => Ok(*brief),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Starts a performance trace of the tab (`chromium.*`: Chromium only;
-    /// other engines answer [`ErrorCode::Unsupported`]).
-    pub async fn chromium_trace_start(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::ChromiumTraceStart { tab: tab.0.clone() })
-            .await
-    }
-
-    /// Stops the tab's trace: load timings, long tasks and the largest
-    /// contributors, plus the path of the raw trace on the service's machine.
-    pub async fn chromium_trace_stop(&mut self, tab: &Tab) -> Result<TraceSummary> {
-        match self
-            .request(Op::ChromiumTraceStop { tab: tab.0.clone() })
-            .await?
-        {
-            Reply::Trace(summary) => Ok(summary),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Starts recording the tab as a video (`chromium.*`: Chromium only;
-    /// other engines answer [`ErrorCode::Unsupported`]). A tab records once
-    /// at a time; closing it discards the recording.
-    pub async fn chromium_record_start(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::ChromiumRecordStart { tab: tab.0.clone() })
-            .await
-    }
-
-    /// Stops the tab's recording: its duration, frame count and the path of
-    /// the `.mov` file on the service's machine.
-    pub async fn chromium_record_stop(&mut self, tab: &Tab) -> Result<Recording> {
-        match self
-            .request(Op::ChromiumRecordStop { tab: tab.0.clone() })
-            .await?
-        {
-            Reply::Recording(recording) => Ok(recording),
-            other => Err(unexpected(other)),
         }
     }
 
@@ -3075,8 +2835,8 @@ pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplet
 
 /// One line per request: id, method, outcome, type, URL, message count and
 /// starting script, whose function name is left out as it can be any text.
-/// The id is what [`Client::request_details`], [`Client::network_messages`]
-/// and [`Client::response_body`] take. Then what the list lacks, and the
+/// The id is what `Inspector::request_details`, `Inspector::network_messages`
+/// and `Inspector::response_body` take. Then what the list lacks, and the
 /// cursor. The MCP adapter and the CLI both print it.
 pub fn describe_network(log: &NetworkLog) -> String {
     let mut lines: Vec<String> = log
@@ -3531,6 +3291,71 @@ pub fn site_signin_error(e: Error) -> Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn workspace_options_preserve_create_workspace_requests() {
+        let default = WorkspaceOptions::default();
+        let firefox = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        let cases = [
+            (default, None, r#"{"op":"create_workspace"}"#),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Chromium),
+                None,
+                r#"{"op":"create_workspace","engine":"chromium"}"#,
+            ),
+            (
+                firefox,
+                None,
+                r#"{"op":"create_workspace","engine":"firefox"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Webkit),
+                None,
+                r#"{"op":"create_workspace","engine":"webkit"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Hosted),
+                None,
+                r#"{"op":"create_workspace","engine":"hosted"}"#,
+            ),
+            (
+                default.show_revealed_passwords(),
+                None,
+                r#"{"op":"create_workspace","show_revealed_passwords":true}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Hosted).show_revealed_passwords(),
+                None,
+                r#"{"op":"create_workspace","engine":"hosted","show_revealed_passwords":true}"#,
+            ),
+            (
+                default.auto_cleanup(),
+                None,
+                r#"{"op":"create_workspace","provenance":"mcp_auto"}"#,
+            ),
+            (
+                firefox.auto_cleanup(),
+                None,
+                r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto"}"#,
+            ),
+            (
+                default,
+                Some("key"),
+                r#"{"op":"create_workspace","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+            (
+                firefox,
+                Some("key"),
+                r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+        ];
+        for (options, session_key, expected) in cases {
+            assert_eq!(
+                serde_json::to_string(&options.into_op(session_key)).unwrap(),
+                expected
+            );
+        }
+    }
+
     /// Both ends of one connection.
     pub(crate) async fn pair() -> (Stream, Stream) {
         let dir = tempfile::tempdir().unwrap();
@@ -3568,28 +3393,6 @@ mod tests {
             describe_receipt(&r),
             "receipt a1: done: the change ran\ntab: t2"
         );
-    }
-
-    /// A service from before `since` ignores it and lists everything.
-    #[test]
-    fn an_older_service_never_passes_for_one_that_knows_since() {
-        let old = r#"{"requests":[
-            {"id":"1","method":"GET","url":"http://a/","resource_type":"Document"},
-            {"id":"2","method":"POST","url":"http://a/b","resource_type":"Fetch"}]}"#;
-        let log = || serde_json::from_str::<NetworkLog>(old).unwrap();
-        let since = NetworkFilter {
-            since: Some("1.2.3.4"),
-            ..Default::default()
-        };
-        let refused = since.apply(log()).unwrap_err();
-        assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
-        let posts = NetworkFilter {
-            resource_type: Some("fetch"),
-            method: Some("post"),
-            ..Default::default()
-        };
-        let posts = posts.apply(log()).unwrap().requests;
-        assert_eq!((posts.len(), &*posts[0].id), (1, "2"));
     }
 
     #[test]

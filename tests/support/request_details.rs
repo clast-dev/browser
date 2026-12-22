@@ -22,9 +22,9 @@ pub async fn details(c: &mut Client, tab: &Tab, url: &str) -> RequestDetails {
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let log = c.network(tab, filter).await.unwrap();
+        let log = c.inspect().network(tab, filter).await.unwrap();
         if let Some(r) = log.requests.first() {
-            let d = c.request_details(tab, &r.id, None).await.unwrap();
+            let d = c.inspect().request_details(tab, &r.id, None).await.unwrap();
             if d.timing.finished_ms.is_some() {
                 return d;
             }

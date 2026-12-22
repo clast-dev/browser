@@ -847,8 +847,8 @@ subtree.
 
 ### HTML and selectors
 
-A snapshot has no tags, classes or attributes. `inspect` (SDK:
-`Client::inspect`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
+A snapshot has no tags, classes or attributes. `inspect` (SDK, feature
+`inspect`: `Client::inspect().element`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
 reads them for one element, with or without a ref, on Chromium and WebKit:
 
 ```text
@@ -1534,7 +1534,7 @@ cache, or a request it blocks before sending. A load from its disk cache can be
 missing, lack its status or leave out its redirects, and a request the page
 cancels before an answer came stays without a status.
 
-`request` (SDK: `Client::request_details`, CLI: `clast-browser request TAB ID`)
+`request` (SDK: `Client::inspect().request_details`, CLI: `clast-browser request TAB ID`)
 takes an id from `network` and returns what that request sent and got back:
 
 - the request and each redirect it followed as `steps`, each with its URL, path,
@@ -1610,7 +1610,7 @@ The list never leaves something out silently:
 ### WebSocket and event stream messages
 
 WebSockets are entries in `network`, and they and event streams show how many
-messages they had. `network_messages` (SDK: `Client::network_messages`, CLI:
+messages they had. `network_messages` (SDK: `Client::inspect().network_messages`, CLI:
 `clast-browser network-messages TAB ID`) returns the newest ones, oldest first:
 for a WebSocket in both directions, for server-sent events with the event's name.
 `limit` (default 50, at most 500) and `max_bytes` for all texts together (default
@@ -1626,7 +1626,7 @@ other engines answer `unsupported`. An event stream that a page reads with
 
 ## Scripts
 
-`scripts` (SDK: `Client::scripts`, CLI: `clast-browser scripts TAB`) shows the
+`scripts` (SDK: `Client::inspect().scripts`, CLI: `clast-browser scripts TAB`) shows the
 code a page runs. It has three forms:
 
 - Alone, it lists the page's scripts: id, URL, size, whether one is inline or a
@@ -1659,7 +1659,7 @@ answer `unsupported`. The list leaves out:
 
 ## Site brief
 
-`site_brief` (SDK `Client::site_brief`, CLI `clast-browser site-brief TAB`)
+`site_brief` (SDK `Client::inspect().site_brief`, CLI `clast-browser site-brief TAB`)
 summarizes the current HTTP or HTTPS origin of a tab opened by this session.
 Use `clast-browser site-brief TAB --json brief.json` to print the same summary
 and save its structured evidence to a file. Both forms show the origin with
@@ -1774,11 +1774,11 @@ It also hides some harmless values, such as a paging token.
 
 ## Performance traces
 
-`chromium.trace_start` and `chromium.trace_stop` (SDK: `chromium_trace_start`,
-`chromium_trace_stop`) trace one tab around whatever the client does in
-between. Other engines answer `unsupported`. Chromium runs one trace in the
-whole browser, so a second start, from any workspace, answers `busy` until the
-first stops or its tab closes. The stop returns a summary: load timings from
+`chromium.trace_start` and `chromium.trace_stop` (SDK, feature `recording`:
+`recording().chromium_trace_start`, `chromium_trace_stop`) trace one tab
+around whatever the client does in between. Other engines answer
+`unsupported`. Chromium runs one trace in the whole browser, so a second
+start, from any workspace, answers `busy` until the first stops or its tab closes. The stop returns a summary: load timings from
 the main frame's last navigation, main-thread tasks over 50 ms named by the
 function or work that took most of each, and the five largest kinds of
 main-thread work. The raw trace goes to `<state-dir>/traces/` (mode 0600; each
@@ -1790,11 +1790,11 @@ over 128 MiB fails; trace a shorter action.
 
 ## Recordings
 
-`chromium.record_start` and `chromium.record_stop` (SDK: `chromium_record_start`,
-`chromium_record_stop`) record one tab as a video around whatever the client
-does in between. Other engines answer `unsupported`. Each tab records once at a
-time; a second start on the same tab answers `busy`, while other tabs and
-workspaces record at the same time. The video is a QuickTime movie (`.mov`) of
+`chromium.record_start` and `chromium.record_stop` (SDK, feature `recording`:
+`recording().chromium_record_start`, `chromium_record_stop`) record one tab
+as a video around whatever the client does in between. Other engines answer
+`unsupported`. Each tab records once at a time; a second start on the same
+tab answers `busy`, while other tabs and workspaces record at the same time. The video is a QuickTime movie (`.mov`) of
 the JPEG frames Chromium's screencast sends, each shown until the page next
 painted, so a still page adds nothing and the movie lasts from the start to the
 stop. QuickTime Player, VLC, mpv and ffmpeg play it; browsers do not play JPEG
@@ -1813,12 +1813,14 @@ requests. Events come in order, from the subscribe on:
 - `tab_opened` comes first for each tab, before its first page loads. The
   tab can be listed, used and closed from then on. An open whose page fails
   to load closes it again (`tab_closed`). A tab a page opened (a
-  `target="_blank"` link or `window.open`) comes this way too, though its
-  first page may have started loading already, so that page's navigation
-  events can be missing. In Chromium, `list_tabs` names the tab that opened
-  it in `opener`; other engines leave `opener` out for now. In Chromium and
-  WebKit a page opens a tab only from a click or key press, one per input;
-  others are closed unlisted (Chromium) or never open (WebKit).
+  `target="_blank"` link or `window.open`) comes this way too. In Chromium
+  its first page's navigation events follow `tab_opened`, and a page that
+  opens a dialog at once is a listed tab whose dialog can be answered; other
+  engines may still miss a first page's navigation events. In Chromium,
+  `list_tabs` names the tab that opened it in `opener`; other engines leave
+  `opener` out for now. In Chromium and WebKit a page opens a tab only from a
+  click or key press, one per input; others are closed unlisted (Chromium)
+  or never open (WebKit).
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either
@@ -2247,8 +2249,9 @@ A step its status does not allow, such as answering a draft, is `note_state`.
 
 ## Hosted workspaces
 
-An owner can create a workspace with `create_workspace{engine: "hosted"}` (SDK:
-`Client::create_hosted_workspace`). Its tabs live in an app that shows the page
+An owner can create a workspace with `create_workspace{engine: "hosted"}`.
+In the SDK, pass `WorkspaceOptions::new(WorkspaceEngine::Hosted)` to
+`Client::create_workspace_on`. Its tabs live in an app that shows the page
 views, not in the service's browser; the service stays the one authority for
 tab ids, titles, URLs and page revisions. The app connects with the
 workspace's host token as its host (`sdk::host::Host::connect`, a second connection
@@ -2404,7 +2407,8 @@ approval ends with its grant. The owner token lists and revokes them with
 ### Firefox workspaces
 
 On Linux an owner can create a workspace on the pinned Firefox with
-`create_workspace{engine: "firefox"}` (SDK: `Client::create_firefox_workspace`).
+`create_workspace{engine: "firefox"}`. In the SDK, pass
+`WorkspaceOptions::new(WorkspaceEngine::Firefox)` to `Client::create_workspace_on`.
 Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
 press, select_option, screenshot, console and network work, and replies name
 the engine `firefox` in their identity. The owner can watch and drive its tabs,

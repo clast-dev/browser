@@ -17,7 +17,7 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error, ErrorBody,
     ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope,
-    Step, Subscription, Tab, Target, WorkspaceEngine,
+    Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -54,7 +54,10 @@ impl Env {
     /// its host token.
     async fn hosted_workspace(&self) -> String {
         let mut owner = Client::connect(&self.socket, &self.owner).await.unwrap();
-        let grant = owner.create_hosted_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
         let mut hosts = self.host_tokens.lock().unwrap();
         hosts.insert(grant.token.clone(), grant.host_token);
         grant.token
@@ -202,6 +205,7 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
     let first = agent.open_tab(None).await.unwrap();
     let other = agent.open_tab(None).await.unwrap();
     let cursor = agent
+        .inspect()
         .network(&first, NetworkFilter::default())
         .await
         .unwrap()
@@ -211,9 +215,14 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
         since: Some(&cursor),
         ..Default::default()
     };
-    assert!(agent.network(&first, since).await.is_ok());
+    assert!(agent.inspect().network(&first, since).await.is_ok());
     assert_eq!(
-        agent.network(&other, since).await.unwrap_err().code(),
+        agent
+            .inspect()
+            .network(&other, since)
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::UnknownCursor)
     );
     host.abort();
@@ -227,10 +236,15 @@ async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsuppo
     let host = webkit_traffic_host(&env, &token, &caps).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let body = agent.response_body(&tab, "1", None).await.unwrap();
+    let body = agent
+        .inspect()
+        .response_body(&tab, "1", None)
+        .await
+        .unwrap();
     assert_eq!(body.text.unwrap().text, "window.app = 1;");
     assert_eq!(
         agent
+            .inspect()
             .scripts(&tab, ScriptsQuery::default())
             .await
             .unwrap_err()
@@ -248,7 +262,11 @@ async fn a_host_that_does_not_declare_response_bodies_is_not_sent_one() {
     let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let refused = agent.response_body(&tab, "1", None).await.unwrap_err();
+    let refused = agent
+        .inspect()
+        .response_body(&tab, "1", None)
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
     assert!(!host.is_finished(), "the host connection stays up");
     host.abort();
@@ -1132,10 +1150,14 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
         client.workspace_capabilities().await.unwrap_err().code(),
         Some(ErrorCode::HostUnavailable)
     );
-    let (_calls, _host) =
-        Host::connect(&env.socket, &host_token, "old host", &["open", "snapshot"])
-            .await
-            .unwrap();
+    let (_calls, _host) = Host::connect(
+        &env.socket,
+        &host_token,
+        "old host",
+        &["open", "snapshot", "set_viewport"],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         client.workspace_capabilities().await.unwrap().capabilities,
         [
@@ -1145,6 +1167,14 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
             Capability::Budget,
             Capability::Takeover
         ]
+    );
+    assert_eq!(
+        client
+            .set_viewport(&Tab("t1".into()), None)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
     );
     let scope = SnapshotScope {
         root: Some(Target::Ref("e1".into())),
@@ -1165,11 +1195,16 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
     for opt_in in [false, true] {
         let grant = if opt_in {
             owner
-                .create_workspace_showing_revealed_passwords(Some(WorkspaceEngine::Hosted))
+                .create_workspace_on(
+                    WorkspaceOptions::new(WorkspaceEngine::Hosted).show_revealed_passwords(),
+                )
                 .await
                 .unwrap()
         } else {
-            owner.create_hosted_workspace().await.unwrap()
+            owner
+                .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+                .await
+                .unwrap()
         };
         let caps = ["open", "snapshot", "input"];
         let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
@@ -3745,7 +3780,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
     let grant = env
         .client(&env.owner)
         .await
-        .create_hosted_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
     let (host_token, workspace) = (grant.host_token, grant.workspace);
@@ -3900,7 +3935,10 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
         std::fs::write(files.join("settings.toml"), text).unwrap();
     };
     let mut owner = env.client(&env.owner).await;
-    let grant = owner.create_hosted_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let caps = ["open", "screenshot", "drive"];
     let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "fake", &caps)
         .await

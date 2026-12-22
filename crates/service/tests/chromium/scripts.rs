@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Client, Condition, ErrorCode, PageScripts, Script, ScriptsQuery, Step, Tab, Target,
-    describe_scripts,
+    WorkspaceEngine, WorkspaceOptions, describe_scripts,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -47,7 +47,10 @@ impl Service {
         }
         let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_chromium_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             child,
@@ -135,7 +138,7 @@ async fn site() -> (String, Arc<Mutex<Vec<String>>>) {
 /// Every reply in both forms: none may show a credential.
 async fn ask(c: &mut Client, tab: &Tab, query: ScriptsQuery) -> PageScripts {
     let searched = query.search.is_some();
-    let reply = c.scripts(tab, query).await.unwrap();
+    let reply = c.inspect().scripts(tab, query).await.unwrap();
     let shown = format!("{reply:?}\n{}", describe_scripts(&reply, searched));
     for credential in CREDENTIALS {
         assert!(!shown.contains(credential), "{credential} in {shown}");
@@ -266,6 +269,6 @@ async fn scripts_are_listed_searched_and_read() {
         script: Some("s0".into()),
         ..Default::default()
     };
-    let err = c.scripts(&tab, gone).await.unwrap_err();
+    let err = c.inspect().scripts(&tab, gone).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
 }

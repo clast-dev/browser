@@ -20,6 +20,35 @@ pub mod v4;
 pub use capability::Capability;
 pub use site_brief::*;
 
+/// A tab's size in CSS pixels and its device pixel ratio.
+///
+/// The service accepts dimensions from 1 to 8192, scale greater than 0 and
+/// at most 4, and from 1 to 8192 device pixels per side.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+impl Viewport {
+    pub fn new(width: u32, height: u32, scale: f64) -> Self {
+        Self {
+            width,
+            height,
+            scale,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.scale <= 4.0
+            && [self.width, self.height].into_iter().all(|side| {
+                (1..=8192).contains(&side)
+                    && (1.0..=8192.0).contains(&(f64::from(side) * self.scale))
+            })
+    }
+}
 /// Bumped on any incompatible change to the messages below. Version 3 adds
 /// required revision fields to page replies. Version 2 added the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
@@ -420,6 +449,10 @@ pub enum HostOp {
     Navigate {
         url: String,
     },
+    /// Sent to the service-owned headless Firefox host.
+    SetViewport {
+        viewport: Option<Viewport>,
+    },
     Back,
     Forward,
     Reload,
@@ -777,6 +810,7 @@ impl HostOp {
             HostOp::OpenTab { .. }
                 | HostOp::CloseTab
                 | HostOp::Navigate { .. }
+                | HostOp::SetViewport { .. }
                 | HostOp::Back
                 | HostOp::Forward
                 | HostOp::Reload
@@ -1636,6 +1670,12 @@ pub enum Op {
     Navigate {
         tab: String,
         url: String,
+    },
+    /// Set an explicit viewport, or pass null to return to automatic sizing.
+    SetViewport {
+        tab: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        viewport: Option<Viewport>,
     },
     Back {
         tab: String,
@@ -6679,6 +6719,7 @@ mod tests {
         }
         let mutates = |op: HostOp| op.mutates();
         assert!(mutates(HostOp::Navigate { url: "u".into() }));
+        assert!(mutates(HostOp::SetViewport { viewport: None }));
         assert!(mutates(HostOp::Click { r#ref: "e1".into() }));
         assert!(mutates(HostOp::OpenTab { url: None }));
         assert!(mutates(HostOp::Press {

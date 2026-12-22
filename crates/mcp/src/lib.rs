@@ -1662,7 +1662,7 @@ impl Session {
                 let min_level = args
                     .get("min_level")
                     .and_then(|l| serde_json::from_value::<Level>(l.clone()).ok());
-                let log = c.console(&tab, min_level).await;
+                let log = c.inspect().console(&tab, min_level).await;
                 main.capture(c);
                 vec![text_item(console_text(&log?))]
             }
@@ -1674,7 +1674,7 @@ impl Session {
                 let depth = args.get("depth").and_then(Value::as_u64);
                 let depth = depth.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
                 let max = args.get("max_bytes").and_then(Value::as_u64);
-                let inspected = c.inspect(&tab, target, depth, max).await;
+                let inspected = c.inspect().element(&tab, target, depth, max).await;
                 main.capture(c);
                 vec![text_item(describe_inspected(&inspected?))]
             }
@@ -1687,7 +1687,7 @@ impl Session {
                     resource_type: text("type"),
                     method: text("method"),
                 };
-                let log = c.network(&tab, filter).await;
+                let log = c.inspect().network(&tab, filter).await;
                 main.capture(c);
                 vec![text_item(describe_network(&log?))]
             }
@@ -1697,19 +1697,22 @@ impl Session {
                     limit: args.get("limit").and_then(Value::as_u64),
                     max_bytes: args.get("max_bytes").and_then(Value::as_u64),
                 };
-                let read = c.network_messages(&tab, arg("request"), filter).await;
+                let read = c
+                    .inspect()
+                    .network_messages(&tab, arg("request"), filter)
+                    .await;
                 main.capture(c);
                 vec![text_item(describe_messages(&read?))]
             }
             "request" => {
                 let max = args.get("max_bytes").and_then(Value::as_u64);
-                let details = c.request_details(&tab, arg("request"), max).await;
+                let details = c.inspect().request_details(&tab, arg("request"), max).await;
                 main.capture(c);
                 vec![text_item(describe_request(&details?))]
             }
             "response_body" => {
                 let max = args.get("max_bytes").and_then(Value::as_u64);
-                let body = c.response_body(&tab, arg("request"), max).await;
+                let body = c.inspect().response_body(&tab, arg("request"), max).await;
                 main.capture(c);
                 vec![text_item(body_text(&body?))]
             }
@@ -1721,20 +1724,20 @@ impl Session {
                     })
                 })?;
                 let searched = query.search.is_some();
-                let scripts = c.scripts(&tab, query).await;
+                let scripts = c.inspect().scripts(&tab, query).await;
                 main.capture(c);
                 vec![text_item(describe_scripts(&scripts?, searched))]
             }
             "site_brief" => {
-                let brief = c.site_brief(&tab).await;
+                let brief = c.inspect().site_brief(&tab).await;
                 main.capture(c);
                 vec![text_item(describe_site_brief(&brief?))]
             }
             "chromium_trace_start" | "chromium_record_start" => {
                 let done = if name == "chromium_trace_start" {
-                    c.chromium_trace_start(&tab).await
+                    c.recording().chromium_trace_start(&tab).await
                 } else {
-                    c.chromium_record_start(&tab).await
+                    c.recording().chromium_record_start(&tab).await
                 };
                 main.capture(c);
                 done?;
@@ -1745,12 +1748,12 @@ impl Session {
                 ))]
             }
             "chromium_trace_stop" => {
-                let summary = c.chromium_trace_stop(&tab).await;
+                let summary = c.recording().chromium_trace_stop(&tab).await;
                 main.capture(c);
                 vec![text_item(trace_text(&summary?))]
             }
             "chromium_record_stop" => {
-                let rec = c.chromium_record_stop(&tab).await;
+                let rec = c.recording().chromium_record_stop(&tab).await;
                 main.capture(c);
                 let rec = rec?;
                 let cut = if rec.truncated {

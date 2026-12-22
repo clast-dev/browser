@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostCalls, HostSender};
-use clast_browser_sdk::{Client, Event, Subscription};
+use clast_browser_sdk::{Client, Event, Subscription, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 
 fn command(state: &Path, args: &[&str]) -> tokio::process::Command {
@@ -134,7 +134,10 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     assert!(owner.list_sessions().await.unwrap().is_empty());
 
     // The shell: a connected host whose workspace takes agents.
-    let shell = owner.create_hosted_workspace().await.unwrap();
+    let shell = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let _host = Host::connect(&socket, &shell.host_token, "fake", &["open"])
         .await
         .unwrap();
@@ -186,7 +189,10 @@ async fn open_window(
     socket: &Path,
     owner: &mut Client,
 ) -> ((HostCalls, HostSender), Subscription, Client) {
-    let shell = owner.create_hosted_workspace().await.unwrap();
+    let shell = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let host = Host::connect(socket, &shell.host_token, "fake", &["open"])
         .await
         .unwrap();

@@ -134,8 +134,8 @@ use std::process::ExitCode;
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
-    WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
-    workspace_engine_from_env,
+    WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine,
+    settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
@@ -671,7 +671,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["inspect", t, options @ ..] => {
                 let (target, depth, max) = inspected(options).expect("checked by valid()");
-                let found = c.inspect(&tab(t), target, depth, max).await?;
+                let found = c.inspect().element(&tab(t), target, depth, max).await?;
                 println!("{}", describe_inspected(&found));
             }
             ["click", t, r] => c.click(&tab(t), r).await?,
@@ -719,26 +719,29 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["network", t, options @ ..] => {
                 let filter = network_filter(options).expect("checked by valid()");
-                println!("{}", describe_network(&c.network(&tab(t), filter).await?));
+                println!(
+                    "{}",
+                    describe_network(&c.inspect().network(&tab(t), filter).await?)
+                );
             }
             ["network-messages", t, id, options @ ..] => {
                 let filter = message_filter(options).expect("checked by valid()");
-                let read = c.network_messages(&tab(t), id, filter).await?;
+                let read = c.inspect().network_messages(&tab(t), id, filter).await?;
                 println!("{}", describe_messages(&read));
             }
             ["request", t, id, rest @ ..] => {
                 let max = rest.last().and_then(|n| n.parse().ok());
-                let details = c.request_details(&tab(t), id, max).await?;
+                let details = c.inspect().request_details(&tab(t), id, max).await?;
                 println!("{}", describe_request(&details));
             }
             ["scripts", t, options @ ..] => {
                 let query = scripts_query(options).expect("checked by valid()");
                 let searched = query.search.is_some();
-                let scripts = c.scripts(&tab(t), query).await?;
+                let scripts = c.inspect().scripts(&tab(t), query).await?;
                 println!("{}", describe_scripts(&scripts, searched));
             }
             ["site-brief", t, options @ ..] => {
-                let brief = c.site_brief(&tab(t)).await?;
+                let brief = c.inspect().site_brief(&tab(t)).await?;
                 if let ["--json", file] = options {
                     let json = serde_json::to_vec_pretty(&brief)
                         .map_err(|e| Error::Protocol(e.to_string()))?;
@@ -820,7 +823,13 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     // its receipt is printed.
     let (session, throwaway) = match (o.session, engine) {
         (Some(session), _) => (session, false),
-        (None, Some(engine)) => (owner.create_workspace_on(engine).await?.workspace, true),
+        (None, Some(engine)) => (
+            owner
+                .create_workspace_on(WorkspaceOptions::new(engine))
+                .await?
+                .workspace,
+            true,
+        ),
         (None, None) => (owner.create_workspace().await?.workspace, true),
     };
     let tab = o.tab.map(Tab);
