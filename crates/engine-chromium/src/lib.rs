@@ -3316,36 +3316,46 @@ const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
-/// What [`ChromiumContext::adopt_popups`] heard.
+/// How long adoption remembers a tab that was live, so a popup whose
+/// opener closed right after opening it still names that opener.
+const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
+
+/// What [`ChromiumContext::adopt_popups`] heard, in the order the browser
+/// sent it.
 #[derive(Default)]
 struct Opens {
-    /// Whether a click or key allowed the last `Page.windowOpen`, until a
-    /// popup takes it.
-    open: Option<bool>,
-    /// Each popup a page made, with whether its open was allowed.
-    created: Vec<(String, bool, Instant)>,
+    /// The number of the next event heard.
+    next: u64,
+    /// Each `Page.windowOpen`: its number, the opener's session, and
+    /// whether a click or key allowed it.
+    opens: Vec<(u64, String, bool, Instant)>,
+    /// Each popup a page made: its number, its target and its opener's.
+    created: Vec<(u64, String, String, Instant)>,
+    /// Tabs seen live, by target: their id and session.
+    known: HashMap<String, (TabId, String, Instant)>,
 }
 
 impl Opens {
     /// Takes in `e`; true when it made a popup, which a scan decides on.
-    /// Chromium sends a popup's `Page.windowOpen` on the opener's session
-    /// right before its `Target.targetCreated`, so the popup takes the open
-    /// heard last; an open no popup followed is dropped with it.
     fn hear(&mut self, e: &cdp::Event) -> bool {
+        self.next += 1;
         match (e.method.as_str(), &e.session) {
-            ("Page.windowOpen", Some(_)) => {
-                self.open = Some(e.params["userGesture"] == true);
+            ("Page.windowOpen", Some(session)) => {
+                let allowed = e.params["userGesture"] == true;
+                (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
                 false
             }
             ("Target.targetCreated", None) => {
                 let info = &e.params["targetInfo"];
-                let open = self.open.take();
-                if info["openerId"].is_string()
-                    && let Some(target) = info["targetId"].as_str()
+                if let (Some(target), Some(opener)) =
+                    (info["targetId"].as_str(), info["openerId"].as_str())
                 {
-                    let allowed = open.unwrap_or(false);
-                    self.created
-                        .push((target.to_owned(), allowed, Instant::now()));
+                    (self.created).push((
+                        self.next,
+                        target.to_owned(),
+                        opener.to_owned(),
+                        Instant::now(),
+                    ));
                 }
                 true
             }
@@ -3353,16 +3363,45 @@ impl Opens {
         }
     }
 
-    /// Whether a click or key allowed popup `target`; false for one not
-    /// heard, such as after a lag.
-    fn allowed(&self, target: &str) -> bool {
-        (self.created.iter()).any(|(created, allowed, _)| created == target && *allowed)
+    /// Notes tab `id` live on `target` with `session`.
+    fn live(&mut self, target: &str, id: TabId, session: String) {
+        (self.known).insert(target.to_owned(), (id, session, Instant::now()));
+    }
+
+    /// Where `target` came among the popups heard; last when not heard.
+    fn order(&self, target: &str) -> u64 {
+        (self.created.iter())
+            .find(|(_, created, _, _)| created == target)
+            .map_or(u64::MAX, |(n, _, _, _)| *n)
+    }
+
+    /// The opener of popup `target` when a click or key allowed it. Chromium
+    /// sends a popup's `Page.windowOpen` on its opener's session before the
+    /// popup's `Target.targetCreated`, and one page's opens come in order,
+    /// so the popup takes its opener's last open before it. An open no
+    /// popup followed is never the last before a later popup's own. A popup
+    /// not heard (after a lag) or whose opener was never seen live is not
+    /// allowed.
+    fn allowed(&mut self, target: &str) -> Option<TabId> {
+        let i = (self.created.iter()).position(|(_, created, _, _)| created == target)?;
+        let (n, _, opener, _) = self.created.remove(i);
+        let (id, session, _) = self.known.get(&opener)?.clone();
+        let (j, _) = (self.opens.iter().enumerate())
+            .filter(|(_, (m, from, _, _))| *from == session && *m < n)
+            .max_by_key(|(_, (m, _, _, _))| *m)?;
+        let (_, _, allowed, _) = self.opens.remove(j);
+        allowed.then_some(id)
     }
 
     fn forget_old(&mut self) {
         let now = Instant::now();
+        let fresh = |at: &Instant, within| now.duration_since(*at) < within;
+        self.opens
+            .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
         self.created
-            .retain(|(_, _, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
+            .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
+        self.known
+            .retain(|_, (_, _, at)| fresh(at, OPENER_KNOWN_FOR));
     }
 }
 
@@ -3540,29 +3579,41 @@ impl ChromiumContext {
                 continue;
             }
             let target = str_field(info, "targetId")?;
-            if let Some(opener) = info["openerId"].as_str()
-                && !seen.contains(&target)
-            {
-                popups.push((target.clone(), opener.to_owned()));
+            // Its opener comes from its own event: by now the browser can
+            // name the opener's opener, once the opener closed.
+            if info["openerId"].is_string() && !seen.contains(&target) {
+                popups.push(target.clone());
             }
             present.insert(target);
         }
         seen.retain(|target| present.contains(target));
-        for (target, opener) in popups {
+        for (id, slot) in self.tabs.lock().await.iter() {
+            if let Slot::Live(t) = slot {
+                opens.live(&t.target, TabId(id.clone()), t.session.clone());
+            }
+        }
+        // In the order they were made: a popup's opener that is a popup
+        // itself is a tab before its own popup is decided.
+        popups.sort_by_key(|target| opens.order(target));
+        for target in popups {
             if self.tab_of_target(&target).await.is_some() {
                 seen.insert(target);
                 continue;
             }
-            let opener = match self.tab_of_target(&opener).await {
-                Some((opener, _)) if opens.allowed(&target) => Some(opener),
-                _ => None,
-            };
-            let registered = match opener {
+            let registered = match opens.allowed(&target) {
                 Some(opener) => match self.admit().await {
-                    Ok(admission) => (self
-                        .register_target(target.clone(), admission, Some(opener))
-                        .await)
-                        .is_ok(),
+                    Ok(admission) => {
+                        match self
+                            .register_target(target.clone(), admission, Some(opener))
+                            .await
+                        {
+                            Ok((id, tab)) => {
+                                opens.live(&target, id, tab.session.clone());
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
                     Err(_) => false,
                 },
                 None => false,
@@ -7224,9 +7275,8 @@ mod tests {
         (chromium, context)
     }
 
-    /// #534: each popup takes the allowance of its own open: a click's
-    /// second `window.open` gets none, and an open no popup followed
-    /// allows nothing later.
+    /// #534: each popup takes the allowance of its own open and names
+    /// its own opener, as the pinned Chromium sends them.
     #[test]
     fn a_popup_pairs_with_its_own_open() {
         let event = |session: Option<&str>, method: &str, params: Value| cdp::Event {
@@ -7234,36 +7284,65 @@ mod tests {
             method: method.into(),
             params,
         };
-        let open = |allowed: bool| {
+        let open = |session: &str, allowed: bool| {
             event(
-                Some("s1"),
+                Some(session),
                 "Page.windowOpen",
                 json!({ "userGesture": allowed }),
             )
         };
-        let created = |target: &str| {
+        let created = |target: &str, opener: &str| {
             event(
                 None,
                 "Target.targetCreated",
-                json!({ "targetInfo": { "targetId": target, "openerId": "page" } }),
+                json!({ "targetInfo": { "targetId": target, "openerId": opener } }),
             )
         };
+        let tab = |id: &str| Some(TabId(id.into()));
         let mut opens = Opens::default();
-        assert!(!opens.hear(&open(true)));
-        assert!(opens.hear(&created("one")));
-        assert!(!opens.hear(&open(false)));
-        assert!(opens.hear(&created("two")));
-        // An allowed open whose popup never came, then a refused one's.
-        assert!(!opens.hear(&open(true)));
-        assert!(!opens.hear(&open(false)));
-        assert!(opens.hear(&created("three")));
-        assert!(opens.hear(&created("unheard")));
+        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.live("page-b", TabId("t2".into()), "b".into());
 
-        for (target, allowed) in [("two", false), ("one", true), ("three", false)] {
-            assert_eq!(opens.allowed(target), allowed, "{target}");
-        }
-        assert!(!opens.allowed("unheard"), "a popup with no open of its own");
-        assert!(!opens.allowed("lagged"), "a popup not heard at all");
+        // One click, two window.open calls: the second gets nothing.
+        opens.hear(&open("a", true));
+        opens.hear(&created("one", "page-a"));
+        opens.hear(&open("a", false));
+        opens.hear(&created("two", "page-a"));
+        assert_eq!(opens.allowed("two"), None);
+        assert_eq!(opens.allowed("one"), tab("t1"));
+
+        // A page's own open in one tab while a click opens in another.
+        opens.hear(&open("b", false));
+        opens.hear(&open("a", true));
+        opens.hear(&created("background", "page-b"));
+        opens.hear(&created("clicked", "page-a"));
+        assert_eq!(opens.allowed("background"), None);
+        assert_eq!(opens.allowed("clicked"), tab("t1"));
+
+        // Opens no popup followed allow nothing later.
+        opens.hear(&open("a", true));
+        opens.hear(&open("a", false));
+        opens.hear(&created("late", "page-a"));
+        assert_eq!(opens.allowed("late"), None);
+        opens.hear(&open("a", false));
+        opens.hear(&open("a", true));
+        opens.hear(&created("after", "page-a"));
+        assert_eq!(opens.allowed("after"), tab("t1"));
+
+        // A popup that opened a tab and closed still names it, though the
+        // browser now names its opener's opener.
+        opens.hear(&open("a", true));
+        opens.hear(&created("step", "page-a"));
+        assert_eq!(opens.allowed("step"), tab("t1"));
+        opens.live("step", TabId("t3".into()), "s".into());
+        opens.hear(&open("s", true));
+        opens.hear(&created("next", "step"));
+        assert_eq!(opens.allowed("next"), tab("t3"));
+
+        assert_eq!(opens.allowed("unheard"), None, "a popup after a lag");
+        opens.hear(&open("x", true));
+        opens.hear(&created("stranger", "never-live"));
+        assert_eq!(opens.allowed("stranger"), None, "an opener never seen");
     }
 
     /// #534: a popup still names its opener in the next browser.
