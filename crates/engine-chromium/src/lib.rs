@@ -427,6 +427,26 @@ impl Chromium {
             profiled: opts.profile.is_some(),
             adopt_popups: opts.adopt_popups,
         };
+        if chromium.adopt_popups {
+            // New pages wait before their first script for whoever adopts
+            // them ([`ChromiumContext::adopt_popups`]), so a popup that
+            // opens a dialog at once still gets its domains enabled.
+            chromium
+                .browser
+                .cdp
+                .call(
+                    None,
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true,
+                        "filter": [{ "type": "page" }],
+                    }),
+                )
+                .await
+                .map_err(engine)?;
+        }
         if chromium.profiled {
             // The blank page the browser starts with would sit in the one
             // context, costing a renderer and showing as no tab.
@@ -1384,7 +1404,7 @@ impl Shared {
         // meanwhile sends none after its `Closed` (Codex review on #673).
         let (registered, gate) = tokio::sync::oneshot::channel();
         let fresh = self
-            .attach(tab, &target, log, Some(gate), info.revision + 1)
+            .attach(tab, &target, log, Some(gate), info.revision + 1, None)
             .await?;
         let fresh = Arc::new(fresh);
         if let Some(viewport) = viewport {
@@ -2005,17 +2025,25 @@ impl Shared {
         log: Arc<std::sync::Mutex<evidence::Log>>,
         gate: Option<tokio::sync::oneshot::Receiver<()>>,
         initial_revision: u64,
+        paused: Option<String>,
     ) -> Result<Tab> {
-        let attached = self
-            .cdp
-            .call(
-                None,
-                "Target.attachToTarget",
-                json!({ "targetId": target, "flatten": true }),
-            )
-            .await
-            .map_err(engine)?;
-        let session = str_field(&attached, "sessionId")?;
+        // A page the browser holds before its first script is already
+        // attached; it runs once the domains are enabled.
+        let session = match &paused {
+            Some(session) => session.clone(),
+            None => {
+                let attached = self
+                    .cdp
+                    .call(
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": target, "flatten": true }),
+                    )
+                    .await
+                    .map_err(engine)?;
+                str_field(&attached, "sessionId")?
+            }
+        };
         let passwords = log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2103,65 +2131,65 @@ impl Shared {
         {
             attached.push((target.to_owned(), id.clone(), tab.session.clone()));
         }
-        self.call(&tab, "Page.enable", json!({})).await?;
-        self.call(&tab, "Runtime.enable", json!({})).await?;
-        // Title changes for the watcher, from every later document.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
-        )
-        .await?;
-        // Password field values, so that replies about traffic can hide them.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
-        )
-        .await?;
-        // The element picker's report, from its own isolated world only.
-        self.call(
-            &tab,
-            "Runtime.addBinding",
-            json!({ "name": pick::BINDING, "executionContextName": pick::WORLD }),
-        )
-        .await?;
-        // Chromium keeps bodies for `response_body` within these bounds; a
-        // larger one is dropped there, so the daemon never reads it whole.
-        self.call(
-            &tab,
-            "Network.enable",
-            json!({
-                "maxResourceBufferSize": MAX_KEPT_BODY,
-                "maxTotalBufferSize": 4 * MAX_KEPT_BODY,
-                "maxPostDataSize": evidence::MAX_SENT_BODY,
-            }),
-        )
-        .await?;
-        self.call(
-            &tab,
-            "Page.setLifecycleEventsEnabled",
-            json!({ "enabled": true }),
-        )
-        .await?;
+        let setup = [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            // Title changes for the watcher, from every later document.
+            (
+                "Runtime.addBinding",
+                json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
+            ),
+            // Password field values, so that replies about traffic can hide them.
+            (
+                "Runtime.addBinding",
+                json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
+            ),
+            // The element picker's report, from its own isolated world only.
+            (
+                "Runtime.addBinding",
+                json!({ "name": pick::BINDING, "executionContextName": pick::WORLD }),
+            ),
+            // Chromium keeps bodies for `response_body` within these bounds; a
+            // larger one is dropped there, so the daemon never reads it whole.
+            (
+                "Network.enable",
+                json!({
+                    "maxResourceBufferSize": MAX_KEPT_BODY,
+                    "maxTotalBufferSize": 4 * MAX_KEPT_BODY,
+                    "maxPostDataSize": evidence::MAX_SENT_BODY,
+                }),
+            ),
+            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+        ];
+        if paused.is_some() {
+            // A page held before its first script answers nothing until it
+            // runs, and runs once told to: send everything, resume last,
+            // then wait for the replies.
+            let resume = ("Runtime.runIfWaitingForDebugger", json!({}));
+            futures_util::future::try_join_all(
+                setup
+                    .iter()
+                    .chain([&resume])
+                    .map(|(method, params)| self.call(&tab, method, params.clone())),
+            )
+            .await?;
+        } else {
+            for (method, params) in setup {
+                self.call(&tab, method, params).await?;
+            }
+        }
         Ok(tab)
     }
 
@@ -3389,6 +3417,12 @@ impl Shared {
 /// milliseconds.
 const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 
+/// How long a scan waits for the session the browser attached to a popup
+/// it holds, when the popup is listed before that event came. Past it the
+/// popup is attached to as any other page, which is right for one the
+/// browser never held.
+const POPUP_SESSION_WAIT: Duration = Duration::from_secs(1);
+
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
@@ -3415,13 +3449,51 @@ struct Opens {
     created: Vec<Created>,
     /// Tabs seen live, by target: their id and session.
     known: HashMap<String, (TabId, String, Instant)>,
+    /// The context whose pages [`Opens::paused`] and [`Opens::unwanted`]
+    /// hold; other contexts' pages are theirs to resume.
+    context: String,
+    /// Each popup of the context the browser holds before its first
+    /// script, by target: the session it attached for, and when.
+    paused: HashMap<String, (String, Instant)>,
+    /// Sessions the browser attached for pages that are no popup, and
+    /// popups nobody decided on: they wait to be resumed and let go.
+    unwanted: Vec<String>,
 }
 
 impl Opens {
-    /// Takes in `e`; true when it made a popup, which a scan decides on.
+    fn new(context: &str) -> Self {
+        Self {
+            context: context.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes in `e`; true when it made a popup, which a scan decides on,
+    /// or left a page waiting that a scan must resume.
     fn hear(&mut self, e: &cdp::Event) -> bool {
         self.next += 1;
         match (e.method.as_str(), &e.session) {
+            ("Target.attachedToTarget", None) => {
+                let info = &e.params["targetInfo"];
+                let waiting = e.params["waitingForDebugger"] == true;
+                let (Some(session), Some(target)) =
+                    (e.params["sessionId"].as_str(), info["targetId"].as_str())
+                else {
+                    return false;
+                };
+                // Sessions this service attached itself, and other
+                // contexts' pages, are not waiting on this scan.
+                if !waiting || info["browserContextId"].as_str() != Some(&self.context) {
+                    return false;
+                }
+                if info["openerId"].is_string() {
+                    let paused = (session.to_owned(), Instant::now());
+                    (self.paused).insert(target.to_owned(), paused);
+                } else {
+                    self.unwanted.push(session.to_owned());
+                }
+                true
+            }
             ("Page.windowOpen", Some(session)) => {
                 let allowed = e.params["userGesture"] == true;
                 (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
@@ -3456,9 +3528,18 @@ impl Opens {
         (self.created.iter()).any(|(_, created, ..)| created == target)
     }
 
+    /// Whether popup `target`, heard being made, may still be given the
+    /// session the browser attached to hold it: attaching to it any other
+    /// way would wait for a page that only that session can resume.
+    fn awaits_session(&self, target: &str) -> bool {
+        (self.created.iter())
+            .any(|(_, created, _, at, _)| created == target && at.elapsed() < POPUP_SESSION_WAIT)
+    }
+
     /// Forgets popup `target` once its decision holds: adopted, or closed.
     fn settle(&mut self, target: &str) {
         self.created.retain(|(_, created, ..)| created != target);
+        self.paused.remove(target);
     }
 
     /// The popups of `context` a `Target.getTargets` `reply` lists that are
@@ -3534,6 +3615,15 @@ impl Opens {
     fn forget_old(&mut self) {
         let now = Instant::now();
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
+        // A popup no decision came for must not wait for ever.
+        let unwanted = &mut self.unwanted;
+        self.paused.retain(|_, (session, at)| {
+            let keep = fresh(at, POPUP_HEARD_FOR);
+            if !keep {
+                unwanted.push(std::mem::take(session));
+            }
+            keep
+        });
         self.opens
             .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
         self.known
@@ -3654,9 +3744,10 @@ impl ChromiumContext {
         let mut discovery = self.discover_pages().await?;
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
         let context = Arc::downgrade(&self.0);
+        let context_id = self.context.clone();
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
-            let mut opens = Opens::default();
+            let mut opens = Opens::new(&context_id);
             loop {
                 match discovery.events.recv().await {
                     Ok(e) if opens.hear(&e) => {}
@@ -3689,6 +3780,8 @@ impl ChromiumContext {
         opens: &mut Opens,
     ) -> Result<bool> {
         use tokio::sync::broadcast::error::TryRecvError;
+        // A tab being opened waits for this before its first script.
+        self.let_go(opens).await;
         let reply = self
             .cdp
             .call(
@@ -3709,6 +3802,7 @@ impl ChromiumContext {
                 Err(_) => break,
             }
         }
+        self.let_go(opens).await;
         let seen = &mut discovery.seen;
         let mut popups = opens.undecided(&reply, &self.context, seen)?;
         let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
@@ -3732,11 +3826,23 @@ impl ChromiumContext {
                 seen.insert(target);
                 continue;
             }
-            let registered = match opens.allowed(&target) {
+            let paused = opens.paused.remove(&target).map(|(session, _)| session);
+            let allowed = opens.allowed(&target);
+            if allowed.is_some() && paused.is_none() && opens.awaits_session(&target) {
+                // Its held session is still on its way: the next scan.
+                again = true;
+                continue;
+            }
+            let registered = match allowed {
                 Some(opener) => match self.admit().await {
                     Ok(admission) => {
                         match self
-                            .register_target(target.clone(), admission, Some(opener))
+                            .register_target(
+                                target.clone(),
+                                admission,
+                                Some(opener),
+                                paused.clone(),
+                            )
                             .await
                         {
                             Ok((id, tab)) => {
@@ -3752,6 +3858,12 @@ impl ChromiumContext {
             };
             // Not allowed, no room for it, or gone already: no page stays
             // unlisted. One whose close failed is tried again next scan.
+            // A page held before its first script is let go first, or its
+            // opener may wait for it.
+            if !registered {
+                opens.unwanted.extend(paused);
+                self.let_go(opens).await;
+            }
             let closed = registered
                 || (self.cdp)
                     .call(None, "Target.closeTarget", json!({ "targetId": target }))
@@ -3765,10 +3877,31 @@ impl ChromiumContext {
             }
         }
         opens.forget_old();
+        self.let_go(opens).await;
         Ok(again)
     }
 
-    /// Run serially with open and close. A snapshot also recovers missed
+    /// Resumes the pages the browser holds before their first script that
+    /// no tab is made of, and detaches from them. A failure is a page that
+    /// is gone.
+    async fn let_go(&self, opens: &mut Opens) {
+        for session in std::mem::take(&mut opens.unwanted) {
+            let _ = (self.cdp)
+                .call(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
+                .await;
+            let _ = (self.cdp)
+                .call(
+                    None,
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": session }),
+                )
+                .await;
+        }
+    }
+
+    /// Run serially with open and close. Only for a browser that does not
+    /// adopt popups: one that does holds new pages for its adoption, and
+    /// attaching to a held page here would wait for it. A snapshot also recovers missed
     /// events. Attach to the real popup so its opener and POST data survive.
     pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
         let reply = self
@@ -3820,7 +3953,7 @@ impl ChromiumContext {
             };
             let admission = self.admit().await?;
             if let Err(error) = self
-                .register_target(target.clone(), admission, opener)
+                .register_target(target.clone(), admission, opener, None)
                 .await
             {
                 // A short-lived popup can already be gone. Still register
@@ -3840,6 +3973,7 @@ impl ChromiumContext {
         target_id: String,
         admission: Admission<'_>,
         opener: Option<TabId>,
+        paused: Option<String>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
         let mut guard = TargetGuard {
@@ -3854,7 +3988,7 @@ impl ChromiumContext {
         // Its events wait until it is announced.
         let (announced, gate) = tokio::sync::oneshot::channel();
         let tab = match self
-            .attach(&id, &target_id, Arc::default(), Some(gate), 1)
+            .attach(&id, &target_id, Arc::default(), Some(gate), 1, paused)
             .await
         {
             Ok(tab) => Arc::new(tab),
@@ -4417,7 +4551,9 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        let (id, tab) = self.register_target(target_id, admission, None).await?;
+        let (id, tab) = self
+            .register_target(target_id, admission, None, None)
+            .await?;
         let Some(url) = url else {
             return Ok(id);
         };
@@ -7678,6 +7814,54 @@ mod tests {
         opens.created[0].3 -= POPUP_HEARD_FOR * 2;
         opens.undecided(&reply, "c", &mut seen).unwrap();
         assert!(!opens.heard("brief"));
+    }
+
+    /// #546: a popup of the context that the browser holds before its first
+    /// script waits for its scan; every other held page is let go.
+    #[test]
+    fn only_a_popup_of_the_context_waits_for_its_scan() {
+        let attached = |session: &str, target: &str, context: &str, opener: bool, waiting| {
+            let mut info = json!({ "targetId": target, "browserContextId": context });
+            if opener {
+                info["openerId"] = "page-a".into();
+            }
+            cdp::Event {
+                session: None,
+                method: "Target.attachedToTarget".into(),
+                params: json!({
+                    "sessionId": session, "targetInfo": info, "waitingForDebugger": waiting,
+                }),
+            }
+        };
+        let mut opens = Opens::new("c");
+        assert!(opens.hear(&attached("s1", "popup", "c", true, true)));
+        assert!(opens.hear(&attached("s2", "fresh-tab", "c", false, true)));
+        // Another context's page is its own scan's, and a session this
+        // service attached to a page that runs already is no one's to end.
+        assert!(!opens.hear(&attached("s3", "popup-elsewhere", "d", true, true)));
+        assert!(!opens.hear(&attached("s4", "own-session", "c", true, false)));
+        assert_eq!(opens.paused["popup"].0, "s1");
+        assert_eq!(opens.paused.len(), 1);
+        assert_eq!(opens.unwanted, ["s2"]);
+
+        // A popup listed before its held session came waits for it; once
+        // that wait is over, it is attached to as any page.
+        let created = |target: &str, opener: &str| cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": target, "openerId": opener } }),
+        };
+        opens.hear(&created("early", "page-a"));
+        assert!(opens.awaits_session("early"));
+        opens.created.last_mut().unwrap().3 -= POPUP_SESSION_WAIT * 2;
+        assert!(!opens.awaits_session("early"));
+        assert!(!opens.awaits_session("never-heard"));
+
+        // One no scan decided on is let go once it is old.
+        opens.paused.get_mut("popup").unwrap().1 -= POPUP_HEARD_FOR * 2;
+        opens.forget_old();
+        assert!(opens.paused.is_empty());
+        assert_eq!(opens.unwanted, ["s2", "s1"]);
     }
 
     /// #534: a tab is known to adoption from its attach on, so one that
