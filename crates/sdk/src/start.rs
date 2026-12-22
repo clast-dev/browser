@@ -55,6 +55,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{Error, Result};
 
+/// The newest protocol this build knows. A service speaking a newer one
+/// comes from a newer build.
+const NEWEST_PROTOCOL: u32 = clast_browser_protocol::v4::PROTOCOL_VERSION;
+
 /// How long a started service gets to answer, and an old one to go.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a status probe waits for its answer.
@@ -120,7 +124,7 @@ impl Status {
         if ours && keep {
             return Plan::Use;
         }
-        if self.sessions.is_empty() && self.protocol_max <= PROTOCOL_VERSION {
+        if self.sessions.is_empty() && self.protocol_max <= NEWEST_PROTOCOL {
             return Plan::Restart;
         }
         if ours {
@@ -728,6 +732,10 @@ mod tests {
         let v = PROTOCOL_VERSION;
         assert_eq!(status(v, v, "old", &[]).plan(Some("ours")), Plan::Restart);
         assert_eq!(
+            status(v, NEWEST_PROTOCOL, "old", &[]).plan(Some("ours")),
+            Plan::Restart
+        );
+        assert_eq!(
             status(v - 1, v - 1, "old", &[]).plan(Some("ours")),
             Plan::Restart
         );
@@ -752,9 +760,10 @@ mod tests {
     #[test]
     fn a_newer_service_is_never_replaced() {
         let v = PROTOCOL_VERSION;
-        assert_eq!(status(v, v + 1, "new", &[]).plan(Some("ours")), Plan::Use);
+        let next = NEWEST_PROTOCOL + 1;
+        assert_eq!(status(v, next, "new", &[]).plan(Some("ours")), Plan::Use);
         assert!(matches!(
-            status(v + 1, v + 1, "new", &["w1"]).plan(Some("ours")),
+            status(next, next, "new", &["w1"]).plan(Some("ours")),
             Plan::Outdated(_)
         ));
         // By its build, where the protocol is the same.
