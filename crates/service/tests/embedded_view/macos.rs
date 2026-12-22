@@ -7,7 +7,7 @@ use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, NetworkFilter,
     Notice, Origin, Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource,
-    WorkspaceGrant, new_action_id,
+    WorkspaceEngine, WorkspaceGrant, WorkspaceOptions, new_action_id,
 };
 use clast_browser_service::Service;
 use clast_browser_view::{AppKitHost, Bounds, ViewEvent, ViewHost, ViewNavigation};
@@ -1469,7 +1469,7 @@ fn pointer_hold_expires_in_the_native_view(
         Client::connect(&socket, &owner)
             .await
             .unwrap()
-            .create_hosted_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
             .await
             .unwrap()
     });
@@ -2341,7 +2341,7 @@ impl Daemon {
         Client::connect(self.socket(), &owner)
             .await
             .unwrap()
-            .create_hosted_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
             .await
             .unwrap()
     }

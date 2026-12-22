@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use clast_browser_sdk::Client;
+use clast_browser_sdk::{Client, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_view::{AppKitHost, Bounds, ViewHost};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::autoreleasepool};
 use objc2_app_kit::{
@@ -33,7 +33,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let token = runtime.block_on(async {
         let mut owner = Client::connect(&socket, owner.trim()).await?;
         owner
-            .create_hosted_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
             .await
             .map(|grant| grant.host_token)
     })?;

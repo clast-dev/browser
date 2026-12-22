@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_protocol::PROTOCOL_VERSION;
-use clast_browser_sdk::{AgentContext, Client, Event, PidCheck, SessionIdentity, SessionInfo};
+use clast_browser_sdk::{
+    AgentContext, Client, Event, PidCheck, SessionIdentity, SessionInfo, WorkspaceOptions,
+};
 use clast_browser_service::Service;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -172,13 +174,21 @@ async fn a_reported_pid_is_checked_against_the_socket_peer() {
 #[tokio::test]
 async fn an_ended_session_frees_its_color_and_its_key_gets_it_back() {
     let mut env = start().await;
-    let first = env.owner.create_keyed_workspace("thread-a").await.unwrap();
+    let first = env
+        .owner
+        .create_keyed_workspace("thread-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     let other = env.owner.create_workspace().await.unwrap();
     let kept = env.identity(&first.workspace).await;
     assert_ne!(kept.color, env.identity(&other.workspace).await.color);
 
     // A resumed session is the same session, with the same identity.
-    let again = env.owner.create_keyed_workspace("thread-a").await.unwrap();
+    let again = env
+        .owner
+        .create_keyed_workspace("thread-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_eq!(again.workspace, first.workspace);
     assert_eq!(env.identity(&first.workspace).await, kept);
 
@@ -188,7 +198,11 @@ async fn an_ended_session_frees_its_color_and_its_key_gets_it_back() {
     let stranger = env.owner.create_workspace().await.unwrap();
     assert_ne!(env.identity(&stranger.workspace).await.color, kept.color);
 
-    let back = env.owner.create_keyed_workspace("thread-a").await.unwrap();
+    let back = env
+        .owner
+        .create_keyed_workspace("thread-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_ne!(back.workspace, first.workspace, "a new session");
     let look = env.identity(&back.workspace).await;
     assert_eq!(

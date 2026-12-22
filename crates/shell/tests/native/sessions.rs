@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint, SessionInfo, Tab, WorkspaceEngine};
+use clast_browser_sdk::{Client, Endpoint, SessionInfo, Tab, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_shell::instance::{Claim, Request, claim};
 use clast_browser_shell::{Shell, host_workspace, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, WindowHandle};
@@ -412,7 +412,10 @@ async fn show_a_backstage_tab(
     let socket = env.endpoint.socket.clone();
     let grant = env.runtime.spawn(async move {
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_webkit_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+            .unwrap();
         (owner, grant)
     });
     let Some(Request::Host { token, store }) = env

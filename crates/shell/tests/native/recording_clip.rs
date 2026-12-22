@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use clast_browser_sdk::{Client, Endpoint};
+use clast_browser_sdk::{Client, Endpoint, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_shell::{PickerState, Shell};
 use gpui::{AppContext as _, AsyncApp, Entity};
 use objc2::runtime::{NSObject, NSObjectProtocol as _};
@@ -293,7 +293,10 @@ pub(super) async fn check(
     let (session, tab, mut agent) = runtime
         .spawn(async move {
             let mut owner = endpoint.driver().await.unwrap();
-            let grant = owner.create_chromium_workspace().await.unwrap();
+            let grant = owner
+                .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+                .await
+                .unwrap();
             let mut agent = Client::connect(&endpoint.socket, &grant.token)
                 .await
                 .unwrap();

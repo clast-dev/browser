@@ -20,6 +20,7 @@ use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
     EvidenceKind, JournalDay, Level, LoadState, NetworkFilter, Notice, Role, SecretValue,
     SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -112,7 +113,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         Client::connect(&self.socket, &grant.token).await.unwrap()
@@ -123,7 +124,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         let events = Client::connect(&self.socket, &grant.token).await.unwrap();
@@ -356,7 +357,7 @@ async fn a_disconnected_clients_navigation_frees_its_tab() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut ws = Client::connect(&service.socket, &grant.token)
@@ -408,7 +409,7 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut ws = Client::connect(&service.socket, &grant.token)
@@ -621,7 +622,10 @@ async fn journal_records_only_the_agent_fill_and_click_and_omits_the_value() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut host = Client::connect(&service.socket, &grant.host_token)
         .await
         .unwrap();
@@ -687,7 +691,10 @@ async fn journal_targets_carry_label_text_and_test_id() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -764,7 +771,10 @@ async fn journal_scrubs_a_workflow_secret_from_another_tab_after_close() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut host = Client::connect(&service.socket, &grant.host_token)
         .await
         .unwrap();
@@ -822,7 +832,10 @@ async fn journal_uses_a_scoped_snapshot_for_the_click_target_and_page() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -1415,7 +1428,7 @@ async fn a_held_key_is_released_in_the_page_when_its_holder_leaves_under_a_dialo
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut holder = Client::connect(&service.socket, &grant.token)
@@ -1464,7 +1477,7 @@ async fn a_held_pointer_is_released_in_the_page_when_its_holder_leaves_under_a_d
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut holder = Client::connect(&service.socket, &grant.token)
@@ -1514,7 +1527,7 @@ async fn a_picker_that_leaves_under_a_dialog_is_cancelled_after_the_answer() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut picker = Client::connect(&service.socket, &grant.token)
@@ -1798,7 +1811,7 @@ async fn held_keys_shape_later_keys_and_a_disconnect_leaves_none_down() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = || Client::connect(&service.socket, &grant.token);
@@ -2100,7 +2113,7 @@ async fn stop_ends_a_navigation_that_never_loads() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut loading = Client::connect(&service.socket, &grant.token)
@@ -3184,7 +3197,7 @@ async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = || Client::connect(&service.socket, &grant.token);
@@ -3479,7 +3492,7 @@ async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut busy = Client::connect(&service.socket, &grant.token)
@@ -3944,7 +3957,10 @@ async fn a_settled_session_outlives_the_idle_timers_and_revives_signed_in() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let id = grant.workspace.clone();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -4008,7 +4024,10 @@ async fn settling_leaves_a_recently_used_tab_loaded() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -4319,7 +4338,7 @@ async fn an_opened_tab_is_usable_while_its_first_page_loads() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -4392,7 +4411,7 @@ async fn a_tab_closed_during_its_reload_stays_quiet() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -4511,7 +4530,7 @@ async fn a_change_queued_in_chromium_is_refused_after_a_takeover() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let connect = |token| Client::connect(&service.socket, token);
@@ -4558,7 +4577,7 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -5079,7 +5098,7 @@ async fn an_unloaded_tab_settles_its_pick_and_stays_unloaded() {
     let token = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap()
         .token;
@@ -5745,7 +5764,7 @@ async fn a_button_held_across_calls_draws_like_a_drag_and_a_takeover_releases_it
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -5821,7 +5840,7 @@ async fn a_held_move_does_not_chase_an_element_that_follows_the_pointer() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
@@ -5861,7 +5880,7 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut person = Client::connect(&service.socket, &grant.host_token)
@@ -5941,7 +5960,7 @@ async fn a_navigation_mid_drag_releases_the_button_and_interrupts_the_drag() {
     let grant = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
@@ -5996,7 +6015,10 @@ async fn journaling(service: &Service) -> (Client, Client, String) {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -6481,7 +6503,10 @@ async fn reliability_of_saved_workflows() {
 
 /// A new workspace of `service`: its agent connection and session id.
 async fn agent_session(owner: &mut Client, service: &Service) -> (Client, String) {
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
@@ -6594,7 +6619,10 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let session = grant.workspace.clone();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -6609,7 +6637,10 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
         let refused = other.watch(&session, &tab).await.err().unwrap();
         assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
     }
-    let hosted = owner.create_hosted_workspace().await.unwrap();
+    let hosted = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
@@ -8082,7 +8113,10 @@ async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();

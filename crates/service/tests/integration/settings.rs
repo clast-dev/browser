@@ -4,7 +4,7 @@
 use std::process::Command;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::{Client, ErrorCode};
+use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 
 #[tokio::test]
@@ -17,28 +17,43 @@ async fn saved_agent_engine_applies_only_to_new_workspaces() {
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
 
     let key = "a".repeat(64);
-    let original = owner.create_keyed_workspace(&key).await.unwrap();
+    let original = owner
+        .create_keyed_workspace(&key, WorkspaceOptions::default())
+        .await
+        .unwrap();
     let file = dir.path().join("settings.toml");
     std::fs::write(&file, "[sessions]\nengine = 'firefox'\n").unwrap();
 
-    let resumed = owner.create_keyed_workspace(&key).await.unwrap();
+    let resumed = owner
+        .create_keyed_workspace(&key, WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_eq!(resumed.workspace, original.workspace);
     let error = owner.create_workspace().await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     assert!(error.to_string().contains("Firefox"), "{error}");
 
     // Both explicit choices remain usable without a Firefox host.
-    owner.create_chromium_workspace().await.unwrap();
-    owner.create_hosted_workspace().await.unwrap();
+    owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let error = owner
-        .create_keyed_workspace(&"b".repeat(64))
+        .create_keyed_workspace(&"b".repeat(64), WorkspaceOptions::default())
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
     assert_eq!(owner.list_sessions().await.unwrap().len(), 3);
 
     std::fs::write(&file, "[sessions]\nengine = 'automatic'\n").unwrap();
-    owner.create_auto_workspace().await.unwrap();
+    owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
 }
 
 fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {

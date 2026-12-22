@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Client, ElementPlace, ErrorCode, FindBy, Inspected, SecretValue, SelectorCandidate, Step, Tab,
-    Target, Text, describe_inspected,
+    Target, Text, WorkspaceEngine, WorkspaceOptions, describe_inspected,
 };
 
 const PASSWORD: &str = "pä\"ss<w&rd 1";
@@ -44,7 +44,10 @@ impl Service {
         }
         let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_chromium_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             child,

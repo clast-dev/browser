@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult};
 use clast_browser_sdk::settings::{self, Setting};
-use clast_browser_sdk::{Client, ErrorCode, HistoryEntry, Initiator};
+use clast_browser_sdk::{
+    Client, ErrorCode, HistoryEntry, Initiator, WorkspaceEngine, WorkspaceOptions,
+};
 use clast_browser_service::{Config, Service};
 
 struct Running {
@@ -180,7 +182,11 @@ async fn entries_older_than_the_retention_are_removed() {
 async fn a_host_navigation_is_the_persons_during_an_agent_call() {
     let state = tempfile::tempdir().unwrap();
     let mut service = start(state.path(), "[history]\nrecord_agents = \"on\"\n").await;
-    let grant = service.owner.create_hosted_workspace().await.unwrap();
+    let grant = service
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let (mut calls, sender) = Host::connect(
         &service.socket,
         &grant.host_token,

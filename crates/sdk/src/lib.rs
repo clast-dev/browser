@@ -262,6 +262,48 @@ fn mime_of(name: &str) -> &'static str {
     }
 }
 
+/// Options for creating a workspace. The default uses the service's saved
+/// agent engine or the platform default.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct WorkspaceOptions {
+    engine: Option<WorkspaceEngine>,
+    auto_cleanup: bool,
+    show_revealed_passwords: bool,
+}
+
+impl WorkspaceOptions {
+    /// Selects an engine explicitly.
+    pub fn new(engine: WorkspaceEngine) -> Self {
+        Self {
+            engine: Some(engine),
+            ..Self::default()
+        }
+    }
+
+    /// Ends the workspace once it has been settled for `sessions.keep_settled`.
+    pub fn auto_cleanup(mut self) -> Self {
+        self.auto_cleanup = true;
+        self
+    }
+
+    /// Lets snapshots show password fields that the page has revealed as text.
+    /// Use only with test accounts.
+    pub fn show_revealed_passwords(mut self) -> Self {
+        self.show_revealed_passwords = true;
+        self
+    }
+
+    fn into_op(self, session_key: Option<&str>) -> Op {
+        Op::CreateWorkspace {
+            engine: self.engine,
+            provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
+            session_key: session_key.map(str::to_owned),
+            show_revealed_passwords: self.show_revealed_passwords.then_some(true),
+        }
+    }
+}
+
 /// A workspace created by an owner connection; hand `token` to its agents.
 /// `host_token` is the person's: it alone attaches as host, takes tabs
 /// over and admits agents.
@@ -687,66 +729,41 @@ impl Client {
     /// elsewhere). A WebKit grant has no client host token because the Mac
     /// app hosts it.
     pub async fn create_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(None, Provenance::Explicit).await
+        self.create_workspace_on(WorkspaceOptions::default()).await
     }
 
-    /// Owner only: a new workspace on a specific engine.
-    pub async fn create_workspace_on(&mut self, engine: WorkspaceEngine) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(engine), Provenance::Explicit).await
-    }
-
-    /// Owner only: creates a test workspace whose snapshots show password
-    /// fields that the page has revealed as text.
-    pub async fn create_workspace_showing_revealed_passwords(
+    /// Owner only: a new workspace with the requested engine and settings.
+    /// For [`WorkspaceEngine::Hosted`], connect with the grant's host token
+    /// via [`host::Host::connect`]. Calls answer [`ErrorCode::HostUnavailable`]
+    /// until a host connects. Firefox and WebKit grants have no host token.
+    pub async fn create_workspace_on(
         &mut self,
-        engine: Option<WorkspaceEngine>,
+        options: WorkspaceOptions,
     ) -> Result<WorkspaceGrant> {
-        self.new_workspace_with_passwords(engine, Provenance::Explicit, Some(true))
-            .await
+        match self.request(options.into_op(None)).await? {
+            Reply::Workspace {
+                workspace,
+                token,
+                host_token,
+            } => Ok(WorkspaceGrant {
+                workspace,
+                token,
+                host_token,
+            }),
+            other => Err(unexpected(other)),
+        }
     }
 
-    /// Owner only: a new workspace in the service's shared Chromium.
-    pub async fn create_chromium_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.create_workspace_on(WorkspaceEngine::Chromium).await
-    }
-
-    /// Owner only: [`Client::create_workspace`] for a workspace the MCP
-    /// server makes because no token was configured: the service ends it
-    /// once it has been settled for `sessions.keep_settled`.
-    pub async fn create_auto_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(None, Provenance::McpAuto).await
-    }
-
-    /// Owner only: [`Client::create_auto_workspace`] for harness session
-    /// `session_key` (#926). While one made with that key is active or
-    /// settled, this resumes it instead, like [`Client::resume_session`].
-    pub async fn create_keyed_workspace(&mut self, session_key: &str) -> Result<AgentGrant> {
-        self.keyed_workspace(None, session_key).await
-    }
-
-    /// Owner only: [`Client::create_keyed_workspace`] on the pinned Firefox
-    /// ([`Client::create_firefox_workspace`]). A workspace already made with
-    /// `session_key` is resumed whatever its engine.
-    pub async fn create_keyed_firefox_workspace(
+    /// Owner only: creates an auto-cleaned workspace for harness session
+    /// `session_key` (#926). While a workspace with that key is active or
+    /// settled, it resumes that workspace with its existing settings.
+    /// Keyed workspaces cannot use [`WorkspaceEngine::Hosted`].
+    pub async fn create_keyed_workspace(
         &mut self,
         session_key: &str,
+        options: WorkspaceOptions,
     ) -> Result<AgentGrant> {
-        self.keyed_workspace(Some(WorkspaceEngine::Firefox), session_key)
-            .await
-    }
-
-    pub(crate) async fn keyed_workspace(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        session_key: &str,
-    ) -> Result<AgentGrant> {
-        let op = Op::CreateWorkspace {
-            engine,
-            provenance: Some(Provenance::McpAuto),
-            session_key: Some(session_key.to_owned()),
-            show_revealed_passwords: None,
-        };
-        match self.request(op).await? {
+        match self.request(options.into_op(Some(session_key))).await? {
             Reply::Workspace {
                 workspace, token, ..
             }
@@ -767,76 +784,6 @@ impl Client {
             Ok(other) => Err(unexpected(other)),
             Err(e) if e.code() == Some(ErrorCode::UnknownSession) => Ok(None),
             Err(e) => Err(e),
-        }
-    }
-
-    /// Owner only: a new workspace whose tabs live in an app that connects
-    /// as its host ([`host::Host::connect`]) with the grant's host token.
-    /// Calls answer [`ErrorCode::HostUnavailable`] until one does.
-    pub async fn create_hosted_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Hosted), Provenance::Explicit)
-            .await
-    }
-
-    /// Owner only: [`Client::create_firefox_workspace`] for a workspace the
-    /// MCP server makes ([`Client::create_auto_workspace`]).
-    pub async fn create_auto_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::McpAuto)
-            .await
-    }
-
-    /// Owner only: a new workspace on the pinned Firefox, which the service
-    /// starts and hosts itself (Linux only; elsewhere
-    /// [`ErrorCode::Unsupported`]). The grant's `host_token` is empty: no
-    /// client hosts this workspace.
-    pub async fn create_firefox_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Firefox), Provenance::Explicit)
-            .await
-    }
-
-    /// Owner only: a new workspace on WebKit with no window the person
-    /// sees, hosted by the Mac app, which the service starts windowless
-    /// when none runs (macOS only; elsewhere [`ErrorCode::Unsupported`]).
-    /// The grant's `host_token` is empty: no client hosts this workspace.
-    pub async fn create_webkit_workspace(&mut self) -> Result<WorkspaceGrant> {
-        self.new_workspace(Some(WorkspaceEngine::Webkit), Provenance::Explicit)
-            .await
-    }
-
-    pub(crate) async fn new_workspace(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        provenance: Provenance,
-    ) -> Result<WorkspaceGrant> {
-        self.new_workspace_with_passwords(engine, provenance, None)
-            .await
-    }
-
-    async fn new_workspace_with_passwords(
-        &mut self,
-        engine: Option<WorkspaceEngine>,
-        provenance: Provenance,
-        show_revealed_passwords: Option<bool>,
-    ) -> Result<WorkspaceGrant> {
-        // Absent on the wire means explicit, as for clients before sessions.
-        let provenance = (provenance != Provenance::Explicit).then_some(provenance);
-        let op = Op::CreateWorkspace {
-            engine,
-            provenance,
-            session_key: None,
-            show_revealed_passwords,
-        };
-        match self.request(op).await? {
-            Reply::Workspace {
-                workspace,
-                token,
-                host_token,
-            } => Ok(WorkspaceGrant {
-                workspace,
-                token,
-                host_token,
-            }),
-            other => Err(unexpected(other)),
         }
     }
 
@@ -3488,6 +3435,71 @@ pub fn site_signin_error(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_options_preserve_create_workspace_requests() {
+        let default = WorkspaceOptions::default();
+        let firefox = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        let cases = [
+            (default, None, r#"{"op":"create_workspace"}"#),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Chromium),
+                None,
+                r#"{"op":"create_workspace","engine":"chromium"}"#,
+            ),
+            (
+                firefox,
+                None,
+                r#"{"op":"create_workspace","engine":"firefox"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Webkit),
+                None,
+                r#"{"op":"create_workspace","engine":"webkit"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Hosted),
+                None,
+                r#"{"op":"create_workspace","engine":"hosted"}"#,
+            ),
+            (
+                default.show_revealed_passwords(),
+                None,
+                r#"{"op":"create_workspace","show_revealed_passwords":true}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Hosted).show_revealed_passwords(),
+                None,
+                r#"{"op":"create_workspace","engine":"hosted","show_revealed_passwords":true}"#,
+            ),
+            (
+                default.auto_cleanup(),
+                None,
+                r#"{"op":"create_workspace","provenance":"mcp_auto"}"#,
+            ),
+            (
+                firefox.auto_cleanup(),
+                None,
+                r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto"}"#,
+            ),
+            (
+                default,
+                Some("key"),
+                r#"{"op":"create_workspace","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+            (
+                firefox,
+                Some("key"),
+                r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+        ];
+        for (options, session_key, expected) in cases {
+            assert_eq!(
+                serde_json::to_string(&options.into_op(session_key)).unwrap(),
+                expected
+            );
+        }
+    }
 
     /// Both ends of one connection.
     pub(crate) async fn pair() -> (Stream, Stream) {

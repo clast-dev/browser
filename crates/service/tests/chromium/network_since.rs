@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     Client, ErrorCode, MessageFilter, NetworkFilter, NetworkLog, NetworkMessages, NetworkRequest,
-    Step, Tab, Target, Text, describe_messages, describe_network, new_action_id,
+    Step, Tab, Target, Text, WorkspaceEngine, WorkspaceOptions, describe_messages,
+    describe_network, new_action_id,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,7 +47,10 @@ impl Service {
         }
         let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_chromium_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             child,

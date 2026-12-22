@@ -134,8 +134,8 @@ use std::process::ExitCode;
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
-    WorkspaceEngine, describe_notice, describe_receipt, parse_workspace_engine, settings,
-    workspace_engine_from_env,
+    WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine,
+    settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
@@ -820,7 +820,13 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     // its receipt is printed.
     let (session, throwaway) = match (o.session, engine) {
         (Some(session), _) => (session, false),
-        (None, Some(engine)) => (owner.create_workspace_on(engine).await?.workspace, true),
+        (None, Some(engine)) => (
+            owner
+                .create_workspace_on(WorkspaceOptions::new(engine))
+                .await?
+                .workspace,
+            true,
+        ),
         (None, None) => (owner.create_workspace().await?.workspace, true),
     };
     let tab = o.tab.map(Tab);

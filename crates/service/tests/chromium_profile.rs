@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, Notice, Tab};
+use clast_browser_sdk::{Client, Notice, Tab, WorkspaceEngine, WorkspaceOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Service {
@@ -57,7 +57,7 @@ impl Service {
         let grant = self
             .owner()
             .await
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         Client::connect(&self.socket, &grant.token).await.unwrap()
@@ -168,7 +168,10 @@ async fn chromium_profile_keeps_site_storage_across_sleep() {
 async fn chromium_profile_is_removed_after_ending_a_session() {
     let service = Service::launch(&["--engine-sleep-after", "off"]).await;
     let mut owner = service.owner().await;
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut ws = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();

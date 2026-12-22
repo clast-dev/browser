@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{Client, Ensured, Error, Provenance, Result, WorkspaceEngine, start};
+use crate::{Client, Ensured, Error, Result, WorkspaceEngine, WorkspaceOptions, start};
 
 /// Converts a caller's engine name into the wire choice. An absent name
 /// leaves the service to use its saved default. Explicit `auto` selects
@@ -217,7 +217,10 @@ impl Endpoint {
         Ok(self
             .owner()
             .await?
-            .new_workspace(engine, Provenance::Explicit)
+            .create_workspace_on(WorkspaceOptions {
+                engine,
+                ..WorkspaceOptions::default()
+            })
             .await?
             .token)
     }
@@ -229,7 +232,13 @@ impl Endpoint {
         Ok(self
             .owner()
             .await?
-            .create_workspace_showing_revealed_passwords(engine)
+            .create_workspace_on(
+                WorkspaceOptions {
+                    engine,
+                    ..WorkspaceOptions::default()
+                }
+                .show_revealed_passwords(),
+            )
             .await?
             .token)
     }
@@ -255,22 +264,19 @@ impl Endpoint {
         }
         let engine = workspace_engine_from_env(engine)?;
         let mut owner = self.owner().await?;
+        let options = WorkspaceOptions {
+            engine,
+            ..WorkspaceOptions::default()
+        };
         Ok(match session_key {
-            Some(key) => owner.keyed_workspace(engine, key).await?.token,
+            Some(key) => owner.create_keyed_workspace(key, options).await?.token,
             None => {
                 owner
-                    .new_workspace(engine, Provenance::McpAuto)
+                    .create_workspace_on(options.auto_cleanup())
                     .await?
                     .token
             }
         })
-    }
-
-    /// [`Endpoint::auto_workspace_token`] for a workspace on the pinned
-    /// Firefox (Linux only; elsewhere [`crate::ErrorCode::Unsupported`]).
-    pub async fn auto_firefox_workspace_token(&self, session_key: Option<&str>) -> Result<String> {
-        self.auto_workspace_token_on(session_key, Some(WorkspaceEngine::Firefox))
-            .await
     }
 
     /// A new agent token for the workspace made for harness session
@@ -294,7 +300,7 @@ impl Endpoint {
         Ok(self
             .owner()
             .await?
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await?
             .host_token)
     }
@@ -318,7 +324,11 @@ impl Endpoint {
                     .into(),
             ));
         }
-        let grant = self.owner().await?.create_hosted_workspace().await?;
+        let grant = self
+            .owner()
+            .await?
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await?;
         Ok(HostedTokens {
             host_token: grant.host_token,
             token: Some(grant.token),

@@ -13,7 +13,7 @@ use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
     Client, ErrorCode, Event, JoinGrant, JoinScope, ProfileHost, SessionInfo, SessionState,
-    SigninScope, SiteCookie, SiteSignin, Subscription,
+    SigninScope, SiteCookie, SiteSignin, Subscription, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -88,7 +88,10 @@ impl Daemon {
     /// `profile`.
     async fn window(&self, profile: bool) -> Window {
         let mut owner = self.client(&self.owner).await;
-        let grant = owner.create_hosted_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
         let views = Host::connect(&self.socket, &grant.host_token, "webkit", &HOSTS)
             .await
             .unwrap();
@@ -705,8 +708,14 @@ async fn the_next_app_removes_the_stores_workspaces_left_behind() {
     let mut agent = daemon.client(&joined.token).await;
     agent.list_tabs().await.unwrap();
     let mut owner = daemon.client(&daemon.owner).await;
-    let ended = owner.create_webkit_workspace().await.unwrap();
-    let left = owner.create_webkit_workspace().await.unwrap();
+    let ended = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
+    let left = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     let [_space, ended_store, left_store] = app.handed().try_into().unwrap();
 
     drop(app);
@@ -757,7 +766,10 @@ async fn a_workspace_that_cannot_be_written_down_still_loses_its_store() {
     let app = App::start(dir.path());
     std::fs::create_dir_all(dir.path().join("files/spaces.json.tmp")).unwrap();
     let mut owner = daemon.client(&daemon.owner).await;
-    let grant = owner.create_webkit_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     owner.end_session(&grant.workspace).await.unwrap();
     eventually("the app removed the store", || async {
         app.forgot() == app.handed()
@@ -775,7 +787,10 @@ async fn a_store_stays_listed_until_an_app_removed_it() {
     let app = App::start(dir.path());
     app.removing(Removing::Kept);
     let mut owner = daemon.client(&daemon.owner).await;
-    let kept = owner.create_webkit_workspace().await.unwrap();
+    let kept = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     owner.end_session(&kept.workspace).await.unwrap();
     let [kept_store] = app.handed().try_into().unwrap();
     eventually("the app was told", || async { !app.forgot().is_empty() }).await;
@@ -786,7 +801,10 @@ async fn a_store_stays_listed_until_an_app_removed_it() {
     );
 
     app.removing(Removing::Gone);
-    let gone = owner.create_webkit_workspace().await.unwrap();
+    let gone = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     owner.end_session(&gone.workspace).await.unwrap();
     let gone_store = app.handed().pop().unwrap();
     eventually("a removed store leaves the list", || async {
@@ -820,7 +838,10 @@ async fn a_slow_removal_holds_up_no_session_end() {
     let app = App::start(dir.path());
     app.removing(Removing::After(Duration::from_secs(3)));
     let mut owner = daemon.client(&daemon.owner).await;
-    let grant = owner.create_webkit_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     let [store] = app.handed().try_into().unwrap();
     let ending = std::time::Instant::now();
     owner.end_session(&grant.workspace).await.unwrap();
