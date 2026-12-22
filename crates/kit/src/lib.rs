@@ -1,6 +1,7 @@
 //! What any browser UI needs besides its widgets: page input and popups,
-//! the address bar's search and suggestions, and saved logins. Nothing
-//! here depends on a windowing toolkit or a native UI framework.
+//! the loop that drives a watched tab, the address bar's search and
+//! suggestions, and saved logins. Nothing here depends on a windowing
+//! toolkit or a native UI framework.
 
 pub mod address_prefix;
 pub mod drive;
@@ -10,6 +11,7 @@ pub mod popup_panel;
 pub mod search;
 pub mod search_engines;
 pub mod suggest;
+pub mod tab_control;
 pub mod watched_input;
 
 use clast_browser_sdk::Error;
