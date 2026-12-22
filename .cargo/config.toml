@@ -1,0 +1,8 @@
+[env]
+# Debug builds give every future a poll function awaits its own stack slot, so
+# the service's request path is deep there: a workflow step that snapshots a
+# Chromium tab took about 2 MiB on macOS, the default thread stack, of which
+# `Service::execute`'s poll frame alone reserves about 660 KiB (#560). Threads
+# that `cargo test` and `cargo run` start get 8 MiB instead; release builds
+# reuse slots and keep the default.
+RUST_MIN_STACK = "8388608"
