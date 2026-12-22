@@ -158,8 +158,7 @@ tap=$(brew --repository local/clast) &&
 To switch builds, set the new tag and repeat the block from `tap=` with
 `brew reinstall` in place of `brew install`. This also works for a rollback
 or two nightlies from the same day. Remove the formula's installation with
-`brew uninstall local/clast/clast-browser`. Nightly downloads expire, so
-an old formula can stop working. The formula installs the command, not the
+`brew uninstall local/clast/clast-browser`. The formula installs the command, not the
 window. These npm and Homebrew packages are local to you.
 
 Maintainers can run `bash scripts/test-install.sh` on x86_64 Linux with npm
@@ -195,9 +194,9 @@ yet: neither has a native test run behind it.
   choice). It builds the newest `main` commit whose CI push run passed and
   publishes it as a GitHub prerelease tagged
   `v<version>-nightly.<yyyymmdd>.<short sha>`: the build date (UTC) and the
-  commit. After publishing, the run keeps the 14 newest published nightlies
-  and deletes older nightly releases and their tags. When that commit already
-  has a nightly, the run publishes nothing.
+  commit. Every published nightly and its tag stay, so install commands,
+  rollbacks and links keep working. When that commit already has a nightly,
+  the run publishes nothing.
 - **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
   past the highest existing alpha of that version. Cut one when there is
   something worth announcing, after adding its notes to `CHANGELOG.md`.
@@ -223,7 +222,8 @@ window's: a download continues, and an update waits for Restart, across
 closing and reopening the window. It offers only a newer
 build of its own channel: a nightly the newest nightly by date, an alpha the
 newest alpha, a release the newest release that is not a prerelease or draft.
-A local build names no channel and does not check. Set
+It reads further pages of the release list until one holds a build of its
+channel. A local build names no channel and does not check. Set
 `CLAST_BROWSER_UPDATE_FEED` to a URL serving the same JSON to test it.
 
 If GitHub returns 404 to the unauthenticated release check, the app retries
@@ -267,8 +267,10 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    ephemeral Blacksmith runners, never on a self-hosted runner.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit. A nightly replaces a
-   tag or draft of its own name that a failed run left behind.
+   instead of moving the release to another commit. A nightly deletes a
+   draft of its own name that a failed run left behind and reuses such a
+   tag when it names the same commit. It never deletes a tag or a published
+   nightly.
 3. CI's latest push run on `main` for the commit (its `test` and `licenses`
    jobs) passed. The run does not repeat it.
 4. It runs no native window test; some depend on the desktop session's window

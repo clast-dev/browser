@@ -11,7 +11,18 @@ mkdir -p "$assets" "$HOME/.local/bin"
 cat > curl <<'EOF'
 #!/bin/bash
 url=${!#}
-[[ $url != https://api.github.com/* ]] || exec cat "$assets/releases.json"
+if [[ $url == https://api.github.com/* ]]; then
+  # The release list, a page per file, with headers as `--include` shows
+  # them. Reading past the last page fails, as a rate limit would.
+  n=${url##*page=}
+  [[ -e $assets/releases-$n.json ]] || { echo "curl: (22) no page $n" >&2; exit 22; }
+  echo 'HTTP/2 200'
+  if [[ -e $assets/releases-$((n + 1)).json ]]; then
+    echo "link: <${url%page=*}page=$((n + 1))>; rel=\"next\""
+  fi
+  echo
+  exec cat "$assets/releases-$n.json"
+fi
 cp "$assets/${url##*/}" "$PWD/${url##*/}"
 EOF
 chmod +x curl
@@ -86,7 +97,31 @@ package=("$PWD"/*.tgz)
 test -s project/node_modules/clast-browser/THIRD-PARTY-NOTICES.md
 
 # Piped without a tag: an alpha before any nightly, a release before any alpha.
-list() { printf '[{"tag_name": "%s"}]\n' "$@" > "$assets/releases.json"; }
+list() { rm -f "$assets"/releases-*.json; page 1 "$@"; }
+page() {
+  local n=$1; shift
+  printf '{"tag_name": "%s"}\n' "$@" | paste -sd, - | sed 's/.*/[&]/' > "$assets/releases-$n.json"
+}
+# Behind more than a page of newer nightlies, a release and else an alpha
+# are still found.
+nightlies() { for i in $(seq "$1" "$2"); do printf 'v0.3.0-nightly.20270101.%07x\n' "$i"; done; }
+make_release 0.1.9-alpha.3 +abc1234
+mapfile -t newer < <(nightlies 1 100)
+list "${newer[@]}"
+mapfile -t newer < <(nightlies 101 140)
+page 2 "${newer[@]}" v0.1.9-alpha.3 v0.1.0-nightly.20261219.def1234
+bash < "$installer"
+[[ $("$link" --version) == 0.1.9-alpha.3+abc1234 ]]
+make_release 0.1.9 +abc1234
+page 2 "${newer[@]}" v0.1.9 v0.1.9-alpha.3
+bash < "$installer"
+[[ $("$link" --version) == 0.1.9+abc1234 ]]
+# A full last page links no next one, so nothing more is read.
+make_release 0.1.9-alpha.4 +abc1234
+mapfile -t newer < <(nightlies 1 99)
+list "${newer[@]}" v0.1.9-alpha.4
+bash < "$installer"
+[[ $("$link" --version) == 0.1.9-alpha.4+abc1234 ]]
 list v0.1.0-preview.abc1234
 if bash < "$installer"; then echo "installed a preview" >&2; exit 1; fi
 make_release 0.2.0-alpha.2 +abc1234

@@ -9,9 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-/// The repository's releases, newest first. One page holds every channel:
-/// only one nightly exists at a time (`docs/releases.md`).
+/// The repository's releases, newest first, a page at a time. Every nightly
+/// is kept (`docs/releases.md`), so an alpha or release can be pages back.
 pub const FEED: &str = "https://api.github.com/repos/clast-dev/browser/releases?per_page=100";
+/// The most pages a check reads: far more releases than exist.
+const MAX_PAGES: usize = 100;
 /// The only origin a GitHub token is sent to.
 const GITHUB_API: &str = "https://api.github.com/";
 /// Where the GitHub CLI may live: an app opened from Finder has no shell `PATH`.
@@ -232,7 +234,8 @@ pub fn feed_url() -> String {
 }
 
 /// Reads the feed at `url` and returns the newest release of the installed
-/// build's channel when it is newer. A private repository's list answers
+/// build's channel when it is newer. It follows the list's next pages until
+/// one holds a build of that channel. A private repository's list answers
 /// 404 without a token; the check then asks again with [`github_token`].
 /// Blocks: run it off the UI thread.
 pub fn check(installed: &Build, url: &str) -> Result<Option<Release>, String> {
@@ -244,7 +247,7 @@ fn check_with(installed: &Build, url: &str, token: Token) -> Result<Option<Relea
         .timeout_global(Some(TIMEOUT))
         .build()
         .into();
-    let read = |token: Option<&str>| {
+    let read = |url: &str, token: Option<&str>| {
         let mut request = agent
             .get(url)
             .header("Accept", "application/vnd.github+json");
@@ -253,25 +256,64 @@ fn check_with(installed: &Build, url: &str, token: Token) -> Result<Option<Relea
         }
         request.call()
     };
-    let (reply, private) = match read(None) {
-        Err(ureq::Error::StatusCode(404)) => match token(url) {
-            Some(token) => (read(Some(&token)), true),
-            None => (Err(ureq::Error::StatusCode(404)), false),
-        },
-        reply => (reply, false),
-    };
-    let reply = reply.map_err(|error| match error {
-        ureq::Error::StatusCode(code) => format!("the release list answered HTTP {code}"),
-        error => error.to_string(),
-    })?;
-    let feed = reply
-        .into_body()
-        .with_config()
-        .limit(MAX_FEED_BYTES)
-        .read_to_string()
-        .map_err(|error| error.to_string())?;
-    Ok(newest(&feed, installed.channel, private)?
-        .filter(|release| release.build.newer_than(installed)))
+    let mut bearer = None;
+    let mut reply = read(url, None);
+    if let Err(ureq::Error::StatusCode(404)) = reply
+        && let Some(found) = token(url)
+    {
+        reply = read(url, Some(&found));
+        bearer = Some(found);
+    }
+    // Later pages go to the first one's origin only, the token with them.
+    let origin = format!(
+        "{}/",
+        url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
+    );
+    for read_pages in 1..=MAX_PAGES {
+        let page = reply.map_err(|error| match error {
+            ureq::Error::StatusCode(code) => format!("the release list answered HTTP {code}"),
+            error => error.to_string(),
+        })?;
+        let next = page
+            .headers()
+            .get("link")
+            .and_then(|link| link.to_str().ok())
+            .and_then(|link| next_page(link, &origin));
+        let feed = page
+            .into_body()
+            .with_config()
+            .limit(MAX_FEED_BYTES)
+            .read_to_string()
+            .map_err(|error| error.to_string())?;
+        // GitHub lists releases newest first, so the first page with a
+        // build of the channel holds its latest ones. A build published
+        // pages after a higher version, such as a fix to an older line,
+        // hides that version, as it did when the check read one page.
+        if let Some(release) = newest(&feed, installed.channel, bearer.is_some())? {
+            return Ok(release.build.newer_than(installed).then_some(release));
+        }
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        if read_pages == MAX_PAGES {
+            break;
+        }
+        reply = read(&next, bearer.as_deref());
+    }
+    Err(format!("the release list has more than {MAX_PAGES} pages"))
+}
+
+/// The `rel="next"` target of a `Link` header, when it is under `origin`.
+fn next_page(link: &str, origin: &str) -> Option<String> {
+    link.split(',').find_map(|part| {
+        let (target, params) = part.split_once(';')?;
+        let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+        (params
+            .split(';')
+            .any(|param| param.trim() == r#"rel="next""#)
+            && target.starts_with(origin))
+        .then(|| target.to_owned())
+    })
 }
 
 /// The SHA-256 that `sums` lists for `name`, in the format `shasum -a 256`
@@ -1007,6 +1049,110 @@ mod tests {
         assert_eq!(check(&installed("0.1.0+633078a"), &url), Ok(None));
         // An alpha is not offered a release, nor a nightly.
         assert_eq!(check(&installed("0.1.0-alpha.1+633078a"), &url), Ok(None));
+    }
+
+    /// Serves each of `pages` at `/releases?page=<n>`, linking to the next as
+    /// GitHub does; returns the first page's URL.
+    fn serve_pages(pages: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let next = origin.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let n: usize = line
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|path| path.strip_prefix("/releases?page="))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() <= 2 {
+                        break;
+                    }
+                }
+                let link = if n < pages.len() {
+                    format!(
+                        "link: <{next}/releases?page={}>; rel=\"next\", <{next}/releases?page={}>; rel=\"last\"\r\n",
+                        n + 1,
+                        pages.len()
+                    )
+                } else {
+                    String::new()
+                };
+                let body = &pages[n - 1];
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{link}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("{origin}/releases?page=1")
+    }
+
+    #[test]
+    fn a_check_reads_past_pages_of_newer_nightlies() {
+        // Newest first: nightlies of 240 to 101 days, then an alpha and a
+        // release, more than a page behind.
+        let nightlies = |days: std::ops::RangeInclusive<u32>| {
+            days.rev()
+                .map(|day| {
+                    release(
+                        &format!("v0.3.0-nightly.{}.abc1234", 20270000 + day),
+                        false,
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut second = nightlies(101..=140);
+        second.extend([
+            release("v0.2.0-alpha.3", false, true),
+            release("v0.2.0", false, false),
+            release("v0.2.0-alpha.2", false, true),
+        ]);
+        let url = serve_pages(vec![feed(&nightlies(141..=240)), feed(&second)]);
+        let found = |id| check(&installed(id), &url).map(|r| r.map(|r| r.build.label));
+        assert_eq!(found("0.1.0+633078a"), Ok(Some("0.2.0".to_owned())));
+        assert_eq!(
+            found("0.2.0-alpha.1+633078a"),
+            Ok(Some("0.2.0-alpha.3".to_owned()))
+        );
+        assert_eq!(
+            found("0.3.0-nightly.20270100.633078a"),
+            Ok(Some("0.3.0-nightly.20270240.abc1234".to_owned()))
+        );
+        assert_eq!(found("0.2.0+633078a"), Ok(None));
+
+        // The last page ends the search.
+        let url = serve_pages(vec![
+            feed(&nightlies(141..=240)),
+            feed(&nightlies(101..=140)),
+        ]);
+        assert_eq!(check(&installed("0.1.0+633078a"), &url), Ok(None));
+    }
+
+    #[test]
+    fn only_a_next_page_on_the_same_origin_is_read() {
+        let origin = "https://api.github.com/";
+        let link = r#"<https://api.github.com/repositories/1/releases?page=2>; rel="next", <https://api.github.com/repositories/1/releases?page=9>; rel="last""#;
+        assert_eq!(
+            next_page(link, origin).as_deref(),
+            Some("https://api.github.com/repositories/1/releases?page=2")
+        );
+        assert_eq!(
+            next_page(r#"<https://api.github.com/x?page=1>; rel="prev""#, origin),
+            None
+        );
+        assert_eq!(
+            next_page(r#"<https://api.github.com.example/x>; rel="next""#, origin),
+            None
+        );
     }
 
     #[test]
