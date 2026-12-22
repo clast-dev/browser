@@ -41,6 +41,7 @@ tempfile.workspace = true
 image = { version = "=0.25.10", default-features = false }
 libc.workspace = true
 clast-browser-view.workspace = true
+clast-browser-sdk = { workspace = true, features = ["signin"] }
 psl = "=2.1.267"
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui-component = "=0.10.0"
@@ -57,7 +58,7 @@ raw-window-handle = "=0.6.2"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
-clast-browser-sdk = { workspace = true, features = ["inspect", "signin"] }
+clast-browser-sdk = { workspace = true, features = ["inspect"] }
 clast-browser-service.workspace = true
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSGraphicsContext", "NSRunningApplication", "NSScreen", "NSWorkspace", "libc"] }
