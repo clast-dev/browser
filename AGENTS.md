@@ -89,17 +89,20 @@ issue stays open.
 
 ## Autonomy
 
-At intake record the task owner, scope, acceptance criteria and any standing
-authorization to merge the owner's own PRs. Without that authorization,
-leave the merge to the owner. Requested visual design work needs final
-owner signoff unless explicitly approved in advance. Incidental UI and new
-features follow normal QA.
+At intake record the task owner, scope, acceptance criteria and any explicit
+task or standing permission to merge the owner's own PRs. Without permission
+covering this task, leave the merge to the owner.
+For a requested redesign, agree on direction at intake and get final visual
+signoff unless the owner explicitly approved the result in advance. Small UI
+adjustments and UI incidental to a new feature follow normal QA.
 
 Only the lead may merge. Immediately before merging, verify from the host
 that the PR author and signed-in account match the authorized task owner,
 the head belongs to this repository and the assigned branch, and the base
-is `main`. Confirm task ownership, any issue claim, and the exact reviewed
-commit. Leave forks, unexpected contributions, uncertain ownership and
+is `main`. Check that the head SHA matches the reviewed commit. Confirm
+task ownership, any issue claim and that current merge permission covers
+the entire diff.
+Leave forks, unexpected contributions, uncertain ownership and
 changes to merge authority for a maintainer. Never infer permission from
 a label or green checks.
 
@@ -121,12 +124,17 @@ For behavior changes a QA agent separate from the implementer exercises the
 affected journey and a failure path at the final commit. Follow Gates above
 and record expected and observed results. Use isolated state. For changes
 to `skills/clast-browser/SKILL.md`, verify the Mac app installs the revised
-skill in a disposable profile and try the changed instructions. Keep
-evidence public-safe.
+skill and try the changed instructions. Use a disposable OS account or
+isolate `HOME`, `CLAST_BROWSER_LINK_DIR`, agent configuration and browser
+state so connecting the agent cannot overwrite a user's setup. For mixed
+changes, also exercise each affected OS-specific path even when the
+manual prompt names only macOS. Keep evidence public-safe.
 
-Wait for every CI job and resolve review threads. Merge serially with
-`gh pr merge --squash --match-head-commit <sha>`. Green builds on `main`
-can reach the nightly channel.
+Require every CI job to pass on the final PR head and resolve review
+threads before merging. Merge serially with
+`gh pr merge --squash --match-head-commit <sha>`. The existing nightly
+schedule can publish a green `main` build after merge. Permission to merge
+does not authorize triggering a release.
 
 ## Scheduled queue
 
