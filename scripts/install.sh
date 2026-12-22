@@ -38,8 +38,11 @@ if [[ -z $tag ]]; then
     grep -qiE '^link:.*rel="next"' <<< "$list" || break
   done
   for channel in "${channels[@]}"; do
-    # GitHub lists the newest first.
-    tag=$(grep -oE "\"tag_name\": *\"v$number$channel\"" <<< "$releases" | head -1 | cut -d'"' -f4) || true
+    # GitHub lists the newest first, though not always: nightlies go by
+    # their date, in GitHub's order within a day.
+    tags=$(grep -oE "\"tag_name\": *\"v$number$channel\"" <<< "$releases" | cut -d'"' -f4) || true
+    [[ $channel != "$nightly" ]] || tags=$(sort -s -t. -k4,4r <<< "$tags")
+    tag=$(head -1 <<< "$tags")
     [[ -z $tag ]] || break
   done
   [[ -n $tag ]] || fail "found no release"
@@ -89,6 +92,10 @@ EOF
 fi
 
 if [[ $mode == --brew-formula ]]; then
+  # Homebrew orders versions part by part and would put a same-day nightly
+  # with a lower commit hash first, so the nightly formula's version is
+  # the date. The tap adds a revision for a second nightly that day.
+  [[ $formula == ClastBrowser ]] || version=${version%.*}
   cat <<EOF
 class $formula < Formula
   desc "Browser service, CLI and MCP server for coding agents"
@@ -107,7 +114,7 @@ class $formula < Formula
   end
 
   test do
-    assert_equal version.to_s, shell_output("#{bin}/clast-browser --version").strip.split("+").first
+    assert_match(/\\A#{Regexp.escape(version.to_s)}[.+\\n]/, shell_output("#{bin}/clast-browser --version"))
   end
 end
 EOF

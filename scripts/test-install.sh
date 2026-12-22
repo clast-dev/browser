@@ -200,17 +200,19 @@ XDG_DATA_HOME="$tmp/data" bash "$installer" "v$version"
 [[ -s $tmp/data/applications/clast-browser.desktop && ! -e $menu ]]
 
 # `nightly` takes the newest nightly even when a release is out, and reads
-# past pages without one.
+# past pages without one. Nightlies go by date, in GitHub's order within a day.
 make_release 0.6.0-nightly.20270102.abc1234
 mapfile -t newer < <(for i in $(seq 1 100); do echo "v0.6.0-alpha.$i"; done)
 list "${newer[@]}"
-page 2 v0.6.0 v0.6.0-nightly.20270102.abc1234 v0.6.0-nightly.20270101.abc1234
+page 2 v0.6.0 v0.6.0-nightly.20270101.fff1234 v0.6.0-nightly.20270102.abc1234 v0.6.0-nightly.20270102.000aaaa
 page 3 v0.5.0-nightly.20261231.abc1234
 bash -s nightly < "$installer"
 [[ $("$link" --version) == 0.6.0-nightly.20270102.abc1234 ]]
+# The formula's version is the date, which Homebrew orders correctly.
 bash "$installer" nightly --brew-formula > nightly.rb
 grep -Fqx 'class ClastBrowserNightly < Formula' nightly.rb
-grep -Fq 'version "0.6.0-nightly.20270102.abc1234"' nightly.rb
+grep -Fqx '  version "0.6.0-nightly.20270102"' nightly.rb
+grep -Fq '/v0.6.0-nightly.20270102.abc1234/' nightly.rb
 list v0.6.0 v0.6.0-alpha.1
 reject nightly
 reject nightly v0.6.0
