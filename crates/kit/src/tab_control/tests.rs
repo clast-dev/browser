@@ -1,0 +1,721 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use clast_browser_sdk::Bounds;
+
+use super::*;
+
+fn input(input: DriveInput) -> Command {
+    Command::Input(input)
+}
+
+fn moved(x: f64, pressed: bool) -> DriveInput {
+    DriveInput::Move { x, y: 0.0, pressed }
+}
+
+fn down() -> DriveInput {
+    DriveInput::Down {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    }
+}
+
+fn up() -> DriveInput {
+    DriveInput::Up {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    }
+}
+
+fn key(key: &str) -> DriveInput {
+    DriveInput::Key { key: key.into() }
+}
+
+fn color(id: u64) -> Popup {
+    Popup::Color {
+        id,
+        bounds: Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        },
+        value: "#000000".into(),
+    }
+}
+
+fn pick(popup: u64) -> DriveInput {
+    DriveInput::Color {
+        popup,
+        value: "#ffffff".into(),
+    }
+}
+
+#[test]
+fn commands_queued_behind_a_round_trip_fold_without_reordering_anything() {
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    let wheel = |delta_y| DriveInput::Wheel {
+        x: 1.0,
+        y: 1.0,
+        delta_x: 0.0,
+        delta_y,
+    };
+    let up = DriveInput::Up {
+        x: 4.0,
+        y: 0.0,
+        count: 1,
+    };
+    for command in [
+        input(moved(2.0, true)),
+        input(moved(3.0, true)),
+        input(up.clone()),
+        Command::Density(2.0),
+        input(wheel(5.0)),
+        input(wheel(7.0)),
+        Command::Dismissed(3),
+        input(wheel(1.0)),
+        Command::HandBack,
+    ] {
+        queue.send(command).unwrap();
+    }
+    let batch = coalesce(input(moved(1.0, true)), &mut queued);
+    assert_eq!(
+        batch,
+        [
+            input(moved(3.0, true)),
+            input(up),
+            Command::Density(2.0),
+            input(wheel(12.0)),
+            // An input after a dismiss count stays after it.
+            Command::Dismissed(3),
+            input(wheel(1.0)),
+            Command::HandBack,
+        ]
+    );
+    assert!(queued.try_recv().is_err(), "the queue is drained");
+}
+
+#[test]
+fn a_window_resize_folds_to_its_last_size_and_keeps_its_place() {
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    let view = |width| Command::View {
+        size: [width, 700.0],
+        scale: 2.0,
+    };
+    for command in [
+        view(910.0),
+        view(920.0),
+        input(moved(1.0, false)),
+        view(930.0),
+    ] {
+        queue.send(command).unwrap();
+    }
+    assert_eq!(
+        coalesce(view(900.0), &mut queued),
+        [view(920.0), input(moved(1.0, false)), view(930.0)]
+    );
+}
+
+#[test]
+fn only_a_press_or_a_key_takes_a_tab_nobody_drives() {
+    let wheel = DriveInput::Wheel {
+        x: 0.0,
+        y: 0.0,
+        delta_x: 0.0,
+        delta_y: 1.0,
+    };
+    for gesture in [moved(1.0, true), moved(1.0, false), wheel] {
+        assert!(!takes_the_tab(&gesture), "{gesture:?}");
+    }
+    let up = DriveInput::Up {
+        x: 0.0,
+        y: 0.0,
+        count: 1,
+    };
+    assert!(!takes_the_tab(&up));
+    let down = DriveInput::Down {
+        x: 0.0,
+        y: 0.0,
+        count: 1,
+    };
+    assert!(takes_the_tab(&down));
+    assert!(takes_the_tab(&DriveInput::Key { key: "Tab".into() }));
+}
+
+/// What the loop asked of the tab.
+#[derive(Debug, PartialEq)]
+enum Call {
+    Send(DriveInput),
+    Copy(bool),
+    Paste(String),
+    CancelComposition,
+    Density(f64),
+    LayOut([f64; 2], f64),
+    HandBack,
+    HangUp,
+}
+
+/// A tab that answers each input from a script, and `Sent::Done` once the
+/// script is through.
+#[derive(Default)]
+struct FakeTab {
+    /// The person's own: driven from the start, whatever happens.
+    own: bool,
+    connected: bool,
+    calls: Vec<Call>,
+    answers: VecDeque<Result<Sent, DriveError>>,
+    selection: String,
+    /// How many times the tab refuses its layout.
+    refuses_layout: usize,
+}
+
+impl FakeTab {
+    fn answering(answers: impl IntoIterator<Item = Result<Sent, DriveError>>) -> Self {
+        Self {
+            answers: answers.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    fn sent(&self) -> Vec<&DriveInput> {
+        self.calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Send(input) => Some(input),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Drive for FakeTab {
+    fn driving(&self) -> bool {
+        self.own || self.connected
+    }
+
+    async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
+        self.connected = true;
+        self.calls.push(Call::Send(input));
+        self.answers.pop_front().unwrap_or(Ok(Sent::Done))
+    }
+
+    async fn copy(&mut self, cut: bool) -> Result<String, DriveError> {
+        self.calls.push(Call::Copy(cut));
+        Ok(self.selection.clone())
+    }
+
+    async fn paste(&mut self, text: String) -> Result<(), DriveError> {
+        self.calls.push(Call::Paste(text));
+        Ok(())
+    }
+
+    async fn cancel_composition(&mut self) {
+        self.calls.push(Call::CancelComposition);
+    }
+
+    async fn set_density(&mut self, scale: f64) -> bool {
+        self.calls.push(Call::Density(scale));
+        true
+    }
+
+    async fn lay_out(&mut self, size: [f64; 2], scale: f64) -> bool {
+        self.calls.push(Call::LayOut(size, scale));
+        let taken = self.refuses_layout == 0;
+        self.refuses_layout = self.refuses_layout.saturating_sub(1);
+        taken
+    }
+
+    async fn hand_back(&mut self) {
+        self.calls.push(Call::HandBack);
+        self.connected = false;
+    }
+
+    fn hang_up(&mut self) {
+        self.calls.push(Call::HangUp);
+        self.connected = false;
+    }
+}
+
+#[derive(Default)]
+struct FakeWindow {
+    frame: Mutex<Option<Frame>>,
+    updates: Mutex<Vec<Update>>,
+    clipboard: Mutex<Option<String>>,
+    /// The window goes away after this many updates.
+    closes_after: Option<usize>,
+}
+
+impl FakeWindow {
+    fn updates(&self) -> Vec<Update> {
+        self.updates.lock().unwrap().clone()
+    }
+}
+
+impl Window for FakeWindow {
+    fn put_frame(&self, frame: Frame) -> bool {
+        self.frame.lock().unwrap().replace(frame).is_none()
+    }
+
+    async fn update(&self, update: Update) -> bool {
+        let mut updates = self.updates.lock().unwrap();
+        updates.push(update);
+        self.closes_after.is_none_or(|limit| updates.len() < limit)
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        self.clipboard.lock().unwrap().clone()
+    }
+
+    fn set_clipboard_text(&self, text: &str) {
+        *self.clipboard.lock().unwrap() = Some(text.to_owned());
+    }
+}
+
+/// Runs the person's `commands` through the loop, one batch each, as when
+/// every one arrives after the round trip of the one before.
+async fn drive(tab: &mut FakeTab, commands: impl IntoIterator<Item = Command>) -> Vec<Update> {
+    let window = FakeWindow::default();
+    drive_in(tab, &window, commands).await;
+    window.updates()
+}
+
+async fn drive_in(
+    tab: &mut FakeTab,
+    window: &FakeWindow,
+    commands: impl IntoIterator<Item = Command>,
+) {
+    let mut control = Control::default();
+    for command in commands {
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        queue.send(command).unwrap();
+        drop(queue);
+        assert!(
+            control.run(tab, window, &mut queued).await,
+            "the window is there"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_first_press_or_key_takes_the_tab_and_the_rest_of_a_gesture_does_not() {
+    let mut tab = FakeTab::default();
+    let wheel = DriveInput::Wheel {
+        x: 1.0,
+        y: 1.0,
+        delta_x: 0.0,
+        delta_y: 4.0,
+    };
+    let updates = drive(
+        &mut tab,
+        [moved(1.0, false), wheel, up(), moved(2.0, true)].map(input),
+    )
+    .await;
+    assert_eq!(tab.calls, [], "nothing reaches a tab nobody drives");
+    assert_eq!(updates, []);
+
+    let updates = drive(&mut tab, [down(), up(), down()].map(input)).await;
+    assert_eq!(tab.sent(), [&down(), &up(), &down()]);
+    assert_eq!(updates, [Update::Driving, Update::Clicked]);
+
+    let mut tab = FakeTab::default();
+    let updates = drive(&mut tab, [key("Tab"), key("Tab")].map(input)).await;
+    assert_eq!(updates, [Update::Driving], "a key takes it once");
+    assert!(tab.driving());
+}
+
+#[tokio::test]
+async fn history_with_nowhere_to_go_leaves_the_tab_with_whoever_has_it() {
+    let nowhere = || Err(DriveError::NavigationFailed("No page that way.".into()));
+    // The person drives: they keep the tab and hear nothing.
+    let mut tab = FakeTab::answering([Ok(Sent::Done), nowhere(), nowhere()]);
+    let updates = drive(
+        &mut tab,
+        [key("a"), DriveInput::Back, DriveInput::Forward].map(input),
+    )
+    .await;
+    assert_eq!(updates, [Update::Driving]);
+    assert!(tab.driving());
+    assert!(!tab.calls.contains(&Call::HangUp));
+
+    // Nobody drives: the press that failed does not take it.
+    let mut tab = FakeTab::answering([nowhere()]);
+    let updates = drive(&mut tab, [input(DriveInput::Back)]).await;
+    assert_eq!(updates, []);
+    assert!(!tab.driving());
+
+    // Any other input that fails to navigate loses the tab.
+    let mut tab = FakeTab::answering([Ok(Sent::Done), nowhere()]);
+    let open = DriveInput::Navigate {
+        url: "https://example.com/".into(),
+    };
+    let updates = drive(&mut tab, [key("a"), open].map(input)).await;
+    assert_eq!(
+        updates,
+        [
+            Update::Driving,
+            Update::DriveFailed("No page that way.".into())
+        ]
+    );
+    assert!(!tab.driving());
+}
+
+#[tokio::test]
+async fn a_dialog_an_input_opens_keeps_the_tab_with_the_person() {
+    let dialog = |notice: &str| Err(DriveError::Dialog(Some(notice.into())));
+    let mut tab = FakeTab::answering([dialog("An alert."), dialog("A prompt.")]);
+    let updates = drive(&mut tab, [down(), key("Enter")].map(input)).await;
+    assert_eq!(
+        updates,
+        [
+            // The press that took the tab opened it.
+            Update::Dialog(true, "An alert.".into()),
+            Update::Dialog(false, "A prompt.".into()),
+        ]
+    );
+    assert!(tab.driving());
+    assert!(!tab.calls.contains(&Call::HangUp));
+
+    // A window that hears of dialogs another way is told nothing here.
+    let mut tab = FakeTab::answering([Err(DriveError::Dialog(None))]);
+    tab.own = true;
+    assert_eq!(drive(&mut tab, [input(down())]).await, []);
+}
+
+#[tokio::test]
+async fn a_composition_is_cancelled_only_while_the_person_drives() {
+    let mut tab = FakeTab::default();
+    let compose = DriveInput::Compose {
+        text: "^".into(),
+        selection: None,
+    };
+    let updates = drive(
+        &mut tab,
+        [
+            Command::CancelComposition,
+            input(compose.clone()),
+            Command::CancelComposition,
+            Command::HandBack,
+            Command::CancelComposition,
+        ],
+    )
+    .await;
+    assert_eq!(updates, [Update::Driving], "composing takes the tab");
+    assert_eq!(
+        tab.calls,
+        [
+            Call::Send(compose),
+            Call::CancelComposition,
+            // After the hand back the tab is the agents': no cancel.
+            Call::HandBack,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_lost_connection_drops_the_driver_and_tells_the_person() {
+    let lost = "Could not connect to the browser service.";
+    let mut tab = FakeTab::answering([
+        Ok(Sent::Popup(color(7))),
+        Err(DriveError::Failed(lost.into())),
+    ]);
+    let updates = drive(
+        &mut tab,
+        [
+            input(DriveInput::Click {
+                x: 1.0,
+                y: 1.0,
+                count: 1,
+            }),
+            input(key("a")),
+            // The popup of the drive that failed takes no pick, and a
+            // hover does not take the tab again.
+            input(pick(7)),
+            input(moved(1.0, false)),
+            Command::Copy {
+                cut: false,
+                done: CopyDone::default(),
+            },
+            input(key("b")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        updates,
+        [
+            Update::Driving,
+            Update::Popup(color(7), 0),
+            Update::DriveFailed(lost.into()),
+            // The next key takes the tab anew.
+            Update::Driving,
+        ]
+    );
+    assert_eq!(
+        tab.calls[1..],
+        [Call::Send(key("a")), Call::HangUp, Call::Send(key("b"))]
+    );
+}
+
+#[tokio::test]
+async fn hand_back_gives_the_tab_back_and_closes_its_popups() {
+    let mut tab = FakeTab::answering([Ok(Sent::Popup(color(7)))]);
+    let updates = drive(
+        &mut tab,
+        [
+            input(down()),
+            Command::HandBack,
+            // The release of the press handed back mid-gesture.
+            input(up()),
+            input(pick(7)),
+        ],
+    )
+    .await;
+    assert_eq!(updates, [Update::Driving], "the held popup is never shown");
+    assert_eq!(tab.calls, [Call::Send(down()), Call::HandBack]);
+    assert!(!tab.driving());
+}
+
+#[tokio::test]
+async fn a_popup_a_press_answers_shows_once_the_button_is_up() {
+    let mut tab = FakeTab::answering([Ok(Sent::Done), Ok(Sent::Popup(color(7)))]);
+    let updates = drive(
+        &mut tab,
+        [
+            input(key("a")),
+            Command::Dismissed(4),
+            input(down()),
+            input(moved(2.0, true)),
+            // A dismissal after the press that answered: the count it was
+            // sent under tells the window the popup is stale.
+            Command::Dismissed(5),
+            input(up()),
+            input(pick(7)),
+            // A press closes the popup: a late pick goes nowhere.
+            input(down()),
+            input(pick(7)),
+            input(pick(8)),
+        ],
+    )
+    .await;
+    assert_eq!(
+        updates,
+        [
+            Update::Driving,
+            Update::Clicked,
+            Update::Popup(color(7), 4),
+            Update::Clicked,
+        ]
+    );
+    assert_eq!(
+        tab.sent(),
+        [
+            &key("a"),
+            &down(),
+            &moved(2.0, true),
+            &up(),
+            &pick(7),
+            &down()
+        ]
+    );
+
+    // The popup closed in the page meanwhile: the pick is dropped quietly.
+    let mut tab = FakeTab::answering([
+        Ok(Sent::Popup(color(7))),
+        Err(DriveError::NotInteractable("Gone.".into())),
+    ]);
+    let click = DriveInput::Click {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    };
+    let updates = drive(&mut tab, [click, pick(7)].map(input)).await;
+    assert_eq!(updates, [Update::Driving, Update::Popup(color(7), 0)]);
+    assert!(tab.driving());
+}
+
+#[tokio::test]
+async fn a_hover_reports_the_cursor_of_the_page() {
+    let mut tab = FakeTab::answering([Ok(Sent::Done), Ok(Sent::Cursor("pointer".into()))]);
+    let updates = drive(&mut tab, [key("a"), moved(3.0, false)].map(input)).await;
+    assert_eq!(updates, [Update::Driving, Update::Cursor(PageCursor::Hand)]);
+}
+
+#[tokio::test]
+async fn copy_and_paste_use_the_clipboard_in_command_order_while_driving() {
+    let window = FakeWindow::default();
+    *window.clipboard.lock().unwrap() = Some("before".into());
+    let mut tab = FakeTab {
+        selection: "Grüße".into(),
+        ..FakeTab::default()
+    };
+    let (ignored, copied) = (CopyDone::default(), CopyDone::default());
+    drive_in(
+        &mut tab,
+        &window,
+        [
+            // Neither takes the tab.
+            Command::Copy {
+                cut: false,
+                done: ignored.clone(),
+            },
+            Command::Paste(None),
+            input(key("a")),
+            Command::Copy {
+                cut: true,
+                done: copied.clone(),
+            },
+            // Pressed while the copy ran: it pastes what was copied.
+            Command::Paste(None),
+            Command::Paste(Some("held".into())),
+        ],
+    )
+    .await;
+    assert!(ignored.get() && copied.get());
+    assert_eq!(
+        tab.calls,
+        [
+            Call::Send(key("a")),
+            Call::Copy(true),
+            Call::Paste("Grüße".into()),
+            Call::Paste("held".into()),
+        ]
+    );
+
+    // Nothing selected keeps the clipboard as it was.
+    tab.selection.clear();
+    let done = CopyDone::default();
+    let copy = Command::Copy {
+        cut: false,
+        done: done.clone(),
+    };
+    drive_in(&mut tab, &window, [copy]).await;
+    assert!(done.get());
+    assert_eq!(window.clipboard_text().as_deref(), Some("Grüße"));
+}
+
+#[tokio::test]
+async fn the_display_density_reaches_the_tab_once_the_next_gesture_is_over() {
+    let mut tab = FakeTab::default();
+    drive(
+        &mut tab,
+        [
+            Command::Density(2.0),
+            input(down()),
+            input(moved(2.0, true)),
+            input(up()),
+            input(key("a")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        tab.calls,
+        [
+            Call::Send(down()),
+            Call::Send(moved(2.0, true)),
+            Call::Send(up()),
+            Call::Density(2.0),
+            Call::Send(key("a")),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_area_the_tab_did_not_take_is_sent_again() {
+    let mut tab = FakeTab {
+        own: true,
+        refuses_layout: 2,
+        ..FakeTab::default()
+    };
+    let window = FakeWindow::default();
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    let view = |width| Command::View {
+        size: [width, 600.0],
+        scale: 9.0,
+    };
+    queue.send(view(800.0)).unwrap();
+    queue.send(view(900.0)).unwrap();
+    let mut control = Control::default();
+    let run = control.run(&mut tab, &window, &mut queued);
+    let waited = tokio::time::timeout(VIEW_RETRY * 10, run).await;
+    assert!(waited.is_err(), "the loop waits for input");
+    let laid_out = || Call::LayOut([900.0, 600.0], MAX_DRIVE_SCALE);
+    assert_eq!(
+        tab.calls,
+        [laid_out(), laid_out(), laid_out()],
+        "asked until the tab took it, then no more"
+    );
+}
+
+struct FakeFrames(VecDeque<Result<Frame, String>>);
+
+impl Frames for FakeFrames {
+    async fn next(&mut self) -> Result<Frame, String> {
+        match self.0.pop_front() {
+            Some(next) => next,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn frame(image: &'static [u8]) -> Result<Frame, String> {
+    Ok(Frame {
+        image: image.into(),
+        css_size: None,
+        url: None,
+    })
+}
+
+#[tokio::test]
+async fn frames_reach_the_window_until_the_watch_ends() {
+    let mut frames = FakeFrames(
+        [
+            frame(b"one"),
+            frame(b"two"),
+            Err("The watched tab closed.".into()),
+        ]
+        .into(),
+    );
+    let mut tab = FakeTab::default();
+    let window = FakeWindow::default();
+    // The window's side stays open: only the frames end the watch.
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    queue.send(input(key("a"))).unwrap();
+    let ended = run(&mut frames, &mut tab, &window, &mut queued).await;
+    assert_eq!(ended, Err("The watched tab closed.".into()));
+    let newest = window.frame.lock().unwrap().take().unwrap();
+    assert_eq!(&newest.image[..], b"two", "replaced, not queued");
+    // The window is told once per frame it has not drawn yet.
+    let told = window.updates();
+    assert_eq!(
+        told.iter().filter(|u| **u == Update::Frame).count(),
+        1,
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_loop_stops_when_the_window_is_gone_and_watches_on_without_input() {
+    let window = FakeWindow {
+        closes_after: Some(1),
+        ..FakeWindow::default()
+    };
+    let mut tab = FakeTab::default();
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    queue.send(input(key("a"))).unwrap();
+    let mut frames = FakeFrames(VecDeque::new());
+    assert_eq!(
+        run(&mut frames, &mut tab, &window, &mut queued).await,
+        Ok(())
+    );
+
+    // The window dropped its input side: frames still end the watch.
+    let window = FakeWindow::default();
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    drop(queue);
+    let mut frames = FakeFrames([frame(b"one"), Err("gone".into())].into());
+    assert_eq!(
+        run(&mut frames, &mut tab, &window, &mut queued).await,
+        Err("gone".into())
+    );
+}

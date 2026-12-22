@@ -1,17 +1,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Bounds, DriveInput, MAX_DRIVE_SCALE, Popup, PopupOption};
+use clast_browser_kit::tab_control::{self, Drive, DriveError, Frames, Sent};
+use clast_browser_sdk::{Bounds, DriveInput, Popup, PopupOption};
 use clast_browser_view::personal::{
     DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
     PersonalContext as ChromiumContext, TabEvent, TabEventKind, TabId,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use super::{
-    DriveCommand, Frame, FrameSlot, OpenPopup, PageCursor, Stream, Update, WatchStart, WatchUpdate,
-    clipboard_text, coalesce, set_clipboard_text,
-};
+use super::{Frame, FrameSlot, Stream, StreamWindow, Update, WatchStart, WatchUpdate};
 
 impl Stream {
     pub(in crate::macos) fn personal(
@@ -51,22 +49,26 @@ async fn run(
         }
     };
     tokio::pin!(stop);
-    let mut driver = PersonalDrive::default();
+    let window = StreamWindow {
+        slot: slot.clone(),
+        updates: updates.clone(),
+    };
+    let mut driver = PersonalDrive::new(context.clone(), tab.clone());
     let ended = async {
         let events = context.events().map_err(ended_message)?;
-        let mut frames = tokio::select! {
+        let frames = tokio::select! {
             () = &mut stop => return Ok(()),
             result = start_frames(&context, &tab, &slot, &updates) => result.map_err(ended_message)?,
         };
+        let mut frames = PersonalFrames(frames);
         let ended = tokio::select! {
             () = &mut stop => Ok(()),
-            result = stream_frames(&mut frames, &slot, &updates) => result,
+            result = tab_control::run(&mut frames, &mut driver, &window, &mut drive) => result,
             result = stream_page(&context, &tab, events, &slot, &updates) => result,
-            () = driver.run(&context, &tab, &mut drive, &slot, &updates) => Ok(()),
         };
         // Keep the receiver until input is settled. A replacement stream for
         // this tab must acquire the screencast before it can dispatch input.
-        driver.settle(&context, &tab).await;
+        driver.settle().await;
         ended
     };
     if let Err(message) = ended.await {
@@ -118,25 +120,22 @@ async fn start_frames(
     }
 }
 
-async fn stream_frames(
-    frames: &mut FrameStream,
-    slot: &Arc<FrameSlot>,
-    updates: &mpsc::Sender<Update>,
-) -> Result<(), String> {
-    while frames.changed().await.is_ok() {
-        let frame = frames.borrow_and_update().clone();
-        if let Some(frame) = frame
-            && slot.put(Frame {
-                image: frame.jpeg.into(),
-                css_size: Some(frame.css_size),
-                url: None,
-            })
-            && !notify(updates, slot, WatchUpdate::Frame).await
-        {
-            return Ok(());
+struct PersonalFrames(FrameStream);
+
+impl Frames for PersonalFrames {
+    async fn next(&mut self) -> Result<Frame, String> {
+        while self.0.changed().await.is_ok() {
+            let frame = self.0.borrow_and_update().clone();
+            if let Some(frame) = frame {
+                return Ok(Frame {
+                    image: frame.jpeg.into(),
+                    css_size: Some(frame.css_size),
+                    url: None,
+                });
+            }
         }
+        Err("The personal page stopped streaming.".into())
     }
-    Err("The personal page stopped streaming.".into())
 }
 
 async fn stream_page(
@@ -221,129 +220,54 @@ async fn notify(
         .is_ok()
 }
 
-/// How soon a page area the tab did not take (behind a dialog, say) is
-/// sent again.
-const VIEW_RETRY: Duration = Duration::from_millis(250);
-
-#[derive(Default)]
+/// The person's own tab, for [`tab_control::run`]. It differs from a
+/// service tab's driver in who has the tab and in how it stops, which is
+/// why the two share the loop and not the driver:
+///
+/// - The tab is the person's from the start, a failed input does not lose
+///   it and nobody takes it back: [`Drive::hand_back`] and
+///   [`Drive::hang_up`] do nothing.
+/// - A service tab's stream is aborted, and the service releases what its
+///   connection held. Here nothing would, so the stream stops between
+///   inputs and [`PersonalDrive::settle`] releases a held button and an
+///   open composition itself, before the screencast goes to the next
+///   stream of this tab.
 struct PersonalDrive {
-    /// The page area the tab is still to be laid out for
-    /// ([`DriveCommand::View`]): never under a held button, whose gesture
-    /// belongs to the layout it started on.
-    view: Option<([f64; 2], f64)>,
+    context: Arc<ChromiumContext>,
+    tab: TabId,
     pressed: bool,
     composing: bool,
-    dismissed: u64,
-    popup: OpenPopup,
-    pressed_popup: Option<(Popup, u64)>,
 }
 
 impl PersonalDrive {
-    async fn run(
-        &mut self,
-        context: &ChromiumContext,
-        tab: &TabId,
-        drive: &mut mpsc::UnboundedReceiver<DriveCommand>,
-        slot: &Arc<FrameSlot>,
-        updates: &mpsc::Sender<Update>,
-    ) {
-        loop {
-            let first = tokio::select! {
-                first = drive.recv() => match first {
-                    Some(first) => first,
-                    None => return,
-                },
-                () = tokio::time::sleep(VIEW_RETRY), if self.view.is_some() && !self.pressed => {
-                    self.lay_out(context, tab).await;
-                    continue;
-                }
-            };
-            for command in coalesce(first, drive) {
-                let clicked = matches!(
-                    command,
-                    DriveCommand::Input(DriveInput::Click { .. } | DriveInput::Down { .. })
-                );
-                let response = self.dispatch(context, tab, command).await;
-                if clicked && response.is_ok() && !notify(updates, slot, WatchUpdate::Clicked).await
-                {
-                    return;
-                }
-                let update = match response {
-                    Ok(update) => update,
-                    // The page event handles dialogs, including those from timers.
-                    Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => None,
-                    Err(error) => Some(WatchUpdate::DriveFailed(format!(
-                        "Your input did not reach the tab: {error}"
-                    ))),
-                };
-                if let Some(update) = update
-                    && !notify(updates, slot, update).await
-                {
-                    return;
-                }
-            }
+    fn new(context: Arc<ChromiumContext>, tab: TabId) -> Self {
+        Self {
+            context,
+            tab,
+            pressed: false,
+            composing: false,
         }
     }
 
-    async fn dispatch(
-        &mut self,
-        context: &ChromiumContext,
-        tab: &TabId,
-        command: DriveCommand,
-    ) -> Result<Option<WatchUpdate>, EngineError> {
-        match command {
-            DriveCommand::Input(input) if self.popup.admits(&input) => {
-                return self.input(context, tab, input).await;
-            }
-            DriveCommand::Copy { cut, done } => {
-                let copied = context.drive(tab, &EngineInput::Copy { cut }).await;
-                if let Ok(Driven::Text(text)) = &copied
-                    && !text.is_empty()
-                {
-                    set_clipboard_text(text);
-                }
-                done.set();
-                copied?;
-            }
-            DriveCommand::Paste(held) => {
-                if let Some(text) = held.or_else(clipboard_text) {
-                    context.drive(tab, &EngineInput::Paste(text)).await?;
-                }
-            }
-            DriveCommand::CancelComposition => {
-                self.cancel_composition(context, tab).await;
-            }
-            DriveCommand::View { size, scale } => {
-                self.view = Some((size, scale.clamp(1.0, MAX_DRIVE_SCALE)));
-                self.lay_out(context, tab).await;
-            }
-            DriveCommand::Dismissed(count) => self.dismissed = count,
-            // The view's own density came with [`DriveCommand::View`].
-            DriveCommand::Density(_) | DriveCommand::HandBack | DriveCommand::Input(_) => {}
-        }
-        Ok(None)
-    }
-
-    /// Lays the tab out for the page area last reported, if it is not yet.
-    async fn lay_out(&mut self, context: &ChromiumContext, tab: &TabId) {
-        if let Some((size, scale)) = self.view.filter(|_| !self.pressed)
-            && context.set_view(tab, size, scale).await.is_ok()
-        {
-            self.view = None;
+    async fn settle(&mut self) {
+        self.cancel_composition().await;
+        if self.pressed {
+            let at = [-1.0, -1.0];
+            let pressed = EngineInput::Move { at, pressed: true };
+            let _ = self.context.drive(&self.tab, &pressed).await;
+            let released = EngineInput::Up { at, count: 0 };
+            let _ = self.context.drive(&self.tab, &released).await;
         }
     }
+}
 
-    async fn input(
-        &mut self,
-        context: &ChromiumContext,
-        tab: &TabId,
-        input: DriveInput,
-    ) -> Result<Option<WatchUpdate>, EngineError> {
-        let engine = engine_input(&input).map_err(EngineError::Engine)?;
-        self.popup.sending(&input);
-        if matches!(engine, EngineInput::Down { .. } | EngineInput::Click { .. }) {
-            self.pressed_popup = None;
-        }
+impl Drive for PersonalDrive {
+    fn driving(&self) -> bool {
+        true
+    }
+
+    async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
+        let engine = engine_input(&input).map_err(|error| refused(EngineError::Engine(error)))?;
         match &engine {
             EngineInput::Down { .. } | EngineInput::Move { pressed: true, .. } => {
                 self.pressed = true
@@ -351,24 +275,11 @@ impl PersonalDrive {
             EngineInput::Compose { text, .. } if !text.is_empty() => self.composing = true,
             _ => {}
         }
-        let reply = match context.drive_popups(tab, &engine).await {
-            Err(EngineError::NotInteractable(..))
-                if matches!(
-                    engine,
-                    EngineInput::Choose { .. } | EngineInput::Color { .. }
-                ) =>
-            {
-                return Ok(None);
-            }
-            reply => reply?,
-        };
-        if matches!(engine, EngineInput::Move { pressed: false, .. }) {
-            let cursor = match reply {
-                Driven::Text(cursor) => PageCursor::from_css(&cursor),
-                _ => PageCursor::Arrow,
-            };
-            return Ok(Some(WatchUpdate::Cursor(cursor)));
-        }
+        let reply = self
+            .context
+            .drive_popups(&self.tab, &engine)
+            .await
+            .map_err(refused)?;
         if matches!(engine, EngineInput::Up { .. } | EngineInput::Click { .. }) {
             self.pressed = false;
         }
@@ -379,52 +290,56 @@ impl PersonalDrive {
             EngineInput::Compose { text, .. } => self.composing = !text.is_empty(),
             _ => {}
         }
-        self.lay_out(context, tab).await;
-        let popup = match reply {
-            Driven::Popup(popup) => {
-                let popup = shell_popup(popup);
-                self.popup.answered(&popup);
-                Some((popup, self.dismissed))
-            }
-            _ => None,
-        };
-        let popup = match engine {
-            EngineInput::Down { .. } => {
-                self.pressed_popup = popup;
-                None
-            }
-            EngineInput::Up { .. } => popup.or(self.pressed_popup.take()),
-            _ => popup,
-        };
-        Ok(popup.map(|(popup, dismissed)| WatchUpdate::Popup(popup, dismissed)))
+        Ok(match reply {
+            Driven::Popup(popup) => Sent::Popup(shell_popup(popup)),
+            Driven::Text(cursor) => Sent::Cursor(cursor),
+            _ => Sent::Done,
+        })
     }
 
-    async fn cancel_composition(&mut self, context: &ChromiumContext, tab: &TabId) {
-        if self.composing
-            && context
-                .drive(
-                    tab,
-                    &EngineInput::Compose {
-                        text: String::new(),
-                        selection: None,
-                    },
-                )
-                .await
-                .is_ok()
-        {
+    async fn copy(&mut self, cut: bool) -> Result<String, DriveError> {
+        let copy = EngineInput::Copy { cut };
+        let copied = self.context.drive(&self.tab, &copy).await;
+        Ok(match copied.map_err(refused)? {
+            Driven::Text(text) => text,
+            _ => String::new(),
+        })
+    }
+
+    async fn paste(&mut self, text: String) -> Result<(), DriveError> {
+        let paste = EngineInput::Paste(text);
+        let pasted = self.context.drive(&self.tab, &paste).await;
+        pasted.map(|_| ()).map_err(refused)
+    }
+
+    async fn cancel_composition(&mut self) {
+        let cancel = EngineInput::Compose {
+            text: String::new(),
+            selection: None,
+        };
+        if self.composing && self.context.drive(&self.tab, &cancel).await.is_ok() {
             self.composing = false;
         }
     }
 
-    async fn settle(&mut self, context: &ChromiumContext, tab: &TabId) {
-        self.cancel_composition(context, tab).await;
-        if self.pressed {
-            let at = [-1.0, -1.0];
-            let _ = context
-                .drive(tab, &EngineInput::Move { at, pressed: true })
-                .await;
-            let _ = context.drive(tab, &EngineInput::Up { at, count: 0 }).await;
-        }
+    /// Never under a held button, whose gesture belongs to the layout it
+    /// started on. The view's own density comes with it.
+    async fn lay_out(&mut self, size: [f64; 2], scale: f64) -> bool {
+        !self.pressed && self.context.set_view(&self.tab, size, scale).await.is_ok()
+    }
+
+    async fn hand_back(&mut self) {}
+
+    fn hang_up(&mut self) {}
+}
+
+fn refused(error: EngineError) -> DriveError {
+    let message = format!("Your input did not reach the tab: {error}");
+    match error {
+        // The page event handles dialogs, including those from timers.
+        EngineError::DialogOpened(_) | EngineError::DialogOpen(_) => DriveError::Dialog(None),
+        EngineError::NotInteractable(..) => DriveError::NotInteractable(message),
+        _ => DriveError::Failed(message),
     }
 }
 
@@ -522,6 +437,7 @@ fn shell_popup(popup: clast_browser_view::personal::Popup) -> Popup {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DriveCommand;
     use super::*;
     use clast_browser_view::personal::Personal;
 

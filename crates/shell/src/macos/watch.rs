@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, DriveInput, Endpoint, ErrorCode, Popup, Tab};
+use clast_browser_sdk::{DriveInput, Endpoint, Popup, Tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
 };
@@ -40,19 +40,18 @@ use super::show::Showing;
 use super::{Command, Shell, Update, popup};
 use crate::FrameTab;
 use crate::drive::{
-    DensityPlan, Modifiers, OpenPopup, PageCursor, ViewEvent, ViewFocus, ViewInput, merge,
-    page_point, page_point_clamped,
+    Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, page_point, page_point_clamped,
 };
-use crate::watched_input::{Composer, SERVICE_STOPPED, connection_message, ended_message};
+use crate::watched_input::Composer;
 
-/// A frame to draw: the encoded image (PNG or JPEG), the viewport it
-/// shows, in CSS pixels, and the tab's address, when the service said.
-#[derive(Clone)]
-pub(super) struct Frame {
-    pub(super) image: Arc<[u8]>,
-    pub(super) css_size: Option<[f64; 2]>,
-    pub(super) url: Option<String>,
-}
+// The loop that shows and drives a watched tab is the kit's (#525); the
+// shell keeps its names for what goes in and comes out of it.
+pub(super) use clast_browser_kit::tab_control::sdk::drive_failed;
+use clast_browser_kit::tab_control::sdk::{Driver, Watched};
+use clast_browser_kit::tab_control::{self, CopyDone, Window as _};
+pub(super) use clast_browser_kit::tab_control::{
+    Command as DriveCommand, Frame, Update as WatchUpdate,
+};
 
 /// The newest frame not yet drawn. One slot per watch, so a frame of an
 /// earlier watch is never drawn for a later one.
@@ -77,104 +76,6 @@ impl FrameSlot {
     }
 }
 
-/// What the watch view sends its stream for the person.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum DriveCommand {
-    Input(DriveInput),
-    /// Copies the page's selection to the Mac clipboard; `done` is set
-    /// once it has, or has failed.
-    Copy {
-        cut: bool,
-        done: CopyDone,
-    },
-    /// Pastes text the Mac clipboard held when ⌘V was pressed, or, with
-    /// `None` for a ⌘V pressed while a copy still ran, what the clipboard
-    /// holds once the stream takes it: the copied text.
-    Paste(Option<String>),
-    /// Cancels the page's composition while the person still drives; never
-    /// takes the tab, so a cancel after Hand back leaves it to the agents
-    /// (the service cancels on hand back itself).
-    CancelComposition,
-    /// The pixels per point of the display showing the frame: the tab
-    /// renders at it from the person's next press until the hand back, so
-    /// the frames are sharp (#15).
-    Density(f64),
-    /// The page area showing the tab: its size in points and its display's
-    /// pixels per point. A personal tab is laid out for it (#397); an
-    /// agent's keeps the viewport its agent works in.
-    View {
-        size: [f64; 2],
-        scale: f64,
-    },
-    /// The count of [`popup::dismiss`]es as the inputs after it were sent:
-    /// a popup one of them answers is shown only while no later dismiss
-    /// (a press elsewhere) has come.
-    Dismissed(u64),
-    HandBack,
-}
-
-/// Folds the commands queued behind the first into as few as it can:
-/// pointer moves and wheel deltas that piled up while a round trip ran
-/// cost one more, so a drag or a fling never lags behind the hand.
-fn coalesce(
-    first: DriveCommand,
-    queued: &mut mpsc::UnboundedReceiver<DriveCommand>,
-) -> Vec<DriveCommand> {
-    let mut batch = vec![first];
-    while let Ok(next) = queued.try_recv() {
-        let next = match (batch.last_mut(), next) {
-            // Only the newest size of a window being resized counts.
-            (Some(last @ DriveCommand::View { .. }), next @ DriveCommand::View { .. }) => {
-                *last = next;
-                continue;
-            }
-            (Some(DriveCommand::Input(last)), DriveCommand::Input(next)) => {
-                match merge(last, next) {
-                    Some(next) => DriveCommand::Input(next),
-                    None => continue,
-                }
-            }
-            (_, next) => next,
-        };
-        batch.push(next);
-    }
-    batch
-}
-
-/// Whether the input takes a tab nobody drives yet: a press or a key does,
-/// the rest of a gesture, a scroll and a hover only drive a tab the person
-/// already has (a hand back mid-gesture must not take it again).
-fn takes_the_tab(input: &DriveInput) -> bool {
-    !matches!(
-        input,
-        DriveInput::Move { .. }
-            | DriveInput::Up { .. }
-            | DriveInput::Wheel { .. }
-            | DriveInput::Choose { .. }
-            | DriveInput::Color { .. }
-    )
-}
-
-/// Set when a [`DriveCommand::Copy`] has finished with the clipboard.
-#[derive(Debug, Clone, Default)]
-pub(super) struct CopyDone(Arc<std::sync::atomic::AtomicBool>);
-
-impl CopyDone {
-    fn set(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-impl PartialEq for CopyDone {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
 /// Starts a watch, replacing the connection's earlier one.
 pub(super) struct WatchStart {
     pub(super) session: String,
@@ -193,29 +94,6 @@ impl From<WatchStart> for Command {
     }
 }
 
-pub(super) enum WatchUpdate {
-    /// The slot holds a frame to draw.
-    Frame,
-    /// The person's first input took the tab: the banner offers Hand back.
-    Driving,
-    /// A later click landed in the page: its keys go there again.
-    Clicked,
-    /// The cursor the page shows under the pointer.
-    Cursor(PageCursor),
-    /// The person's press would have opened this popup in the page, where
-    /// no frame shows it (#15): the shell shows it, unless a dismiss came
-    /// after the input it answers ([`DriveCommand::Dismissed`]).
-    Popup(Popup, u64),
-    /// The service refused the person's input; the tab is not driven.
-    DriveFailed(String),
-    /// The input landed and opened a dialog the view cannot show; the tab
-    /// stays driven. True when it was the input that took the tab.
-    Dialog(bool, String),
-    /// The stream ended: the tab closed, its session ended, or the service
-    /// refused or went away.
-    Ended(String),
-}
-
 /// The running stream, on the connection's runtime. Dropping it hangs up,
 /// which unwatches and hands a driven tab back.
 pub(super) struct Stream(tokio::task::JoinHandle<()>);
@@ -223,6 +101,32 @@ pub(super) struct Stream(tokio::task::JoinHandle<()>);
 impl Drop for Stream {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// The stream's side of the window, for [`tab_control::run`]: the frame
+/// slot the shell draws from, its update channel and the Mac clipboard.
+struct StreamWindow {
+    slot: Arc<FrameSlot>,
+    updates: mpsc::Sender<Update>,
+}
+
+impl tab_control::Window for StreamWindow {
+    fn put_frame(&self, frame: Frame) -> bool {
+        self.slot.put(frame)
+    }
+
+    async fn update(&self, update: WatchUpdate) -> bool {
+        let update = Update::Watch(self.slot.clone(), update);
+        self.updates.send(update).await.is_ok()
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        clipboard_text()
+    }
+
+    fn set_clipboard_text(&self, text: &str) {
+        set_clipboard_text(text);
     }
 }
 
@@ -239,289 +143,21 @@ impl Stream {
             stop,
             mut drive,
         } = start;
-        let endpoint = endpoint.clone();
+        let mut frames = Watched::new(endpoint.clone(), session.clone(), tab.clone());
+        // Its own owner connection: closing it hands the tab back, so
+        // aborting this task mid-input needs no cleanup.
+        let mut driver = Driver::new(endpoint.clone(), session, tab);
+        let window = StreamWindow { slot, updates };
         Self(tokio::spawn(async move {
-            let stream = async {
-                let mut watch = endpoint.watch(&session, &tab).await?;
-                while let Some(shot) = watch.next().await? {
-                    let frame = Frame {
-                        image: shot.image.into(),
-                        css_size: shot.css_size,
-                        url: shot.url,
-                    };
-                    if slot.put(frame)
-                        && updates
-                            .send(Update::Watch(slot.clone(), WatchUpdate::Frame))
-                            .await
-                            .is_err()
-                    {
-                        return Ok(None);
-                    }
-                }
-                Ok::<_, clast_browser_sdk::Error>(Some(SERVICE_STOPPED.into()))
-            };
-            // Its own owner connection: closing it hands the tab back.
-            let driving = async {
-                let mut driver: Option<Client> = None;
-                let mut density = DensityPlan::default();
-                // A popup a press answered, shown once its button is up: a
-                // menu shown under a held button would swallow the release.
-                let mut pressed_popup: Option<Popup> = None;
-                let mut open_popup = OpenPopup::default();
-                let mut dismissed = 0;
-                while let Some(first) = drive.recv().await {
-                    for command in coalesce(first, &mut drive) {
-                        let mut popup = None;
-                        // The clipboard is read and written here, in command
-                        // order: a paste after a copy pastes what it copied.
-                        // Only while driving: a copy or paste never takes the tab.
-                        let update = match (command, driver.as_mut()) {
-                            (DriveCommand::Dismissed(count), _) => {
-                                dismissed = count;
-                                None
-                            }
-                            (DriveCommand::Copy { done, .. }, None) => {
-                                done.set();
-                                None
-                            }
-                            (DriveCommand::Paste(_) | DriveCommand::CancelComposition, None) => {
-                                None
-                            }
-                            (DriveCommand::CancelComposition, Some(client)) => {
-                                let cancel = DriveInput::Compose {
-                                    text: String::new(),
-                                    selection: None,
-                                };
-                                // A failure here surfaces on the next input.
-                                let _ = client.drive(&session, &tab, cancel).await;
-                                None
-                            }
-                            (DriveCommand::Copy { cut, done }, Some(client)) => {
-                                let copied = client.drive_copy(&session, &tab, cut).await;
-                                let update = match copied {
-                                    // Nothing selected keeps the clipboard as it was.
-                                    Ok(text) if text.is_empty() => None,
-                                    Ok(text) => {
-                                        set_clipboard_text(&text);
-                                        None
-                                    }
-                                    Err(error) => {
-                                        driver = None;
-                                        Some(WatchUpdate::DriveFailed(drive_failed(&error)))
-                                    }
-                                };
-                                done.set();
-                                update
-                            }
-                            (DriveCommand::Paste(held), Some(client)) => {
-                                match held.or_else(clipboard_text) {
-                                    // Nothing to paste: as a browser does, nothing happens.
-                                    None => None,
-                                    Some(text) => {
-                                        let paste = DriveInput::Paste { text };
-                                        match client.drive(&session, &tab, paste).await {
-                                            Ok(_) => None,
-                                            Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
-                                                Some(WatchUpdate::Dialog(
-                                                    false,
-                                                    dialog_notice(dialog.kind),
-                                                ))
-                                            }
-                                            Err(error) => {
-                                                driver = None;
-                                                Some(WatchUpdate::DriveFailed(drive_failed(&error)))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Sent after the next gesture, below, so the
-                            // press that follows lands on the layout it
-                            // was aimed at.
-                            (DriveCommand::Density(scale), _) => {
-                                density
-                                    .display(scale.clamp(1.0, clast_browser_sdk::MAX_DRIVE_SCALE));
-                                None
-                            }
-                            (DriveCommand::View { .. }, _) => None,
-                            (DriveCommand::Input(input), None) if !takes_the_tab(&input) => None,
-                            // A pick for a popup this drive no longer has open.
-                            (DriveCommand::Input(input), _) if !open_popup.admits(&input) => None,
-                            (
-                                DriveCommand::Input(
-                                    pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }),
-                                ),
-                                Some(client),
-                            ) => match client.drive(&session, &tab, pick).await {
-                                Ok(()) => None,
-                                // The popup closed meanwhile (another press,
-                                // another page): there is nothing to set.
-                                Err(error) if error.code() == Some(ErrorCode::NotInteractable) => {
-                                    None
-                                }
-                                Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
-                                    Some(WatchUpdate::Dialog(false, dialog_notice(dialog.kind)))
-                                }
-                                Err(error) => {
-                                    driver = None;
-                                    Some(WatchUpdate::DriveFailed(drive_failed(&error)))
-                                }
-                            },
-                            (
-                                DriveCommand::Input(DriveInput::Move {
-                                    x,
-                                    y,
-                                    pressed: false,
-                                }),
-                                Some(client),
-                            ) => match client.drive_hover(&session, &tab, [x, y]).await {
-                                Ok(cursor) => {
-                                    Some(WatchUpdate::Cursor(PageCursor::from_css(&cursor)))
-                                }
-                                Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
-                                    Some(WatchUpdate::Dialog(false, dialog_notice(dialog.kind)))
-                                }
-                                Err(error) => {
-                                    driver = None;
-                                    Some(WatchUpdate::DriveFailed(drive_failed(&error)))
-                                }
-                            },
-                            (DriveCommand::Input(input), _) => {
-                                let first = driver.is_none();
-                                let click = matches!(
-                                    input,
-                                    DriveInput::Click { .. } | DriveInput::Down { .. }
-                                );
-                                let (down, up) = (
-                                    matches!(input, DriveInput::Down { .. }),
-                                    matches!(input, DriveInput::Up { .. }),
-                                );
-                                let history =
-                                    matches!(input, DriveInput::Back | DriveInput::Forward);
-                                let sent = async {
-                                    if driver.is_none() {
-                                        driver = Some(endpoint.driver().await?);
-                                        density.new_driver();
-                                    }
-                                    let driver = driver.as_mut().expect("connected above");
-                                    open_popup.sending(&input);
-                                    let sent =
-                                        driver.drive_popups(&session, &tab, input.clone()).await;
-                                    if sent.is_ok() {
-                                        density.sent(&input);
-                                        // After the first gesture, so it lands
-                                        // on the layout it was aimed at.
-                                        if let Some(scale) = density.due() {
-                                            let change = DriveInput::Scale { scale };
-                                            // Refused (behind an alert, say): it stays
-                                            // due for the next gesture.
-                                            if driver.drive(&session, &tab, change).await.is_ok() {
-                                                density.applied(scale);
-                                            }
-                                        }
-                                    }
-                                    sent
-                                };
-                                let sent = sent.await.map(|answered| {
-                                    if let Some(answered) = &answered {
-                                        open_popup.answered(answered);
-                                    }
-                                    if down {
-                                        pressed_popup = answered;
-                                    } else if up {
-                                        popup = answered.or(pressed_popup.take());
-                                    } else {
-                                        popup = answered;
-                                    }
-                                });
-                                match sent {
-                                    Ok(()) if first => Some(WatchUpdate::Driving),
-                                    Ok(()) => click.then_some(WatchUpdate::Clicked),
-                                    // The input landed and the page opened a
-                                    // dialog: the person keeps the tab.
-                                    Err(clast_browser_sdk::Error::DialogOpened(dialog)) => {
-                                        Some(WatchUpdate::Dialog(first, dialog_notice(dialog.kind)))
-                                    }
-                                    // No history that way: the tab stays
-                                    // with whoever has it.
-                                    Err(error)
-                                        if history
-                                            && error.code()
-                                                == Some(ErrorCode::NavigationFailed) =>
-                                    {
-                                        if first {
-                                            driver = None;
-                                        }
-                                        None
-                                    }
-                                    Err(error) => {
-                                        driver = None;
-                                        Some(WatchUpdate::DriveFailed(drive_failed(&error)))
-                                    }
-                                }
-                            }
-                            (DriveCommand::HandBack, _) => {
-                                if let Some(mut driver) = driver.take() {
-                                    let _ = driver.drive_end(&session, &tab).await;
-                                }
-                                None
-                            }
-                        };
-                        // Handed back or failed: no popup of that drive is
-                        // shown or picked from.
-                        if driver.is_none() {
-                            pressed_popup = None;
-                            open_popup.close();
-                            popup = None;
-                        }
-                        let popup = popup.map(|popup| WatchUpdate::Popup(popup, dismissed));
-                        for update in update.into_iter().chain(popup) {
-                            if updates
-                                .send(Update::Watch(slot.clone(), update))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-                std::future::pending().await
-            };
             // The person stopped: dropping the stream hangs up.
             let ended = tokio::select! {
                 _ = stop => return,
-                () = driving => return,
-                ended = stream => ended.unwrap_or_else(|error| Some(ended_message(&error))),
+                ended = tab_control::run(&mut frames, &mut driver, &window, &mut drive) => ended,
             };
-            if let Some(message) = ended {
-                let _ = updates
-                    .send(Update::Watch(slot, WatchUpdate::Ended(message)))
-                    .await;
+            if let Err(message) = ended {
+                window.update(WatchUpdate::Ended(message)).await;
             }
         }))
-    }
-}
-
-fn dialog_notice(kind: clast_browser_sdk::DialogKind) -> String {
-    use clast_browser_sdk::DialogKind;
-    let kind = match kind {
-        DialogKind::Alert => "an alert",
-        DialogKind::Confirm => "a confirm dialog",
-        DialogKind::Prompt => "a prompt",
-        DialogKind::BeforeUnload => "a leave-page dialog",
-    };
-    format!("The page opened {kind}. Hand the tab back so an agent can answer it.")
-}
-
-pub(super) fn drive_failed(error: &clast_browser_sdk::Error) -> String {
-    match error.code() {
-        Some(ErrorCode::UnderHumanControl) => "Someone else controls this tab.".into(),
-        Some(ErrorCode::Unsupported) => "This tab's browser cannot be driven from here.".into(),
-        _ => connection_message(error).map_or_else(
-            || format!("Your input did not reach the tab: {error}"),
-            str::to_owned,
-        ),
     }
 }
 
@@ -1377,109 +1013,5 @@ impl Shell {
     /// Where the watch view sends the person's input.
     pub(super) fn watch_drive(&self) -> Option<&mpsc::UnboundedSender<DriveCommand>> {
         self.watching.as_ref().map(|w| &w.drive)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn input(input: DriveInput) -> DriveCommand {
-        DriveCommand::Input(input)
-    }
-
-    fn moved(x: f64, pressed: bool) -> DriveInput {
-        DriveInput::Move { x, y: 0.0, pressed }
-    }
-
-    #[test]
-    fn commands_queued_behind_a_round_trip_fold_without_reordering_anything() {
-        let (queue, mut queued) = mpsc::unbounded_channel();
-        let wheel = |delta_y| DriveInput::Wheel {
-            x: 1.0,
-            y: 1.0,
-            delta_x: 0.0,
-            delta_y,
-        };
-        let up = DriveInput::Up {
-            x: 4.0,
-            y: 0.0,
-            count: 1,
-        };
-        for command in [
-            input(moved(2.0, true)),
-            input(moved(3.0, true)),
-            input(up.clone()),
-            DriveCommand::Density(2.0),
-            input(wheel(5.0)),
-            input(wheel(7.0)),
-            DriveCommand::Dismissed(3),
-            input(wheel(1.0)),
-            DriveCommand::HandBack,
-        ] {
-            queue.send(command).unwrap();
-        }
-        let batch = coalesce(input(moved(1.0, true)), &mut queued);
-        assert_eq!(
-            batch,
-            [
-                input(moved(3.0, true)),
-                input(up),
-                DriveCommand::Density(2.0),
-                input(wheel(12.0)),
-                // An input after a dismiss count stays after it.
-                DriveCommand::Dismissed(3),
-                input(wheel(1.0)),
-                DriveCommand::HandBack,
-            ]
-        );
-        assert!(queued.try_recv().is_err(), "the queue is drained");
-    }
-
-    #[test]
-    fn a_window_resize_folds_to_its_last_size_and_keeps_its_place() {
-        let (queue, mut queued) = mpsc::unbounded_channel();
-        let view = |width| DriveCommand::View {
-            size: [width, 700.0],
-            scale: 2.0,
-        };
-        for command in [
-            view(910.0),
-            view(920.0),
-            input(moved(1.0, false)),
-            view(930.0),
-        ] {
-            queue.send(command).unwrap();
-        }
-        assert_eq!(
-            coalesce(view(900.0), &mut queued),
-            [view(920.0), input(moved(1.0, false)), view(930.0)]
-        );
-    }
-
-    #[test]
-    fn only_a_press_or_a_key_takes_a_tab_nobody_drives() {
-        let wheel = DriveInput::Wheel {
-            x: 0.0,
-            y: 0.0,
-            delta_x: 0.0,
-            delta_y: 1.0,
-        };
-        for gesture in [moved(1.0, true), moved(1.0, false), wheel] {
-            assert!(!takes_the_tab(&gesture), "{gesture:?}");
-        }
-        let up = DriveInput::Up {
-            x: 0.0,
-            y: 0.0,
-            count: 1,
-        };
-        assert!(!takes_the_tab(&up));
-        let down = DriveInput::Down {
-            x: 0.0,
-            y: 0.0,
-            count: 1,
-        };
-        assert!(takes_the_tab(&down));
-        assert!(takes_the_tab(&DriveInput::Key { key: "Tab".into() }));
     }
 }
