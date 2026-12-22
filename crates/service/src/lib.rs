@@ -389,10 +389,10 @@ enum Access {
     Feature(String),
     /// An app's grant: a feature that can watch and drive these tabs.
     App(String),
-    /// A shared tab's root and the pairing grant it belongs to.
+    /// A shared tab's scope and the pairing grant it belongs to.
     Tab {
         grant: String,
-        root: String,
+        share: tab_lifecycle::SharedTab,
     },
     /// The owner token acting in a workspace for one call
     /// ([`Op::RunSaved`]); never stored in the token map.
@@ -420,8 +420,8 @@ impl<W> Grant<W> {
 
     fn tab_scope(&self) -> Option<TabScope<'_>> {
         match self {
-            Self::Workspace(w, Access::Tab { root, .. }) => Some(TabScope {
-                root,
+            Self::Workspace(w, Access::Tab { share, .. }) => Some(TabScope {
+                share,
                 tabs: &w.tabs,
             }),
             _ => None,
@@ -718,7 +718,7 @@ impl<C> WorkspaceEntry<C> {
 /// A workspace's event stream: each subscriber holds a receiver.
 struct Stream {
     sender: broadcast::Sender<Recorded>,
-    /// A host's open and its opener are visible together to subscribers.
+    /// A host's open and its opener are visible together to subscribers and shares.
     host_opening: std::sync::Mutex<()>,
     /// The browser generation whose engine events may still reach the
     /// stream; `None` once it ended. Checked and changed under this lock,
@@ -1619,7 +1619,7 @@ impl<E: Engine> Service<E> {
     /// Serves an [`Op::Subscribe`] connection: the workspace's events from
     /// `events`, until the client sends anything or hangs up. A client that
     /// reads slowly only blocks this connection; the stream drops what it
-    /// cannot keep and says how much. Join requests reach `host`
+    /// cannot keep and signals the loss. Join requests reach `host`
     /// subscribers only.
     async fn stream_events(
         mut events: broadcast::Receiver<Recorded>,
@@ -1636,7 +1636,7 @@ impl<E: Engine> Service<E> {
                 event = events.recv() => {
                     let event = match event {
                         Ok(e) => view.filter(e.event),
-                        Err(broadcast::error::RecvError::Lagged(n)) => view.lagged(n),
+                        Err(broadcast::error::RecvError::Lagged(n)) => Some(view.lagged(n)),
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     };
                     let Some(event) = event else { continue };
@@ -2316,9 +2316,9 @@ impl<E: Engine> Service<E> {
             Grant::Workspace(w, Access::App(_)) => Role::App {
                 workspace: w.id.clone(),
             },
-            Grant::Workspace(w, Access::Tab { root, .. }) => Role::Tab {
+            Grant::Workspace(w, Access::Tab { share, .. }) => Role::Tab {
                 workspace: w.id.clone(),
-                tab: root.clone(),
+                tab: share.root.clone(),
             },
             Grant::Workspace(w, _) => Role::Workspace {
                 workspace: w.id.clone(),
@@ -7556,37 +7556,41 @@ impl<E: Engine> Service<E> {
 
     async fn claim_tab(&self, code: &str) -> Result<Reply, ErrorBody> {
         let code = digest(code);
-        let approval = self.mint_grant();
+        let invalid = || err(ErrorCode::InvalidCode, "invalid tab share code");
+        let all = workspaces(&*self.grants.read().await);
+        let w = all
+            .into_iter()
+            .find(|w| !w.session.is_closed() && w.pairing.has_live_share(&code))
+            .ok_or_else(invalid)?;
         let mut grants = self.grants.write().await;
-        for w in workspaces(&grants) {
-            if w.session.is_closed() {
-                continue;
-            }
-            if let Some(root) = w.pairing.claim_tab(&code, &approval) {
-                let pairing::Approval {
-                    grant,
-                    token,
-                    digest,
-                } = approval;
-                let workspace = w.id.clone();
-                grants.insert(
-                    digest,
-                    Grant::Workspace(
-                        w,
-                        Access::Tab {
-                            grant: grant.clone(),
-                            root,
-                        },
-                    ),
-                );
-                return Ok(Reply::Joined {
-                    workspace,
-                    grant,
-                    token,
-                });
-            }
+        if w.session.is_closed() {
+            return Err(invalid());
         }
-        Err(err(ErrorCode::InvalidCode, "invalid tab share code"))
+        let (share, approval) = w
+            .pairing
+            .claim_tab(&code, || self.mint_grant())
+            .ok_or_else(invalid)?;
+        let pairing::Approval {
+            grant,
+            token,
+            digest,
+        } = approval;
+        let workspace = w.id.clone();
+        grants.insert(
+            digest,
+            Grant::Workspace(
+                w,
+                Access::Tab {
+                    grant: grant.clone(),
+                    share,
+                },
+            ),
+        );
+        Ok(Reply::Joined {
+            workspace,
+            grant,
+            token,
+        })
     }
 
     /// Serves the host-only operations that admit agents; `None` for any
@@ -7603,12 +7607,13 @@ impl<E: Engine> Service<E> {
                 let tab = canonical_tab(tab);
                 let ttl = *lock(&self.share_code_ttl);
                 let code = random_hex();
+                let _opening = lock(&ws.events.host_opening);
                 let tabs = lock(&ws.tabs);
                 if !tabs.is_open(&tab) {
                     return Some(Err(error(EngineError::UnknownTab(tab))));
                 }
                 ws.pairing
-                    .share_tab(&tab, digest(&code), ttl)
+                    .share_tab(tabs.share_scope(&tab), digest(&code), ttl)
                     .map(|expires_at| Reply::TabShared {
                         code: SecretValue(code),
                         expires_at,
@@ -7726,7 +7731,7 @@ fn validate_holder(holder: &str) -> Result<(), ErrorBody> {
 }
 
 struct TabScope<'a> {
-    root: &'a str,
+    share: &'a tab_lifecycle::SharedTab,
     tabs: &'a std::sync::Mutex<tab_lifecycle::Tabs>,
 }
 
@@ -7760,7 +7765,7 @@ impl TabScope<'_> {
             | Op::KeyDown { .. }
             | Op::KeyUp { .. }
             | Op::Screenshot { .. } => {
-                tab.is_some_and(|tab| lock(self.tabs).within(self.root, tab))
+                tab.is_some_and(|tab| lock(self.tabs).within(self.share, tab))
             }
             _ => false,
         }
@@ -7780,6 +7785,10 @@ impl EventView<'_> {
                     *identity = None;
                     tab
                 }
+                Event::Lagged { missed } => {
+                    *missed = None;
+                    return Some(event);
+                }
                 Event::TabClosed { tab }
                 | Event::NavigationStarted { tab, .. }
                 | Event::NavigationCommitted { tab, .. }
@@ -7796,7 +7805,7 @@ impl EventView<'_> {
                 } => tab,
                 _ => return None,
             };
-            if !lock(scope.tabs).within(scope.root, tab) {
+            if !lock(scope.tabs).within(scope.share, tab) {
                 return None;
             }
         } else if !self.host
@@ -7814,10 +7823,10 @@ impl EventView<'_> {
         Some(event)
     }
 
-    fn lagged(&self, missed: u64) -> Option<Event> {
-        self.tab.is_none().then_some(Event::Lagged {
-            missed: Some(missed),
-        })
+    fn lagged(&self, missed: u64) -> Event {
+        Event::Lagged {
+            missed: self.tab.is_none().then_some(missed),
+        }
     }
 }
 
@@ -9116,18 +9125,18 @@ fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply
             t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
         }
     }
-    if let (Access::Tab { root, .. }, Reply::Tabs { tabs }) = (access, &mut reply) {
+    if let (Access::Tab { share, .. }, Reply::Tabs { tabs }) = (access, &mut reply) {
         let scope = lock(&ws.tabs);
         tabs.retain_mut(|tab| {
             tab.notes_claimed_by = None;
             if tab
                 .opener
                 .as_ref()
-                .is_some_and(|opener| !scope.within(root, opener))
+                .is_some_and(|opener| !scope.within(share, opener))
             {
                 tab.opener = None;
             }
-            scope.within(root, &tab.tab)
+            scope.within(share, &tab.tab)
         });
     }
     reply

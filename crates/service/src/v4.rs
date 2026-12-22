@@ -530,19 +530,13 @@ async fn subscription(
                 }
                 1
             }
-            Err(broadcast::error::RecvError::Lagged(_)) if view.tab.is_some() => continue,
             Err(broadcast::error::RecvError::Lagged(n)) => n,
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         };
         // While output is full the bounded broadcast cursor tracks any
         // further drops. The marker must go before this stream's next event.
         loop {
-            if output.subscription(event_packet(
-                id,
-                Event::Lagged {
-                    missed: view.tab.is_none().then_some(missed),
-                },
-            )?) {
+            if output.subscription(event_packet(id, view.lagged(missed))?) {
                 break;
             }
             let _ = space.changed().await;
@@ -812,6 +806,41 @@ fn overloaded() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let view = EventView {
+            host: false,
+            tab: Some(TabScope {
+                share: &share,
+                tabs: &tabs,
+            }),
+        };
+        let (sender, events) = broadcast::channel(1);
+        let event = Recorded {
+            event: Event::TabClosed {
+                tab: "other".into(),
+            },
+            exit: None,
+        };
+        assert!(sender.send(event.clone()).is_ok());
+        assert!(sender.send(event).is_ok());
+        drop(sender);
+
+        let output = Output::default();
+        subscription(1, view, events, &output).await.unwrap();
+        let message: Message = serde_json::from_slice(&output.pop().unwrap().line).unwrap();
+        assert_eq!(
+            message,
+            Message::Event {
+                stream_id: 1,
+                event: Event::Lagged { missed: None },
+            }
+        );
+        assert!(output.pop().is_none());
+    }
 
     #[test]
     fn reliable_queue_bounds_count_and_bytes() {

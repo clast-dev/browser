@@ -24,6 +24,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::identity;
 use crate::spaces::Admission;
+use crate::tab_lifecycle::SharedTab;
 
 /// How long a person has to answer a join request.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,7 +72,7 @@ struct State {
 }
 
 struct Share {
-    tab: String,
+    scope: SharedTab,
     deadline: Instant,
     expires: SystemTime,
 }
@@ -548,7 +549,7 @@ impl Pairing {
 
     pub(crate) fn share_tab(
         &self,
-        tab: &str,
+        scope: SharedTab,
         digest: [u8; 32],
         ttl: Duration,
     ) -> Result<u64, ErrorBody> {
@@ -559,11 +560,12 @@ impl Pairing {
                 "tab sharing requires a live WebKit host",
             ));
         }
+        let tab = scope.root.as_str();
         if st.grants.values().any(|g| g.tab.as_deref() == Some(tab)) {
             return Err(body(ErrorCode::Busy, "this tab is already shared"));
         }
         st.shares
-            .retain(|_, share| share.tab != tab && share.live());
+            .retain(|_, share| share.scope.root != tab && share.live());
         let expires = SystemTime::now() + ttl;
         let expires_at = expires
             .duration_since(UNIX_EPOCH)
@@ -571,7 +573,7 @@ impl Pairing {
         st.shares.insert(
             digest,
             Share {
-                tab: tab.to_owned(),
+                scope,
                 deadline: Instant::now() + ttl,
                 expires,
             },
@@ -579,14 +581,23 @@ impl Pairing {
         Ok(expires_at)
     }
 
+    pub(crate) fn has_live_share(&self, digest: &[u8; 32]) -> bool {
+        self.state().shares.get(digest).is_some_and(Share::live)
+    }
+
     /// Consumes the approval and records the grant under the same lock as
     /// a replacement, stop, tab close, or host disconnect.
-    pub(crate) fn claim_tab(&self, digest: &[u8; 32], approval: &Approval) -> Option<String> {
+    pub(crate) fn claim_tab(
+        &self,
+        digest: &[u8; 32],
+        mint: impl FnOnce() -> Approval,
+    ) -> Option<(SharedTab, Approval)> {
         let mut st = self.state();
         let share = st.shares.remove(digest)?;
         if !share.live() {
             return None;
         }
+        let approval = mint();
         let who = Requester {
             name: "Shared tab agent".into(),
             project: None,
@@ -594,9 +605,9 @@ impl Pairing {
             role: JoinRole::Tab,
         };
         let mut issued = Issued::new(&st.grants, who, None, false, approval.digest);
-        issued.tab = Some(share.tab.clone());
+        issued.tab = Some(share.scope.root.clone());
         st.grants.insert(approval.grant.clone(), issued);
-        Some(share.tab)
+        Some((share.scope, approval))
     }
 
     pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
@@ -754,7 +765,7 @@ impl Pairing {
 
 fn end_tab_shares(st: &mut State, tab: Option<&str>) -> Vec<[u8; 32]> {
     let matches = |root: &str| tab.is_none_or(|tab| tab == root);
-    st.shares.retain(|_, share| !matches(&share.tab));
+    st.shares.retain(|_, share| !matches(&share.scope.root));
     let mut ended = Vec::new();
     st.grants.retain(|_, grant| {
         if grant.tab.as_deref().is_some_and(matches) {

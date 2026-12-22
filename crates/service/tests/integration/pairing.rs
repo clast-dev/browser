@@ -1428,7 +1428,17 @@ async fn only_the_current_share_code_can_be_claimed_once() {
     let replaced = Client::claim_tab(&env.socket, &old.code).await;
     assert_eq!(replaced.err().unwrap().code(), Some(ErrorCode::InvalidCode));
 
-    let mut claimed = Client::claim_tab(&env.socket, &current.code).await.unwrap();
+    let claims = tokio::join!(
+        Client::claim_tab(&env.socket, &current.code),
+        Client::claim_tab(&env.socket, &current.code),
+    );
+    let mut claimed = match claims {
+        (Ok(claimed), Err(error)) | (Err(error), Ok(claimed)) => {
+            assert_eq!(error.code(), Some(ErrorCode::InvalidCode));
+            claimed
+        }
+        _ => panic!("exactly one concurrent claim must succeed"),
+    };
     assert_eq!(
         claimed.role(),
         &Role::Tab {
@@ -1538,6 +1548,9 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         let env = start().await;
         let (grant, mut host, _calls, send, tab) = hosted_tab(&env).await;
         let other = Tab("fixture-other".into());
+        let older_child = Tab("fixture-older-child".into());
+        let older_branch = Tab("fixture-older-branch".into());
+        let before_claim = Tab("fixture-before-claim".into());
         let child = Tab("fixture-child".into());
         let grandchild = Tab("fixture-grandchild".into());
         let mut everyone = env.client(&grant.token).await.subscribe().await.unwrap();
@@ -1547,7 +1560,29 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         assert!(
             matches!(next(&mut everyone).await, Event::TabOpened { tab, .. } if tab == other.0)
         );
+        send.event(
+            &older_child.0,
+            HostEvent::Opened {
+                opener: Some(tab.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(next(&mut everyone).await, Event::TabOpened { tab, .. } if tab == older_child.0)
+        );
         let shared = host.browser().share_tab(&tab).await.unwrap();
+        send.event(
+            &before_claim.0,
+            HostEvent::Opened {
+                opener: Some(tab.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(next(&mut everyone).await, Event::TabOpened { tab, .. } if tab == before_claim.0)
+        );
         let token = claim_token(&env, &shared.code).await;
         let connect = || async {
             if multiplex {
@@ -1562,7 +1597,28 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         };
         let mut agent = connect().await;
         let mut events = connect().await.subscribe().await.unwrap();
-        assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
+        assert_eq!(
+            agent
+                .list_tabs()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.tab)
+                .collect::<Vec<_>>(),
+            [tab.clone(), before_claim.clone()]
+        );
+        assert_eq!(
+            code(agent.tab_info(&older_child).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(
+                agent
+                    .navigate(&older_child, "http://fixture.test/private")
+                    .await
+            ),
+            ErrorCode::Forbidden
+        );
         assert_eq!(code(agent.tab_info(&other).await), ErrorCode::Forbidden);
         assert_eq!(code(agent.snapshot(&other).await), ErrorCode::Forbidden);
         assert_eq!(
@@ -1598,6 +1654,23 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         .await
         .unwrap();
         send.event(
+            &older_child.0,
+            HostEvent::Title {
+                url: "http://fixture.test/older".into(),
+                title: "Older child".into(),
+            },
+        )
+        .await
+        .unwrap();
+        send.event(
+            &older_branch.0,
+            HostEvent::Opened {
+                opener: Some(older_child.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        send.event(
             &child.0,
             HostEvent::Opened {
                 opener: Some(tab.0.clone()),
@@ -1627,7 +1700,11 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
                 .into_iter()
                 .map(|t| t.tab)
                 .collect::<Vec<_>>(),
-            [tab.clone(), grandchild.clone()]
+            [tab.clone(), before_claim, grandchild.clone()]
+        );
+        assert_eq!(
+            code(agent.tab_info(&older_branch).await),
+            ErrorCode::Forbidden
         );
         agent.tab_info(&grandchild).await.unwrap();
         send.event(&tab.0, HostEvent::Closed).await.unwrap();

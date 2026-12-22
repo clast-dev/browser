@@ -2574,9 +2574,10 @@ Connect with the token to get the role `tab { workspace, tab }`. The SDK
 provides `Client::claim_tab`, `browser().share_tab` and
 `browser().stop_sharing`.
 
-The grant reaches the shared tab and tabs its pages open, including further
-descendants. The tab keeps the person's sign-ins. An agent can visit
-another site in the tab and act there as the person if they are signed in.
+The grant reaches the shared tab and tabs opened from it after you copy it,
+including further descendants of those tabs. The tab keeps the person's
+sign-ins. An agent can visit another site in the tab and act there as the
+person if they are signed in.
 The host and owner see the shared tab in the grant listing. The journal
 attributes actions to the grant ID and role.
 

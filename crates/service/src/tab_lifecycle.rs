@@ -10,12 +10,20 @@ const CLOSED_TABS_KEPT: usize = 64;
 
 type Closed = Box<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct SharedTab {
+    pub(crate) root: String,
+    opened_after: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Tabs {
     generation: Option<u64>,
     open: Vec<String>,
     closed: VecDeque<(String, CloseReason)>,
-    ancestors: HashMap<String, Vec<String>>,
+    opening_sequence: u64,
+    /// Each ancestor and the opening sequence of the next tab on the path.
+    ancestors: HashMap<String, Vec<(String, u64)>>,
     on_close: Option<Closed>,
 }
 
@@ -98,17 +106,25 @@ impl Tabs {
     pub(crate) fn opened_from(&mut self, tab: &str, opener: &str) {
         if tab != opener && self.is_open(tab) && self.is_open(opener) {
             let mut ancestors = self.ancestors.get(opener).cloned().unwrap_or_default();
-            ancestors.push(opener.to_owned());
+            self.opening_sequence += 1;
+            ancestors.push((opener.to_owned(), self.opening_sequence));
             self.ancestors.insert(tab.to_owned(), ancestors);
         }
     }
 
-    pub(crate) fn within(&self, root: &str, tab: &str) -> bool {
-        tab == root
-            || self
-                .ancestors
-                .get(tab)
-                .is_some_and(|ids| ids.iter().any(|id| id == root))
+    pub(crate) fn share_scope(&self, root: &str) -> SharedTab {
+        SharedTab {
+            root: root.to_owned(),
+            opened_after: self.opening_sequence,
+        }
+    }
+
+    pub(crate) fn within(&self, share: &SharedTab, tab: &str) -> bool {
+        tab == share.root
+            || self.ancestors.get(tab).is_some_and(|path| {
+                path.iter()
+                    .any(|(opener, opened)| opener == &share.root && *opened > share.opened_after)
+            })
     }
 
     /// The engine saw a client's close; the service knows that client was
