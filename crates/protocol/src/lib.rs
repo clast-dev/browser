@@ -1021,8 +1021,12 @@ pub enum HostEvent {
     /// is not `t` and digits (the service's own ids) and names no tab the
     /// service has. The tab's URL and title follow as [`HostEvent::Committed`]
     /// and [`HostEvent::Title`]. Hosts that never open tabs unasked do not
-    /// send it.
-    Opened,
+    /// send it. `opener` is the id of the tab whose page opened it, when the
+    /// host knows; hosts before #534 omit it.
+    Opened {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opener: Option<String>,
+    },
     /// A new main-frame document, by anyone: an agent, the person or the
     /// page. `revision_hint` is the host's revision of it. `initiator` is
     /// [`Initiator::Person`] when the host started this navigation itself
@@ -6197,6 +6201,22 @@ mod tests {
                 ..
             }
         ));
+        // #534: `opened` names its opener; a host before it sends none.
+        let opened = HostEvent::Opened {
+            opener: Some("t1".into()),
+        };
+        let line = serde_json::to_string(&opened).unwrap();
+        assert_eq!(line, r#"{"kind":"opened","opener":"t1"}"#);
+        assert_eq!(serde_json::from_str::<HostEvent>(&line).unwrap(), opened);
+        let older = HostEvent::Opened { opener: None };
+        assert_eq!(
+            serde_json::to_string(&older).unwrap(),
+            r#"{"kind":"opened"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<HostEvent>(r#"{"kind":"opened"}"#).unwrap(),
+            older
+        );
     }
 
     #[test]

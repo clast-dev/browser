@@ -601,7 +601,9 @@ impl Session {
                 told: Told::default(),
             };
             self.tabs.insert(name.clone(), tab);
-            self.sender.event(&name, HostEvent::Opened).await?;
+            self.sender
+                .event(&name, HostEvent::Opened { opener: None })
+                .await?;
         }
         // A new tab is read as it loads, each time within its own bound: a
         // page that does not answer is left alone, and costs the others

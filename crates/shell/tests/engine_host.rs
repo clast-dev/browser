@@ -752,6 +752,7 @@ async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
     .expect("the link's tab is listed");
     assert_eq!(tabs.len(), 2, "{tabs:?}");
     let popup = tabs.iter().find(|t| t.url.ends_with("/popup")).unwrap();
+    assert_eq!(popup.opener.as_ref(), Some(&opener), "names its opener");
     let page = agent.snapshot(&popup.tab).await.unwrap();
     assert!(page.content.text.contains("Inside popup"), "{page:?}");
     // The app parks the popup's view as it does any tab, so it draws.

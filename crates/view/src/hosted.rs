@@ -961,6 +961,12 @@ impl HostedViews {
             // the service keeps an earlier host's popups, so the id also
             // names this host.
             let id = format!("p{:08x}-{}", self.popup_prefix, page.0);
+            // The opener under the id the service knows it by.
+            let opener = update
+                .info
+                .opener
+                .as_ref()
+                .and_then(|opener| self.service_tab(opener));
             let TabMetadata {
                 sequence,
                 info,
@@ -978,7 +984,7 @@ impl HostedViews {
                 load,
                 sequence,
             };
-            sender.event(&id, HostEvent::Opened).await?;
+            sender.event(&id, HostEvent::Opened { opener }).await?;
             self.publish_tab(sender, &id, tab, None).await?;
             // As for a tab the service opened: the app parks the view, so
             // its page draws frames.
