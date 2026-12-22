@@ -63,7 +63,7 @@ const CORE: &[&str] = &[
 ];
 
 /// Handles of the optional modules, one per Cargo feature.
-const MODULES: &[&str] = &["recording"];
+const MODULES: &[&str] = &["inspect", "recording"];
 
 /// Still flat on `Client`. Each later slice of #535 moves its methods into a
 /// module and deletes them here; nothing new is added.
@@ -79,7 +79,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "attach_profile",
     "cancel_end",
     "clip_frame",
-    "console",
     "create_note",
     "delete_space",
     "drive",
@@ -97,7 +96,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "history",
     "history_clear",
     "history_delete",
-    "inspect",
     "journal_list",
     "journal_save",
     "journal_show",
@@ -107,8 +105,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "list_notes",
     "list_sessions",
     "list_site_signins",
-    "network",
-    "network_messages",
     "note_claims",
     "note_image",
     "note_round_image",
@@ -120,18 +116,15 @@ const NOT_YET_MOVED: &[&str] = &[
     "reopen_note",
     "reply_note",
     "report_context",
-    "request_details",
     "request_human",
     "request_own_space",
     "request_site_signin",
     "resolve_human",
     "resolve_note",
-    "response_body",
     "revive_session",
     "revoke_grant",
     "revoke_site_signin",
     "run_saved",
-    "scripts",
     "send_notes",
     "send_tab_notes",
     "session_evidence",
@@ -142,7 +135,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "set_note_markers_outlined",
     "set_profile_joinable",
     "settings",
-    "site_brief",
     "stats",
     "take_over",
     "usage",

@@ -18,6 +18,8 @@ use std::path::Path;
 
 mod endpoint;
 pub mod host;
+#[cfg(feature = "inspect")]
+mod inspect;
 #[cfg(feature = "recording")]
 mod recording;
 mod site_brief;
@@ -32,6 +34,8 @@ pub use clast_browser_protocol::{
 pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
 };
+#[cfg(feature = "inspect")]
+pub use inspect::Inspector;
 #[cfg(feature = "recording")]
 pub use recording::Recorder;
 pub use site_brief::describe_site_brief;
@@ -469,7 +473,7 @@ pub struct TabSummary {
     pub opener: Option<Tab>,
 }
 
-/// Which requests [`Client::network`] returns; the default is all of them.
+/// Which requests `Inspector::network` returns; the default is all of them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkFilter<'a> {
     /// Only requests whose URL contains this text.
@@ -486,28 +490,7 @@ pub struct NetworkFilter<'a> {
     pub method: Option<&'a str>,
 }
 
-impl NetworkFilter<'_> {
-    /// What the service leaves to the client: the type and the method, which
-    /// need no more than the reply, and a service too old for `since`.
-    fn apply(&self, mut log: NetworkLog) -> Result<NetworkLog> {
-        if self.since.is_some() && log.cursor.is_none() {
-            return Err(Error::Service(ErrorBody {
-                code: ErrorCode::Unsupported,
-                message:
-                    "the running service is older than since and listed all requests; restart it"
-                        .into(),
-            }));
-        }
-        let is = |asked: Option<&str>, shown: &str| {
-            asked.is_none_or(|asked| asked.eq_ignore_ascii_case(shown))
-        };
-        log.requests
-            .retain(|r| is(self.resource_type, &r.resource_type) && is(self.method, &r.method));
-        Ok(log)
-    }
-}
-
-/// Which messages [`Client::network_messages`] returns: the newest, as many
+/// Which messages `Inspector::network_messages` returns: the newest, as many
 /// as the service's defaults allow.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MessageFilter<'a> {
@@ -1585,29 +1568,6 @@ impl Client {
         }
     }
 
-    /// The HTML of one element and the selectors that find it, the most
-    /// stable first, with credentials as [`REDACTED`]. A selector may match
-    /// several elements: the first is shown and the rest are counted. `None`
-    /// for `depth` or `max_bytes` uses the service's default.
-    pub async fn inspect(
-        &mut self,
-        tab: &Tab,
-        target: Target,
-        depth: Option<u32>,
-        max_bytes: Option<u64>,
-    ) -> Result<Inspected> {
-        let op = Op::Inspect {
-            tab: tab.0.clone(),
-            target,
-            depth,
-            max_bytes,
-        };
-        match self.request(op).await? {
-            Reply::Inspected(inspected) => Ok(*inspected),
-            other => Err(unexpected(other)),
-        }
-    }
-
     pub async fn click(&mut self, tab: &Tab, r: &str) -> Result<()> {
         self.done(Op::Click {
             tab: tab.0.clone(),
@@ -1981,127 +1941,6 @@ impl Client {
                 note_capture,
             }) => Screenshot::decode(png_base64, revision, element, note_capture),
             MultiplexReply::Reply(other) => Err(unexpected(other)),
-        }
-    }
-
-    /// Console messages and uncaught exceptions at `min_level` or above
-    /// (all when `None`), oldest first. Message text is page text.
-    pub async fn console(&mut self, tab: &Tab, min_level: Option<Level>) -> Result<ConsoleLog> {
-        match self
-            .request(Op::Console {
-                tab: tab.0.clone(),
-                min_level,
-            })
-            .await?
-        {
-            Reply::Console(log) => Ok(log),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Requests the tab made, in the order they started; see
-    /// [`NetworkFilter`].
-    pub async fn network(&mut self, tab: &Tab, filter: NetworkFilter<'_>) -> Result<NetworkLog> {
-        match self
-            .request(Op::Network {
-                tab: tab.0.clone(),
-                url_contains: filter.url_contains.map(str::to_owned),
-                failed_only: filter.failed_only,
-                since: filter.since.map(str::to_owned),
-            })
-            .await?
-        {
-            Reply::Network(log) => filter.apply(log),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Messages of the WebSocket or event stream `request` (an id from
-    /// [`Client::network`]), with credentials as [`REDACTED`]. Chromium
-    /// only: other engines answer [`ErrorCode::Unsupported`].
-    pub async fn network_messages(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        filter: MessageFilter<'_>,
-    ) -> Result<NetworkMessages> {
-        match self
-            .request(Op::NetworkMessages {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                since: filter.since.map(str::to_owned),
-                limit: filter.limit,
-                max_bytes: filter.max_bytes,
-            })
-            .await?
-        {
-            Reply::NetworkMessages(messages) => Ok(messages),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The body of `request` (an id from [`Client::network`]), at most
-    /// `max_bytes` of it; `None` uses the service's default.
-    pub async fn response_body(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        max_bytes: Option<u64>,
-    ) -> Result<ResponseBody> {
-        match self
-            .request(Op::ResponseBody {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                max_bytes,
-            })
-            .await?
-        {
-            Reply::ResponseBody(body) => Ok(body),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// What `request` (an id from [`Client::network`]) sent and got back,
-    /// redirects included, with credentials as [`REDACTED`]. Each request
-    /// body is cut to `max_bytes`; `None` uses the service's default.
-    /// Chromium only: other engines answer [`ErrorCode::Unsupported`].
-    pub async fn request_details(
-        &mut self,
-        tab: &Tab,
-        request: &str,
-        max_bytes: Option<u64>,
-    ) -> Result<RequestDetails> {
-        match self
-            .request(Op::RequestDetails {
-                tab: tab.0.clone(),
-                request: request.to_owned(),
-                max_bytes,
-            })
-            .await?
-        {
-            Reply::RequestDetails(details) => Ok(*details),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The scripts of the tab's page: the list, the places that match
-    /// `query.search`, or the source of `query.script`, with credentials as
-    /// [`REDACTED`]. Chromium only: other engines answer
-    /// [`ErrorCode::Unsupported`].
-    pub async fn scripts(&mut self, tab: &Tab, query: ScriptsQuery) -> Result<PageScripts> {
-        let tab = tab.0.clone();
-        match self.request(Op::Scripts { tab, query }).await? {
-            Reply::Scripts(scripts) => Ok(*scripts),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// A read-only structural summary of the calling session's evidence for
-    /// the current origin of `tab`. Chromium supports this read.
-    pub async fn site_brief(&mut self, tab: &Tab) -> Result<SiteBrief> {
-        match self.request(Op::SiteBrief { tab: tab.0.clone() }).await? {
-            Reply::SiteBrief(brief) => Ok(*brief),
-            other => Err(unexpected(other)),
         }
     }
 
@@ -2945,8 +2784,8 @@ pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplet
 
 /// One line per request: id, method, outcome, type, URL, message count and
 /// starting script, whose function name is left out as it can be any text.
-/// The id is what [`Client::request_details`], [`Client::network_messages`]
-/// and [`Client::response_body`] take. Then what the list lacks, and the
+/// The id is what `Inspector::request_details`, `Inspector::network_messages`
+/// and `Inspector::response_body` take. Then what the list lacks, and the
 /// cursor. The MCP adapter and the CLI both print it.
 pub fn describe_network(log: &NetworkLog) -> String {
     let mut lines: Vec<String> = log
@@ -3503,28 +3342,6 @@ mod tests {
             describe_receipt(&r),
             "receipt a1: done: the change ran\ntab: t2"
         );
-    }
-
-    /// A service from before `since` ignores it and lists everything.
-    #[test]
-    fn an_older_service_never_passes_for_one_that_knows_since() {
-        let old = r#"{"requests":[
-            {"id":"1","method":"GET","url":"http://a/","resource_type":"Document"},
-            {"id":"2","method":"POST","url":"http://a/b","resource_type":"Fetch"}]}"#;
-        let log = || serde_json::from_str::<NetworkLog>(old).unwrap();
-        let since = NetworkFilter {
-            since: Some("1.2.3.4"),
-            ..Default::default()
-        };
-        let refused = since.apply(log()).unwrap_err();
-        assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
-        let posts = NetworkFilter {
-            resource_type: Some("fetch"),
-            method: Some("post"),
-            ..Default::default()
-        };
-        let posts = posts.apply(log()).unwrap().requests;
-        assert_eq!((posts.len(), &*posts[0].id), (1, "2"));
     }
 
     #[test]

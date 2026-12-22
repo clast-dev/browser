@@ -41,7 +41,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
         Some("/api/new?token=[redacted]&page=3")
     );
     let filter = NetworkFilter::default();
-    let log = agent.network(tab, filter).await.unwrap();
+    let log = agent.inspect().network(tab, filter).await.unwrap();
     let cursor = log.cursor.clone().unwrap();
     let all = format!(
         "{}{}{}{}{}",
@@ -89,6 +89,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
     assert_eq!(body(&echo.steps[0])["note"], "[secret]");
     for since in [&cursor, &action] {
         let log = agent
+            .inspect()
             .network(
                 tab,
                 NetworkFilter {
@@ -107,6 +108,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
     agent.navigate(tab, &shop.url("/")).await.unwrap();
     agent.select_tab(tab).await.unwrap();
     let log = agent
+        .inspect()
         .network(
             tab,
             NetworkFilter {
@@ -136,7 +138,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let before = shop.request_count();
-    let brief = agent.site_brief(tab).await.unwrap();
+    let brief = agent.inspect().site_brief(tab).await.unwrap();
     assert_eq!(shop.request_count(), before);
     assert!(brief.untrusted);
     assert!(

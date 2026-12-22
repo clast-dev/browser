@@ -205,6 +205,7 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
     let first = agent.open_tab(None).await.unwrap();
     let other = agent.open_tab(None).await.unwrap();
     let cursor = agent
+        .inspect()
         .network(&first, NetworkFilter::default())
         .await
         .unwrap()
@@ -214,9 +215,14 @@ async fn webkit_traffic_cursors_are_tab_scoped() {
         since: Some(&cursor),
         ..Default::default()
     };
-    assert!(agent.network(&first, since).await.is_ok());
+    assert!(agent.inspect().network(&first, since).await.is_ok());
     assert_eq!(
-        agent.network(&other, since).await.unwrap_err().code(),
+        agent
+            .inspect()
+            .network(&other, since)
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::UnknownCursor)
     );
     host.abort();
@@ -230,10 +236,15 @@ async fn webkit_serves_a_response_body_through_the_host_and_scripts_stay_unsuppo
     let host = webkit_traffic_host(&env, &token, &caps).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let body = agent.response_body(&tab, "1", None).await.unwrap();
+    let body = agent
+        .inspect()
+        .response_body(&tab, "1", None)
+        .await
+        .unwrap();
     assert_eq!(body.text.unwrap().text, "window.app = 1;");
     assert_eq!(
         agent
+            .inspect()
             .scripts(&tab, ScriptsQuery::default())
             .await
             .unwrap_err()
@@ -251,7 +262,11 @@ async fn a_host_that_does_not_declare_response_bodies_is_not_sent_one() {
     let host = webkit_traffic_host(&env, &token, &["open", "network", "traffic"]).await;
     let mut agent = env.client(&token).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let refused = agent.response_body(&tab, "1", None).await.unwrap_err();
+    let refused = agent
+        .inspect()
+        .response_body(&tab, "1", None)
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
     assert!(!host.is_finished(), "the host connection stays up");
     host.abort();

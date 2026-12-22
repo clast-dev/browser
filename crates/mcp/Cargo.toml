@@ -12,7 +12,7 @@ name = "clast-browser-mcp"
 path = "src/main.rs"
 
 [dependencies]
-clast-browser-sdk = { workspace = true, features = ["recording"] }
+clast-browser-sdk = { workspace = true, features = ["inspect", "recording"] }
 base64.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }

@@ -2057,11 +2057,15 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .await
         .unwrap();
     assert_eq!(
-        joined.site_brief(&tab).await.unwrap_err().code(),
+        joined.inspect().site_brief(&tab).await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
     assert_eq!(
-        sdk.site_brief(&joined_tab).await.unwrap_err().code(),
+        sdk.inspect()
+            .site_brief(&joined_tab)
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::Forbidden)
     );
     let other = owner
@@ -2074,7 +2078,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .await
         .unwrap();
     assert_eq!(
-        sdk.site_brief(&hosted).await.unwrap_err().code(),
+        sdk.inspect().site_brief(&hosted).await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
     // The session has seen two detail pages in another tab, which is on
@@ -2155,7 +2159,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     replies.push(until(&mut mcp, "snapshot", args.clone(), &["Refreshed"]).await);
 
     let n = shop.request_count();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let text = mcp.ok("site_brief", args.clone()).await;
     assert_eq!(shop.request_count(), n, "a read sent traffic to the shop");
     assert!(text.contains("<<<untrusted-page-content"), "{text}");
@@ -2405,7 +2409,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         json!({"tab": &tab.0, "steps":[{"step":"click", "selector":"#hide"}]}),
     )
     .await;
-    let changed = sdk.site_brief(&tab).await.unwrap();
+    let changed = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         changed
             .elements
@@ -2416,7 +2420,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .await
         .unwrap();
     assert_eq!(
-        sdk.site_brief(&tab).await.unwrap_err().code(),
+        sdk.inspect().site_brief(&tab).await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
 }
@@ -2437,13 +2441,14 @@ async fn site_brief_reports_unloaded_selectors_without_loading_the_tab() {
         .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let tab = sdk.open_tab(Some(&shop.url("/"))).await.unwrap();
-    sdk.inspect(&tab, Target::Selector("#results".into()), None, None)
+    sdk.inspect()
+        .element(&tab, Target::Selector("#results".into()), None, None)
         .await
         .unwrap();
     let Tab(other) = sdk.open_tab(Some(&shop.url("/item/7"))).await.unwrap();
     let before = shop.request_count();
     assert_eq!(sdk.usage().await.unwrap().unloaded_tabs, 1);
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(brief.pages.iter().any(|page| page == "/"));
     assert!(brief.gaps.contains_key(&BriefGap::SelectorsUnavailable));
     assert!(brief.gaps.contains_key(&BriefGap::ScriptSourcesOmitted));
@@ -2487,10 +2492,10 @@ async fn site_brief_leaves_out_script_hints_of_another_sites_frame() {
         search: Some("framehint".into()),
         ..Default::default()
     };
-    let found = sdk.scripts(&tab, query).await.unwrap();
+    let found = sdk.inspect().scripts(&tab, query).await.unwrap();
     assert!(clast_browser_sdk::describe_scripts(&found, true).contains("framehint"));
 
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let hint = |path: &str| brief.endpoints.iter().any(|e| e.path == path);
     assert!(hint("/api/ownhint"), "{brief:?}");
     assert!(!hint("/api/framehint"), "{brief:?}");
@@ -2506,7 +2511,7 @@ async fn site_brief_learns_credentials_before_filtering_the_requesting_site() {
         .await
         .unwrap();
     wait_for_brief_tab(&mut sdk, &tab, shop::FOREIGN).await;
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2538,7 +2543,7 @@ async fn site_brief_learns_fragments_removed_on_open() {
         .await
         .unwrap();
     wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
-    assert_fragment_credential_hidden(&sdk.site_brief(&tab).await.unwrap());
+    assert_fragment_credential_hidden(&sdk.inspect().site_brief(&tab).await.unwrap());
 }
 
 #[tokio::test]
@@ -2561,7 +2566,7 @@ async fn site_brief_learns_fragments_from_another_origin_outside_the_sample() {
         .await
         .unwrap();
     wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .gaps
@@ -2591,7 +2596,7 @@ async fn site_brief_keeps_fragment_credentials_after_page_eviction() {
         .await
         .unwrap();
     wait_for_brief_tab(&mut sdk, &tab, "/fragment-ready").await;
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .gaps
@@ -2650,7 +2655,7 @@ async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_cl
         ))
         .await
         .unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2664,7 +2669,7 @@ async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_cl
         assert!(!json.contains(value) && !text.contains(value));
     }
     sdk.close_tab(&oldest).await.unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2728,7 +2733,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
         ))
         .await
         .unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2742,7 +2747,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
     }
 
     sdk.close_tab(&shared).await.unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2787,7 +2792,7 @@ async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
         .open_tab(Some(&shop.url("/item/7/feed/fixtureagent/fixturehost")))
         .await
         .unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let json = serde_json::to_string(&brief).unwrap();
     let text = clast_browser_sdk::describe_site_brief(&brief);
     for reply in [&json, &text] {
@@ -2799,7 +2804,7 @@ async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
     }
 
     host.close_tab(&shared).await.unwrap();
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .pages
@@ -2856,7 +2861,7 @@ async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
         assert!(report.failed.is_none(), "{report:?}");
     }
 
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let text = clast_browser_sdk::describe_site_brief(&brief);
     let json = serde_json::to_string(&brief).unwrap();
     assert!(
@@ -2895,7 +2900,7 @@ async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
         Some(shop.peer_url("/workflow-arrival").as_str())
     );
 
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let elements: Vec<_> = brief
         .elements
         .iter()
@@ -2904,7 +2909,7 @@ async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
     assert_eq!(elements, [("#arrival", 1), ("#absent", 0)]);
     sdk.back(&tab).await.unwrap();
     wait_for_brief_tab(&mut sdk, &tab, "/workflow-departure").await;
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let elements: Vec<_> = brief
         .elements
         .iter()
@@ -2939,7 +2944,7 @@ async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
         .await
         .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     assert!(
         brief
             .actions
@@ -2967,7 +2972,7 @@ async fn site_brief_reports_bodies_skipped_by_the_shared_byte_budget() {
         ready.is_ok(),
         "fixture did not finish its requests: {title:?}"
     );
-    let brief = sdk.site_brief(&tab).await.unwrap();
+    let brief = sdk.inspect().site_brief(&tab).await.unwrap();
     let json = serde_json::to_value(&brief).unwrap();
     assert!(
         json["gaps"]["body_budget_exceeded"]
@@ -3003,7 +3008,7 @@ async fn site_brief_leaves_a_tab_available_for_concurrent_eviction() {
         .await
         .expect("fixture did not finish its requests");
     }
-    let (brief, opened) = tokio::join!(sdk.site_brief(&b), async {
+    let (brief, opened) = tokio::join!(sdk.inspect().site_brief(&b), async {
         tokio::time::sleep(Duration::from_millis(20)).await;
         second.open_tab(Some(&shop.url("/item/7"))).await
     },);

@@ -65,7 +65,7 @@ impl Drop for Service {
 
 async fn inspect(c: &mut Client, tab: &Tab, selector: &str) -> Inspected {
     let target = Target::Selector(selector.into());
-    let found = c.inspect(tab, target, None, None).await;
+    let found = c.inspect().element(tab, target, None, None).await;
     found.unwrap_or_else(|e| panic!("{selector}: {e}"))
 }
 
@@ -97,7 +97,7 @@ async fn an_element_shows_its_html_and_selectors_a_workflow_takes() {
         .unwrap();
     let (_, r) = line.split_once("[ref=").unwrap();
     let target = Target::Ref(r.split(']').next().unwrap().to_owned());
-    let buy = c.inspect(&tab, target, None, None).await.unwrap();
+    let buy = c.inspect().element(&tab, target, None, None).await.unwrap();
     assert_eq!(buy.place, ElementPlace::Document);
     assert_eq!(
         buy.html,
@@ -147,10 +147,18 @@ async fn an_element_shows_its_html_and_selectors_a_workflow_takes() {
     assert_eq!(report.failed, None);
 
     let none = Target::Selector("video".into());
-    let none = c.inspect(&tab, none, None, None).await.unwrap_err();
+    let none = c
+        .inspect()
+        .element(&tab, none, None, None)
+        .await
+        .unwrap_err();
     assert_eq!(none.code(), Some(ErrorCode::NoMatch));
     let invalid = Target::Selector("a[".into());
-    let invalid = c.inspect(&tab, invalid, None, None).await.unwrap_err();
+    let invalid = c
+        .inspect()
+        .element(&tab, invalid, None, None)
+        .await
+        .unwrap_err();
     assert_eq!(invalid.code(), Some(ErrorCode::BadRequest));
     let shadowed = describe_inspected(&inspect(c, &tab, ".inner").await);
     assert!(shadowed.starts_with("inside a shadow root: "), "{shadowed}");
@@ -187,7 +195,7 @@ async fn no_credential_of_the_page_shows() {
     let (_, eye) = snapshot.split_once("\"Eye ").unwrap();
     let (_, r) = eye.split_once("[ref=").unwrap();
     let target = Target::Ref(r.split(']').next().unwrap().to_owned());
-    let eye = c.inspect(&tab, target, None, None).await.unwrap();
+    let eye = c.inspect().element(&tab, target, None, None).await.unwrap();
     assert_eq!(eye.html, "<button>Eye [secret]</button>");
     all += &serde_json::to_string(&eye).unwrap();
     for text in [Text::Secret("s".into()), Text::Plain(PASSWORD.into())] {
@@ -206,7 +214,7 @@ async fn no_credential_of_the_page_shows() {
         ] {
             for (depth, max) in [(None, None), (Some(20), Some(1 << 18))] {
                 let target = Target::Selector(selector.into());
-                let found = c.inspect(&tab, target, depth, max).await.unwrap();
+                let found = c.inspect().element(&tab, target, depth, max).await.unwrap();
                 all += &serde_json::to_string(&found).unwrap();
                 all += &describe_inspected(&found);
             }
@@ -222,9 +230,17 @@ async fn no_credential_of_the_page_shows() {
 
     // A cut never shows more than asked.
     let target = Target::Selector("main".into());
-    let cut = c.inspect(&tab, target, None, Some(20)).await.unwrap();
+    let cut = c
+        .inspect()
+        .element(&tab, target, None, Some(20))
+        .await
+        .unwrap();
     assert!(cut.truncated && cut.html.len() <= 20, "{}", cut.html);
     let target = Target::Selector("li.row".into());
-    let cut = c.inspect(&tab, target, None, Some(6)).await.unwrap();
+    let cut = c
+        .inspect()
+        .element(&tab, target, None, Some(6))
+        .await
+        .unwrap();
     assert_eq!(cut.matched.unwrap().first, ["<li cl…"; 3]);
 }

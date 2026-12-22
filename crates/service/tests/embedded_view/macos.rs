@@ -273,13 +273,25 @@ pub(super) fn run() {
     // was typed before it stays hidden.
     drive(&runtime, host.sleep(&tab)).unwrap();
     drive(&runtime, async {
-        let asleep = clients.agent.console(&tab, None).await.unwrap().messages;
+        let asleep = clients
+            .agent
+            .inspect()
+            .console(&tab, None)
+            .await
+            .unwrap()
+            .messages;
         assert_eq!(asleep.last().unwrap().text.text, "kept [secret]");
         let sent = sdk_requests(&mut clients, &tab).await;
         assert_eq!(sent, [fixture_page("console.html")]);
         clients.agent.snapshot(&tab).await.unwrap();
         sdk_console_reads_the_hosted_view(&mut clients, &tab, asleep.len()).await;
-        let awake = clients.agent.console(&tab, None).await.unwrap().messages;
+        let awake = clients
+            .agent
+            .inspect()
+            .console(&tab, None)
+            .await
+            .unwrap()
+            .messages;
         assert_eq!(awake[..asleep.len()], asleep);
         let again = &awake[asleep.len()..];
         assert!(
@@ -737,9 +749,12 @@ async fn sdk_inspect_reads_the_hosted_view(clients: &mut Clients, tab: &Tab) {
         .and_then(|(_, rest)| rest.split_once(']'))
         .map(|(r, _)| r.to_owned())
         .unwrap_or_else(|| panic!("no Buy now button: {snapshot}"));
-    let by_ref = agent.inspect(tab, Target::Ref(buy), None, None).await;
+    let by_ref = agent
+        .inspect()
+        .element(tab, Target::Ref(buy), None, None)
+        .await;
     let by_selector = Target::Selector("button".into());
-    let by_selector = agent.inspect(tab, by_selector, None, None).await;
+    let by_selector = agent.inspect().element(tab, by_selector, None, None).await;
     let (by_ref, by_selector) = (by_ref.unwrap(), by_selector.unwrap());
     assert_eq!(by_ref.candidates, by_selector.candidates);
     assert_eq!(by_ref.html, by_selector.html);
@@ -757,12 +772,19 @@ async fn sdk_inspect_reads_the_hosted_view(clients: &mut Clients, tab: &Tab) {
     assert_eq!(agent.workflow(tab, [click]).await.unwrap().failed, None);
 
     let page = Target::Selector("html".into());
-    let page = agent.inspect(tab, page, Some(20), Some(1 << 18)).await;
+    let page = agent
+        .inspect()
+        .element(tab, page, Some(20), Some(1 << 18))
+        .await;
     let page = page.unwrap().html;
     assert!(!page.contains("fixture-"), "{page}");
     assert!(page.contains("/p/2?token=[redacted]"), "{page}");
     let invalid = Target::Selector("a[".into());
-    let invalid = agent.inspect(tab, invalid, None, None).await.unwrap_err();
+    let invalid = agent
+        .inspect()
+        .element(tab, invalid, None, None)
+        .await
+        .unwrap_err();
     assert_eq!(invalid.code(), Some(ErrorCode::BadRequest));
     clients.app.close_tab(tab).await.unwrap();
 }
@@ -895,7 +917,11 @@ async fn sdk_answer_dialog_reaches_the_hosted_view(clients: &mut Clients, tab: &
 
 /// The addresses the tab asked for.
 async fn sdk_requests(clients: &mut Clients, tab: &Tab) -> Vec<String> {
-    let log = clients.agent.network(tab, Default::default()).await;
+    let log = clients
+        .agent
+        .inspect()
+        .network(tab, Default::default())
+        .await;
     log.unwrap().requests.into_iter().map(|r| r.url).collect()
 }
 
@@ -904,7 +930,7 @@ async fn sdk_requests(clients: &mut Clients, tab: &Tab) -> Vec<String> {
 async fn sdk_console_reads_the_hosted_view(clients: &mut Clients, tab: &Tab, seen: usize) {
     let done = async {
         loop {
-            let log = clients.agent.console(tab, None).await.unwrap();
+            let log = clients.agent.inspect().console(tab, None).await.unwrap();
             if log.messages.len() > seen
                 && log.messages.last().is_some_and(|m| m.text.text == "done")
             {
@@ -914,7 +940,11 @@ async fn sdk_console_reads_the_hosted_view(clients: &mut Clients, tab: &Tab, see
         }
     };
     eventually(done).await;
-    let warnings = clients.agent.console(tab, Some(Level::Warning)).await;
+    let warnings = clients
+        .agent
+        .inspect()
+        .console(tab, Some(Level::Warning))
+        .await;
     let warnings = warnings.unwrap().messages;
     let first = &warnings[0];
     assert_eq!(
@@ -1574,6 +1604,7 @@ async fn sdk_stop_interrupts_a_hosted_load(daemon: &Daemon, token: &str, clients
     assert!(snapshot.unwrap().content.text.contains("Second document"));
     let since = clients
         .agent
+        .inspect()
         .network(
             &tab,
             NetworkFilter {

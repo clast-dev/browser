@@ -1268,7 +1268,7 @@ async fn a_dialog_returns_at_once_refuses_changes_and_is_answered() {
     let info = ws.tab_info(&tab).await.unwrap();
     assert!(info.url.ends_with("/dialogs.html"), "{}", info.url);
     assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
-    assert!(ws.console(&tab, None).await.is_ok());
+    assert!(ws.inspect().console(&tab, None).await.is_ok());
 
     // Dismissing is a cancel: the page sees false, and never saw the
     // refused click.
@@ -2511,7 +2511,7 @@ async fn a_page_that_redirects_itself_finishes_loading() {
 async fn wait_for_console(ws: &mut Client, tab: &Tab, message: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let log = ws.console(tab, None).await.unwrap();
+            let log = ws.inspect().console(tab, None).await.unwrap();
             if log.messages.iter().any(|entry| entry.text.text == message) {
                 return;
             }
@@ -2644,6 +2644,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let failed = loop {
         let failed = ws
+            .inspect()
             .network(
                 &tab,
                 NetworkFilter {
@@ -2655,6 +2656,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
             .unwrap()
             .requests;
         let thrown = ws
+            .inspect()
             .console(&tab, Some(Level::Error))
             .await
             .unwrap()
@@ -2671,7 +2673,7 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     assert_eq!(failed[0].url, format!("{base}/missing.json"));
     assert_eq!(failed[0].status, Some(404));
 
-    let log = ws.console(&tab, None).await.unwrap();
+    let log = ws.inspect().console(&tab, None).await.unwrap();
     assert!(!log.missed_events);
     let all = log.messages;
     let lines: Vec<_> = all
@@ -2689,9 +2691,15 @@ async fn console_errors_and_failed_requests_show_through_the_sdk() {
     assert!(lines[3].1.contains("thrown from evidence"), "{lines:?}");
     assert_eq!(all[0].text.origin, base, "console text is page text");
 
-    let errors = ws.console(&tab, Some(Level::Error)).await.unwrap().messages;
+    let errors = ws
+        .inspect()
+        .console(&tab, Some(Level::Error))
+        .await
+        .unwrap()
+        .messages;
     assert_eq!(errors.len(), 2, "only errors: {errors:?}");
     let warnings = ws
+        .inspect()
         .console(&tab, Some(Level::Warning))
         .await
         .unwrap()
@@ -2707,6 +2715,7 @@ async fn a_response_body_is_page_text_cut_to_the_size_asked() {
     let url = format!("{base}/evidence.html");
     let tab = ws.open_tab(Some(&url)).await.unwrap();
     let doc = ws
+        .inspect()
         .network(
             &tab,
             NetworkFilter {
@@ -2723,18 +2732,27 @@ async fn a_response_body_is_page_text_cut_to_the_size_asked() {
         ("Document", Some(200))
     );
 
-    let full = ws.response_body(&tab, &doc[0].id, None).await.unwrap();
+    let full = ws
+        .inspect()
+        .response_body(&tab, &doc[0].id, None)
+        .await
+        .unwrap();
     let text = full.text.expect("an HTML body is text");
     assert!(!full.truncated && text.text.contains("boom from evidence"));
     assert_eq!(text.origin, base);
 
-    let cut = ws.response_body(&tab, &doc[0].id, Some(15)).await.unwrap();
+    let cut = ws
+        .inspect()
+        .response_body(&tab, &doc[0].id, Some(15))
+        .await
+        .unwrap();
     assert!(cut.truncated);
     assert_eq!(cut.text.unwrap().text, "<!doctype html>");
 
     // An id from another tab, or none at all, is refused.
     let other = ws.open_tab(None).await.unwrap();
     let err = ws
+        .inspect()
         .response_body(&other, &doc[0].id, None)
         .await
         .unwrap_err();
@@ -3715,7 +3733,7 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
         since: Some(point),
         ..Default::default()
     };
-    let log = ws.network(&tab, since(&opened)).await.unwrap();
+    let log = ws.inspect().network(&tab, since(&opened)).await.unwrap();
     assert!(log.requests.iter().any(|r| r.url == url), "{log:?}");
     let cursor = log.cursor.unwrap();
     // A tab closed before the sleep keeps its id retired after it.
@@ -3759,7 +3777,7 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     assert_eq!(service.browsers().len(), 1);
     // Its record of requests started over, so no earlier point is in it.
     for point in [&opened, &cursor] {
-        let refused = ws.network(&tab, since(point)).await.unwrap_err();
+        let refused = ws.inspect().network(&tab, since(point)).await.unwrap_err();
         assert_eq!(refused.code(), Some(ErrorCode::UnknownCursor), "{refused}");
     }
 
@@ -4842,7 +4860,7 @@ async fn a_picked_element_is_a_ref_snapshot_and_click_accept() {
         Event::PickCancelled { tab: tab.0.clone() }
     );
     ws.pick_cancel(&tab).await.unwrap();
-    let console = ws.console(&tab, None).await.unwrap();
+    let console = ws.inspect().console(&tab, None).await.unwrap();
     assert!(console.messages.is_empty(), "{console:?}");
 }
 
