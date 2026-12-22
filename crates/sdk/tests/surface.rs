@@ -24,6 +24,7 @@ const CORE: &[&str] = &[
     "resume_session",
     "request_join",
     "request_join_from",
+    "request_feature_join",
     "workspace_capabilities",
     "session_capabilities",
     // Tabs and navigation.

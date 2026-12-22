@@ -1144,11 +1144,17 @@ impl Client {
     /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
     /// too old to know spaces would let the agent into the window, so the
     /// request stays unanswered there: [`ErrorCode::Unsupported`].
+    ///
+    /// `role` must be the request's: the service refuses an approval that
+    /// names another, so only a host that showed the person a feature as a
+    /// feature can let it in. For a feature `own_space` must be false and
+    /// `scope` this time or none (until revoked); the service refuses others.
     pub async fn allow_join_in(
         &mut self,
         request: u64,
         scope: Option<JoinScope>,
         own_space: bool,
+        role: JoinRole,
     ) -> Result<()> {
         if own_space {
             self.knows_own_spaces().await?;
@@ -1158,26 +1164,7 @@ impl Client {
             allow: true,
             scope,
             own_space: Some(own_space),
-            role: JoinRole::Agent,
-        })
-        .await
-    }
-
-    /// Host only: approves a feature's [`Event::JoinRequested`] (its `role`
-    /// is [`JoinRole::Feature`]) for `scope`, or until revoked with none.
-    /// An approval that does not name the role is refused, so only a host
-    /// that showed the person it was a feature can let it in.
-    pub async fn allow_feature_join(
-        &mut self,
-        request: u64,
-        scope: Option<JoinScope>,
-    ) -> Result<()> {
-        self.done(Op::AnswerJoin {
-            request,
-            allow: true,
-            scope,
-            own_space: None,
-            role: JoinRole::Feature,
+            role,
         })
         .await
     }
@@ -3591,7 +3578,7 @@ mod tests {
         let refused = client.request_own_space("w1", "agent", "/a").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // Nor does the person's window put an agent in one there.
-        let refused = client.allow_join_in(1, None, true).await;
+        let refused = client.allow_join_in(1, None, true, JoinRole::Agent).await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // #528: it would admit a feature as an agent, so none asks either.
         let refused = client.request_feature_join("w1", "reporter").await;

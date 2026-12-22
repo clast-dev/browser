@@ -12,8 +12,9 @@ use clast_browser_engine::{Engine, fake::FakeEngine};
 use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinGrant, JoinScope, ProfileHost, SessionInfo, SessionState,
-    SigninScope, SiteCookie, SiteSignin, Subscription, WorkspaceEngine, WorkspaceOptions,
+    Client, ErrorCode, Event, JoinGrant, JoinRole, JoinScope, ProfileHost, SessionInfo,
+    SessionState, SigninScope, SiteCookie, SiteSignin, Subscription, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -454,7 +455,7 @@ async fn the_person_can_choose_the_space_for_a_project() {
     let always = Some(JoinScope::Project);
     window
         .host
-        .allow_join_in(request, always, true)
+        .allow_join_in(request, always, true, JoinRole::Agent)
         .await
         .unwrap();
     let first = asked.await.unwrap().unwrap();

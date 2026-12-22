@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostCalls, HostSender};
-use clast_browser_sdk::{Client, Event, Subscription, WorkspaceEngine, WorkspaceOptions};
+use clast_browser_sdk::{Client, Event, JoinRole, Subscription, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 
 fn command(state: &Path, args: &[&str]) -> tokio::process::Command {
@@ -63,7 +63,10 @@ async fn an_own_space_grant_is_kept_for_its_project() {
     let other = tabs(&two);
     let asked = request(&mut requests).await.expect("another project asks");
     // The person lets that one into the window: the grant is its own too.
-    person.allow_join_in(asked, None, false).await.unwrap();
+    person
+        .allow_join_in(asked, None, false, JoinRole::Agent)
+        .await
+        .unwrap();
     let (code, _, err) = finished(other).await;
     assert_eq!(code, 0, "{err}");
     let again = tabs(&two);

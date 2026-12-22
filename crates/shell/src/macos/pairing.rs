@@ -64,10 +64,10 @@ impl PairingCommand {
                 own_space,
                 role,
             } => {
-                let answered = match (allow, role) {
-                    (true, JoinRole::Feature) => client.allow_feature_join(request, scope).await,
-                    (true, _) => client.allow_join_in(request, scope, own_space).await,
-                    (false, _) => client.answer_join(request, false).await,
+                let answered = if allow {
+                    client.allow_join_in(request, scope, own_space, role).await
+                } else {
+                    client.answer_join(request, false).await
                 };
                 match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {

@@ -958,7 +958,11 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
     // A host that shows every request as an agent's cannot let it in.
     let unnamed = shown.host.answer_join(request, true).await;
     assert_eq!(code(unnamed), ErrorCode::BadRequest);
-    shown.host.allow_feature_join(request, None).await.unwrap();
+    shown
+        .host
+        .allow_join_in(request, None, false, JoinRole::Feature)
+        .await
+        .unwrap();
     let joined = asking.await.unwrap().unwrap();
     let listed = shown.host.list_grants().await.unwrap();
     let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
