@@ -1816,11 +1816,11 @@ requests. Events come in order, from the subscribe on:
   `target="_blank"` link or `window.open`) comes this way too. In Chromium
   its first page's navigation events follow `tab_opened`, and a page that
   opens a dialog at once is a listed tab whose dialog can be answered; other
-  engines may still miss a first page's navigation events. In Chromium,
-  `list_tabs` names the tab that opened it in `opener`; other engines leave
-  `opener` out for now. In Chromium and WebKit a page opens a tab only from a
-  click or key press, one per input; others are closed unlisted (Chromium)
-  or never open (WebKit).
+  engines may still miss a first page's navigation events. In Chromium and
+  WebKit, `list_tabs` names the tab that opened it in `opener`; Firefox
+  leaves `opener` out for now. In Chromium and WebKit a page opens a tab only
+  from a click or key press, one per input; others are closed unlisted
+  (Chromium) or never open (WebKit).
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either

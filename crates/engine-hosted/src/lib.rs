@@ -393,6 +393,8 @@ struct Tab {
     /// The last `key_down` that may have reached the native view, until a
     /// later release of all keys is confirmed. Preserved across host loss.
     key_press: Option<u64>,
+    /// The tab whose page opened this one, as the host named it (#534).
+    opener: Option<TabId>,
 }
 
 impl Tab {
@@ -423,6 +425,7 @@ impl Tab {
             release_owed: false,
             pointer_press: None,
             key_press: None,
+            opener: None,
         }
     }
 
@@ -433,7 +436,7 @@ impl Tab {
             revision: self.revision,
             can_go_back: self.can_go_back,
             can_go_forward: self.can_go_forward,
-            opener: None,
+            opener: self.opener.clone(),
         }
     }
 
@@ -1727,7 +1730,7 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
-        if matches!(event, H::Opened) {
+        if let H::Opened { opener } = event {
             // A tab the host opened unasked, under the id it chose.
             let ref_epoch = h.ref_epoch;
             let own_id = tab
@@ -1743,8 +1746,11 @@ impl HostSession {
             {
                 return;
             }
-            st.tabs
-                .push((id.clone(), Tab::new("about:blank", ref_epoch)));
+            // Only a tab the service has can be named as the opener.
+            let opener = opener.map(TabId).filter(|opener| st.tab(opener).is_ok());
+            let mut new = Tab::new("about:blank", ref_epoch);
+            new.opener = opener;
+            st.tabs.push((id.clone(), new));
             self.shared.lifecycle.emit(&id, TabLifecycleEvent::Opened);
             self.shared.emit(&id, TabEventKind::Opened);
             return;
@@ -1804,7 +1810,7 @@ impl HostSession {
                 t.asleep = state == wire::ViewState::Asleep;
                 None
             }
-            H::Opened => None,
+            H::Opened { .. } => None,
             H::Closed => {
                 self.shared.remove_tab(&mut st, &id, CloseReason::Person);
                 None
@@ -3375,30 +3381,44 @@ mod tests {
 
     /// A tab the host opens unasked is listed and announced under the id the
     /// host chose; an id that could be the service's own, or one in use, is
-    /// ignored.
+    /// ignored. It names the opener the host gave when the service has that
+    /// tab (#534).
     #[tokio::test]
     async fn a_tab_the_host_opens_unasked_is_listed_under_its_own_id() {
         let (ctx, session, tab) = with_tab(Timing::default()).await;
         let mut seen = ctx.events().unwrap();
-        session.event("p1", wire::HostEvent::Opened);
+        let opened = |opener: Option<&str>| wire::HostEvent::Opened {
+            opener: opener.map(str::to_owned),
+        };
+        session.event("p1", opened(Some(&tab.0)));
+        session.event("p2", opened(Some("unknown")));
         // `@` would read as a browser epoch (`popup@1`), and `t1@0` as `t1`.
         for refused in ["t9", &tab.0, "", &"x".repeat(65), "popup@1", "t1@0", "@"] {
-            session.event(refused, wire::HostEvent::Opened);
+            session.event(refused, opened(None));
         }
-        let ids: Vec<String> = ctx
+        let tabs: Vec<(String, Option<String>)> = ctx
             .list_tabs()
             .await
             .unwrap()
             .into_iter()
-            .map(|(id, _)| id.0)
+            .map(|(id, info)| (id.0, info.opener.map(|o| o.0)))
             .collect();
-        assert_eq!(ids, [tab.0.clone(), "p1".to_owned()]);
-        let event = seen.try_recv().unwrap();
         assert_eq!(
-            (event.tab.0.as_str(), event.kind),
-            ("p1", TabEventKind::Opened)
+            tabs,
+            [
+                (tab.0.clone(), None),
+                ("p1".to_owned(), Some(tab.0.clone())),
+                ("p2".to_owned(), None),
+            ]
         );
-        assert!(seen.try_recv().is_err(), "one announcement");
+        for popup in ["p1", "p2"] {
+            let event = seen.try_recv().unwrap();
+            assert_eq!(
+                (event.tab.0.as_str(), event.kind),
+                (popup, TabEventKind::Opened)
+            );
+        }
+        assert!(seen.try_recv().is_err(), "one announcement each");
     }
 
     /// A reopen still queued for a tab that goes away is taken back with it:
