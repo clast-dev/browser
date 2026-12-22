@@ -847,8 +847,8 @@ subtree.
 
 ### HTML and selectors
 
-A snapshot has no tags, classes or attributes. `inspect` (SDK:
-`Client::inspect`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
+A snapshot has no tags, classes or attributes. `inspect` (SDK, feature
+`inspect`: `Client::inspect().element`, CLI: `clast-browser inspect TAB REF` or `--selector CSS`)
 reads them for one element, with or without a ref, on Chromium and WebKit:
 
 ```text
@@ -1534,7 +1534,7 @@ cache, or a request it blocks before sending. A load from its disk cache can be
 missing, lack its status or leave out its redirects, and a request the page
 cancels before an answer came stays without a status.
 
-`request` (SDK: `Client::request_details`, CLI: `clast-browser request TAB ID`)
+`request` (SDK: `Client::inspect().request_details`, CLI: `clast-browser request TAB ID`)
 takes an id from `network` and returns what that request sent and got back:
 
 - the request and each redirect it followed as `steps`, each with its URL, path,
@@ -1610,7 +1610,7 @@ The list never leaves something out silently:
 ### WebSocket and event stream messages
 
 WebSockets are entries in `network`, and they and event streams show how many
-messages they had. `network_messages` (SDK: `Client::network_messages`, CLI:
+messages they had. `network_messages` (SDK: `Client::inspect().network_messages`, CLI:
 `clast-browser network-messages TAB ID`) returns the newest ones, oldest first:
 for a WebSocket in both directions, for server-sent events with the event's name.
 `limit` (default 50, at most 500) and `max_bytes` for all texts together (default
@@ -1626,7 +1626,7 @@ other engines answer `unsupported`. An event stream that a page reads with
 
 ## Scripts
 
-`scripts` (SDK: `Client::scripts`, CLI: `clast-browser scripts TAB`) shows the
+`scripts` (SDK: `Client::inspect().scripts`, CLI: `clast-browser scripts TAB`) shows the
 code a page runs. It has three forms:
 
 - Alone, it lists the page's scripts: id, URL, size, whether one is inline or a
@@ -1659,7 +1659,7 @@ answer `unsupported`. The list leaves out:
 
 ## Site brief
 
-`site_brief` (SDK `Client::site_brief`, CLI `clast-browser site-brief TAB`)
+`site_brief` (SDK `Client::inspect().site_brief`, CLI `clast-browser site-brief TAB`)
 summarizes the current HTTP or HTTPS origin of a tab opened by this session.
 Use `clast-browser site-brief TAB --json brief.json` to print the same summary
 and save its structured evidence to a file. Both forms show the origin with

@@ -79,14 +79,18 @@ fn assert_hidden(all: &str, value: &str) {
 
 /// Every reply about the tab's traffic, as text.
 async fn everything(c: &mut Client, tab: &Tab) -> String {
-    let log = c.network(tab, NetworkFilter::default()).await.unwrap();
+    let log = c
+        .inspect()
+        .network(tab, NetworkFilter::default())
+        .await
+        .unwrap();
     let mut all = serde_json::to_string(&log).unwrap();
     for r in &log.requests {
-        let d = c.request_details(tab, &r.id, None).await.unwrap();
+        let d = c.inspect().request_details(tab, &r.id, None).await.unwrap();
         all += &serde_json::to_string(&d).unwrap();
         all += &describe_request(&d);
         // A redirect or a document that is gone has no body left.
-        if let Ok(body) = c.response_body(tab, &r.id, None).await {
+        if let Ok(body) = c.inspect().response_body(tab, &r.id, None).await {
             assert_eq!(body.base64, None, "{r:?}");
             all += &body.text.unwrap().text;
         }
@@ -141,7 +145,11 @@ async fn a_request_shows_what_it_sent_and_no_credential() {
     assert!(long_body.truncated);
     assert_eq!(long_body.size, Some(70_000));
     assert_eq!(long_body.text.as_ref().unwrap().len(), 64 << 10);
-    let cut = c.request_details(&tab, &long.id, Some(10)).await.unwrap();
+    let cut = c
+        .inspect()
+        .request_details(&tab, &long.id, Some(10))
+        .await
+        .unwrap();
     let cut = cut.steps[0].body.clone().unwrap();
     assert_eq!(
         (cut.text.unwrap().as_str(), cut.truncated),
@@ -160,12 +168,19 @@ async fn a_request_shows_what_it_sent_and_no_credential() {
             url_contains: Some(guess),
             ..Default::default()
         };
-        assert_eq!(c.network(&tab, filter).await.unwrap().requests, []);
+        assert_eq!(
+            c.inspect().network(&tab, filter).await.unwrap().requests,
+            []
+        );
     }
-    let unknown = c.request_details(&tab, "none", None).await.unwrap_err();
+    let unknown = c
+        .inspect()
+        .request_details(&tab, "none", None)
+        .await
+        .unwrap_err();
     assert_eq!(unknown.code(), Some(ErrorCode::UnknownRequest));
     let other = c.open_tab(None).await.unwrap();
-    let foreign = c.request_details(&other, &json.id, None).await;
+    let foreign = c.inspect().request_details(&other, &json.id, None).await;
     assert_eq!(foreign.unwrap_err().code(), Some(ErrorCode::UnknownRequest));
 }
 
@@ -203,7 +218,11 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
         (&sent["word"], &sent["note"]),
         (&"[secret]".into(), &"[secret]".into())
     );
-    let answered = c.response_body(&tab, &echo.id, None).await.unwrap();
+    let answered = c
+        .inspect()
+        .response_body(&tab, &echo.id, None)
+        .await
+        .unwrap();
     let answered = answered.text.unwrap().text;
     assert!(answered.contains("kept-echo"), "{answered}");
 
@@ -219,7 +238,7 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     let rated = loop {
-        let log = c.network(&tab, filter).await.unwrap();
+        let log = c.inspect().network(&tab, filter).await.unwrap();
         if log.requests.len() == 6 {
             break log.requests;
         }
