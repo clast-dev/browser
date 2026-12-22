@@ -3355,6 +3355,12 @@ impl Shared {
 /// milliseconds.
 const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 
+/// How long a scan waits for the session the browser attached to a popup
+/// it holds, when the popup is listed before that event came. Past it the
+/// popup is attached to as any other page, which is right for one the
+/// browser never held.
+const POPUP_SESSION_WAIT: Duration = Duration::from_secs(1);
+
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
@@ -3458,6 +3464,14 @@ impl Opens {
     /// Whether popup `target` was heard being made.
     fn heard(&self, target: &str) -> bool {
         (self.created.iter()).any(|(_, created, ..)| created == target)
+    }
+
+    /// Whether popup `target`, heard being made, may still be given the
+    /// session the browser attached to hold it: attaching to it any other
+    /// way would wait for a page that only that session can resume.
+    fn awaits_session(&self, target: &str) -> bool {
+        (self.created.iter())
+            .any(|(_, created, _, at, _)| created == target && at.elapsed() < POPUP_SESSION_WAIT)
     }
 
     /// Forgets popup `target` once its decision holds: adopted, or closed.
@@ -3745,7 +3759,13 @@ impl ChromiumContext {
                 continue;
             }
             let paused = opens.paused.remove(&target).map(|(session, _)| session);
-            let registered = match opens.allowed(&target) {
+            let allowed = opens.allowed(&target);
+            if allowed.is_some() && paused.is_none() && opens.awaits_session(&target) {
+                // Its held session is still on its way: the next scan.
+                again = true;
+                continue;
+            }
+            let registered = match allowed {
                 Some(opener) => match self.admit().await {
                     Ok(admission) => {
                         match self
@@ -3811,7 +3831,9 @@ impl ChromiumContext {
         }
     }
 
-    /// Run serially with open and close. A snapshot also recovers missed
+    /// Run serially with open and close. Only for a browser that does not
+    /// adopt popups: one that does holds new pages for its adoption, and
+    /// attaching to a held page here would wait for it. A snapshot also recovers missed
     /// events. Attach to the real popup so its opener and POST data survive.
     pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
         let reply = self
@@ -7603,6 +7625,19 @@ mod tests {
         assert_eq!(opens.paused["popup"].0, "s1");
         assert_eq!(opens.paused.len(), 1);
         assert_eq!(opens.unwanted, ["s2"]);
+
+        // A popup listed before its held session came waits for it; once
+        // that wait is over, it is attached to as any page.
+        let created = |target: &str, opener: &str| cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": target, "openerId": opener } }),
+        };
+        opens.hear(&created("early", "page-a"));
+        assert!(opens.awaits_session("early"));
+        opens.created.last_mut().unwrap().3 -= POPUP_SESSION_WAIT * 2;
+        assert!(!opens.awaits_session("early"));
+        assert!(!opens.awaits_session("never-heard"));
 
         // One no scan decided on is let go once it is old.
         opens.paused.get_mut("popup").unwrap().1 -= POPUP_HEARD_FOR * 2;
