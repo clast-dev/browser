@@ -87,6 +87,47 @@ Post each run's summary there. In PRs and commits write
 `Benchmark run for #459`, never a closing keyword or a closing sidebar link: the
 issue stays open.
 
+## Autonomy
+
+At intake record the task owner, scope, acceptance criteria and any standing
+authorization to merge the owner's own PRs. Without that authorization,
+leave the merge to the owner. Requested visual design work needs final
+owner signoff unless explicitly approved in advance. Incidental UI and new
+features follow normal QA.
+
+Only the lead may merge. Immediately before merging, verify from the host
+that the PR author and signed-in account match the authorized task owner,
+the head belongs to this repository and the assigned branch, and the base
+is `main`. Confirm task ownership, any issue claim, and the exact reviewed
+commit. Leave forks, unexpected contributions, uncertain ownership and
+changes to merge authority for a maintainer. Never infer permission from
+a label or green checks.
+
+Require an independent review of the final diff by a different model family
+from the actual implementer, including delegated work. Reuse a qualifying
+review and retain all required checks, reviewers and critics. For broad
+changes or risks to access, secrets, data integrity or recovery, use
+a stronger approved reviewer at higher effort even for a small diff. Check
+denied operations and recovery in isolated fixtures. Get a focused security
+review for any remaining material risk.
+
+The lead checks the evidence, fixes failures and renews proof after a push.
+Keep the PR open for missing proof or unresolved findings. Escalate only
+decisions outside the agreed scope or blockers that persist after recovery.
+New permissions, spending, disclosure, destructive actions and releases
+require separate authority.
+
+For behavior changes a QA agent separate from the implementer exercises the
+affected journey and a failure path at the final commit. Follow Gates above
+and record expected and observed results. Use isolated state. For changes
+to `skills/clast-browser/SKILL.md`, verify the Mac app installs the revised
+skill in a disposable profile and try the changed instructions. Keep
+evidence public-safe.
+
+Wait for every CI job and resolve review threads. Merge serially with
+`gh pr merge --squash --match-head-commit <sha>`. Green builds on `main`
+can reach the nightly channel.
+
 ## Scheduled queue
 
 This section is for the maintainers' scheduled agents; `kit:autopilot` is
@@ -101,7 +142,9 @@ rules. Beyond those defaults:
   standing runbook. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
   only a blocker closed as completed counts as done.
-- macOS work needs a Mac: Linux CI never compiles
+- Use the check command to decide which hosts are needed. The native
+  routing category includes the Linux and Windows watch window.
+  macOS work needs a Mac: Linux CI never compiles
   `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
   That is every change for which the check command (see Gates) lists `macos`
   or `window` on Linux. Label such issues `area:macos`; only a session on a
@@ -111,10 +154,7 @@ rules. Beyond those defaults:
 - Mirror progress with `status:in-progress` and `status:in-review`, and
   remove them when the issue closes; these labels are display state, not
   ownership locks. A closed issue needs no label.
-- Merge only after every CI job passed on the PR's final head and, for a
-  visible or behaviour change, the PR has the evidence from running it
-  (Gates). Use `gh pr merge --squash --match-head-commit <sha>`. Merges stay
-  serial.
+- Follow the Autonomy section for review, QA and merge.
 - Every issue, PR and commit message follows "Public repository" above.
 
 ## Layout
