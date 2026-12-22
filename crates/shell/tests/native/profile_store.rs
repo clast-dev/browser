@@ -584,7 +584,10 @@ fn ask_for_sign_in(
     let (socket, token) = (socket.to_owned(), token.to_owned());
     runtime.spawn(async move {
         let mut agent = Client::connect(&socket, &token).await?;
-        agent.request_site_signin("signin.test", project).await
+        agent
+            .signin()
+            .request_site_signin("signin.test", project)
+            .await
     })
 }
 

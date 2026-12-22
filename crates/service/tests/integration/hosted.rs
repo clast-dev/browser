@@ -3852,7 +3852,7 @@ async fn a_login_fill_binds_then_fills_through_a_host_that_declares_it() {
     let mut window = login_window(&env, &["open", "snapshot", "fill_login"]).await;
     let (mut agent, tab, field) = (window.agent, window.tab, window.field);
     let filling = tokio::spawn(async move {
-        let filled = agent.fill_login(&tab, &field).await;
+        let filled = agent.signin().fill_login(&tab, &field).await;
         (agent, filled)
     });
     let request = match within("the request", window.profile.next())
@@ -3913,7 +3913,7 @@ async fn a_login_fill_is_unsupported_on_a_host_that_does_not_declare_it() {
     let env = start().await;
     let window = login_window(&env, &["open", "snapshot"]).await;
     let (mut agent, tab, field) = (window.agent, window.tab, window.field);
-    let err = agent.fill_login(&tab, &field).await.unwrap_err();
+    let err = agent.signin().fill_login(&tab, &field).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     assert_eq!(
         window.calls.lock().unwrap().len(),

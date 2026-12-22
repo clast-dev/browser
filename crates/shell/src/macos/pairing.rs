@@ -110,9 +110,9 @@ async fn site_signins(endpoint: &Endpoint, revoke: Option<&str>) -> PairingUpdat
     let read = async {
         let mut owner = endpoint.journal().await?;
         if let Some(approval) = revoke {
-            owner.revoke_site_signin(approval).await?;
+            owner.signin().revoke_site_signin(approval).await?;
         }
-        owner.list_site_signins().await
+        owner.signin().list_site_signins().await
     };
     match read.await {
         Ok(approvals) => PairingUpdate::Signins(approvals),

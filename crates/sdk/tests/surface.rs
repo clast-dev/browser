@@ -64,7 +64,7 @@ const CORE: &[&str] = &[
 ];
 
 /// Handles of the optional modules, one per Cargo feature.
-const MODULES: &[&str] = &["browser", "inspect", "recording"];
+const MODULES: &[&str] = &["browser", "inspect", "recording", "signin"];
 
 /// Still flat on `Client`. Each later slice of #535 moves its methods into a
 /// module and deletes them here; nothing new is added.
@@ -90,7 +90,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "edit_note",
     "end_session",
     "evidence",
-    "fill_login",
     "focused",
     "follow_up_note",
     "hand_back",
@@ -105,7 +104,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "list_joinable",
     "list_notes",
     "list_sessions",
-    "list_site_signins",
     "note_claims",
     "note_image",
     "note_round_image",
@@ -119,12 +117,10 @@ const NOT_YET_MOVED: &[&str] = &[
     "report_context",
     "request_human",
     "request_own_space",
-    "request_site_signin",
     "resolve_human",
     "resolve_note",
     "revive_session",
     "revoke_grant",
-    "revoke_site_signin",
     "run_saved",
     "send_notes",
     "send_tab_notes",

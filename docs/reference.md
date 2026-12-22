@@ -2282,7 +2282,7 @@ is not taken and each window keeps its own store.
 A headless workspace starts signed out, and so does a [project's own
 space](#a-projects-own-space). An agent asks for the person's sign-in
 to one site with `request_site_signin{site, project?}` (SDK:
-`Client::request_site_signin`, MCP tool `request_site_signin{site}`, CLI
+`Client::signin().request_site_signin`, feature `signin`, MCP tool `request_site_signin{site}`, CLI
 `clast-browser request-site-signin SITE`), where `site` is a registrable
 domain such as `example.com`. MCP and the CLI report their working directory
 as the project, print the scope and the copied and refused counts, and add
@@ -2341,7 +2341,7 @@ the copied cookies in it: at once by a running app, otherwise by the next one.
 
 An agent joined to a window on the person's profile fills a saved login into
 a password field, or its username into a username or email field, with
-`fill_login{tab, ref}` (SDK: `Client::fill_login`, MCP
+`fill_login{tab, ref}` (SDK: `Client::signin().fill_login`, feature `signin`, MCP
 tool `fill_login{tab, ref}`, CLI `clast-browser fill-login TAB REF`). MCP and
 the CLI print who was filled and `[secret]`, and add what to do next to
 `forbidden`, `no_saved_login`, `stale_ref`, `approval_ended` (retry),

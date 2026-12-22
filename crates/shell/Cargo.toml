@@ -41,6 +41,7 @@ tempfile.workspace = true
 image = { version = "=0.25.10", default-features = false }
 libc.workspace = true
 clast-browser-view.workspace = true
+clast-browser-sdk = { workspace = true, features = ["signin"] }
 psl = "=2.1.267"
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui-component = "=0.10.0"

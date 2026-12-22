@@ -514,15 +514,22 @@ async fn sign_in(profile: &mut ProfileHost, agent: &mut Client) {
             }
         }
     };
-    let (signin, allowed) = tokio::join!(agent.request_site_signin("app.localhost", None), allow);
+    let (signin, allowed) = tokio::join!(
+        agent.signin().request_site_signin("app.localhost", None),
+        allow
+    );
     allowed.unwrap();
     let signin = signin.unwrap();
     assert_eq!((signin.copied, signin.refused), (2, vec!["other".into()]));
 }
 
 async fn revoke(owner: &mut Client) {
-    for approval in owner.list_site_signins().await.unwrap() {
-        owner.revoke_site_signin(&approval.approval).await.unwrap();
+    for approval in owner.signin().list_site_signins().await.unwrap() {
+        owner
+            .signin()
+            .revoke_site_signin(&approval.approval)
+            .await
+            .unwrap();
     }
 }
 

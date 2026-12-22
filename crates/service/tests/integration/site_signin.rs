@@ -78,7 +78,7 @@ impl Env {
 
     async fn approvals(&self) -> Vec<clast_browser_sdk::SigninEntry> {
         let mut owner = self.client(&self.owner).await;
-        owner.list_site_signins().await.unwrap()
+        owner.signin().list_site_signins().await.unwrap()
     }
 }
 
@@ -87,7 +87,12 @@ type Asked = JoinHandle<clast_browser_sdk::Result<SiteSignin>>;
 /// Sends the agent's request in the background.
 fn ask(mut agent: Client, site: &str, project: Option<&str>) -> Asked {
     let (site, project) = (site.to_owned(), project.map(str::to_owned));
-    tokio::spawn(async move { agent.request_site_signin(&site, project.as_deref()).await })
+    tokio::spawn(async move {
+        agent
+            .signin()
+            .request_site_signin(&site, project.as_deref())
+            .await
+    })
 }
 
 async fn next(host: &mut ProfileHost) -> Event {
@@ -165,12 +170,15 @@ async fn copied(
 async fn without_a_profile_host_a_request_is_unavailable_and_a_site_is_a_registrable_domain() {
     let env = start().await;
     let (_, mut agent) = env.agent().await;
-    let refused = agent.request_site_signin("example.test", None).await;
+    let refused = agent
+        .signin()
+        .request_site_signin("example.test", None)
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::HostUnavailable));
 
     let _host = env.host().await;
     for bad in ["auth.example.test", "test", "Example.test", "example.test."] {
-        let refused = agent.request_site_signin(bad, None).await;
+        let refused = agent.signin().request_site_signin(bad, None).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest), "{bad}");
     }
 }
@@ -196,7 +204,7 @@ async fn a_mixed_case_domain_is_copied_owned_and_removed() {
     assert_eq!(env.jars.cookies(0)[0].domain, "auth.example.test");
     let approval = env.approval_of("example.test").await.unwrap();
     let mut owner = env.client(&env.owner).await;
-    owner.revoke_site_signin(&approval).await.unwrap();
+    owner.signin().revoke_site_signin(&approval).await.unwrap();
     assert!(env.jar(0).is_empty());
 }
 
@@ -480,7 +488,7 @@ async fn a_revoke_whose_owner_hangs_up_still_cleans_up() {
     allow_one(&mut host, "t", "other.test").await;
     env.jars.written().reached().await;
     let mut owner = env.client(&env.owner).await;
-    let revoking = tokio::spawn(async move { owner.revoke_site_signin(&first).await });
+    let revoking = tokio::spawn(async move { owner.signin().revoke_site_signin(&first).await });
     until(|| async { env.approval_of("example.test").await.is_none() }).await;
     revoking.abort();
     drop(gate);
@@ -530,7 +538,8 @@ async fn a_copy_whose_approval_or_host_ends_during_startup_writes_nothing() {
             let approval = env.approval_of("example.test").await.unwrap();
             let mut owner = env.client(&env.owner).await;
             // Its cleanup waits for the copy.
-            let revoking = tokio::spawn(async move { owner.revoke_site_signin(&approval).await });
+            let revoking =
+                tokio::spawn(async move { owner.signin().revoke_site_signin(&approval).await });
             until(|| async { env.approvals().await.is_empty() }).await;
             Some(revoking)
         } else {
@@ -749,7 +758,7 @@ async fn a_revocation_during_a_later_copy_leaves_that_copy_and_discards_its_own(
     for approval in [first, pending] {
         let mut owner = env.client(&env.owner).await;
         revocations.push(tokio::spawn(async move {
-            owner.revoke_site_signin(&approval).await.unwrap();
+            owner.signin().revoke_site_signin(&approval).await.unwrap();
         }));
     }
     // Both approvals end before the copies go on.
@@ -770,9 +779,9 @@ async fn a_revocation_during_a_later_copy_leaves_that_copy_and_discards_its_own(
 
     let mut owner = env.client(&env.owner).await;
     let later = env.approvals().await[0].approval.clone();
-    owner.revoke_site_signin(&later).await.unwrap();
+    owner.signin().revoke_site_signin(&later).await.unwrap();
     assert!(env.jar(0).is_empty(), "gone once its owner ends");
-    let unknown = owner.revoke_site_signin(&later).await;
+    let unknown = owner.signin().revoke_site_signin(&later).await;
     assert_eq!(code(unknown), Some(ErrorCode::UnknownSignin));
 }
 
@@ -787,20 +796,23 @@ async fn only_agents_ask_and_only_the_owner_manages_approvals() {
         .await
         .unwrap();
     let mut by_host = env.client(&grant.host_token).await;
-    let asked = by_host.request_site_signin("example.test", None).await;
+    let asked = by_host
+        .signin()
+        .request_site_signin("example.test", None)
+        .await;
     assert_eq!(code(asked), Some(ErrorCode::Forbidden));
     let mut agent = env.client(&grant.token).await;
     assert_eq!(
-        code(agent.list_site_signins().await),
+        code(agent.signin().list_site_signins().await),
         Some(ErrorCode::Forbidden)
     );
     assert_eq!(
-        code(agent.revoke_site_signin("s1").await),
+        code(agent.signin().revoke_site_signin("s1").await),
         Some(ErrorCode::Forbidden)
     );
     let mut owner = env.client(&env.owner).await;
     assert_eq!(
-        code(owner.revoke_site_signin("s1").await),
+        code(owner.signin().revoke_site_signin("s1").await),
         Some(ErrorCode::UnknownSignin)
     );
 }

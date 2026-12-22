@@ -775,12 +775,19 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             ["request-site-signin", site] => {
                 // The project is the working directory, as for a join.
                 let project = Client::working_project();
-                let signin = c.request_site_signin(site, project.as_deref()).await;
+                let signin = c
+                    .signin()
+                    .request_site_signin(site, project.as_deref())
+                    .await;
                 let signin = signin.map_err(site_signin_error)?;
                 println!("{}", describe_site_signin(site, &signin));
             }
             ["fill-login", t, r] => {
-                let filled = c.fill_login(&tab(t), r).await.map_err(login_fill_error)?;
+                let filled = c
+                    .signin()
+                    .fill_login(&tab(t), r)
+                    .await
+                    .map_err(login_fill_error)?;
                 println!("{}", describe_login_fill(&filled));
             }
             ["select", t] => c.select_tab(&tab(t)).await?,

@@ -4601,7 +4601,7 @@ mod tests {
             let field = field.split(']').next().unwrap().to_owned();
             (agent, tab, field)
         });
-        let filling = runtime.spawn(async move { agent.fill_login(&tab, &field).await });
+        let filling = runtime.spawn(async move { agent.signin().fill_login(&tab, &field).await });
         show_requests(cx, window, &runtime);
         let shown = window
             .update(cx, |shell, _, _| shell.login_fill_request())
@@ -4633,8 +4633,12 @@ mod tests {
             let agent = Client::connect(&endpoint.socket, &grant.token).await;
             (grant.workspace, agent.unwrap())
         });
-        let asking =
-            runtime.spawn(async move { agent.request_site_signin("example.test", None).await });
+        let asking = runtime.spawn(async move {
+            agent
+                .signin()
+                .request_site_signin("example.test", None)
+                .await
+        });
         show_requests(cx, window, &runtime);
         let shown = window
             .update(cx, |shell, _, _| shell.signin_request())
