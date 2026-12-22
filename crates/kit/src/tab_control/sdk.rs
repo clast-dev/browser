@@ -1,9 +1,15 @@
 //! A tab of the service, for [`run`](super::run): its watch stream and an
 //! owner connection that drives it.
 
-use clast_browser_sdk::{Client, DialogKind, DriveInput, Endpoint, Error, ErrorCode, Tab, Watch};
+use std::time::Duration;
 
-use super::{Drive, DriveError, Frame, Frames, Sent};
+use clast_browser_sdk::{
+    Client, DialogKind, DriveInput, Endpoint, Error, ErrorCode, Tab, Watch, WatchFrame,
+    WatchedDialogState,
+};
+use tokio::time::timeout;
+
+use super::{DIALOG_POLL, Drive, DriveError, Frame, Frames, Reach, Sent};
 use crate::watched_input::{SERVICE_STOPPED, connection_message, ended_message};
 
 /// The service's stream of the tab's viewport, connected on the first
@@ -13,6 +19,7 @@ pub struct Watched {
     session: String,
     tab: Tab,
     watch: Option<Watch>,
+    waits_for_dialogs: bool,
 }
 
 impl Watched {
@@ -22,29 +29,83 @@ impl Watched {
             session,
             tab,
             watch: None,
+            waits_for_dialogs: false,
         }
     }
 
-    async fn shot(&mut self) -> Result<Option<clast_browser_sdk::WatchFrame>, Error> {
-        if self.watch.is_none() {
-            self.watch = Some(self.endpoint.watch(&self.session, &self.tab).await?);
+    /// For a window that shows the tab's dialogs ([`DialogDriver`]): a
+    /// browser cannot take a first frame while a dialog blocks the page,
+    /// so the watch waits until the person or an agent answered it.
+    pub fn waiting_for_dialogs(mut self) -> Self {
+        self.waits_for_dialogs = true;
+        self
+    }
+
+    /// The next frame as the service sent it, or why there will be none.
+    pub async fn shot(&mut self) -> Result<WatchFrame, String> {
+        let watch = loop {
+            if let Some(watch) = &mut self.watch {
+                break watch;
+            }
+            match self.endpoint.watch(&self.session, &self.tab).await {
+                Ok(watch) => self.watch = Some(watch),
+                Err(error) if self.waits_for_dialogs && is_dialog_open(&error) => {
+                    tokio::time::sleep(DIALOG_POLL).await;
+                }
+                Err(error) => return Err(ended_message(&error)),
+            }
+        };
+        match watch.next().await {
+            Ok(Some(shot)) => Ok(shot),
+            Ok(None) => Err(SERVICE_STOPPED.into()),
+            Err(error) => Err(ended_message(&error)),
         }
-        let watch = self.watch.as_mut().expect("connected above");
-        watch.next().await
     }
 }
 
 impl Frames for Watched {
     async fn next(&mut self) -> Result<Frame, String> {
-        match self.shot().await {
-            Ok(Some(shot)) => Ok(Frame {
-                image: shot.image.into(),
-                css_size: shot.css_size,
-                url: shot.url,
-            }),
-            Ok(None) => Err(SERVICE_STOPPED.into()),
-            Err(error) => Err(ended_message(&error)),
+        let shot = self.shot().await?;
+        Ok(Frame {
+            image: shot.image.into(),
+            css_size: shot.css_size,
+            url: shot.url,
+        })
+    }
+}
+
+fn is_dialog_open(error: &Error) -> bool {
+    error.code() == Some(ErrorCode::DialogOpen)
+}
+
+/// Sends `input` over `client` and says what it did in the page.
+async fn sent(
+    client: &mut Client,
+    session: &str,
+    tab: &Tab,
+    input: DriveInput,
+) -> Result<Sent, Error> {
+    Ok(match input {
+        DriveInput::Move {
+            x,
+            y,
+            pressed: false,
+        } => Sent::Cursor(client.drive_hover(session, tab, [x, y]).await?),
+        pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }) => {
+            client.drive(session, tab, pick).await?;
+            Sent::Done
         }
+        input => client
+            .drive_popups(session, tab, input)
+            .await?
+            .map_or(Sent::Done, Sent::Popup),
+    })
+}
+
+fn cancel_composition() -> DriveInput {
+    DriveInput::Compose {
+        text: String::new(),
+        selection: None,
     }
 }
 
@@ -72,22 +133,7 @@ impl Driver {
             self.client = Some(self.endpoint.driver().await?);
         }
         let client = self.client.as_mut().expect("connected above");
-        let (session, tab) = (&self.session, &self.tab);
-        Ok(match input {
-            DriveInput::Move {
-                x,
-                y,
-                pressed: false,
-            } => Sent::Cursor(client.drive_hover(session, tab, [x, y]).await?),
-            pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }) => {
-                client.drive(session, tab, pick).await?;
-                Sent::Done
-            }
-            input => client
-                .drive_popups(session, tab, input)
-                .await?
-                .map_or(Sent::Done, Sent::Popup),
-        })
+        sent(client, &self.session, &self.tab, input).await
     }
 }
 
@@ -124,10 +170,7 @@ impl Drive for Driver {
 
     async fn cancel_composition(&mut self) {
         if let Some(client) = &mut self.client {
-            let cancel = DriveInput::Compose {
-                text: String::new(),
-                selection: None,
-            };
+            let cancel = cancel_composition();
             let _ = client.drive(&self.session, &self.tab, cancel).await;
         }
     }
@@ -140,10 +183,11 @@ impl Drive for Driver {
         }
     }
 
-    async fn hand_back(&mut self) {
+    async fn hand_back(&mut self) -> Result<(), DriveError> {
         if let Some(mut client) = self.client.take() {
             let _ = client.drive_end(&self.session, &self.tab).await;
         }
+        Ok(())
     }
 
     fn hang_up(&mut self) {
@@ -182,5 +226,328 @@ pub fn drive_failed(error: &Error) -> String {
             || format!("Your input did not reach the tab: {error}"),
             str::to_owned,
         ),
+    }
+}
+
+/// Drives the tab for a window that shows its dialogs and asks for the
+/// tab ([`Command::TakeControl`](super::Command)). It is not a mode of
+/// [`Driver`], because its connection is not the hold on the tab: it
+/// reads the tab's dialog before the person takes the tab and after they
+/// gave it back, so it stays open through a hand back, and whether the
+/// person drives is what the service last said.
+///
+/// Every call the person waits for has a time limit. A call that fails or
+/// runs out of time drops the connection, which hands the tab back.
+pub struct DialogDriver {
+    endpoint: Endpoint,
+    session: String,
+    tab: Tab,
+    client: Option<Client>,
+    driving: bool,
+    /// The open dialog, as the service last said.
+    dialog: Option<u64>,
+    opening: bool,
+    right_click: bool,
+    /// The service is from before watched dialogs: it is not asked again.
+    legacy: bool,
+}
+
+const DIALOG_OPEN: &str = "A page dialog is open. Update the browser service to answer it here.";
+
+impl DialogDriver {
+    pub fn new(endpoint: Endpoint, session: String, tab: Tab) -> Self {
+        Self {
+            endpoint,
+            session,
+            tab,
+            client: None,
+            driving: false,
+            dialog: None,
+            opening: false,
+            right_click: false,
+            legacy: false,
+        }
+    }
+
+    async fn connect(&mut self) -> Result<&mut Client, Error> {
+        if self.client.is_none() {
+            self.client = Some(self.endpoint.driver().await?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
+
+    fn see(&mut self, watched: WatchedDialogState) -> WatchedDialogState {
+        self.driving = watched.driving;
+        self.right_click = watched.right_click;
+        self.opening = watched.driving && watched.opening && watched.dialog.is_none();
+        self.dialog = watched.dialog.as_ref().map(|open| open.id);
+        watched
+    }
+
+    /// A dialog in the way is no failure: the window shows it, once the
+    /// service is asked what the tab shows.
+    fn refused(&self, error: Error) -> DriveError {
+        let message = connection_message(&error).map_or_else(|| error.to_string(), str::to_owned);
+        match error.code() {
+            Some(ErrorCode::DialogOpen) => {
+                DriveError::Dialog(self.legacy.then(|| DIALOG_OPEN.into()))
+            }
+            Some(ErrorCode::NotInteractable) => DriveError::NotInteractable(message),
+            _ => DriveError::Failed(message),
+        }
+    }
+}
+
+impl Drive for DialogDriver {
+    fn driving(&self) -> bool {
+        self.driving
+    }
+
+    fn taken_by_input(&self) -> bool {
+        false
+    }
+
+    fn reach(&self) -> Reach {
+        match (self.dialog, self.opening) {
+            (Some(_), _) => Reach::Blocked,
+            (None, true) => Reach::Opening,
+            (None, false) => Reach::Open,
+        }
+    }
+
+    async fn take(&mut self) -> Result<(), DriveError> {
+        let taken = async {
+            let (session, tab) = (self.session.clone(), self.tab.clone());
+            let client = self.connect().await?;
+            // The browser treats a cancel with no composition as a no-op.
+            // The first drive takes the tab without a page click or key.
+            client.drive(&session, &tab, cancel_composition()).await
+        };
+        match timeout(Duration::from_secs(30), taken).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(self.refused(error)),
+            Err(_) => {
+                return Err(DriveError::Failed(
+                    "Taking control of the tab timed out.".into(),
+                ));
+            }
+        }
+        self.driving = true;
+        Ok(())
+    }
+
+    async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
+        if matches!(input, DriveInput::RightClick { .. }) && !self.right_click {
+            return Ok(Sent::Unsupported);
+        }
+        let Some(client) = &mut self.client else {
+            return Ok(Sent::Done);
+        };
+        let sent = sent(client, &self.session, &self.tab, input).await;
+        sent.map_err(|error| self.refused(error))
+    }
+
+    async fn load(&mut self, input: DriveInput) -> Result<(), DriveError> {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let loaded = client.drive(&self.session, &self.tab, input.clone()).await;
+        loaded.map_err(|error| match &error {
+            error if error.code() == Some(ErrorCode::NavigationFailed) => {
+                DriveError::NavigationFailed(load_failure(&input, error))
+            }
+            // A service from before the address bar does not know its input.
+            Error::Rejected(body) if body.code == ErrorCode::BadRequest => {
+                DriveError::Failed("Update the browser service to use the address bar.".into())
+            }
+            _ => self.refused(error),
+        })
+    }
+
+    async fn copy(&mut self, cut: bool) -> Result<String, DriveError> {
+        let Some(client) = &mut self.client else {
+            return Ok(String::new());
+        };
+        let copied = client.drive_copy(&self.session, &self.tab, cut).await;
+        copied.map_err(|error| self.refused(error))
+    }
+
+    async fn paste(&mut self, text: String) -> Result<(), DriveError> {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let paste = DriveInput::Paste { text };
+        let pasted = client.drive(&self.session, &self.tab, paste).await;
+        pasted.map_err(|error| self.refused(error))
+    }
+
+    async fn cancel_composition(&mut self) {
+        if let Some(client) = &mut self.client {
+            let cancel = cancel_composition();
+            let _ = client.drive(&self.session, &self.tab, cancel).await;
+        }
+    }
+
+    fn polls(&self) -> bool {
+        !self.legacy
+    }
+
+    async fn watched(&mut self, poll: bool) -> Result<Option<WatchedDialogState>, DriveError> {
+        if self.legacy {
+            return Ok(None);
+        }
+        let (session, tab) = (self.session.clone(), self.tab.clone());
+        if !poll {
+            // After a command: over the connection it used, if it left one.
+            let Some(client) = &mut self.client else {
+                return Ok(None);
+            };
+            let read = timeout(
+                Duration::from_secs(3),
+                client.watched_dialog(&session, &tab),
+            );
+            return match read.await {
+                Ok(Ok(watched)) => Ok(Some(self.see(watched))),
+                _ => Err(DriveError::Failed("Could not read the page dialog.".into())),
+            };
+        }
+        let read = async {
+            let client = self.connect().await?;
+            client.watched_dialog(&session, &tab).await
+        };
+        match timeout(Duration::from_secs(3), read).await {
+            Ok(Ok(watched)) => Ok(Some(self.see(watched))),
+            Ok(Err(error)) if error.code() == Some(ErrorCode::Unsupported) => {
+                self.legacy = true;
+                let update = "Update the browser service to show dialogs in the watched tab.";
+                Err(DriveError::Failed(update.into()))
+            }
+            Ok(Err(error)) => Err(self.refused(error)),
+            Err(_) => Err(DriveError::Failed(
+                "Could not read the page dialog in time.".into(),
+            )),
+        }
+    }
+
+    async fn answer(
+        &mut self,
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+    ) -> Result<Option<WatchedDialogState>, DriveError> {
+        if !self.driving || self.dialog != Some(id) {
+            return Ok(None);
+        }
+        let Some(client) = &mut self.client else {
+            return Ok(None);
+        };
+        let answered = client.answer_watched_dialog(&self.session, &self.tab, id, accept, text);
+        let answered = timeout(Duration::from_secs(10), answered).await;
+        match answered {
+            Ok(Ok(watched)) => Ok(Some(self.see(watched))),
+            // Another dialog, or none: the window shows what is there now.
+            Ok(Err(error))
+                if matches!(
+                    error.code(),
+                    Some(ErrorCode::DialogOpen | ErrorCode::NoDialog)
+                ) =>
+            {
+                Err(DriveError::Dialog(self.legacy.then(|| DIALOG_OPEN.into())))
+            }
+            Ok(Err(_)) => Err(DriveError::Failed(
+                "Could not answer the page dialog.".into(),
+            )),
+            Err(_) => Err(DriveError::Failed(
+                "Answering the page dialog timed out.".into(),
+            )),
+        }
+    }
+
+    async fn hand_back(&mut self) -> Result<(), DriveError> {
+        if let Some(client) = self.client.as_mut().filter(|_| self.driving) {
+            let ended = timeout(
+                Duration::from_secs(10),
+                client.drive_end(&self.session, &self.tab),
+            );
+            match ended.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(self.refused(error)),
+                Err(_) => {
+                    return Err(DriveError::Failed("Handing the tab back timed out.".into()));
+                }
+            }
+        }
+        self.driving = false;
+        self.opening = false;
+        Ok(())
+    }
+
+    fn hang_up(&mut self) {
+        self.client = None;
+        self.driving = false;
+        self.dialog = None;
+        self.opening = false;
+    }
+}
+
+/// Why `input` did not leave the page, for the person.
+fn load_failure(input: &DriveInput, error: &Error) -> String {
+    let url = match input {
+        DriveInput::Back => return "There is no earlier page.".into(),
+        DriveInput::Forward => return "There is no later page.".into(),
+        DriveInput::Navigate { url } => url,
+        _ => return error.to_string(),
+    };
+    let host = host(url);
+    let reason = match error {
+        Error::Service(body) => body.message.rsplit(": ").next().unwrap_or_default(),
+        _ => "",
+    };
+    match reason {
+        "net::ERR_NAME_NOT_RESOLVED" => format!("Could not find {host}."),
+        "net::ERR_CONNECTION_REFUSED" => format!("{host} refused the connection."),
+        "net::ERR_INTERNET_DISCONNECTED" => "There is no internet connection.".into(),
+        // A download, or an answer without a page.
+        "net::ERR_ABORTED" => format!("{host} did not answer with a page."),
+        reason => format!("Could not open {host}: {reason}"),
+    }
+}
+
+fn host(url: &str) -> String {
+    let parsed = url::Url::parse(url).ok();
+    parsed
+        .as_ref()
+        .map(|url| &url[url::Position::BeforeHost..url::Position::AfterPort])
+        .filter(|host| !host.is_empty())
+        .unwrap_or("the page")
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clast_browser_sdk::ErrorBody;
+
+    #[test]
+    fn a_failed_load_names_the_host_and_the_reason() {
+        let failed = |url: &str, error: &str| {
+            let error = Error::Service(ErrorBody {
+                code: ErrorCode::NavigationFailed,
+                message: format!("navigation failed: {url}: {error}"),
+            });
+            load_failure(&DriveInput::Navigate { url: url.into() }, &error)
+        };
+        assert_eq!(
+            failed("http://nowhere.test/a?b", "net::ERR_NAME_NOT_RESOLVED"),
+            "Could not find nowhere.test."
+        );
+        assert_eq!(
+            failed("http://localhost:3000/", "net::ERR_CONNECTION_REFUSED"),
+            "localhost:3000 refused the connection."
+        );
+        assert_eq!(
+            failed("https://old.test/", "net::ERR_SSL_PROTOCOL_ERROR"),
+            "Could not open old.test: net::ERR_SSL_PROTOCOL_ERROR"
+        );
     }
 }

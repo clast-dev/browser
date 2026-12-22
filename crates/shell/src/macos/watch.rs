@@ -111,22 +111,27 @@ struct StreamWindow {
     updates: mpsc::Sender<Update>,
 }
 
-impl tab_control::Window for StreamWindow {
+impl tab_control::Screen for StreamWindow {
     fn put_frame(&self, frame: Frame) -> bool {
         self.slot.put(frame)
     }
+}
 
+impl tab_control::Window for StreamWindow {
     async fn update(&self, update: WatchUpdate) -> bool {
         let update = Update::Watch(self.slot.clone(), update);
         self.updates.send(update).await.is_ok()
     }
 
-    fn clipboard_text(&self) -> Option<String> {
-        clipboard_text()
+    fn copied(&self, text: &str, _after_copy: bool) {
+        // Nothing selected keeps the clipboard as it was.
+        if !text.is_empty() {
+            set_clipboard_text(text);
+        }
     }
 
-    fn set_clipboard_text(&self, text: &str) {
-        set_clipboard_text(text);
+    fn paste_text(&self, held: Option<String>, _after_copy: bool) -> Option<String> {
+        held.or_else(clipboard_text)
     }
 }
 
@@ -389,15 +394,25 @@ impl Target {
             }
             ViewInput::Copy { cut } => {
                 let done = CopyDone::default();
-                self.copying = Some(done.clone());
-                DriveCommand::Copy { cut, done }
+                let earlier = self.copying.replace(done.clone());
+                DriveCommand::Copy {
+                    cut,
+                    after_copy: earlier.is_some_and(|earlier| !earlier.get()),
+                    done,
+                }
             }
             // The clipboard as it is now, not when a slow page takes the
             // paste, unless a copy of ours is still to write it.
             ViewInput::Paste => match self.copying.as_ref().filter(|done| !done.get()) {
-                Some(_) => DriveCommand::Paste(None),
+                Some(_) => DriveCommand::Paste {
+                    held: None,
+                    after_copy: true,
+                },
                 None => match clipboard_text() {
-                    Some(text) => DriveCommand::Paste(Some(text)),
+                    Some(held) => DriveCommand::Paste {
+                        held: Some(held),
+                        after_copy: false,
+                    },
                     // Nothing to paste: as a browser does, nothing happens.
                     None => return true,
                 },
@@ -957,6 +972,12 @@ impl Shell {
             }
             WatchUpdate::Driving => watching.driving = true,
             WatchUpdate::Clicked => {}
+            // For a window that shows the tab's dialogs and holds its
+            // popups; this one's drivers send none of them.
+            WatchUpdate::Watched(_)
+            | WatchUpdate::PopupClosed
+            | WatchUpdate::LoadFailed(..)
+            | WatchUpdate::Unsupported => return false,
             WatchUpdate::Dialog(took, message) => {
                 watching.driving |= took;
                 self.error = Some(message);
