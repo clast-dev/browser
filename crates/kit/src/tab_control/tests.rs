@@ -178,6 +178,8 @@ struct FakeTab {
     /// window that shows the tab's dialogs drives it.
     asked: bool,
     polls: bool,
+    /// How long each poll takes.
+    poll_takes: Duration,
     connected: bool,
     calls: Vec<Call>,
     answers: VecDeque<Result<Sent, DriveError>>,
@@ -335,6 +337,9 @@ impl Drive for FakeTab {
             return Ok(None);
         }
         self.calls.push(Call::Watched { poll });
+        if poll {
+            tokio::time::sleep(self.poll_takes).await;
+        }
         Ok(Some(self.shows()))
     }
 
@@ -1220,6 +1225,22 @@ async fn a_driver_that_polls_is_asked_what_its_tab_shows_without_input() {
     let state = window.state();
     assert_eq!(state.dialog.map(|open| open.id), Some(9));
     assert_eq!(state.transition, 0, "nothing the person asked for");
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_still_run_while_every_poll_overruns_its_interval() {
+    let mut tab = FakeTab {
+        asked: true,
+        polls: true,
+        poll_takes: DIALOG_POLL * 2,
+        ..FakeTab::default()
+    };
+    let window = FakeWindow::default();
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    queue.send(Command::Stop).unwrap();
+    let run = super::drive(&mut tab, &window, &mut queued);
+    let ended = tokio::time::timeout(DIALOG_POLL * 20, run).await;
+    assert_eq!(ended, Ok(false), "Stop ran after the poll ahead of it");
 }
 
 #[tokio::test]

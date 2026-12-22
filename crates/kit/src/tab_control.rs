@@ -503,7 +503,15 @@ impl Control {
             }
             match first {
                 Some(first) => batch.extend(coalesce(first, commands).into_iter().map(Some)),
-                None => batch.push(None),
+                // A poll that took longer than its interval is due again at
+                // once and wins the biased select: what the person sent
+                // meanwhile runs after it, never behind the next poll.
+                None => {
+                    batch.push(None);
+                    if let Ok(next) = commands.try_recv() {
+                        batch.extend(coalesce(next, commands).into_iter().map(Some));
+                    }
+                }
             }
             for command in batch {
                 if command == Some(Command::Stop) || !self.step(command, driver, window).await {
