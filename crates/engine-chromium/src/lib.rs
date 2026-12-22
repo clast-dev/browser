@@ -3308,26 +3308,67 @@ impl Shared {
     }
 }
 
-/// How long a click's or key's allowance to open a popup lasts
-/// ([`ChromiumContext::adopt_popups`]); the popup follows within
+/// How long adoption remembers a `Page.windowOpen` or a new popup
+/// ([`ChromiumContext::adopt_popups`]); the popup follows its open within
 /// milliseconds.
-const POPUP_ALLOWED_FOR: Duration = Duration::from_secs(2);
+const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 
-/// Popups an input allowed, by the opener's session, oldest first.
-type Allowed = Vec<(String, Instant)>;
+/// What [`ChromiumContext::adopt_popups`] heard, oldest first.
+#[derive(Default)]
+struct Opens {
+    /// Each `Page.windowOpen`: the opener's session, and whether a click or
+    /// key allowed it.
+    opens: Vec<(String, bool, Instant)>,
+    /// Each popup a page made, in the order the browser made them.
+    created: Vec<(String, Instant)>,
+}
 
-/// Whether `e` is a `Page.windowOpen`; one a click or key allowed counts
-/// in `allowed` ([`ChromiumContext::adopt_popups`]).
-fn allow(e: &cdp::Event, allowed: &mut Allowed) -> bool {
-    if e.method != "Page.windowOpen" {
-        return false;
+impl Opens {
+    /// Takes in `e`; true when it made a popup, which a scan decides on.
+    fn hear(&mut self, e: &cdp::Event) -> bool {
+        match (e.method.as_str(), &e.session) {
+            ("Page.windowOpen", Some(session)) => {
+                let allowed = e.params["userGesture"] == true;
+                self.opens.push((session.clone(), allowed, Instant::now()));
+                false
+            }
+            ("Target.targetCreated", None) => {
+                let info = &e.params["targetInfo"];
+                if info["openerId"].is_string()
+                    && let Some(target) = info["targetId"].as_str()
+                {
+                    self.created.push((target.to_owned(), Instant::now()));
+                }
+                true
+            }
+            _ => false,
+        }
     }
-    if let Some(session) = &e.session
-        && e.params["userGesture"] == true
-    {
-        allowed.push((session.clone(), Instant::now()));
+
+    fn forget_old(&mut self) {
+        let now = Instant::now();
+        self.opens
+            .retain(|(_, _, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
+        self.created
+            .retain(|(_, at)| now.duration_since(*at) < POPUP_HEARD_FOR);
     }
-    true
+
+    /// Where `target` came in the order the browser made popups.
+    fn order(&self, target: &str) -> usize {
+        (self.created.iter())
+            .position(|(created, _)| created == target)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Whether the opener's next open, in the order the pages asked, was
+    /// allowed; it pairs with the next popup of that opener, so a popup
+    /// takes the allowance of its own open, not of another's.
+    fn allowed(&mut self, session: &str) -> bool {
+        match self.opens.iter().position(|(from, _, _)| from == session) {
+            Some(i) => self.opens.remove(i).1,
+            None => false,
+        }
+    }
 }
 
 /// Opt-in discovery for the window's dedicated browser, and the events
@@ -3429,20 +3470,19 @@ impl ChromiumContext {
     ///
     /// `chrome-headless-shell` has no popup blocker, so the click rule is
     /// kept here: Chromium reports each `window.open` or link to a new
-    /// window on the opener's session (`Page.windowOpen`) before the popup
-    /// exists, saying whether a click or key allowed it. Blink takes that
-    /// allowance with the first popup, so one input opens at most one.
+    /// window on the opener's session (`Page.windowOpen`) right before the
+    /// popup exists, saying whether a click or key allowed it. Blink takes
+    /// that allowance with the first popup, so one input opens at most one.
     /// Every other popup is closed.
     async fn adopt_popups(&self) -> Result<()> {
         let mut discovery = self.discover_pages().await?;
         let context = Arc::downgrade(&self.0);
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
-            let mut allowed = Allowed::default();
+            let mut opens = Opens::default();
             loop {
                 match discovery.events.recv().await {
-                    Ok(e) if allow(&e, &mut allowed) => continue,
-                    Ok(e) if e.session.is_none() && e.method == "Target.targetCreated" => {}
+                    Ok(e) if opens.hear(&e) => {}
                     Ok(_) => continue,
                     // A missed popup is found by this scan.
                     Err(RecvError::Lagged(_)) => {}
@@ -3454,19 +3494,19 @@ impl ChromiumContext {
                 // Dropped before the next wait, so the context can go.
                 let live = ChromiumContext(shared);
                 // A failed scan is made up by the next.
-                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut allowed).await {}
+                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut opens).await {}
             }
         });
         Ok(())
     }
 
     /// One scan of [`ChromiumContext::adopt_popups`]. The discovery's
-    /// `seen` holds the popups already adopted or refused, so a closing one
+    /// `seen` holds the popups already adopted or closed, so a closing one
     /// stays gone. True when a popup may have come after the scan.
     async fn adopt_new_popups(
         &self,
         discovery: &mut PageDiscovery,
-        allowed: &mut Allowed,
+        opens: &mut Opens,
     ) -> Result<bool> {
         use tokio::sync::broadcast::error::TryRecvError;
         let reply = self
@@ -3478,14 +3518,13 @@ impl ChromiumContext {
             )
             .await
             .map_err(engine)?;
-        // The pipe sent each listed popup's `Page.windowOpen` before this
-        // reply: count the ones still queued, or a popup that opened during
-        // the scan would be refused.
+        // The pipe sent each listed popup's events before this reply: take
+        // the ones still queued, or a popup made during the scan would find
+        // no open to pair with.
         let mut again = false;
         loop {
             match discovery.events.try_recv() {
-                Ok(e) if allow(&e, allowed) => {}
-                Ok(e) => again |= e.session.is_none() && e.method == "Target.targetCreated",
+                Ok(e) => again |= opens.hear(&e),
                 Err(TryRecvError::Lagged(_)) => again = true,
                 Err(_) => break,
             }
@@ -3511,36 +3550,38 @@ impl ChromiumContext {
             present.insert(target);
         }
         seen.retain(|target| present.contains(target));
-        let now = Instant::now();
-        allowed.retain(|(_, at)| now.duration_since(*at) < POPUP_ALLOWED_FOR);
+        popups.sort_by_key(|(target, _)| opens.order(target));
         for (target, opener) in popups {
-            seen.insert(target.clone());
             if self.tab_of_target(&target).await.is_some() {
+                seen.insert(target);
                 continue;
             }
-            let opener = self.tab_of_target(&opener).await;
-            let allowance = opener
-                .as_ref()
-                .and_then(|(_, session)| allowed.iter().position(|(from, _)| from == session));
-            let registered = match (opener, allowance) {
-                (Some((opener, _)), Some(i)) => {
-                    allowed.remove(i);
-                    match self.admit().await {
-                        Ok(admission) => {
-                            self.register_target(target.clone(), admission, Some(opener))
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                _ => Err(EngineError::Engine("a popup no input allowed".into())),
+            let opener = match self.tab_of_target(&opener).await {
+                Some((opener, session)) if opens.allowed(&session) => Some(opener),
+                _ => None,
             };
-            if registered.is_err() {
-                // Not allowed, no room for it, or gone already: no page
-                // stays unlisted.
-                self.close_target(&target).await;
+            let registered = match opener {
+                Some(opener) => match self.admit().await {
+                    Ok(admission) => (self
+                        .register_target(target.clone(), admission, Some(opener))
+                        .await)
+                        .is_ok(),
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            // Not allowed, no room for it, or gone already: no page stays
+            // unlisted. One whose close failed is tried again next scan.
+            let closed = registered
+                || (self.cdp)
+                    .call(None, "Target.closeTarget", json!({ "targetId": target }))
+                    .await
+                    .is_ok();
+            if closed {
+                seen.insert(target);
             }
         }
+        opens.forget_old();
         Ok(again)
     }
 
@@ -4144,6 +4185,9 @@ impl Context for ChromiumContext {
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
+            if let Some(opener) = info.opener.clone() {
+                self.openers_lock().insert(id.0.clone(), opener);
+            }
             let parked = Parked {
                 info: TabInfo {
                     can_go_back: false,
@@ -7179,6 +7223,65 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// #534: each popup takes the allowance of its own open, however the
+    /// browser lists them: a click's second `window.open` gets none.
+    #[test]
+    fn a_popup_pairs_with_its_own_open() {
+        let event = |session: Option<&str>, method: &str, params: Value| cdp::Event {
+            session: session.map(str::to_owned),
+            method: method.into(),
+            params,
+        };
+        let open = |allowed: bool| {
+            event(
+                Some("s1"),
+                "Page.windowOpen",
+                json!({ "userGesture": allowed }),
+            )
+        };
+        let created = |target: &str| {
+            event(
+                None,
+                "Target.targetCreated",
+                json!({ "targetInfo": { "targetId": target, "openerId": "page" } }),
+            )
+        };
+        let mut opens = Opens::default();
+        assert!(!opens.hear(&open(true)));
+        assert!(opens.hear(&created("one")));
+        assert!(!opens.hear(&open(false)));
+        assert!(opens.hear(&created("two")));
+
+        let mut listed = vec!["two", "one"];
+        listed.sort_by_key(|target| opens.order(target));
+        assert_eq!(listed, ["one", "two"]);
+        assert!(opens.allowed("s1"), "one");
+        assert!(!opens.allowed("s1"), "two");
+        assert!(!opens.allowed("s1"), "no third open");
+        assert!(!opens.allowed("s2"), "another page's open is its own");
+    }
+
+    /// #534: a popup still names its opener in the next browser.
+    #[tokio::test]
+    async fn a_carried_popup_keeps_its_opener() {
+        let (first, context) = capped_context(4).await;
+        let opener = context.open_tab(None).await.unwrap();
+        let popup = context.open_tab(None).await.unwrap();
+        context
+            .openers_lock()
+            .insert(popup.0.clone(), opener.clone());
+        let carried = context.carry().await.unwrap();
+        drop((context, first));
+
+        let (_next, adopting) = capped_context(4).await;
+        adopting.adopt_unloaded(carried).await.unwrap();
+        let openers: Vec<_> = (adopting.list_tabs().await.unwrap())
+            .into_iter()
+            .map(|(id, info)| (id, info.opener))
+            .collect();
+        assert_eq!(openers, [(opener.clone(), None), (popup, Some(opener))]);
     }
 
     /// #25: every kind of cookie a context holds comes back as it was in a
