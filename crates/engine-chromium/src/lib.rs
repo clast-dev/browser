@@ -561,6 +561,7 @@ impl Chromium {
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
+            attached: std::sync::Mutex::default(),
         }))
     }
 }
@@ -608,6 +609,11 @@ mod shared {
         /// The tab that opened each popup, by the popup's id, until it
         /// closes. Never locked across an await.
         pub(crate) openers: std::sync::Mutex<HashMap<String, TabId>>,
+        /// While popups are adopted: each tab attached since adoption last
+        /// looked, by target, with its id and session, so a tab that opens
+        /// a popup and closes before a scan still names it. Never locked
+        /// across an await.
+        pub(crate) attached: std::sync::Mutex<Option<Vec<(String, TabId, String)>>>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -2070,6 +2076,14 @@ impl Shared {
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
+        if let Some(attached) = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            attached.push((target.to_owned(), id.clone(), tab.session.clone()));
+        }
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
         // Title changes for the watcher, from every later document.
@@ -3570,6 +3584,7 @@ impl ChromiumContext {
     /// Every other popup is closed.
     async fn adopt_popups(&self) -> Result<()> {
         let mut discovery = self.discover_pages().await?;
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
         let context = Arc::downgrade(&self.0);
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
@@ -3628,6 +3643,13 @@ impl ChromiumContext {
         }
         let seen = &mut discovery.seen;
         let mut popups = opens.undecided(&reply, &self.context, seen)?;
+        let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for (target, id, session) in attached {
+            opens.live(&target, id, session);
+        }
         for (id, slot) in self.tabs.lock().await.iter() {
             if let Slot::Live(t) = slot {
                 opens.live(&t.target, TabId(id.clone()), t.session.clone());
@@ -7438,6 +7460,25 @@ mod tests {
         opens.created[0].3 -= POPUP_HEARD_FOR * 2;
         opens.undecided(&reply, "c", &mut seen).unwrap();
         assert!(!opens.heard("brief"));
+    }
+
+    /// #534: a tab is known to adoption from its attach on, so one that
+    /// opens a popup and closes before any scan still names it.
+    #[tokio::test]
+    async fn an_attached_tab_is_known_to_adoption_at_once() {
+        let (_chromium, context) = capped_context(4).await;
+        *context.attached.lock().unwrap() = Some(Vec::new());
+        let tab = context.open_tab(None).await.unwrap();
+        let target = match &context.tabs.lock().await[&tab.0] {
+            Slot::Live(t) => t.target.clone(),
+            Slot::Unloaded(_) => panic!("just opened"),
+        };
+        let attached = context.attached.lock().unwrap().clone().unwrap();
+        let known: Vec<_> = attached
+            .iter()
+            .map(|(t, id, _)| (t.clone(), id.clone()))
+            .collect();
+        assert_eq!(known, [(target, tab)]);
     }
 
     /// #534: a popup still names its opener in the next browser.
