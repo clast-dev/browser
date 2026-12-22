@@ -1635,7 +1635,7 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         assert_eq!(code(agent.open_tab(None).await), ErrorCode::Forbidden);
         assert_eq!(code(agent.list_grants().await), ErrorCode::Forbidden);
         assert_eq!(
-            code(agent.fill_login(&tab, "fixture-ref").await),
+            code(agent.signin().fill_login(&tab, "fixture-ref").await),
             ErrorCode::Forbidden
         );
         assert_eq!(
