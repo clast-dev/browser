@@ -130,7 +130,7 @@ Chromium and older hosts without the `markers` capability answer
 
 `event` is one of `committed{url, revision_hint}`, `title`, `load_state`,
 `view{mounted|asleep}`, `closed`, `opened`. A host sends `opened` for a tab it opened
-on its own (a popup), with an id it chose (not `t` and digits, at most 64 bytes);
+on its own (a popup; the app's WebKit tabs name it `p` and the native tab id), with an id it chose (not `t` and digits, at most 64 bytes);
 the service then expects `committed` and `title` for it. The service turns every `committed` (agent,
 person or script navigation) into the #659 revision and fans it out on the #658
 stream. The revision is assigned by the service and ordered before any later

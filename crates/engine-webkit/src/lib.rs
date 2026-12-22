@@ -202,6 +202,8 @@ pub struct WebKitContext {
     bindings: Mutex<Bindings>,
     /// Input to a view outside any window first parks it in the backstage.
     input_needs_window: AtomicBool,
+    /// Whether a window a page opens becomes a tab ([`Self::refuse_popups`]).
+    popups: Arc<AtomicBool>,
 }
 
 /// A field bound for a saved-login fill ([`Context::bind_login`]).
@@ -294,6 +296,12 @@ fn ensure_window(windowed: bool, view: &WKWebView) {
 }
 
 impl WebKitContext {
+    /// Refuses the windows this context's pages open from now on, for a
+    /// host with nowhere to show them. By default each becomes a tab.
+    pub fn refuse_popups(&self) {
+        self.popups.store(false, Ordering::Relaxed);
+    }
+
     /// With `css_element`, captures elements at CSS scale and returns their
     /// sampled frame when it maps to the image.
     pub async fn capture(

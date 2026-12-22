@@ -39,7 +39,11 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn new(tab: TabId, sender: broadcast::WeakSender<(TabId, TabMetadata)>) -> Self {
+    pub(super) fn new(
+        tab: TabId,
+        opener: Option<TabId>,
+        sender: broadcast::WeakSender<(TabId, TabMetadata)>,
+    ) -> Self {
         Self {
             tab,
             current: RefCell::new(TabMetadata {
@@ -50,7 +54,7 @@ impl Metadata {
                     revision: 0,
                     can_go_back: false,
                     can_go_forward: false,
-                    opener: None,
+                    opener,
                 },
                 load: LoadStatus {
                     id: 0,
@@ -85,7 +89,7 @@ impl Metadata {
                 revision,
                 can_go_back: view.canGoBack(),
                 can_go_forward: view.canGoForward(),
-                opener: None,
+                opener: self.current.borrow().info.opener.clone(),
             }
         };
         let changed = {

@@ -5,6 +5,9 @@
 //!
 //! `beforeunload` is not reported: WebKit offers it only through private
 //! API, and without a delegate for it WebKit leaves the page without asking.
+//!
+//! The same delegate makes a tab of a window the page opens (a `_blank`
+//! link or `window.open`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -18,9 +21,9 @@ use clast_browser_engine::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_foundation::{NSString, NSUUID};
-use objc2_web_kit::{WKFrameInfo, WKUIDelegate, WKWebView};
+use objc2_web_kit::{WKFrameInfo, WKUIDelegate, WKWebView, WKWebViewConfiguration};
 use tokio::sync::{broadcast, watch};
 
 /// Longest page text kept, as the Chromium engine keeps it.
@@ -67,6 +70,8 @@ impl Pending {
 }
 
 pub(crate) struct DialogState {
+    /// The WebKit context the tab is in, which a popup joins.
+    context: u64,
     tab: TabId,
     events: broadcast::WeakSender<TabEvent>,
     shown: watch::Sender<Dialogs>,
@@ -164,16 +169,64 @@ define_class!(
             let pending = Pending::Prompt(done.copy(), default.clone());
             self.open(DialogKind::Prompt, message, default, frame, pending);
         }
+
+        /// A window the page opens becomes a tab of the same context, named
+        /// as this one's. WebKit's popup blocker asks only for windows a
+        /// click or key press opens; of those, one per input opens.
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            _: &WKWebView,
+            config: &WKWebViewConfiguration,
+            action: &NSObject,
+            _: &AnyObject,
+        ) -> Option<Retained<WKWebView>> {
+            let state = self.ivars();
+            // A closing tab opens nothing.
+            (!state.closed.get() && takes_gesture(action))
+                .then(|| crate::lifecycle::open_popup(self.mtm(), state.context, &state.tab, config))
+                .flatten()
+        }
     }
 );
+
+/// Whether the input behind navigation action `action` may still open a
+/// window, using it up if so. WebKit keeps one private `_WKUserInitiatedAction`
+/// per click or key press for this, as Safari limits popups; without it the
+/// popup blocker alone decides.
+fn takes_gesture(action: &NSObject) -> bool {
+    if !action.respondsToSelector(sel!(_userInitiatedAction)) {
+        return true;
+    }
+    // SAFETY: checked above; WebKit returns its gesture object or nil.
+    let gesture: Option<Retained<NSObject>> = unsafe { msg_send![action, _userInitiatedAction] };
+    let Some(gesture) = gesture else {
+        return false;
+    };
+    if !(gesture.respondsToSelector(sel!(isConsumed)) && gesture.respondsToSelector(sel!(consume)))
+    {
+        return true;
+    }
+    // SAFETY: both selectors were checked; they take nothing and return
+    // BOOL and void.
+    unsafe {
+        let consumed: bool = msg_send![&*gesture, isConsumed];
+        if !consumed {
+            let _: () = msg_send![&*gesture, consume];
+        }
+        !consumed
+    }
+}
 
 impl DialogDelegate {
     pub(crate) fn new(
         mtm: MainThreadMarker,
+        context: u64,
         tab: TabId,
         events: broadcast::WeakSender<TabEvent>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DialogState {
+            context,
             tab,
             events,
             shown: watch::Sender::default(),

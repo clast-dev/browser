@@ -676,3 +676,68 @@ async fn the_bundled_app_keeps_a_hidden_page_running_while_idle() {
         "throttled in the windows ending at {slow:?} s"
     );
 }
+
+/// Serves a page with a `target="_blank"` link at `/` and the page it
+/// opens at `/popup`.
+async fn popup_server() -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).await.unwrap_or(0);
+            let body = if request[..n].starts_with(b"GET /popup ") {
+                "<title>Popup</title><button>Inside popup</button>"
+            } else {
+                "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    base
+}
+
+/// #534: a `target="_blank"` link an agent clicks in a WebKit workspace
+/// opens a tab the agent lists and uses.
+#[tokio::test]
+async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
+    let _one = one_at_a_time().await;
+    let (_daemon, endpoint) = daemon::start().await;
+    let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
+    let mut owner = owner(&endpoint).await;
+    let grant = owner.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let opener = agent.open_tab(Some(&popup_server().await)).await.unwrap();
+    let text = agent.snapshot(&opener).await.unwrap().content.text;
+    let line = text
+        .lines()
+        .find(|l| l.contains("Open in a new tab"))
+        .unwrap();
+    let at = line.find("[ref=").expect("a ref") + "[ref=".len();
+    let link = line[at..].split(']').next().unwrap().to_owned();
+    agent.click(&opener, &link).await.unwrap();
+    let tabs = timeout(Duration::from_secs(20), async {
+        loop {
+            let tabs = agent.list_tabs().await.unwrap();
+            if tabs.iter().any(|t| t.url.ends_with("/popup")) {
+                return tabs;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the link's tab is listed");
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    let popup = tabs.iter().find(|t| t.url.ends_with("/popup")).unwrap();
+    let page = agent.snapshot(&popup.tab).await.unwrap();
+    assert!(page.content.text.contains("Inside popup"), "{page:?}");
+    owner.end_session(&grant.workspace).await.unwrap();
+}
