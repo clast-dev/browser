@@ -21,7 +21,7 @@ mod page_json;
 pub mod passwords;
 pub mod popup;
 
-pub use clast_browser_protocol::Capability;
+pub use clast_browser_protocol::{Capability, Viewport};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
 
@@ -778,6 +778,8 @@ pub struct TabStats {
 pub struct Carried {
     /// Each tab, with the number its next ref counts on from.
     pub tabs: Vec<(TabId, TabInfo, u64)>,
+    /// Explicit viewports to restore before their tabs load.
+    pub viewports: Vec<(TabId, Viewport)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -1449,6 +1451,16 @@ pub trait Context: Send + Sync + 'static {
     /// Navigates and waits for the load event. A new revision makes earlier
     /// refs stale.
     fn navigate(&self, tab: &TabId, url: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Sets the tab's viewport, or returns to automatic sizing with `None`.
+    fn set_viewport(
+        &self,
+        tab: &TabId,
+        viewport: Option<Viewport>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, viewport);
+        async { Err(EngineError::Unsupported(Capability::SetViewport)) }
+    }
 
     /// Goes to the previous history entry and waits for the page.
     /// Fails with `NavigationFailed` if there is no previous entry.

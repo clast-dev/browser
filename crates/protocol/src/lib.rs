@@ -20,6 +20,35 @@ pub mod v4;
 pub use capability::Capability;
 pub use site_brief::*;
 
+/// A tab's size in CSS pixels and its device pixel ratio.
+///
+/// The service accepts dimensions from 1 to 8192, scale greater than 0 and
+/// at most 4, and from 1 to 8192 device pixels per side.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+impl Viewport {
+    pub fn new(width: u32, height: u32, scale: f64) -> Self {
+        Self {
+            width,
+            height,
+            scale,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.scale <= 4.0
+            && [self.width, self.height].into_iter().all(|side| {
+                (1..=8192).contains(&side)
+                    && (1.0..=8192.0).contains(&(f64::from(side) * self.scale))
+            })
+    }
+}
 /// Bumped on any incompatible change to the messages below. Version 3 adds
 /// required revision fields to page replies. Version 2 added the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
@@ -420,6 +449,11 @@ pub enum HostOp {
     Navigate {
         url: String,
     },
+    /// Sent to the service-owned headless Firefox host.
+    #[cfg(target_os = "linux")]
+    SetViewport {
+        viewport: Option<Viewport>,
+    },
     Back,
     Forward,
     Reload,
@@ -772,6 +806,10 @@ impl HostOp {
     /// Whether the call changes the page or the tab set, so that running
     /// it twice may do harm: its outcome is never guessed ([`ErrorCode::OutcomeUnknown`]).
     pub fn mutates(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self, HostOp::SetViewport { .. }) {
+            return true;
+        }
         matches!(
             self,
             HostOp::OpenTab { .. }
@@ -1629,6 +1667,12 @@ pub enum Op {
     Navigate {
         tab: String,
         url: String,
+    },
+    /// Set an explicit viewport, or pass null to return to automatic sizing.
+    SetViewport {
+        tab: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        viewport: Option<Viewport>,
     },
     Back {
         tab: String,

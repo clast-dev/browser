@@ -7,6 +7,8 @@ pub enum Capability {
     /// Open, list and close tabs and read their URL and title.
     Open,
     Navigate,
+    /// Set a tab's CSS viewport and device pixel ratio.
+    SetViewport,
     /// Traverse history, reload the page and stop a load.
     History,
     Snapshot,
@@ -113,6 +115,7 @@ impl Capability {
         match self {
             Capability::Open => "open",
             Capability::Navigate => "navigate",
+            Capability::SetViewport => "set_viewport",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
             Capability::SnapshotRoot => "snapshot_root",
@@ -156,8 +159,38 @@ impl Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Op, Reply, WorkspaceCapabilities};
+    use crate::{Op, Reply, Viewport, WorkspaceCapabilities};
     use serde_json::json;
+
+    #[test]
+    fn set_viewport_requires_an_explicit_size_or_null() {
+        let request = Op::SetViewport {
+            tab: "t1".into(),
+            viewport: Some(Viewport::new(393, 852, 3.0)),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "op": "set_viewport", "tab": "t1",
+                "viewport": { "width": 393, "height": 852, "scale": 3.0 }
+            })
+        );
+        let op = serde_json::from_value::<Op>(json!({
+            "op": "set_viewport", "tab": "t1", "viewport": null
+        }))
+        .unwrap();
+        assert!(matches!(op, Op::SetViewport { viewport: None, .. }));
+        assert!(
+            serde_json::from_value::<Op>(json!({
+                "op": "set_viewport", "tab": "t1"
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(Capability::SetViewport).unwrap(),
+            "set_viewport"
+        );
+    }
 
     #[test]
     fn workspace_capabilities_use_snake_case_and_accept_future_names() {

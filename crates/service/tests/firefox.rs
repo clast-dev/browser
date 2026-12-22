@@ -16,6 +16,19 @@ use clast_browser_sdk::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+mod viewport;
+
+#[tokio::test]
+async fn firefox_sets_and_resets_only_the_requested_tabs_viewport() {
+    let service = Service::start().await;
+    let token = service.firefox_token().await;
+    let mut client = Client::connect_negotiated(&service.socket, &token)
+        .await
+        .unwrap();
+    assert!(client.multiplex().is_some());
+    viewport::exercise(&mut client).await;
+}
+
 /// How many tests run at once. Ten Firefox starts together on a loaded
 /// machine took up to 79 s each, longer than the service waits for one.
 static SLOTS: Semaphore = Semaphore::const_new(2);

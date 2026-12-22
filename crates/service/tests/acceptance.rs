@@ -10,6 +10,7 @@
 mod clip;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
+mod viewport;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,6 +22,32 @@ use clast_browser_sdk::{
     SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::test]
+async fn chromium_sets_and_resets_only_the_requested_tabs_viewport() {
+    let service = Service::launch_sized(Some("800x600@2"), |_| {}).await;
+    viewport::exercise(&mut service.workspace().await).await;
+}
+
+#[tokio::test]
+async fn invalid_viewport_values_are_bad_requests() {
+    use clast_browser_sdk::Viewport;
+
+    let service = Service::start().await;
+    let mut client = service.workspace().await;
+    let tab = client.open_tab(None).await.unwrap();
+    for viewport in [
+        Viewport::new(0, 800, 1.0),
+        Viewport::new(800, 8193, 1.0),
+        Viewport::new(800, 600, 0.0),
+        Viewport::new(800, 600, -1.0),
+        Viewport::new(800, 600, 4.1),
+        Viewport::new(3000, 4000, 3.0),
+    ] {
+        let error = client.set_viewport(&tab, Some(viewport)).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::BadRequest), "{viewport:?}");
+    }
+}
 
 /// A running service in its own temporary state directory.
 struct Service {

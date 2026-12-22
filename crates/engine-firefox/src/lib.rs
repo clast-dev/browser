@@ -22,7 +22,7 @@ use base64::Engine as _;
 use clast_browser_engine::{
     ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog, DriveInput, Driven,
     Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT,
-    Screenshot, SelectedOption, TabId, TabInfo, from_page_json,
+    Screenshot, SelectedOption, TabId, TabInfo, Viewport, from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,6 +68,7 @@ const START: Duration = Duration::from_secs(60);
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
+    Capability::SetViewport,
     Capability::Snapshot,
     Capability::SnapshotRoot,
     Capability::Input,
@@ -113,6 +114,7 @@ struct Frame {
 #[derive(Default)]
 struct Page {
     url: String,
+    sizing: Arc<tokio::sync::Mutex<ViewportSizing>>,
     revision: u64,
     issued: VecDeque<Range<u64>>,
     console: VecDeque<ConsoleMessage>,
@@ -136,6 +138,12 @@ struct Page {
     unfinished: bool,
     /// The page's clicks are swallowed, as a release outside it needs.
     swallowing: bool,
+}
+
+#[derive(Default)]
+struct ViewportSizing {
+    explicit: Option<Viewport>,
+    automatic_scale: Option<f64>,
 }
 
 struct Opening {
@@ -1189,6 +1197,23 @@ impl Context for FirefoxContext {
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_input(tab, input, true).await
+    }
+
+    async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
+        let context = self.context(tab)?;
+        let sizing = self.page(&context, |page| page.sizing.clone())?;
+        let mut sizing = sizing.lock().await;
+        if sizing.explicit == viewport {
+            return Ok(());
+        }
+        let size = viewport.map(|view| json!({ "width": view.width, "height": view.height }));
+        let ratio = viewport.map(|view| view.scale).or(sizing.automatic_scale);
+        let params = json!({ "context": context, "viewport": size, "devicePixelRatio": ratio });
+        clast_browser_engine::may_start()?;
+        self.call("browsingContext.setViewport", params, CALL)
+            .await?;
+        sizing.explicit = viewport;
+        Ok(())
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {

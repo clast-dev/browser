@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
     Area, CloseReason, Error, ErrorBody, ErrorCode, Event, NoteClaims, Notice, Op, ProfileHost,
-    Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Watch, WatchFrame,
+    Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, Watch, WatchFrame,
     WorkspaceCapabilities, reply_result, unexpected,
 };
 
@@ -166,6 +166,17 @@ impl MultiplexClient {
             Reply::WorkspaceCapabilities(caps) => Ok(caps),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Set the tab's CSS viewport and device pixel ratio. Pass `None` to reset.
+    pub async fn set_viewport(&self, tab: &Tab, viewport: Option<Viewport>) -> Result<()> {
+        let response = self
+            .request(Op::SetViewport {
+                tab: tab.0.clone(),
+                viewport,
+            })
+            .await?;
+        expect_done(response.result?)
     }
 
     /// Capture the viewport, full page or an element as raw PNG bytes.
