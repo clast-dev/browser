@@ -5511,6 +5511,7 @@ impl<E: Engine> Service<E> {
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
             agent: None,
+            opener: info.opener.map(|opener| opener.0),
         }
     }
 
@@ -8499,6 +8500,7 @@ fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
                 .into_iter()
                 .map(|mut t| {
                     t.tab = client_tab(t.tab, epoch);
+                    t.opener = t.opener.map(|opener| client_tab(opener, epoch));
                     t.incarnation = Some(incarnation(workspace, &t.tab));
                     t
                 })

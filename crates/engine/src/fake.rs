@@ -465,6 +465,7 @@ impl Page {
             revision: self.revision,
             can_go_back: self.index > 0,
             can_go_forward: self.index + 1 < self.history.len(),
+            opener: None,
         }
     }
 

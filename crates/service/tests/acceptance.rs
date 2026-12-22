@@ -8097,3 +8097,106 @@ async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+/// #534: a `target="_blank"` link a click follows opens a listed tab that
+/// names its opener, with `noopener` too.
+#[tokio::test]
+async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-link.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    for (link, url, count) in [
+        ("Open in a new tab", "popup-target.html", 2),
+        ("Open without opener", "popup-target.html?noopener", 3),
+    ] {
+        ws.click(&opener, &ref_of(&page.content.text, link))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let tabs = loop {
+            let tabs = ws.list_tabs().await.unwrap();
+            if tabs.iter().any(|t| t.url.ends_with(url)) || Instant::now() >= deadline {
+                break tabs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(tabs.len(), count, "{link}: {tabs:?}");
+        let popup = tabs.iter().find(|t| t.url.ends_with(url)).unwrap();
+        assert_eq!(popup.opener.as_ref(), Some(&opener), "{link}: {popup:?}");
+        assert_eq!(tabs[0].opener, None, "{tabs:?}");
+        let snapshot = ws.snapshot(&popup.tab).await.unwrap();
+        assert!(
+            snapshot.content.text.contains("Inside popup"),
+            "{snapshot:?}"
+        );
+    }
+}
+
+/// #534: a page opens no tab without a click, and one click opens one.
+#[tokio::test]
+async fn a_page_opens_one_tab_per_click_and_none_on_load() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-on-load.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    ws.click(&opener, &ref_of(&page.content.text, "Open two"))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.url.ends_with("?one"))
+    {
+        assert!(Instant::now() < deadline, "the click's tab opens");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The second open and the one on load would have come by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let urls: Vec<_> = ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.url.rsplit('/').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+}
+
+/// #534: a page that opens a tab and closes itself in one click leaves
+/// that tab listed, naming the closed page as its opener.
+#[tokio::test]
+async fn a_tab_whose_opener_closed_is_listed() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let launcher = ws
+        .open_tab(Some(&format!("{base}/popup-launcher.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&launcher).await.unwrap();
+    ws.click(&launcher, &ref_of(&page.content.text, "Open report"))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tabs = loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        let settled = tabs.iter().all(|t| t.tab != launcher)
+            && tabs.iter().any(|t| t.url.ends_with("?report"));
+        if settled || Instant::now() >= deadline {
+            break tabs;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert!(tabs[0].url.ends_with("?report"), "{tabs:?}");
+    assert_eq!(tabs[0].opener.as_ref(), Some(&launcher), "{tabs:?}");
+}

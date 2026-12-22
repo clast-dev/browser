@@ -50,6 +50,7 @@ impl Metadata {
                     revision: 0,
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 load: LoadStatus {
                     id: 0,
@@ -84,6 +85,7 @@ impl Metadata {
                 revision,
                 can_go_back: view.canGoBack(),
                 can_go_forward: view.canGoForward(),
+                opener: None,
             }
         };
         let changed = {

@@ -334,6 +334,11 @@ pub struct LaunchOptions {
     /// temporary profile that goes with it, and a fresh context for each
     /// [`Engine::create_context`].
     pub profile: Option<PathBuf>,
+    /// Each [`Engine::create_context`] context makes a tab of every popup
+    /// its pages open (#534), naming its opener ([`TabInfo::opener`]).
+    /// Off, only tabs opened through the context are its tabs, and a
+    /// caller finds popups itself ([`ChromiumContext::sync_pages`]).
+    pub adopt_popups: bool,
 }
 
 impl Default for LaunchOptions {
@@ -344,6 +349,7 @@ impl Default for LaunchOptions {
             window_size: None,
             scale: None,
             profile: None,
+            adopt_popups: false,
         }
     }
 }
@@ -393,6 +399,8 @@ pub struct Chromium {
     browser: Browser,
     /// Launched with [`LaunchOptions::profile`]: contexts are its default one.
     profiled: bool,
+    /// [`LaunchOptions::adopt_popups`].
+    adopt_popups: bool,
 }
 
 impl Chromium {
@@ -416,6 +424,7 @@ impl Chromium {
         let chromium = Self {
             browser,
             profiled: opts.profile.is_some(),
+            adopt_popups: opts.adopt_popups,
         };
         if chromium.profiled {
             // The blank page the browser starts with would sit in the one
@@ -470,17 +479,23 @@ impl Engine for Chromium {
     }
 
     async fn create_context(&self) -> Result<ChromiumContext> {
-        if !self.profiled {
-            return self.context_with(json!({ "disposeOnDetach": false })).await;
+        let context = if self.profiled {
+            // The default context keeps its site data in the profile; it is
+            // never disposed.
+            let reply = (self.browser.cdp)
+                .call(None, "Target.getBrowserContexts", json!({}))
+                .await
+                .map_err(engine)?;
+            let id = str_field(&reply, "defaultBrowserContextId")?;
+            self.context(id, false)
+        } else {
+            self.context_with(json!({ "disposeOnDetach": false }))
+                .await?
+        };
+        if self.adopt_popups {
+            context.adopt_popups().await?;
         }
-        // The default context keeps its site data in the profile; it is
-        // never disposed.
-        let reply = (self.browser.cdp)
-            .call(None, "Target.getBrowserContexts", json!({}))
-            .await
-            .map_err(engine)?;
-        let id = str_field(&reply, "defaultBrowserContextId")?;
-        Ok(self.context(id, false))
+        Ok(context)
     }
 
     fn exited(&self) -> bool {
@@ -545,6 +560,8 @@ impl Chromium {
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
+            openers: std::sync::Mutex::default(),
+            attached: std::sync::Mutex::default(),
         }))
     }
 }
@@ -589,6 +606,14 @@ mod shared {
         /// Tab events for [`Context::events`], from each tab's watcher.
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
         pub(crate) lifecycle: TabLifecycle,
+        /// The tab that opened each popup, by the popup's id, until it
+        /// closes. Never locked across an await.
+        pub(crate) openers: std::sync::Mutex<HashMap<String, TabId>>,
+        /// While popups are adopted: each tab attached since adoption last
+        /// looked, by target, with its id and session, so a tab that opens
+        /// a popup and closes before a scan still names it. Never locked
+        /// across an await.
+        pub(crate) attached: std::sync::Mutex<Option<Vec<(String, TabId, String)>>>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -1182,8 +1207,30 @@ impl Shared {
     }
 
     fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
+        self.openers_lock().remove(&tab.0);
         self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
         self.emit(tab, TabEventKind::Closed);
+    }
+
+    fn openers_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, TabId>> {
+        self.openers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tab whose page opened `tab`, if a page did.
+    fn opener(&self, tab: &TabId) -> Option<TabId> {
+        self.openers_lock().get(&tab.0).cloned()
+    }
+
+    /// The registered tab showing `target`, if any, with its session.
+    async fn tab_of_target(&self, target: &str) -> Option<(TabId, String)> {
+        self.tabs
+            .lock()
+            .await
+            .iter()
+            .find_map(|(id, slot)| match slot {
+                Slot::Live(t) if t.target == target => Some((TabId(id.clone()), t.session.clone())),
+                _ => None,
+            })
     }
 
     /// Whether tab `id` was closed by the browser; forgets it, so only the
@@ -1446,6 +1493,7 @@ impl Shared {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: std::mem::take(tab.refs.get_mut()),
                 log: tab.log.clone(),
@@ -2028,6 +2076,14 @@ impl Shared {
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
+        if let Some(attached) = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            attached.push((target.to_owned(), id.clone(), tab.session.clone()));
+        }
         self.call(&tab, "Page.enable", json!({})).await?;
         self.call(&tab, "Runtime.enable", json!({})).await?;
         // Title changes for the watcher, from every later document.
@@ -3266,8 +3322,165 @@ impl Shared {
     }
 }
 
-/// Opt-in discovery for the window's dedicated browser. Workspace contexts
-/// continue to expose only tabs opened through their API.
+/// How long adoption remembers a new popup until a scan decides on it
+/// ([`ChromiumContext::adopt_popups`]); the scan follows within
+/// milliseconds.
+const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
+
+/// The pause before [`ChromiumContext::adopt_popups`] scans again.
+const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
+
+/// How long adoption remembers a tab that was live, so a popup whose
+/// opener closed right after opening it still names that opener.
+const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
+
+/// A popup heard being made ([`Opens::created`]).
+type Created = (u64, String, String, Instant, Option<Option<TabId>>);
+
+/// What [`ChromiumContext::adopt_popups`] heard, in the order the browser
+/// sent it.
+#[derive(Default)]
+struct Opens {
+    /// The number of the next event heard.
+    next: u64,
+    /// Each `Page.windowOpen`: its number, the opener's session, and
+    /// whether a click or key allowed it.
+    opens: Vec<(u64, String, bool, Instant)>,
+    /// Each popup a page made: its number, its target, its opener's, when
+    /// it was heard, and its opener once decided (`Some(None)`: refused).
+    /// Kept until the scan's decision holds or the browser stops listing
+    /// it, since the browser may list it with no opener by then.
+    created: Vec<Created>,
+    /// Tabs seen live, by target: their id and session.
+    known: HashMap<String, (TabId, String, Instant)>,
+}
+
+impl Opens {
+    /// Takes in `e`; true when it made a popup, which a scan decides on.
+    fn hear(&mut self, e: &cdp::Event) -> bool {
+        self.next += 1;
+        match (e.method.as_str(), &e.session) {
+            ("Page.windowOpen", Some(session)) => {
+                let allowed = e.params["userGesture"] == true;
+                (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
+                false
+            }
+            ("Target.targetCreated", None) => {
+                let info = &e.params["targetInfo"];
+                if let (Some(target), Some(opener)) =
+                    (info["targetId"].as_str(), info["openerId"].as_str())
+                {
+                    (self.created).push((
+                        self.next,
+                        target.to_owned(),
+                        opener.to_owned(),
+                        Instant::now(),
+                        None,
+                    ));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes tab `id` live on `target` with `session`.
+    fn live(&mut self, target: &str, id: TabId, session: String) {
+        (self.known).insert(target.to_owned(), (id, session, Instant::now()));
+    }
+
+    /// Whether popup `target` was heard being made.
+    fn heard(&self, target: &str) -> bool {
+        (self.created.iter()).any(|(_, created, ..)| created == target)
+    }
+
+    /// Forgets popup `target` once its decision holds: adopted, or closed.
+    fn settle(&mut self, target: &str) {
+        self.created.retain(|(_, created, ..)| created != target);
+    }
+
+    /// The popups of `context` a `Target.getTargets` `reply` lists that are
+    /// not `seen`; `seen` keeps only targets still listed.
+    fn undecided(
+        &mut self,
+        reply: &Value,
+        context: &str,
+        seen: &mut HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let infos = reply["targetInfos"]
+            .as_array()
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut present = HashSet::new();
+        let mut popups = Vec::new();
+        for info in infos {
+            if info["browserContextId"].as_str() != Some(context) || info["subtype"].is_string() {
+                continue;
+            }
+            let target = str_field(info, "targetId")?;
+            // Once its opener closed, the browser names the opener's opener
+            // or none: a popup heard being made is one all the same.
+            let popup = info["openerId"].is_string() || self.heard(&target);
+            if popup && !seen.contains(&target) {
+                popups.push(target.clone());
+            }
+            present.insert(target);
+        }
+        seen.retain(|target| present.contains(target));
+        // One heard after this reply is listed by the next.
+        let now = Instant::now();
+        self.created.retain(|(_, target, _, at, _)| {
+            present.contains(target) || now.duration_since(*at) < POPUP_HEARD_FOR
+        });
+        Ok(popups)
+    }
+
+    /// Where `target` came among the popups heard; last when not heard.
+    fn order(&self, target: &str) -> u64 {
+        (self.created.iter())
+            .find(|(_, created, ..)| created == target)
+            .map_or(u64::MAX, |(n, ..)| *n)
+    }
+
+    /// The opener of popup `target` when a click or key allowed it. Chromium
+    /// sends a popup's `Page.windowOpen` on its opener's session before the
+    /// popup's `Target.targetCreated`, and one page's opens come in order,
+    /// so the popup takes its opener's last open before it. An open no
+    /// popup followed is never the last before a later popup's own. A popup
+    /// not heard (after a lag) or whose opener was never seen live is not
+    /// allowed. Asked again, as after a failed close, it answers the same.
+    fn allowed(&mut self, target: &str) -> Option<TabId> {
+        let i = (self.created.iter()).position(|(_, created, ..)| created == target)?;
+        if let Some(decided) = &self.created[i].4 {
+            return decided.clone();
+        }
+        let decided = self.pair(self.created[i].0, &self.created[i].2.clone());
+        self.created[i].4 = Some(decided.clone());
+        decided
+    }
+
+    /// The opener `opener` of a popup heard as event `n`, if the open
+    /// before it was allowed.
+    fn pair(&mut self, n: u64, opener: &str) -> Option<TabId> {
+        let (id, session, _) = self.known.get(opener)?.clone();
+        let (j, _) = (self.opens.iter().enumerate())
+            .filter(|(_, (m, from, _, _))| *from == session && *m < n)
+            .max_by_key(|(_, (m, _, _, _))| *m)?;
+        let (_, _, allowed, _) = self.opens.remove(j);
+        allowed.then_some(id)
+    }
+
+    fn forget_old(&mut self) {
+        let now = Instant::now();
+        let fresh = |at: &Instant, within| now.duration_since(*at) < within;
+        self.opens
+            .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
+        self.known
+            .retain(|_, (_, _, at)| fresh(at, OPENER_KNOWN_FOR));
+    }
+}
+
+/// Opt-in discovery for the window's dedicated browser, and the events
+/// [`ChromiumContext::adopt_popups`] reads.
 pub struct PageDiscovery {
     events: tokio::sync::broadcast::Receiver<cdp::Event>,
     seen: HashSet<String>,
@@ -3359,6 +3572,134 @@ impl ChromiumContext {
         })
     }
 
+    /// Makes a tab of each popup this context's pages open, until the
+    /// context goes ([`LaunchOptions::adopt_popups`]). Only adopts: closes
+    /// stay with the tab's own watcher, so it can run beside opens.
+    ///
+    /// `chrome-headless-shell` has no popup blocker, so the click rule is
+    /// kept here: Chromium reports each `window.open` or link to a new
+    /// window on the opener's session (`Page.windowOpen`) right before the
+    /// popup exists, saying whether a click or key allowed it. Blink takes
+    /// that allowance with the first popup, so one input opens at most one.
+    /// Every other popup is closed.
+    async fn adopt_popups(&self) -> Result<()> {
+        let mut discovery = self.discover_pages().await?;
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+        let context = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            let mut opens = Opens::default();
+            loop {
+                match discovery.events.recv().await {
+                    Ok(e) if opens.hear(&e) => {}
+                    Ok(_) => continue,
+                    // A missed popup is found by this scan.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+                let Some(shared) = context.upgrade() else {
+                    return;
+                };
+                // Dropped before the next wait, so the context can go.
+                let live = ChromiumContext(shared);
+                // A failed scan is made up by the next; a popup that may
+                // have come meanwhile, or failed to close, by another soon.
+                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut opens).await {
+                    tokio::time::sleep(POPUP_RESCAN_AFTER).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// One scan of [`ChromiumContext::adopt_popups`]. The discovery's
+    /// `seen` holds the popups already adopted or closed, so a closing one
+    /// stays gone. True when a popup may have come after the scan.
+    async fn adopt_new_popups(
+        &self,
+        discovery: &mut PageDiscovery,
+        opens: &mut Opens,
+    ) -> Result<bool> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let reply = self
+            .cdp
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        // The pipe sent each listed popup's events before this reply: take
+        // the ones still queued, or a popup made during the scan would be
+        // refused as not heard.
+        let mut again = false;
+        loop {
+            match discovery.events.try_recv() {
+                Ok(e) => again |= opens.hear(&e),
+                Err(TryRecvError::Lagged(_)) => again = true,
+                Err(_) => break,
+            }
+        }
+        let seen = &mut discovery.seen;
+        let mut popups = opens.undecided(&reply, &self.context, seen)?;
+        let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for (target, id, session) in attached {
+            opens.live(&target, id, session);
+        }
+        for (id, slot) in self.tabs.lock().await.iter() {
+            if let Slot::Live(t) = slot {
+                opens.live(&t.target, TabId(id.clone()), t.session.clone());
+            }
+        }
+        // In the order they were made: a popup's opener that is a popup
+        // itself is a tab before its own popup is decided.
+        popups.sort_by_key(|target| opens.order(target));
+        for target in popups {
+            if self.tab_of_target(&target).await.is_some() {
+                opens.settle(&target);
+                seen.insert(target);
+                continue;
+            }
+            let registered = match opens.allowed(&target) {
+                Some(opener) => match self.admit().await {
+                    Ok(admission) => {
+                        match self
+                            .register_target(target.clone(), admission, Some(opener))
+                            .await
+                        {
+                            Ok((id, tab)) => {
+                                opens.live(&target, id, tab.session.clone());
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            // Not allowed, no room for it, or gone already: no page stays
+            // unlisted. One whose close failed is tried again next scan.
+            let closed = registered
+                || (self.cdp)
+                    .call(None, "Target.closeTarget", json!({ "targetId": target }))
+                    .await
+                    .is_ok();
+            if closed {
+                opens.settle(&target);
+                seen.insert(target);
+            } else {
+                again = true;
+            }
+        }
+        opens.forget_old();
+        Ok(again)
+    }
+
     /// Run serially with open and close. A snapshot also recovers missed
     /// events. Attach to the real popup so its opener and POST data survive.
     pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
@@ -3385,7 +3726,7 @@ impl ChromiumContext {
             }
             let target = str_field(info, "targetId")?;
             if info["openerId"].is_string() && !discovery.seen.contains(&target) {
-                popups.push(target.clone());
+                popups.push((target.clone(), info["openerId"].as_str().map(str::to_owned)));
             }
             pages.insert(target);
         }
@@ -3404,9 +3745,16 @@ impl ChromiumContext {
             self.forget_gone(&mut registry, &id, &target);
         }
         drop(registry);
-        for target in popups {
+        for (target, opener) in popups {
+            let opener = match opener {
+                Some(opener) => self.tab_of_target(&opener).await.map(|(id, _)| id),
+                None => None,
+            };
             let admission = self.admit().await?;
-            if let Err(error) = self.register_target(target.clone(), admission).await {
+            if let Err(error) = self
+                .register_target(target.clone(), admission, opener)
+                .await
+            {
                 // A short-lived popup can already be gone. Still register
                 // any other popups from the same snapshot.
                 if self.live_targets().await?.contains_key(&target) {
@@ -3423,6 +3771,7 @@ impl ChromiumContext {
         &self,
         target_id: String,
         admission: Admission<'_>,
+        opener: Option<TabId>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
         let mut guard = TargetGuard {
@@ -3455,6 +3804,9 @@ impl ChromiumContext {
         // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
         registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        if let Some(opener) = opener {
+            self.openers_lock().insert(id.0.clone(), opener);
+        }
         self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
         self.emit(&id, TabEventKind::Opened);
         // Inside the registry lock, so no admission counts the tab twice.
@@ -3948,6 +4300,9 @@ impl Context for ChromiumContext {
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
+            if let Some(opener) = info.opener.clone() {
+                self.openers_lock().insert(id.0.clone(), opener);
+            }
             let parked = Parked {
                 info: TabInfo {
                     can_go_back: false,
@@ -3974,7 +4329,7 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        let (id, tab) = self.register_target(target_id, admission).await?;
+        let (id, tab) = self.register_target(target_id, admission, None).await?;
         let Some(url) = url else {
             return Ok(id);
         };
@@ -4021,6 +4376,7 @@ impl Context for ChromiumContext {
 
     /// An unloaded tab answers with what it showed when it was unloaded.
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        let opener = self.opener(tab);
         let tab = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Ok(t.clone()),
@@ -4029,7 +4385,7 @@ impl Context for ChromiumContext {
             .await?
         {
             Ok(t) => t,
-            Err(info) => return Ok(info),
+            Err(info) => return Ok(TabInfo { opener, ..info }),
         };
         // URL, title and history must all belong to the revision reported.
         for _ in 0..5 {
@@ -4043,6 +4399,7 @@ impl Context for ChromiumContext {
                     revision,
                     can_go_back: history.can_go_back(),
                     can_go_forward: history.can_go_forward(),
+                    opener,
                 });
             }
         }
@@ -4104,6 +4461,7 @@ impl Context for ChromiumContext {
                     revision,
                     can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
                     can_go_forward: history.as_ref().is_some_and(|h| h.can_go_forward()),
+                    opener: None,
                 },
             ));
         }
@@ -4113,6 +4471,9 @@ impl Context for ChromiumContext {
                 Err(EngineError::UnknownTab(_)) => {}
                 Err(e) => return Err(e),
             }
+        }
+        for (id, info) in &mut tabs {
+            info.opener = self.opener(id);
         }
         tabs.sort_by_key(|(id, _)| tab_number(&id.0));
         Ok(tabs)
@@ -6923,6 +7284,7 @@ mod tests {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),
@@ -6976,6 +7338,168 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// #534: each popup takes the allowance of its own open and names
+    /// its own opener, as the pinned Chromium sends them.
+    #[test]
+    fn a_popup_pairs_with_its_own_open() {
+        let event = |session: Option<&str>, method: &str, params: Value| cdp::Event {
+            session: session.map(str::to_owned),
+            method: method.into(),
+            params,
+        };
+        let open = |session: &str, allowed: bool| {
+            event(
+                Some(session),
+                "Page.windowOpen",
+                json!({ "userGesture": allowed }),
+            )
+        };
+        let created = |target: &str, opener: &str| {
+            event(
+                None,
+                "Target.targetCreated",
+                json!({ "targetInfo": { "targetId": target, "openerId": opener } }),
+            )
+        };
+        let tab = |id: &str| Some(TabId(id.into()));
+        let mut opens = Opens::default();
+        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.live("page-b", TabId("t2".into()), "b".into());
+
+        // One click, two window.open calls: the second gets nothing.
+        opens.hear(&open("a", true));
+        opens.hear(&created("one", "page-a"));
+        opens.hear(&open("a", false));
+        opens.hear(&created("two", "page-a"));
+        assert_eq!(opens.allowed("two"), None);
+        assert_eq!(opens.allowed("one"), tab("t1"));
+
+        // A page's own open in one tab while a click opens in another.
+        opens.hear(&open("b", false));
+        opens.hear(&open("a", true));
+        opens.hear(&created("background", "page-b"));
+        opens.hear(&created("clicked", "page-a"));
+        assert_eq!(opens.allowed("background"), None);
+        assert_eq!(opens.allowed("clicked"), tab("t1"));
+
+        // Opens no popup followed allow nothing later.
+        opens.hear(&open("a", true));
+        opens.hear(&open("a", false));
+        opens.hear(&created("late", "page-a"));
+        assert_eq!(opens.allowed("late"), None);
+        opens.hear(&open("a", false));
+        opens.hear(&open("a", true));
+        opens.hear(&created("after", "page-a"));
+        assert_eq!(opens.allowed("after"), tab("t1"));
+
+        // A popup that opened a tab and closed still names it, though the
+        // browser now names its opener's opener.
+        opens.hear(&open("a", true));
+        opens.hear(&created("step", "page-a"));
+        assert_eq!(opens.allowed("step"), tab("t1"));
+        opens.live("step", TabId("t3".into()), "s".into());
+        opens.hear(&open("s", true));
+        opens.hear(&created("next", "step"));
+        assert_eq!(opens.allowed("next"), tab("t3"));
+
+        assert_eq!(opens.allowed("unheard"), None, "a popup after a lag");
+        opens.hear(&open("x", true));
+        opens.hear(&created("stranger", "never-live"));
+        assert_eq!(opens.allowed("stranger"), None, "an opener never seen");
+    }
+
+    /// #534: a popup whose opener closed is still one, though the browser
+    /// no longer names an opener for it.
+    #[test]
+    fn a_popup_whose_opener_closed_is_still_one() {
+        let mut opens = Opens::default();
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "report", "openerId": "launcher" } }),
+        });
+        let page = |target: &str, opener: Option<&str>| {
+            let mut info = json!({ "targetId": target, "browserContextId": "c", "type": "page" });
+            if let Some(opener) = opener {
+                info["openerId"] = opener.into();
+            }
+            info
+        };
+        let reply = json!({ "targetInfos": [
+            page("tab", None),
+            page("report", None),
+            page("listed", Some("tab")),
+            page("other", Some("tab")).as_object().cloned().map(|mut o| {
+                o.insert("browserContextId".into(), "d".into());
+                Value::Object(o)
+            }).unwrap(),
+        ] });
+        let mut seen = HashSet::from(["gone".to_owned(), "listed".to_owned()]);
+        let popups = opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert_eq!(popups, ["report"]);
+        assert_eq!(seen, HashSet::from(["listed".to_owned()]));
+
+        // Heard long ago, still listed, still undecided: still a popup.
+        opens.created[0].3 -= POPUP_HEARD_FOR * 2;
+        opens.forget_old();
+        let popups = opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert_eq!(popups, ["report"]);
+        // Its decision holds when asked again, as after a failed close.
+        assert_eq!(opens.allowed("report"), None);
+        assert_eq!(opens.allowed("report"), None);
+        opens.settle("report");
+        assert!(!opens.heard("report"));
+        // Once the browser no longer lists it, an old one goes.
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "brief", "openerId": "launcher" } }),
+        });
+        opens.created[0].3 -= POPUP_HEARD_FOR * 2;
+        opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert!(!opens.heard("brief"));
+    }
+
+    /// #534: a tab is known to adoption from its attach on, so one that
+    /// opens a popup and closes before any scan still names it.
+    #[tokio::test]
+    async fn an_attached_tab_is_known_to_adoption_at_once() {
+        let (_chromium, context) = capped_context(4).await;
+        *context.attached.lock().unwrap() = Some(Vec::new());
+        let tab = context.open_tab(None).await.unwrap();
+        let target = match &context.tabs.lock().await[&tab.0] {
+            Slot::Live(t) => t.target.clone(),
+            Slot::Unloaded(_) => panic!("just opened"),
+        };
+        let attached = context.attached.lock().unwrap().clone().unwrap();
+        let known: Vec<_> = attached
+            .iter()
+            .map(|(t, id, _)| (t.clone(), id.clone()))
+            .collect();
+        assert_eq!(known, [(target, tab)]);
+    }
+
+    /// #534: a popup still names its opener in the next browser.
+    #[tokio::test]
+    async fn a_carried_popup_keeps_its_opener() {
+        let (first, context) = capped_context(4).await;
+        let opener = context.open_tab(None).await.unwrap();
+        let popup = context.open_tab(None).await.unwrap();
+        context
+            .openers_lock()
+            .insert(popup.0.clone(), opener.clone());
+        let carried = context.carry().await.unwrap();
+        drop((context, first));
+
+        let (_next, adopting) = capped_context(4).await;
+        adopting.adopt_unloaded(carried).await.unwrap();
+        let openers: Vec<_> = (adopting.list_tabs().await.unwrap())
+            .into_iter()
+            .map(|(id, info)| (id, info.opener))
+            .collect();
+        assert_eq!(openers, [(opener.clone(), None), (popup, Some(opener))]);
     }
 
     /// #25: every kind of cookie a context holds comes back as it was in a
@@ -7514,6 +8038,7 @@ mod tests {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),
