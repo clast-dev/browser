@@ -7,6 +7,7 @@
 //! [`ServerMessage::Response`] per request id, until an [`Op::Subscribe`]
 //! turns the connection into an event stream. The SDK is the only intended
 //! client; nothing in here exposes the engine's own protocol (no raw CDP).
+//! See [`v4`] for the opt-in multiplexed wire format.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod settings;
 mod site_brief;
+pub mod v4;
 pub use site_brief::*;
 
 /// Bumped on any incompatible change to the messages below. Version 3 adds
