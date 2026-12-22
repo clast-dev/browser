@@ -1549,7 +1549,7 @@ impl Session {
                 ))]
             }
             "fill_login" => {
-                let filled = c.fill_login(&tab, arg("ref")).await;
+                let filled = c.signin().fill_login(&tab, arg("ref")).await;
                 main.capture(c);
                 let filled = filled.map_err(login_fill_error)?;
                 vec![text_item(format!(
@@ -1944,7 +1944,10 @@ impl Session {
                 // The project is where the harness started this server, as
                 // for a join.
                 let project = Client::working_project();
-                let done = c.request_site_signin(site, project.as_deref()).await;
+                let done = c
+                    .signin()
+                    .request_site_signin(site, project.as_deref())
+                    .await;
                 main.capture(c);
                 let signin = done.map_err(site_signin_error)?;
                 vec![text_item(describe_site_signin(site, &signin))]

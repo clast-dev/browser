@@ -101,7 +101,7 @@ impl Env {
 
     async fn approvals(&self) -> Vec<clast_browser_sdk::SigninEntry> {
         let mut owner = self.client(&self.owner).await;
-        owner.list_site_signins().await.unwrap()
+        owner.signin().list_site_signins().await.unwrap()
     }
 }
 
@@ -164,7 +164,7 @@ type Filled = JoinHandle<(Client, clast_browser_sdk::Result<LoginFill>)>;
 fn fill(mut client: Client, tab: &Tab, field: &str) -> Filled {
     let (tab, field) = (tab.clone(), field.to_owned());
     tokio::spawn(async move {
-        let filled = client.fill_login(&tab, &field).await;
+        let filled = client.signin().fill_login(&tab, &field).await;
         (client, filled)
     })
 }
@@ -322,7 +322,11 @@ async fn a_first_fill_asks_and_a_this_time_approval_covers_the_next() {
     assert_eq!(env.logins.filled(), [("ada".into(), ADA.into())]);
 
     // The approval covers the next fill of this grant and site.
-    let again = client.fill_login(&agent.tab, &agent.field).await.unwrap();
+    let again = client
+        .signin()
+        .fill_login(&agent.tab, &agent.field)
+        .await
+        .unwrap();
     assert_eq!(again.username, "ada");
     assert!(quiet(&mut window.profile).await);
     assert_eq!(env.logins.filled().len(), 2);
@@ -354,7 +358,11 @@ async fn a_site_approval_covers_its_grant_only_and_a_project_approval_its_projec
 
     // The first grant keeps its approval.
     let mut client = first.client;
-    client.fill_login(&first.tab, &first.field).await.unwrap();
+    client
+        .signin()
+        .fill_login(&first.tab, &first.field)
+        .await
+        .unwrap();
     assert!(quiet(&mut window.profile).await);
 
     // A project's approval covers every grant reporting that project, and
@@ -367,7 +375,11 @@ async fn a_site_approval_covers_its_grant_only_and_a_project_approval_its_projec
         .join(&env, "Two", Some("/work/app"), JoinScope::ThisTime)
         .await;
     let mut two_client = two.client;
-    two_client.fill_login(&two.tab, &two.field).await.unwrap();
+    two_client
+        .signin()
+        .fill_login(&two.tab, &two.field)
+        .await
+        .unwrap();
     assert!(quiet(&mut window.profile).await);
     let elsewhere = window
         .join(&env, "Other", Some("/work/other"), JoinScope::ThisTime)
@@ -432,7 +444,11 @@ async fn several_saved_logins_ask_once_and_then_the_site_approval_remembers_the_
     assert_eq!(env.logins.filled(), [("grace".into(), GRACE.into())]);
 
     // The site approval remembers the pick: no prompt, the same login.
-    let again = client.fill_login(&agent.tab, &agent.field).await.unwrap();
+    let again = client
+        .signin()
+        .fill_login(&agent.tab, &agent.field)
+        .await
+        .unwrap();
     assert_eq!(again.username, "grace");
     assert!(quiet(&mut window.profile).await);
     assert_eq!(env.logins.filled()[1], ("grace".into(), GRACE.into()));
@@ -479,6 +495,7 @@ async fn an_identifier_first_sign_in_fills_the_same_login_on_both_steps_and_asks
     to_password_page(&env, &mut agent, "password").await;
     let second = agent
         .client
+        .signin()
         .fill_login(&agent.tab, &agent.field)
         .await
         .unwrap();
@@ -549,6 +566,7 @@ async fn a_project_approval_remembers_the_pick_per_site() {
     let (mut agent, _) = allowed(&mut window, agent, SigninScope::Project, Some("grace")).await;
     let again = agent
         .client
+        .signin()
         .fill_login(&agent.tab, &agent.field)
         .await
         .unwrap();
@@ -568,17 +586,25 @@ async fn nothing_is_filled_without_a_saved_login_or_into_another_kind_of_field()
         .await
         .unwrap();
     agent.field = field_ref(&mut agent.client, &agent.tab).await;
-    let refused = agent.client.fill_login(&agent.tab, &agent.field).await;
+    let refused = agent
+        .client
+        .signin()
+        .fill_login(&agent.tab, &agent.field)
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::NoSavedLogin));
 
     agent.client.navigate(&agent.tab, PAGE).await.unwrap();
     agent.field = field_ref(&mut agent.client, &agent.tab).await;
     env.logins.set_password_field(false);
-    let refused = agent.client.fill_login(&agent.tab, &agent.field).await;
+    let refused = agent
+        .client
+        .signin()
+        .fill_login(&agent.tab, &agent.field)
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
     env.logins.set_password_field(true);
 
-    let refused = agent.client.fill_login(&agent.tab, "e999").await;
+    let refused = agent.client.signin().fill_login(&agent.tab, "e999").await;
     assert_eq!(code(refused), Some(ErrorCode::StaleRef));
     assert!(quiet(&mut window.profile).await);
     assert!(env.logins.filled().is_empty());
@@ -592,12 +618,16 @@ async fn only_a_grant_in_a_profile_window_fills_and_only_the_profile_host_answer
 
     // A workspace token handed out by hand, and the window's host.
     let mut by_hand = env.client(&window.grant.token).await;
-    let refused = by_hand.fill_login(&agent.tab, &agent.field).await;
+    let refused = by_hand.signin().fill_login(&agent.tab, &agent.field).await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
-    let refused = window.host.fill_login(&agent.tab, &agent.field).await;
+    let refused = window
+        .host
+        .signin()
+        .fill_login(&agent.tab, &agent.field)
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
     let mut owner = env.client(&env.owner).await;
-    let refused = owner.fill_login(&agent.tab, &agent.field).await;
+    let refused = owner.signin().fill_login(&agent.tab, &agent.field).await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
 
     // A window that is not the profile's.
@@ -624,7 +654,7 @@ async fn only_a_grant_in_a_profile_window_fills_and_only_the_profile_host_answer
     let mut plain = env.client(&joined.token).await;
     let tab = plain.open_tab(Some(PAGE)).await.unwrap();
     let field = field_ref(&mut plain, &tab).await;
-    let refused = plain.fill_login(&tab, &field).await;
+    let refused = plain.signin().fill_login(&tab, &field).await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
     assert!(env.logins.filled().is_empty());
 
@@ -749,7 +779,11 @@ async fn a_page_that_navigates_or_swaps_its_field_while_the_prompt_is_open_is_no
     // the bind and the fill through the engine's own seam.
     let field = field_ref(&mut other, &agent.tab).await;
     let mut client = client;
-    client.fill_login(&agent.tab, &field).await.unwrap();
+    client
+        .signin()
+        .fill_login(&agent.tab, &field)
+        .await
+        .unwrap();
     assert_eq!(env.logins.filled().len(), 1);
     drop(window.profile);
     drop(client);
@@ -806,7 +840,7 @@ async fn a_revoked_grant_or_approval_while_the_prompt_is_open_fills_nothing() {
     let ask = asked(&mut window.profile).await;
     assert_eq!(ask.approved, Some(SigninScope::Site));
     let mut owner = env.client(&env.owner).await;
-    owner.revoke_site_signin(&approval).await.unwrap();
+    owner.signin().revoke_site_signin(&approval).await.unwrap();
     window
         .profile
         .allow_login_fill(ask.request, SigninScope::Site, Some("grace"))
@@ -827,7 +861,7 @@ async fn a_revoked_approval_asks_again_and_a_revoked_grant_takes_its_approvals()
     let approval = env.approvals().await.remove(0).approval;
 
     let mut owner = env.client(&env.owner).await;
-    owner.revoke_site_signin(&approval).await.unwrap();
+    owner.signin().revoke_site_signin(&approval).await.unwrap();
     assert!(env.approvals().await.is_empty());
     let (agent, _) = allowed(&mut window, agent, SigninScope::Site, None).await;
     assert_eq!(env.approvals().await.len(), 1);
@@ -868,7 +902,7 @@ async fn this_time_ends_once_no_connection_held_the_grant_for_the_idle_limit() {
     let mut again = env.client(&token).await;
     let filling = {
         let (tab, field) = (tab.clone(), field.clone());
-        tokio::spawn(async move { again.fill_login(&tab, &field).await })
+        tokio::spawn(async move { again.signin().fill_login(&tab, &field).await })
     };
     let ask = asked(&mut window.profile).await;
     assert_eq!(ask.approved, None);
@@ -909,6 +943,7 @@ async fn the_password_appears_in_no_reply_event_snapshot_journal_or_listing() {
     to_password_page(&env, &mut agent, "password").await;
     let filled = agent
         .client
+        .signin()
         .fill_login(&agent.tab, &agent.field)
         .await
         .unwrap();
@@ -1017,7 +1052,12 @@ async fn a_project_approval_covers_another_site_and_lists_no_site() {
         .await
         .unwrap();
     let field = field_ref(&mut agent2.client, &agent2.tab).await;
-    let filled = agent2.client.fill_login(&agent2.tab, &field).await.unwrap();
+    let filled = agent2
+        .client
+        .signin()
+        .fill_login(&agent2.tab, &field)
+        .await
+        .unwrap();
     assert_eq!((&*filled.site, &*filled.username), ("other.test", "bob"));
     assert!(quiet(&mut window.profile).await);
     agent = agent2;

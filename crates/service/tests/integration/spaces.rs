@@ -950,7 +950,7 @@ async fn sign_in(
             }
         }
     };
-    let (signin, allowed) = tokio::join!(agent.request_site_signin("a.test", None), allow);
+    let (signin, allowed) = tokio::join!(agent.signin().request_site_signin("a.test", None), allow);
     allowed.unwrap();
     signin.unwrap()
 }
@@ -981,8 +981,12 @@ async fn sent(stores: &Stores, store: &str, url: &str, loads: usize) -> Vec<Stri
 
 async fn revoke_all(daemon: &Daemon) {
     let mut owner = daemon.client(&daemon.owner).await;
-    for approval in owner.list_site_signins().await.unwrap() {
-        owner.revoke_site_signin(&approval.approval).await.unwrap();
+    for approval in owner.signin().list_site_signins().await.unwrap() {
+        owner
+            .signin()
+            .revoke_site_signin(&approval.approval)
+            .await
+            .unwrap();
     }
 }
 
@@ -1155,7 +1159,8 @@ async fn a_copy_that_never_ran_leaves_the_spaces_own_cookie() {
     stores.lock().unwrap().get_mut(&store).unwrap().cookies = sid();
 
     let mut asking = daemon.client(&joined.token).await;
-    let asked = tokio::spawn(async move { asking.request_site_signin("a.test", None).await });
+    let asked =
+        tokio::spawn(async move { asking.signin().request_site_signin("a.test", None).await });
     let request = loop {
         if let Some(Event::SiteSigninRequested { request, .. }) = profile.next().await.unwrap() {
             break request;
@@ -1193,6 +1198,6 @@ async fn a_window_takes_no_site_sign_in_whatever_its_host_declares() {
         .unwrap();
     let window = daemon.window(true).await;
     let mut agent = daemon.client(&window.token).await;
-    let refused = agent.request_site_signin("a.test", None).await;
+    let refused = agent.signin().request_site_signin("a.test", None).await;
     assert_eq!(code(refused), ErrorCode::Unsupported);
 }

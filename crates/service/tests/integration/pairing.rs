@@ -1004,9 +1004,16 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
     let listed = feature.list_tabs().await.unwrap();
     assert!(listed.iter().all(|t| t.url != elsewhere));
     assert_eq!(code(feature.snapshot(&third).await), ErrorCode::UnknownTab);
-    let signin = feature.request_site_signin("example.com", None).await;
+    let signin = feature
+        .signin()
+        .request_site_signin("example.com", None)
+        .await;
     assert_eq!(code(signin), ErrorCode::Forbidden);
-    let fill = feature.fill_login(&agents_tab, "e1").await.unwrap_err();
+    let fill = feature
+        .signin()
+        .fill_login(&agents_tab, "e1")
+        .await
+        .unwrap_err();
     assert!(
         fill.to_string()
             .contains("only an agent joined by the person's approval"),
@@ -1084,7 +1091,7 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
         );
         assert_eq!(app.list_tabs().await.unwrap()[0].tab, tab);
         assert_eq!(
-            code(app.request_site_signin("fixture.test", None).await),
+            code(app.signin().request_site_signin("fixture.test", None).await),
             ErrorCode::Forbidden
         );
         app.clip_frame(session, &tab, "e1").await.unwrap();

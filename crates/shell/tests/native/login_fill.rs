@@ -326,7 +326,7 @@ fn start_fill(runtime: &tokio::runtime::Handle, env: &Env, token: &str, field: &
     );
     runtime.spawn(async move {
         let mut agent = Client::connect(&socket, &token).await?;
-        agent.fill_login(&tab, &field).await
+        agent.signin().fill_login(&tab, &field).await
     })
 }
 

@@ -57,7 +57,7 @@ raw-window-handle = "=0.6.2"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 clast-browser-engine = { workspace = true, features = ["fake"] }
-clast-browser-sdk = { workspace = true, features = ["inspect"] }
+clast-browser-sdk = { workspace = true, features = ["inspect", "signin"] }
 clast-browser-service.workspace = true
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSGraphicsContext", "NSRunningApplication", "NSScreen", "NSWorkspace", "libc"] }
