@@ -138,6 +138,8 @@ struct Page {
     unfinished: bool,
     /// The page's clicks are swallowed, as a release outside it needs.
     swallowing: bool,
+    /// The browsing context whose page opened this tab, for a popup.
+    opener: Option<String>,
 }
 
 #[derive(Default)]
@@ -429,6 +431,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                     Page {
                         url: p["url"].as_str().unwrap_or("about:blank").to_owned(),
                         revision: 1,
+                        opener: p["originalOpener"].as_str().map(str::to_owned),
                         ..Page::default()
                     },
                 );
@@ -770,6 +773,18 @@ impl FirefoxContext {
             .collect()
     }
 
+    /// The tab whose page opened `tab`, while this context still lists it.
+    /// A closed opener keeps its name; one closed by a client has none.
+    pub fn opener(&self, tab: &TabId) -> Option<TabId> {
+        let context = self.context(tab).ok()?;
+        let opener = lock(&self.tabs).0.get(&context)?.opener.clone()?;
+        lock(&self.opened)
+            .0
+            .iter()
+            .find(|(_, c)| *c == opener)
+            .map(|(id, _)| id.clone())
+    }
+
     /// Resolves once a [`Status`] changed.
     pub async fn changed(&self) {
         self.changes.notified().await;
@@ -1056,7 +1071,7 @@ impl Context for FirefoxContext {
             revision,
             can_go_back: false,
             can_go_forward: false,
-            opener: None,
+            opener: self.opener(tab),
         })
     }
 

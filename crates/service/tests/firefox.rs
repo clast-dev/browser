@@ -713,6 +713,10 @@ async fn a_popup_a_page_opens_is_a_tab_the_agent_can_use() {
     .await
     .expect("the popup is listed with its URL");
     assert_eq!(tabs.len(), 2, "{tabs:?}");
+    for tab in &tabs {
+        let expected = (tab.tab == popup).then_some(&opener);
+        assert_eq!(tab.opener.as_ref(), expected, "{tabs:?}");
+    }
     let page = ws.snapshot(&popup).await.unwrap();
     assert!(page.content.text.contains("Inside popup"), "{page:?}");
 
@@ -720,6 +724,39 @@ async fn a_popup_a_page_opens_is_a_tab_the_agent_can_use() {
     let tabs = ws.list_tabs().await.unwrap();
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0].tab, opener);
+}
+
+/// #534: a `target="_blank"` link opens a listed tab that names its opener,
+/// with `noopener` too, as in Chromium and WebKit.
+#[tokio::test]
+async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-link.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    for (link, url, count) in [
+        ("Open in a new tab", "popup-target.html", 2),
+        ("Open without opener", "popup-target.html?noopener", 3),
+    ] {
+        ws.click(&opener, &ref_of(&page.content.text, link))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let tabs = loop {
+            let tabs = ws.list_tabs().await.unwrap();
+            if tabs.iter().any(|t| t.url.ends_with(url)) || Instant::now() >= deadline {
+                break tabs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(tabs.len(), count, "{link}: {tabs:?}");
+        let popup = tabs.iter().find(|t| t.url.ends_with(url)).unwrap();
+        assert_eq!(popup.opener.as_ref(), Some(&opener), "{link}: {popup:?}");
+        assert_eq!(tabs[0].opener, None, "{tabs:?}");
+    }
 }
 
 /// A page that hangs its own thread cannot hide a popup it opened: the host

@@ -592,6 +592,14 @@ impl Session {
             if self.tabs.values().any(|tab| tab.page == page) {
                 continue;
             }
+            // Listed in the order they opened, so an opener that is a popup
+            // itself already has its name.
+            let opener = self.context.opener(&page).and_then(|opener| {
+                self.tabs
+                    .iter()
+                    .find(|(_, tab)| tab.page == opener)
+                    .map(|(name, _)| name.clone())
+            });
             self.popups += 1;
             let name = format!("p{}", self.popups);
             let tab = Tab {
@@ -602,7 +610,7 @@ impl Session {
             };
             self.tabs.insert(name.clone(), tab);
             self.sender
-                .event(&name, HostEvent::Opened { opener: None })
+                .event(&name, HostEvent::Opened { opener })
                 .await?;
         }
         // A new tab is read as it loads, each time within its own bound: a
