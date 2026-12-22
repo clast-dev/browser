@@ -198,6 +198,7 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
         target: Target::Selector(selector.into()),
     };
     let report = c
+        .automation()
         .workflow_with_secrets(
             &tab,
             [
@@ -228,7 +229,10 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
 
     // Typed key by key into a field the page sends on every key: its starts
     // are hidden from the fourth letter on.
-    c.workflow(&tab, [click("#rated")]).await.unwrap();
+    c.automation()
+        .workflow(&tab, [click("#rated")])
+        .await
+        .unwrap();
     for key in ["q", "z", "x", "j", "k", "v"] {
         c.press(&tab, None, key).await.unwrap();
     }
@@ -253,7 +257,7 @@ async fn typed_passwords_and_workflow_secrets_never_show() {
     // The form leaves the page, and the POST is answered with a redirect:
     // its body stays readable, under the same id as the page that came.
     let submit = [click("form button")];
-    c.workflow(&tab, submit).await.unwrap();
+    c.automation().workflow(&tab, submit).await.unwrap();
     let form = details(c, &tab, "/api/form").await;
     let posted = &form.steps[0];
     assert_eq!((posted.method.as_str(), posted.status), ("POST", Some(303)));

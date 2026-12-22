@@ -1241,7 +1241,7 @@ content.y) / scale)` with `origin: content`. Pass the id as `pointer`'s
 
 ## Workflows
 
-A workflow (SDK: `Client::workflow`) runs ordered steps on one tab in one
+A workflow (SDK: `Client::automation().workflow`, feature `automation`) runs ordered steps on one tab in one
 request and stops at the first that fails, unless that step has
 `"optional": true`:
 
@@ -1266,7 +1266,7 @@ request and stops at the first that fails, unless that step has
   focused element.
 - `type`, `fill` and `paste` send `"secret": name` in place of `"text"` to
   type a value from the workflow's `secrets` (SDK:
-  `Client::workflow_with_secrets`, MCP: the `secrets` argument; at most 16,
+  `Client::automation().workflow_with_secrets`, MCP: the `secrets` argument; at most 16,
   each 1 to 4096 bytes). A step naming a secret the workflow lacks is a
   `bad_request` before any step runs. Once a workflow has secrets, the
   service replaces each value with `[secret]` in its reply (errors, extracted
@@ -1329,7 +1329,7 @@ ran (`not_executed`), skipped optional steps, extracted text, the tab's final
 URL and title, and handles to
 a snapshot and a viewport screenshot taken after the last step that ran
 (within 10 s, so a hung page does not hold the reply). The client fetches
-them (`Client::evidence`, MCP `evidence`) only if it wants them. Handles
+them (`Client::automation().evidence`, MCP `evidence`) only if it wants them. Handles
 belong to the workspace: another workspace's fetch answers
 `unknown_evidence`, as does any handle after the workspace's browser context
 was replaced (idle exit or crash). Each workspace keeps its newest 16 items,
@@ -1339,7 +1339,7 @@ at most 32 MiB in all.
 
 An owner picks a passing part of a recorded run and saves it as a workflow
 that replays without an agent, so repeated checks cost no model calls
-(SDK: `Client::journal_save` and `Client::run_saved`, both with the owner
+(SDK: `Client::automation().journal_save` and `run_saved`, feature `automation`, both with the owner
 token, as a saved file holds another session's URLs and actions; a workspace
 token is `forbidden`):
 
@@ -1428,7 +1428,7 @@ hold: typed values and select options stay `{value_N}` variables, and
   (`--var secret_N=VALUE`) behave as a workflow's secrets do. Nothing in the
   file is rewritten, and a run follows the same holds and takeover rules as a
   workflow. The owner reads a replay's evidence with `Op::Evidence` naming its
-  `session` (SDK: `Client::session_evidence`); `run` prints a failed run's
+  `session` (SDK: `Client::automation().session_evidence`); `run` prints a failed run's
   snapshot that way, as untrusted page text. A repeated key in a saved file is refused, and so is a `workflows`
   directory that is a symlink or not the service user's own. MCP exposes it
   as `run_saved` (`name`, `vars`, `secrets`, optional `tab`), owner only: it
@@ -1454,7 +1454,7 @@ hold: typed values and select options stay `{value_N}` variables, and
 A change can carry an action id the client picks, so a lost reply does not
 leave it guessing whether the change ran. The request's `action` field holds
 it (SDK: `Client::set_action(new_action_id())` before the call); `receipt`
-(SDK: `Client::receipt`) looks it up from any connection of the workspace.
+(SDK: `Client::automation().receipt`, feature `automation`) looks it up from any connection of the workspace.
 Changes are the ops that need a lease (navigate, history moves, stop, click,
 type, press, fill, select, paste, upload, pointer, keys, dialog answers,
 pick start and cancel), plus `open_tab` and `workflow`. Any other op with an

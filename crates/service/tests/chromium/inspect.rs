@@ -143,7 +143,7 @@ async fn an_element_shows_its_html_and_selectors_a_workflow_takes() {
     let click = Step::Click {
         target: Target::Selector(selector.clone()),
     };
-    let report = c.workflow(&tab, [click]).await.unwrap();
+    let report = c.automation().workflow(&tab, [click]).await.unwrap();
     assert_eq!(report.failed, None);
 
     let none = Target::Selector("video".into());
@@ -201,6 +201,7 @@ async fn no_credential_of_the_page_shows() {
     for text in [Text::Secret("s".into()), Text::Plain(PASSWORD.into())] {
         // The page mirrors the field into an attribute and a text.
         let report = c
+            .automation()
             .workflow_with_secrets(
                 &tab,
                 [fill("[name=word]", text)],

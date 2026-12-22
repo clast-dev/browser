@@ -51,9 +51,21 @@ async fn a_saved_run_replays_from_the_shell_and_a_failed_step_exits_nonzero() {
         {"step": "assert", "text": "Fake"}
     ]))
     .unwrap();
-    assert!(agent.workflow(&tab, steps).await.unwrap().failed.is_none());
+    assert!(
+        agent
+            .automation()
+            .workflow(&tab, steps)
+            .await
+            .unwrap()
+            .failed
+            .is_none()
+    );
     service.flush_journal().await;
-    let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+    let (events, _) = owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await
+        .unwrap();
     let id = &events.last().unwrap().id;
 
     let (code, out, err) = run(

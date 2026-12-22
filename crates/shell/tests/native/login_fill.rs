@@ -371,10 +371,14 @@ async fn journal_text(runtime: &tokio::runtime::Handle, env: &Env) -> String {
         .spawn(async move {
             let mut owner = endpoint.journal().await.unwrap();
             let mut text = String::new();
-            for day in owner.journal_list().await.unwrap() {
+            for day in owner.automation().journal_list().await.unwrap() {
                 let mut cursor = None;
                 loop {
-                    let (events, next) = owner.journal_show(&day.session, cursor).await.unwrap();
+                    let (events, next) = owner
+                        .automation()
+                        .journal_show(&day.session, cursor)
+                        .await
+                        .unwrap();
                     text.push_str(&format!("{events:?}"));
                     if next.is_none() {
                         break;

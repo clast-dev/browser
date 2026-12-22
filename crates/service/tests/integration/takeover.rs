@@ -113,7 +113,11 @@ async fn a_takeover_blocks_other_clients_mutations_but_not_reads() {
         json!({ "step": "type", "ref": "e1", "text": "hi" }),
         json!({ "step": "assert", "text": "Fake" }),
     ] {
-        let report = agent.workflow(&tab, steps(json!([step]))).await.unwrap();
+        let report = agent
+            .automation()
+            .workflow(&tab, steps(json!([step])))
+            .await
+            .unwrap();
         assert_eq!(report.passed, 0);
         let failed = report.failed.expect("the workflow stopped");
         assert_eq!(failed.step, 1);
@@ -154,7 +158,7 @@ async fn a_running_workflow_stops_at_its_next_step_and_names_it() {
                 { "step": "wait", "text": "never shown", "timeout_ms": 10000 },
                 { "step": "navigate", "url": "http://fixture.test/b" },
             ]));
-            agent.workflow(&tab, steps).await.unwrap()
+            agent.automation().workflow(&tab, steps).await.unwrap()
         }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -197,7 +201,7 @@ async fn a_hand_back_frees_the_tab_and_stales_earlier_refs() {
     person.hand_back(&tab).await.unwrap();
 
     let stale = steps(json!([{ "step": "assert", "visible": { "ref": "e1" } }]));
-    let report = agent.workflow(&tab, stale).await.unwrap();
+    let report = agent.automation().workflow(&tab, stale).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::StaleRef);
     let fresh = agent.snapshot(&tab).await.unwrap();
     assert!(
@@ -284,7 +288,7 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
                 "close" => agent.close_tab(&tab).await,
                 _ => {
                     let go = json!([{ "step": "navigate", "url": "http://fixture.test/b" }]);
-                    let report = agent.workflow(&tab, steps(go)).await.unwrap();
+                    let report = agent.automation().workflow(&tab, steps(go)).await.unwrap();
                     let failed = report.failed.expect("the workflow stopped");
                     assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
                     return tab;
@@ -300,7 +304,14 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
                 },
                 |()| panic!("{change} ran on a taken-over tab"),
             );
-            assert!(agent.receipt(change).await.unwrap().before_dispatch);
+            assert!(
+                agent
+                    .automation()
+                    .receipt(change)
+                    .await
+                    .unwrap()
+                    .before_dispatch
+            );
             tab
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -356,7 +367,7 @@ async fn a_takeover_that_ended_during_a_step_still_stops_the_workflow() {
             let steps = steps(json!([
                 { "step": "wait", "text": "never shown", "timeout_ms": 10000 },
             ]));
-            agent.workflow(&tab, steps).await.unwrap()
+            agent.automation().workflow(&tab, steps).await.unwrap()
         }
     });
     // Take and hand back until the workflow ends, so one cycle surely falls

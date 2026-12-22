@@ -2633,6 +2633,7 @@ async fn site_brief_uses_secrets_from_open_tabs_outside_the_sample_until_they_cl
         .await
         .unwrap();
     let report = sdk
+        .automation()
         .workflow_with_secrets(
             &oldest,
             serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
@@ -2699,6 +2700,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
         .unwrap();
     host.take_over(&shared).await.unwrap();
     let report = host
+        .automation()
         .workflow_with_secrets(
             &shared,
             serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
@@ -2713,6 +2715,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
     host.hand_back(&shared).await.unwrap();
 
     let report = sdk
+        .automation()
         .workflow_with_secrets(
             &shared,
             serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
@@ -2776,6 +2779,7 @@ async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
         .unwrap();
     for (client, value) in [(&mut host, "fixturehost"), (&mut sdk, "fixtureagent")] {
         let report = client
+            .automation()
             .workflow_with_secrets(
                 &shared,
                 serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
@@ -2850,6 +2854,7 @@ async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
     ] {
         let client = if person { &mut host } else { &mut sdk };
         let report = client
+            .automation()
             .workflow(
                 tab,
                 serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(json!([
@@ -2893,7 +2898,7 @@ async fn site_brief_attributes_workflow_selectors_to_each_steps_origin() {
         {"step":"assert","visible":{"selector":"#optional"},"optional":true}
     ]))
     .unwrap();
-    let report = sdk.workflow(&tab, steps).await.unwrap();
+    let report = sdk.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.passed, 4, "{report:?}");
     assert_eq!(report.skipped.len(), 1, "{report:?}");
     assert_eq!(
@@ -2934,6 +2939,7 @@ async fn site_brief_keeps_actions_without_requests_after_a_redirected_open() {
         .await
         .unwrap();
     let report = sdk
+        .automation()
         .workflow_with_secrets(
             &tab,
             serde_json::from_value::<Vec<clast_browser_sdk::WorkflowStep>>(
@@ -3989,10 +3995,16 @@ async fn save_smoke(fixture: &mut PairingFixture, mcp: &mut Mcp) -> String {
     assert!(out.starts_with("all 2 steps passed"), "{out}");
     fixture.service.flush_journal().await;
     let session = fixture.owner.list_sessions().await.unwrap().remove(0).id;
-    let (events, _) = fixture.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = fixture
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let id = &events.last().unwrap().id;
     let saved = fixture
         .owner
+        .automation()
         .journal_save(&session, id, id, "smoke", false)
         .await
         .unwrap();

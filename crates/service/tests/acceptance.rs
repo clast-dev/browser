@@ -753,7 +753,7 @@ async fn journal_targets_carry_label_text_and_test_id() {
 async fn journal_day_with_events(owner: &mut Client, expected: u64) -> JournalDay {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let days = owner.journal_list().await.unwrap();
+        let days = owner.automation().journal_list().await.unwrap();
         if let [day] = days.as_slice()
             && day.events == expected
         {
@@ -794,6 +794,7 @@ async fn journal_scrubs_a_workflow_secret_from_another_tab_after_close() {
     // Both values match accessible names in the second tab.
     for (client, secret) in [(&mut agent, "Agree"), (&mut host, "Notes")] {
         let report = client
+            .automation()
             .workflow_with_secrets(
                 &first,
                 [Step::Fill {
@@ -860,7 +861,11 @@ async fn journal_uses_a_scoped_snapshot_for_the_click_target_and_page() {
         .await
         .unwrap();
     journal_day_with_events(&mut owner, 2).await;
-    let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+    let (events, _) = owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await
+        .unwrap();
     let click = &events[1];
     assert_eq!(
         click.target.as_ref().and_then(|t| t.name.as_deref()),
@@ -1670,6 +1675,7 @@ async fn a_workflow_stops_at_the_step_that_opens_a_dialog() {
         .await
         .unwrap();
     let report = ws
+        .automation()
         .workflow(
             &tab,
             vec![
@@ -1698,6 +1704,7 @@ async fn a_workflow_stops_at_the_step_that_opens_a_dialog() {
     );
     // A workflow on a tab with a dialog open is refused whole.
     let again = ws
+        .automation()
         .workflow(
             &tab,
             vec![Step::Click {
@@ -1878,7 +1885,7 @@ async fn a_workflow_fills_and_presses() {
         { "step": "press", "key": "Nope" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.passed, 4, "{report:?}");
     let failed = report.failed.unwrap();
     assert_eq!(failed.error.code, ErrorCode::BadRequest, "{failed:?}");
@@ -3237,7 +3244,9 @@ async fn a_workflow_wakes_a_frozen_tab_before_its_first_step() {
     let mut observer = connect().await.unwrap();
     let tab = ws.open_tab(Some(page)).await.unwrap();
     wait_for_console(&mut observer, &tab, "frozen").await;
-    let workflow = ws.workflow(&tab, vec![Step::Sleep { ms: 5000 }]);
+    let workflow = ws
+        .automation()
+        .workflow(&tab, vec![Step::Sleep { ms: 5000 }]);
     tokio::pin!(workflow);
     // A snapshot would itself wake the tab. Read the recorded frame marker
     // so the only call that could have made the page run was the workflow.
@@ -4129,18 +4138,28 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "assert", "text": "Saved Ada" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     assert_eq!(report.passed, 5);
     assert_eq!(report.url.as_deref(), Some(url.as_str()));
     assert_eq!(report.title.unwrap().text, "Workflow");
     let kinds: Vec<_> = report.evidence.iter().map(|e| e.kind).collect();
     assert_eq!(kinds, [EvidenceKind::Snapshot, EvidenceKind::Screenshot]);
-    match ws.evidence(&report.evidence[0].handle).await.unwrap() {
+    match ws
+        .automation()
+        .evidence(&report.evidence[0].handle)
+        .await
+        .unwrap()
+    {
         Evidence::Snapshot(snap) => assert!(snap.content.text.contains("Saved Ada")),
         other => panic!("{other:?}"),
     }
-    match ws.evidence(&report.evidence[1].handle).await.unwrap() {
+    match ws
+        .automation()
+        .evidence(&report.evidence[1].handle)
+        .await
+        .unwrap()
+    {
         Evidence::Screenshot(shot) => assert!(shot.png.starts_with(b"\x89PNG"), "not a PNG"),
         other => panic!("{other:?}"),
     }
@@ -4152,7 +4171,7 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "click", "selector": "#save" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.passed, 1);
     let failed = report.failed.unwrap();
     assert_eq!(
@@ -4171,7 +4190,7 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "assert", "text": "Count: 0" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     assert_eq!(report.url, Some(format!("{base}/counter.html")));
 
@@ -4181,13 +4200,13 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "click", "selector": "#missing" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
     let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
         { "step": "assert", "visible": { "selector": "p[" } },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
 
     // A step that acts on one element refuses a selector several elements
@@ -4197,7 +4216,7 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "click", "selector": "h1, button" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     let failed = report.failed.unwrap();
     assert_eq!(
         (failed.step, failed.error.code),
@@ -4208,7 +4227,7 @@ async fn a_workflow_types_clicks_waits_and_asserts_in_one_call() {
         { "step": "assert", "text": "Count: 1" },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
 }
 
@@ -5780,7 +5799,7 @@ async fn a_workflow_drags_on_a_canvas_by_selector() {
           "gesture": { "kind": "click", "x": 1000, "y": 0 } },
     ]))
     .unwrap();
-    let report = ws.workflow(&tab, steps).await.unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.passed, 3, "{report:?}");
     let failed = report.failed.unwrap();
     assert_eq!(failed.error.code, ErrorCode::OutsideBox, "{failed:?}");
@@ -6073,7 +6092,7 @@ async fn page_log(agent: &mut Client, tab: &Tab) -> String {
         { "step": "extract", "selector": "#log" }
     ]))
     .unwrap();
-    let report = agent.workflow(tab, steps).await.unwrap();
+    let report = agent.automation().workflow(tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     report.extracted[0].text.text.trim().to_owned()
 }
@@ -6088,7 +6107,11 @@ async fn save_all(
     let mut ids: Vec<String> = Vec::new();
     let mut cursor = None;
     loop {
-        let (events, next) = owner.journal_show(session, cursor).await.unwrap();
+        let (events, next) = owner
+            .automation()
+            .journal_show(session, cursor)
+            .await
+            .unwrap();
         ids.extend(events.into_iter().map(|e| e.id));
         match next {
             Some(next) => cursor = Some(next),
@@ -6097,6 +6120,7 @@ async fn save_all(
     }
     let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
     owner
+        .automation()
         .journal_save(session, first, last, name, false)
         .await
         .unwrap()
@@ -6144,6 +6168,7 @@ async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
             .unwrap();
             let secrets = [("pw".into(), SecretValue("recorded-password".into()))].into();
             let report = agent
+                .automation()
                 .workflow_with_secrets(&tab, steps, secrets)
                 .await
                 .unwrap();
@@ -6156,7 +6181,7 @@ async fn record(flow: &str, agent: &mut Client, base: &str, note: &str) -> Tab {
                 { "step": "wait", "url": "replay-welcome", "timeout_ms": 5000 }
             ]))
             .unwrap();
-            let report = agent.workflow(&tab, steps).await.unwrap();
+            let report = agent.automation().workflow(&tab, steps).await.unwrap();
             assert_eq!(report.failed, None, "{report:?}");
         }
         "decoys" => {
@@ -6267,6 +6292,7 @@ async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
     let tab = agent.open_tab(None).await.unwrap();
     let vars = [("value_1".to_owned(), "Grace".to_owned())].into();
     let report = owner
+        .automation()
         .run_saved(&session, Some(&tab), "form", vars, Default::default())
         .await
         .unwrap();
@@ -6278,6 +6304,7 @@ async fn a_saved_run_replays_on_a_fixture_site_with_another_value() {
     // input; the navigation before it ran.
     let tab = agent.open_tab(None).await.unwrap();
     let report = owner
+        .automation()
         .run_saved(
             &session,
             Some(&tab),
@@ -6324,6 +6351,7 @@ async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous
         .await
         .unwrap();
     let report = owner
+        .automation()
         .run_saved(
             &session,
             Some(&tab),
@@ -6359,6 +6387,7 @@ async fn candidates_that_name_different_elements_stop_the_step_without_clicking(
         .await
         .unwrap();
     let report = owner
+        .automation()
         .run_saved(
             &session,
             Some(&tab),
@@ -6391,6 +6420,7 @@ async fn a_wizard_replays_without_clicking_a_page_twice() {
     assert!(file.contains(r#""another""#), "{file}");
     let tab = agent.open_tab(None).await.unwrap();
     let report = owner
+        .automation()
         .run_saved(
             &session,
             Some(&tab),
@@ -6429,6 +6459,7 @@ async fn a_test_id_the_engine_normalized_never_picks_the_twin() {
 
         let tab = agent.open_tab(None).await.unwrap();
         let report = owner
+            .automation()
             .run_saved(
                 &session,
                 Some(&tab),
@@ -6504,6 +6535,7 @@ async fn reliability_of_saved_workflows() {
             let (vars, secrets, expected) = replay_values(flow, n);
             let tab = agent.open_tab(None).await.unwrap();
             let report = owner
+                .automation()
                 .run_saved(&session, Some(&tab), flow, vars, secrets)
                 .await
                 .unwrap();
@@ -7306,6 +7338,7 @@ async fn watched_dialogs_redact_typed_secrets_for_the_window_owner() {
         .await
         .unwrap();
     let report = agent
+        .automation()
         .workflow_with_secrets(
             &tab,
             [Step::Fill {

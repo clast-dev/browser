@@ -1240,7 +1240,11 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
             .unwrap();
 
         env.service.flush_journal().await;
-        let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+        let (events, _) = owner
+            .automation()
+            .journal_show(&grant.workspace, None)
+            .await
+            .unwrap();
         let click = events.iter().find(|event| event.op == "click").unwrap();
         let name = click
             .target
@@ -1469,7 +1473,13 @@ async fn a_drag_whose_host_quits_after_the_press_is_unknown() {
         "the press reached the page"
     );
     assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
-    let receipt = env.client(&token).await.receipt(&action).await.unwrap();
+    let receipt = env
+        .client(&token)
+        .await
+        .automation()
+        .receipt(&action)
+        .await
+        .unwrap();
     assert_eq!(receipt.state, ReceiptState::Unknown, "{receipt:?}");
     assert!(!receipt.before_dispatch);
 }
@@ -2267,7 +2277,7 @@ async fn a_call_the_host_refused_for_a_newer_dialog_did_not_run() {
     assert!(matches!(refused, Error::Service(_)), "{refused:?}");
     assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
     assert!(refused.to_string().contains("From a timer"), "{refused}");
-    let receipt = agent.receipt(&action).await.unwrap();
+    let receipt = agent.automation().receipt(&action).await.unwrap();
     assert_eq!(
         receipt.state,
         clast_browser_sdk::ReceiptState::Failed,
@@ -2453,7 +2463,7 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
         { "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 5000 },
     ]))
     .unwrap();
-    let report = agent.workflow(&tab, steps).await.unwrap();
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     assert_eq!(report.passed, 2);
     let calls: Vec<_> = log
@@ -2486,12 +2496,20 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
         ]))
         .unwrap()
     };
-    let report = agent.workflow(&tab, run("#missing")).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&tab, run("#missing"))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
-    let report = agent.workflow(&tab, run("p[")).await.unwrap();
+    let report = agent.automation().workflow(&tab, run("p[")).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
     // A selector more than one element matches clicks nothing.
-    let report = agent.workflow(&tab, run("button")).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&tab, run("button"))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::AmbiguousMatch);
     let clicked = log
         .lock()
@@ -2559,7 +2577,7 @@ async fn fill_on_a_moving_page(
     let snapshot = agent.snapshot(&tab).await.unwrap();
     let given = ref_of(&snapshot.content.text);
     let steps: Vec<Step> = serde_json::from_value(serde_json::json!([step(&given)])).unwrap();
-    let report = agent.workflow(&tab, steps).await.unwrap();
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
     serve.abort();
     let fills = log
         .lock()

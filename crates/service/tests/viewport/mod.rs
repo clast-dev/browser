@@ -21,7 +21,7 @@ pub async fn exercise(client: &mut Client) {
         .set_viewport(&tab, Some(Viewport::new(393, 852, 3.0)))
         .await
         .unwrap();
-    let receipt = client.receipt("phone-viewport").await.unwrap();
+    let receipt = client.automation().receipt("phone-viewport").await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Done);
     assert_eq!(pixels(client, &tab).await, (1179, 2556));
     assert_eq!(pixels(client, &other).await, other_size);

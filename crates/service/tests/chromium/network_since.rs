@@ -169,7 +169,10 @@ async fn requests_since_a_click_leave_out_what_came_before() {
 
     let saved = new_action_id();
     c.set_action(&saved);
-    c.workflow(&tab, [click("#save")]).await.unwrap();
+    c.automation()
+        .workflow(&tab, [click("#save")])
+        .await
+        .unwrap();
     for point in [&saved, &cursor] {
         let log = until(c, &tab, since(point), &["/api/save", "/poll"]).await;
         assert!(find(&log, "/?ws=").is_none(), "{log:?}");
@@ -296,7 +299,10 @@ async fn messages_are_readable_both_ways_without_credentials() {
         text: Text::Plain(PASSWORD.into()),
     };
     c.set_action(&said);
-    c.workflow(&tab, [fill, click("#say")]).await.unwrap();
+    c.automation()
+        .workflow(&tab, [fill, click("#say")])
+        .await
+        .unwrap();
     until_title(c, &tab, "Heard 3").await;
     // The connection is older than the action, its messages are not.
     let log = until(c, &tab, since(&said), &["/chat"]).await;

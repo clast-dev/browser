@@ -644,6 +644,7 @@ async fn a_workflow_runs_its_steps_in_one_call() {
     let tab = ws.open_tab(None).await.unwrap();
 
     let report = ws
+        .automation()
         .workflow(
             &tab,
             steps(json!([
@@ -665,7 +666,7 @@ async fn a_workflow_runs_its_steps_in_one_call() {
         panic!("{:?}", report.evidence)
     };
     assert_eq!(handle.kind, EvidenceKind::Snapshot);
-    match ws.evidence(&handle.handle).await.unwrap() {
+    match ws.automation().evidence(&handle.handle).await.unwrap() {
         Evidence::Snapshot(snap) => {
             assert_eq!(snap.url, "http://fixture.test/a");
             assert_eq!(snap.content.text, FAKE_SNAPSHOT);
@@ -682,6 +683,7 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
 
     // Were the third step run, it would never finish.
     let report = ws
+        .automation()
         .workflow(
             &tab,
             steps(json!([
@@ -709,13 +711,13 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
 
     let failed = |r: clast_browser_sdk::WorkflowReport| r.failed.unwrap().error.code;
     let wait = steps(json!([{ "step": "wait", "text": "never", "timeout_ms": 250 }]));
-    let r = ws.workflow(&tab, wait).await.unwrap();
+    let r = ws.automation().workflow(&tab, wait).await.unwrap();
     assert_eq!(failed(r), ErrorCode::Timeout);
     let hidden = steps(json!([{ "step": "assert", "visible": { "selector": "#none" } }]));
-    let r = ws.workflow(&tab, hidden).await.unwrap();
+    let r = ws.automation().workflow(&tab, hidden).await.unwrap();
     assert_eq!(failed(r), ErrorCode::AssertionFailed);
     let broken = steps(json!([{ "step": "wait", "visible": { "selector": "a((" } }]));
-    let r = ws.workflow(&tab, broken).await.unwrap();
+    let r = ws.automation().workflow(&tab, broken).await.unwrap();
     assert_eq!(
         failed(r),
         ErrorCode::BadRequest,
@@ -723,7 +725,7 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
     );
     // The fake engine cannot click: the step says so instead of the call.
     let click = steps(json!([{ "step": "click", "selector": "button" }]));
-    let r = ws.workflow(&tab, click).await.unwrap();
+    let r = ws.automation().workflow(&tab, click).await.unwrap();
     assert_eq!(failed(r), ErrorCode::Unsupported);
 }
 
@@ -745,7 +747,8 @@ async fn a_running_workflow_keeps_its_tabs_from_freezing() {
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
     let sleep = steps(json!([{ "step": "sleep", "ms": 500 }]));
-    let workflow = tokio::spawn(async move { ws.workflow(&tab, sleep).await.unwrap() });
+    let workflow =
+        tokio::spawn(async move { ws.automation().workflow(&tab, sleep).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(service.freeze_idle_once(Duration::ZERO).await, 0);
     assert_eq!(workflow.await.unwrap().passed, 1);
@@ -758,15 +761,20 @@ async fn a_malformed_workflow_runs_no_step() {
     let mut ws = service.workspace().await;
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
-    let err = ws.workflow(&tab, steps(json!([]))).await.unwrap_err();
+    let err = ws
+        .automation()
+        .workflow(&tab, steps(json!([])))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     let long = steps(json!([
         { "step": "navigate", "url": FAKE_BLOCKING_URL },
         { "step": "wait", "text": "x", "timeout_ms": 600_000 },
     ]));
-    let err = ws.workflow(&tab, long).await.unwrap_err();
+    let err = ws.automation().workflow(&tab, long).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     let err = ws
+        .automation()
         .workflow(
             &Tab("t99".into()),
             steps(json!([{ "step": "assert", "text": "x" }])),
@@ -799,15 +807,18 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     let mut other = running.workspace().await;
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
     let assert = steps(json!([{ "step": "assert", "text": "Fake" }]));
-    let report = ws.workflow(&tab, assert).await.unwrap();
+    let report = ws.automation().workflow(&tab, assert).await.unwrap();
     let handle = report.evidence[0].handle.clone();
 
-    let err = other.evidence(&handle).await.unwrap_err();
+    let err = other.automation().evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
-    assert!(ws.evidence(&handle).await.is_ok(), "the owner still has it");
+    assert!(
+        ws.automation().evidence(&handle).await.is_ok(),
+        "the owner still has it"
+    );
 
     assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
-    let err = ws.evidence(&handle).await.unwrap_err();
+    let err = ws.automation().evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }
@@ -1649,14 +1660,14 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     let opened = clast_browser_sdk::new_action_id();
     ws.set_action(opened.clone());
     let tab = ws.open_tab(None).await.unwrap();
-    let receipt = other.receipt(&opened).await.unwrap();
+    let receipt = other.automation().receipt(&opened).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Done);
     // It names its tab, apart from one another client opened.
     let theirs = clast_browser_sdk::new_action_id();
     other.set_action(theirs.clone());
     let their_tab = other.open_tab(None).await.unwrap();
     assert_eq!(receipt.tab.as_deref(), Some(tab.0.as_str()));
-    let receipt = ws.receipt(&theirs).await.unwrap();
+    let receipt = ws.automation().receipt(&theirs).await.unwrap();
     assert_eq!(receipt.tab.as_deref(), Some(their_tab.0.as_str()));
     assert_ne!(their_tab, tab);
     ws.set_action(opened.clone());
@@ -1678,7 +1689,7 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
-    let receipt = other.receipt(&refused).await.unwrap();
+    let receipt = other.automation().receipt(&refused).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Failed);
     assert!(receipt.before_dispatch);
     let engine = clast_browser_sdk::new_action_id();
@@ -1688,7 +1699,7 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
-    let receipt = other.receipt(&engine).await.unwrap();
+    let receipt = other.automation().receipt(&engine).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Failed);
     assert!(!receipt.before_dispatch);
 
@@ -1703,13 +1714,13 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     .await;
     assert!(stuck.is_err());
     assert_eq!(
-        other.receipt(&lost).await.unwrap().state,
+        other.automation().receipt(&lost).await.unwrap().state,
         ReceiptState::Running
     );
     drop(ws);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        let receipt = other.receipt(&lost).await.unwrap();
+        let receipt = other.automation().receipt(&lost).await.unwrap();
         if receipt.state != ReceiptState::Running {
             assert_eq!(receipt.state, ReceiptState::Unknown);
             assert!(!receipt.before_dispatch);
@@ -1722,14 +1733,14 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     // An id never sent is not found; a read takes no id.
     let never = clast_browser_sdk::new_action_id();
     assert_eq!(
-        other.receipt(&never).await.unwrap().state,
+        other.automation().receipt(&never).await.unwrap().state,
         ReceiptState::NotFound
     );
     other.set_action(never.clone());
     let err = other.snapshot(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     assert_eq!(
-        other.receipt(&never).await.unwrap().state,
+        other.automation().receipt(&never).await.unwrap().state,
         ReceiptState::NotFound
     );
 
@@ -1746,11 +1757,11 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     let err = other.reload(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::ReceiptsFull), "{err}");
     assert_eq!(
-        other.receipt(&opened).await.unwrap().state,
+        other.automation().receipt(&opened).await.unwrap().state,
         ReceiptState::Done
     );
     assert_eq!(
-        other.receipt(&fresh).await.unwrap().state,
+        other.automation().receipt(&fresh).await.unwrap().state,
         ReceiptState::NotFound
     );
 }
