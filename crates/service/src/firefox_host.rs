@@ -584,10 +584,6 @@ impl Session {
             .filter(|(_, tab)| !listed.contains(&tab.page))
             .map(|(name, _)| name.clone())
             .collect();
-        for name in gone {
-            self.tabs.remove(&name);
-            self.sender.event(&name, HostEvent::Closed).await?;
-        }
         for page in listed {
             if self.tabs.values().any(|tab| tab.page == page) {
                 continue;
@@ -612,6 +608,12 @@ impl Session {
             self.sender
                 .event(&name, HostEvent::Opened { opener })
                 .await?;
+        }
+        // Closed after the new tabs are announced: a tab that opened one and
+        // closed at once is still there to be named its opener.
+        for name in gone {
+            self.tabs.remove(&name);
+            self.sender.event(&name, HostEvent::Closed).await?;
         }
         // A new tab is read as it loads, each time within its own bound: a
         // page that does not answer is left alone, and costs the others

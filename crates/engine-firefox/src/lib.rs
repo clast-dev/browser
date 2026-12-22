@@ -425,13 +425,15 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 && let Some(user_context) = p["userContext"].as_str()
             {
                 // A top-level context a page opened (`window.open`, a
-                // `_blank` link). One the engine opens has no opener.
+                // `_blank` link). One the engine opens has no opener. A
+                // frame's popup is opened by the frame's tab.
+                let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
                         url: p["url"].as_str().unwrap_or("about:blank").to_owned(),
                         revision: 1,
-                        opener: p["originalOpener"].as_str().map(str::to_owned),
+                        opener,
                         ..Page::default()
                     },
                 );
@@ -1414,6 +1416,31 @@ mod tests {
         assert_eq!(
             (tabs.0["top"].revision, tabs.0["top"].url.as_str()),
             (1, "https://a.test/")
+        );
+    }
+
+    #[test]
+    fn a_popup_names_the_tab_whose_page_or_frame_opened_it() {
+        let mut tabs = Tabs::default();
+        tabs.0.insert("top".into(), Page::default());
+        let frame = json!({ "context": "frame", "parent": "top" });
+        record(&mut tabs, "browsingContext.contextCreated", &frame);
+        for (popup, opener) in [("a", "top"), ("b", "frame")] {
+            let created = json!({
+                "context": popup,
+                "parent": null,
+                "originalOpener": opener,
+                "userContext": "u",
+            });
+            record(&mut tabs, "browsingContext.contextCreated", &created);
+            assert_eq!(tabs.0[popup].opener.as_deref(), Some("top"), "{popup}");
+        }
+        let engine =
+            json!({ "context": "c", "parent": null, "originalOpener": null, "userContext": "u" });
+        record(&mut tabs, "browsingContext.contextCreated", &engine);
+        assert!(
+            !tabs.0.contains_key("c"),
+            "a tab the engine opened is not a popup"
         );
     }
 

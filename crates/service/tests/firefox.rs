@@ -759,6 +759,45 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
     }
 }
 
+/// #534: a popup that opens a tab and closes itself in the same click is
+/// still named as that tab's opener.
+#[tokio::test]
+async fn a_popup_that_hands_off_and_closes_is_still_the_opener() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let first = ws
+        .open_tab(Some(&format!("{base}/popup-relay.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&first).await.unwrap();
+    ws.click(&first, &ref_of(&page.content.text, "Open relay"))
+        .await
+        .unwrap();
+    let relay = wait_for_tab(&mut ws, "popup-relay.html?relay").await;
+    assert_eq!(relay.opener.as_ref(), Some(&first), "{relay:?}");
+    let page = ws.snapshot(&relay.tab).await.unwrap();
+    // The relay closes itself as it opens the next tab, so the click's own
+    // reply may report the tab gone.
+    let _ = ws
+        .click(&relay.tab, &ref_of(&page.content.text, "Hand off"))
+        .await;
+    let relayed = wait_for_tab(&mut ws, "popup-target.html?relayed").await;
+    assert_eq!(relayed.opener.as_ref(), Some(&relay.tab), "{relayed:?}");
+}
+
+/// The listed tab whose URL ends with `url`, within 15 s.
+async fn wait_for_tab(ws: &mut Client, url: &str) -> clast_browser_sdk::TabSummary {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        if let Some(tab) = tabs.into_iter().find(|t| t.url.ends_with(url)) {
+            return tab;
+        }
+        assert!(Instant::now() < deadline, "{url} is listed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A page that hangs its own thread cannot hide a popup it opened: the host
 /// lists tabs without running page script, so the announcement still comes.
 #[tokio::test]
