@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install a Linux build or prepare a local package from a GitHub release.
-# Without a tag it takes the newest release, else alpha, else nightly.
+# Without a tag it takes the newest release, else alpha, else nightly;
+# `nightly` takes the newest nightly.
 #
 #   curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
 set -euo pipefail
@@ -8,28 +9,40 @@ set -euo pipefail
 {
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
-usage="install.sh [vX.Y.Z | vX.Y.Z-alpha.N | vX.Y.Z-nightly.YYYYMMDD.COMMIT] [--npm-pack | --brew-formula | --brew-cask]"
+usage="install.sh [nightly | vX.Y.Z | vX.Y.Z-alpha.N | vX.Y.Z-nightly.YYYYMMDD.COMMIT] [--npm-pack | --brew-formula | --brew-cask]"
 number='[0-9]+\.[0-9]+\.[0-9]+'
 alpha='-alpha\.[0-9]+'
 nightly='-nightly\.[0-9]{8}\.[0-9a-f]{7,40}'
 tag=
-if [[ ${1-} == v* ]]; then tag=$1; shift; fi
+channels=('' "$alpha" "$nightly")
+formula=ClastBrowser
+if [[ ${1-} == nightly ]]; then
+  channels=("$nightly")
+  formula=ClastBrowserNightly
+  shift
+elif [[ ${1-} == v* ]]; then
+  tag=$1
+  shift
+fi
 mode=${1-}
 [[ $# -le 1 ]] || fail "$usage"
 if [[ -z $tag ]]; then
-  # Nightlies are never deleted, so read pages until one holds a release
-  # (the first choice) or the last page, whose headers link no next one.
+  # Nightlies are never deleted, so read pages until one holds the first
+  # choice or the last page, whose headers link no next one.
   releases=
   for ((page = 1; ; page++)); do
     list=$(curl -q --proto '=https' --fail --silent --show-error --location --include \
       "https://api.github.com/repos/clast-dev/browser/releases?per_page=100&page=$page") || fail "cannot list the releases"
     releases+=$list$'\n'
-    grep -qE "\"tag_name\": *\"v$number\"" <<< "$list" && break
+    grep -qE "\"tag_name\": *\"v$number${channels[0]}\"" <<< "$list" && break
     grep -qiE '^link:.*rel="next"' <<< "$list" || break
   done
-  for channel in '' "$alpha" "$nightly"; do
-    # GitHub lists the newest first.
-    tag=$(grep -oE "\"tag_name\": *\"v$number$channel\"" <<< "$releases" | head -1 | cut -d'"' -f4) || true
+  for channel in "${channels[@]}"; do
+    # GitHub lists the newest first, though not always: nightlies go by
+    # their date, in GitHub's order within a day.
+    tags=$(grep -oE "\"tag_name\": *\"v$number$channel\"" <<< "$releases" | cut -d'"' -f4) || true
+    [[ $channel != "$nightly" ]] || tags=$(sort -s -t. -k4,4r <<< "$tags")
+    tag=$(head -1 <<< "$tags")
     [[ -z $tag ]] || break
   done
   [[ -n $tag ]] || fail "found no release"
@@ -79,8 +92,12 @@ EOF
 fi
 
 if [[ $mode == --brew-formula ]]; then
+  # Homebrew orders versions part by part and would put a same-day nightly
+  # with a lower commit hash first, so the nightly formula's version is
+  # the date. The tap adds a revision for a second nightly that day.
+  [[ $formula == ClastBrowser ]] || version=${version%.*}
   cat <<EOF
-class ClastBrowser < Formula
+class $formula < Formula
   desc "Browser service, CLI and MCP server for coding agents"
   homepage "https://github.com/clast-dev/browser"
   url "$url/$asset"
@@ -88,8 +105,8 @@ class ClastBrowser < Formula
   sha256 "$hash"
   license "Apache-2.0"
 
-  depends_on :linux
   depends_on arch: :x86_64
+  depends_on :linux
 
   def install
     bin.install "clast-browser"
@@ -97,7 +114,7 @@ class ClastBrowser < Formula
   end
 
   test do
-    assert_equal version.to_s, shell_output("#{bin}/clast-browser --version").strip.split("+").first
+    assert_match(/\\A#{Regexp.escape(version.to_s)}[.+\\n]/, shell_output("#{bin}/clast-browser --version"))
   end
 end
 EOF

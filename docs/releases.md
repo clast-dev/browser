@@ -30,7 +30,7 @@ On macOS 13 or later, generate a cask in a local tap. Skip the first command
 if you already created the tap. Start with no other copy in Applications.
 
 ```sh
-brew tap-new --no-git local/clast
+brew tap-new --no-git local/clast && brew trust --tap local/clast
 tap=$(brew --repository local/clast) &&
   mkdir -p "$tap/Casks" &&
   recipe=$(mktemp "$tap/Casks/.clast-browser.XXXXXX") &&
@@ -98,8 +98,9 @@ curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/inst
 "$HOME/.local/bin/clast-browser" --version
 ```
 
-To choose a build, end the first line with `| bash -s -- "$tag"`. From a
-checkout, run `bash scripts/install.sh "$tag"`.
+To choose a build, end the first line with `| bash -s -- "$tag"`, or with
+`| bash -s -- nightly` for the newest nightly even when a release exists. From
+a checkout, run `bash scripts/install.sh "$tag"`.
 
 Add `$HOME/.local/bin` to your `PATH` if needed. The script checks the Linux
 archive against that release's `SHA256SUMS`, checks the build ID and keeps the
@@ -142,11 +143,26 @@ package, run `npm uninstall --global clast-browser`.
 
 ### Homebrew on Linux
 
-Create a local tap once. The generated formula pins the tag and checksum.
-Homebrew downloads and verifies the archive at install time.
+The public [clast-dev tap](https://github.com/clast-dev/homebrew-tap) has the
+newest nightly as `clast-browser@nightly`, an alias of `clast-browser-nightly`.
+Homebrew cannot name a formula `@nightly` itself, so upgrade and uninstall
+commands use the formula's own name. The tap checks for a new nightly every
+two hours.
 
 ```sh
-brew tap-new --no-git local/clast
+brew trust --formula clast-dev/tap/clast-browser-nightly
+brew install clast-dev/tap/clast-browser@nightly
+```
+
+Upgrade with `brew update && brew upgrade clast-browser-nightly`, and remove
+it with `brew uninstall clast-browser-nightly`. `install.sh nightly
+--brew-formula` writes the tap's formula.
+
+For a chosen tag, create a local tap once. The generated formula pins the tag
+and checksum. Homebrew downloads and verifies the archive at install time.
+
+```sh
+brew tap-new --no-git local/clast && brew trust --tap local/clast
 tap=$(brew --repository local/clast) &&
   recipe=$(mktemp "$tap/Formula/.clast-browser.XXXXXX") &&
   bash scripts/install.sh "$tag" --brew-formula > "$recipe" &&
