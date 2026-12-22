@@ -3368,6 +3368,41 @@ impl Opens {
         (self.known).insert(target.to_owned(), (id, session, Instant::now()));
     }
 
+    /// Whether popup `target` was heard being made.
+    fn heard(&self, target: &str) -> bool {
+        (self.created.iter()).any(|(_, created, _, _)| created == target)
+    }
+
+    /// The popups of `context` a `Target.getTargets` `reply` lists that are
+    /// not `seen`; `seen` keeps only targets still listed.
+    fn undecided(
+        &self,
+        reply: &Value,
+        context: &str,
+        seen: &mut HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let infos = reply["targetInfos"]
+            .as_array()
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut present = HashSet::new();
+        let mut popups = Vec::new();
+        for info in infos {
+            if info["browserContextId"].as_str() != Some(context) || info["subtype"].is_string() {
+                continue;
+            }
+            let target = str_field(info, "targetId")?;
+            // Once its opener closed, the browser names the opener's opener
+            // or none: a popup heard being made is one all the same.
+            let popup = info["openerId"].is_string() || self.heard(&target);
+            if popup && !seen.contains(&target) {
+                popups.push(target.clone());
+            }
+            present.insert(target);
+        }
+        seen.retain(|target| present.contains(target));
+        Ok(popups)
+    }
+
     /// Where `target` came among the popups heard; last when not heard.
     fn order(&self, target: &str) -> u64 {
         (self.created.iter())
@@ -3567,26 +3602,7 @@ impl ChromiumContext {
             }
         }
         let seen = &mut discovery.seen;
-        let infos = reply["targetInfos"]
-            .as_array()
-            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
-        let mut present = HashSet::new();
-        let mut popups = Vec::new();
-        for info in infos {
-            if info["browserContextId"].as_str() != Some(&self.context)
-                || info["subtype"].is_string()
-            {
-                continue;
-            }
-            let target = str_field(info, "targetId")?;
-            // Its opener comes from its own event: by now the browser can
-            // name the opener's opener, once the opener closed.
-            if info["openerId"].is_string() && !seen.contains(&target) {
-                popups.push(target.clone());
-            }
-            present.insert(target);
-        }
-        seen.retain(|target| present.contains(target));
+        let mut popups = opens.undecided(&reply, &self.context, seen)?;
         for (id, slot) in self.tabs.lock().await.iter() {
             if let Slot::Live(t) = slot {
                 opens.live(&t.target, TabId(id.clone()), t.session.clone());
@@ -7343,6 +7359,38 @@ mod tests {
         opens.hear(&open("x", true));
         opens.hear(&created("stranger", "never-live"));
         assert_eq!(opens.allowed("stranger"), None, "an opener never seen");
+    }
+
+    /// #534: a popup whose opener closed is still one, though the browser
+    /// no longer names an opener for it.
+    #[test]
+    fn a_popup_whose_opener_closed_is_still_one() {
+        let mut opens = Opens::default();
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "report", "openerId": "launcher" } }),
+        });
+        let page = |target: &str, opener: Option<&str>| {
+            let mut info = json!({ "targetId": target, "browserContextId": "c", "type": "page" });
+            if let Some(opener) = opener {
+                info["openerId"] = opener.into();
+            }
+            info
+        };
+        let reply = json!({ "targetInfos": [
+            page("tab", None),
+            page("report", None),
+            page("listed", Some("tab")),
+            page("other", Some("tab")).as_object().cloned().map(|mut o| {
+                o.insert("browserContextId".into(), "d".into());
+                Value::Object(o)
+            }).unwrap(),
+        ] });
+        let mut seen = HashSet::from(["gone".to_owned(), "listed".to_owned()]);
+        let popups = opens.undecided(&reply, "c", &mut seen).unwrap();
+        assert_eq!(popups, ["report"]);
+        assert_eq!(seen, HashSet::from(["listed".to_owned()]));
     }
 
     /// #534: a popup still names its opener in the next browser.

@@ -8171,3 +8171,32 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         .collect();
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
 }
+
+/// #534: a page that opens a tab and closes itself in one click leaves
+/// that tab listed, naming the closed page as its opener.
+#[tokio::test]
+async fn a_tab_whose_opener_closed_is_listed() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.workspace().await;
+    let launcher = ws
+        .open_tab(Some(&format!("{base}/popup-launcher.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&launcher).await.unwrap();
+    ws.click(&launcher, &ref_of(&page.content.text, "Open report"))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tabs = loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        let settled = tabs.iter().all(|t| t.tab != launcher)
+            && tabs.iter().any(|t| t.url.ends_with("?report"));
+        if settled || Instant::now() >= deadline {
+            break tabs;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert!(tabs[0].url.ends_with("?report"), "{tabs:?}");
+    assert_eq!(tabs[0].opener.as_ref(), Some(&launcher), "{tabs:?}");
+}
