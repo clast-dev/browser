@@ -5979,7 +5979,6 @@ impl<E: Engine> Service<E> {
                 "this service starts no Firefox",
             ));
         };
-        #[cfg(target_os = "linux")]
         hosted.enable_firefox_viewport();
         let exited = Arc::new(AtomicBool::new(false));
         // The host's end is the workspace's: a gone Firefox leaves nothing

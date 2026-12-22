@@ -506,7 +506,6 @@ struct State {
     next_ref_epoch: u64,
     engine: Option<String>,
     host: Option<Host>,
-    #[cfg(target_os = "linux")]
     firefox_viewport: bool,
     pending: HashMap<u64, Pending>,
     /// Cookies to delete from the workspace's store that no host confirmed
@@ -633,7 +632,6 @@ impl HostedContext {
         }
     }
 
-    #[cfg(target_os = "linux")]
     /// Enables the private viewport transport before the service starts Firefox.
     pub fn enable_firefox_viewport(&self) {
         self.shared.lock().firefox_viewport = true;
@@ -692,7 +690,6 @@ impl HostedContext {
         let mut capabilities: Vec<Capability> = declared
             .iter()
             .filter_map(|name| {
-                #[cfg(target_os = "linux")]
                 if st.firefox_viewport && name == Capability::SetViewport.name() {
                     return Some(Capability::SetViewport);
                 }
@@ -1393,7 +1390,6 @@ fn needed(op: &wire::HostOp) -> Capability {
     match op {
         O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
         O::Navigate { .. } => Capability::Navigate,
-        #[cfg(target_os = "linux")]
         O::SetViewport { .. } => Capability::SetViewport,
         O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
         O::Snapshot { root: None, .. } => Capability::Snapshot,
@@ -1950,7 +1946,6 @@ impl Context for HostedContext {
         self.page_call(tab, op).await.map(|_| ())
     }
 
-    #[cfg(target_os = "linux")]
     async fn set_viewport(&self, tab: &TabId, viewport: Option<wire::Viewport>) -> Result<()> {
         if !self.shared.lock().firefox_viewport {
             return Err(EngineError::Unsupported(Capability::SetViewport));

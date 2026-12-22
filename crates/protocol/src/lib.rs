@@ -450,7 +450,6 @@ pub enum HostOp {
         url: String,
     },
     /// Sent to the service-owned headless Firefox host.
-    #[cfg(target_os = "linux")]
     SetViewport {
         viewport: Option<Viewport>,
     },
@@ -806,15 +805,12 @@ impl HostOp {
     /// Whether the call changes the page or the tab set, so that running
     /// it twice may do harm: its outcome is never guessed ([`ErrorCode::OutcomeUnknown`]).
     pub fn mutates(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if matches!(self, HostOp::SetViewport { .. }) {
-            return true;
-        }
         matches!(
             self,
             HostOp::OpenTab { .. }
                 | HostOp::CloseTab
                 | HostOp::Navigate { .. }
+                | HostOp::SetViewport { .. }
                 | HostOp::Back
                 | HostOp::Forward
                 | HostOp::Reload
@@ -6651,6 +6647,7 @@ mod tests {
         }
         let mutates = |op: HostOp| op.mutates();
         assert!(mutates(HostOp::Navigate { url: "u".into() }));
+        assert!(mutates(HostOp::SetViewport { viewport: None }));
         assert!(mutates(HostOp::Click { r#ref: "e1".into() }));
         assert!(mutates(HostOp::OpenTab { url: None }));
         assert!(mutates(HostOp::Press {
