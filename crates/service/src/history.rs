@@ -1,13 +1,14 @@
 //! Browsing history (#97): each top-level document a tab commits, kept in
-//! the state directory and attributed to the person or to a session's
-//! agent. Only the owner token lists, searches, deletes or clears it, and
-//! it is never exposed over MCP.
+//! the state directory and attributed to the person, a session's agent,
+//! or an app grant. Only the owner token lists, searches, deletes or clears
+//! it, and it is never exposed over MCP.
 //!
 //! Attribution, per commit, first match wins:
 //! 1. The person's: the host reports it started the navigation, the person
 //!    holds the tab ([`Event::TakenOver`]), or a call from the person's app
-//!    on that tab is running.
-//! 2. An agent's: that agent's call on the tab is running. A call counts
+//!    on that tab is running. While an app grant holds the tab, commits
+//!    belong to that grant unless the host reports a navigation.
+//! 2. An agent's or app grant's: its call on the tab is running. A call counts
 //!    from its request until its tab's navigation settles after the reply,
 //!    or [`LINGER`] after the reply, since an engine may report the commit
 //!    a little after answering.
@@ -16,8 +17,8 @@
 //!    opened, so such a tab takes the attribution of a call running in the
 //!    workspace, else of the workspace's last commit.
 //!
-//! With `history.record_agents = "off"`, agent commits are not stored; they
-//! still count for rule 3.
+//! With `history.record_agents = "off"`, agent and app commits are omitted
+//! from storage but still count for rule 3.
 
 use clast_browser_os::files::Private as _;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +47,10 @@ pub(crate) enum By {
     Person,
     /// A session's agent, by session id.
     Agent(String),
+    App {
+        workspace: String,
+        grant: String,
+    },
 }
 
 /// One line of the history file: a visit, or the title its page reported.
@@ -141,10 +146,11 @@ impl History {
 
     /// As a visit at `at`, Unix milliseconds.
     fn record_at(&self, url: &str, by: &By, at: u64) -> Option<String> {
-        let agent = match by {
-            By::Person => None,
-            By::Agent(_) if !self.record_agents => return None,
-            By::Agent(session) => Some(session.clone()),
+        let (agent, app_grant) = match by {
+            By::Person => (None, None),
+            By::Agent(_) | By::App { .. } if !self.record_agents => return None,
+            By::Agent(session) => (Some(session.clone()), None),
+            By::App { workspace, grant } => (Some(workspace.clone()), Some(grant.clone())),
         };
         if url.starts_with("about:") {
             return None;
@@ -165,6 +171,7 @@ impl History {
             title: String::new(),
             at,
             agent,
+            app_grant,
         };
         let id = entry.id.clone();
         self.append(&Line::Visit(entry.clone()));
@@ -362,8 +369,8 @@ struct State {
     by: HashMap<String, By>,
     /// The workspace's last commit's.
     last: Option<By>,
-    /// Tabs a person holds.
-    held: HashSet<String>,
+    /// Who took over each held tab.
+    held: HashMap<String, By>,
     /// Each tab's last stored entry, for the title its page reports.
     entry: HashMap<String, Entry>,
     calls: Vec<Call>,
@@ -546,6 +553,17 @@ impl Tabs {
         state.closed.clear();
     }
 
+    /// Records an app's hold before the lease announces its takeover.
+    pub(crate) fn app_took_over(&self, tab: &str, workspace: &str, grant: &str) {
+        lock(&self.state).held.insert(
+            tab.to_owned(),
+            By::App {
+                workspace: workspace.to_owned(),
+                grant: grant.to_owned(),
+            },
+        );
+    }
+
     /// Takes in one event of the workspace's stream. `person`: the host
     /// said the person started this commit.
     pub(crate) fn event(&self, event: &Event, person: bool) {
@@ -570,7 +588,7 @@ impl Tabs {
                 },
             },
             Event::NavigationCommitted { tab, url }
-                if !person && !state.held.contains(tab) && state.waiting.contains_key(tab) =>
+                if !person && !state.held.contains_key(tab) && state.waiting.contains_key(tab) =>
             {
                 let commits = state.waiting.get_mut(tab).expect("checked");
                 commits.push(Held {
@@ -620,7 +638,7 @@ impl Tabs {
                 }
             }
             Event::TakenOver { tab } => {
-                state.held.insert(tab.clone());
+                state.held.entry(tab.clone()).or_insert(By::Person);
             }
             Event::HandedBack { tab, .. } => {
                 state.held.remove(tab);
@@ -641,8 +659,11 @@ impl Tabs {
 impl State {
     /// Rules 1 to 3 for a commit on `tab`.
     fn commit_by(&self, tab: &str, person: bool, now: Instant, session: &str) -> By {
-        if person || self.held.contains(tab) {
+        if person {
             return By::Person;
+        }
+        if let Some(by) = self.held.get(tab) {
+            return by.clone();
         }
         let calls = || {
             self.calls
@@ -1220,6 +1241,57 @@ mod tests {
             visits(&history),
             [person("http://person/"), person("http://redirect/")]
         );
+    }
+
+    #[test]
+    fn a_commit_under_app_control_names_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        tabs.app_took_over("t1", "w1", "g1");
+        tabs.event(&Event::TakenOver { tab: "t1".into() }, false);
+        commit(&tabs, "t1", "http://fixture.test/driven", false);
+        let visits = history.list(None, None);
+        assert_eq!(visits.len(), 1);
+        assert_eq!(visits[0].agent.as_deref(), Some("w1"));
+        assert_eq!(visits[0].app_grant.as_deref(), Some("g1"));
+        tabs.event(
+            &Event::HandedBack {
+                tab: "t1".into(),
+                disconnected: true,
+            },
+            false,
+        );
+        let _call = tabs.call(Some("t1"), By::Agent("w1".into()));
+        commit(&tabs, "t1", "http://fixture.test/agent", false);
+        assert_eq!(history.list(None, None)[0].app_grant, None);
+    }
+
+    #[test]
+    fn an_app_drive_keeps_its_commit_after_handing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        drop(tabs.call(Some("t1"), By::Agent("w1".into())));
+        commit(&tabs, "t1", "http://fixture.test/agent", false);
+        settle(&tabs, "t1");
+        tabs.app_took_over("t1", "w1", "g1");
+        tabs.event(&Event::TakenOver { tab: "t1".into() }, false);
+        let drive = tabs.call(
+            Some("t1"),
+            By::App {
+                workspace: "w1".into(),
+                grant: "g1".into(),
+            },
+        );
+        tabs.event(
+            &Event::HandedBack {
+                tab: "t1".into(),
+                disconnected: false,
+            },
+            false,
+        );
+        drop(drive);
+        commit(&tabs, "t1", "http://fixture.test/driven", false);
+        assert_eq!(history.list(None, None)[0].app_grant.as_deref(), Some("g1"));
     }
 
     fn tabs(dir: &Path) -> (Arc<Tabs>, Arc<History>) {

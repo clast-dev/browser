@@ -1433,10 +1433,11 @@ impl Client {
         self.done(Op::HandBack { tab: tab.0.clone() }).await
     }
 
-    /// Owner only: sends a person's `input` to `tab` of the headless
+    /// The owner or the session's app grant sends `input` to `tab` of the headless
     /// session `session` (#10). The first input takes the tab over for this
     /// connection: an agent's call already running finishes first, and
-    /// another driven tab is handed back. Agents' changes of the tab answer
+    /// another driven tab is handed back. An app drive answers
+    /// [`ErrorCode::Busy`] while another connection drives. Agents' changes of the tab answer
     /// [`ErrorCode::UnderHumanControl`] until [`Client::drive_end`] or this
     /// connection closes, and a [`Watch`] of it streams at
     /// `view.drive_fps`. Points are viewport CSS pixels.
@@ -1453,7 +1454,8 @@ impl Client {
         self.done(op).await
     }
 
-    /// Owner only: the dialog open in a watched tab, even before takeover.
+    /// The owner or the session's app grant reads the dialog open in a
+    /// watched tab, even before takeover.
     /// A service without support for this operation answers
     /// [`ErrorCode::Unsupported`] and closes the connection.
     pub async fn watched_dialog(&mut self, session: &str, tab: &Tab) -> Result<WatchedDialogState> {
@@ -1587,7 +1589,7 @@ impl Client {
         }
     }
 
-    /// Owner only: hands back a tab [`Client::drive`] took; refs issued
+    /// The owner or the session's app grant hands back a tab [`Client::drive`] took; refs issued
     /// before are stale. A tab nobody holds is a no-op.
     pub async fn drive_end(&mut self, session: &str, tab: &Tab) -> Result<()> {
         let op = Op::DriveEnd {
@@ -1919,8 +1921,9 @@ impl Client {
         .await
     }
 
-    /// Pick once on an owner's dedicated connection. Dropping the connection
-    /// cancels a pending pick. Input continues over the watch's driver.
+    /// Pick once on a dedicated connection for the owner or the session's
+    /// app grant. Dropping the connection cancels a pending pick. Input
+    /// continues over the watch's driver.
     pub async fn pick_clip(&mut self, session: &str, tab: &Tab) -> Result<(String, u64)> {
         match self
             .request(Op::WatchClip {
@@ -1938,7 +1941,7 @@ impl Client {
         }
     }
 
-    /// One page-only frame in a watched session, on an owner connection.
+    /// One page-only frame in a watched session, for the owner or its app grant.
     pub async fn clip_frame(
         &mut self,
         session: &str,
@@ -2098,7 +2101,7 @@ impl Client {
         Ok(Subscription(StreamTransport::V3(self.into_sequential())))
     }
 
-    /// Owner only: opens a live view of `tab` in the
+    /// The owner or the session's app grant opens a live view of `tab` in the
     /// headless session `session` (#9). [`Watch::next`] returns the tab's
     /// viewport each time the page changes, at most `view.watch_fps` times
     /// a second (`view.drive_fps` while [`Client::drive`] drives it); a

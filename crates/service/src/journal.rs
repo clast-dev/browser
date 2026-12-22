@@ -540,6 +540,11 @@ impl Pending {
                 event.url = journal_url(url, journal.settings.full_urls);
                 "navigate"
             }
+            // These inputs can contain typed text, clipboard contents or
+            // a dialog response. Record only the operation.
+            Op::Drive { .. } => "drive",
+            Op::DriveEnd { .. } => "drive_end",
+            Op::WatchedDialog { .. } => "watched_dialog",
             Op::SetViewport { .. } => "set_viewport",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(

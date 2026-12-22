@@ -285,7 +285,7 @@ pub struct Service<E: Engine> {
     stop: tokio::sync::Notify,
     /// What [`ClientMessage::Status`] reports as the build.
     build: std::sync::Mutex<String>,
-    /// The one tab a person drives ([`Op::Drive`]); watches of it stream.
+    /// The one tab a connection drives ([`Op::Drive`]); watches of it stream.
     drive: tokio::sync::watch::Sender<Option<Driven>>,
     /// Held through each drive call and hand-back on a disconnect, so two
     /// never both take a tab, and none ends another before its input lands.
@@ -350,7 +350,7 @@ const WATCHED_DRAIN_WAIT: Duration = Duration::from_secs(1);
 /// drop on a zone (a release at the pointer's own place dropped a drag).
 const RELEASE_AT: [f64; 2] = [-1.0, -1.0];
 
-/// The tab an owner connection drives: its session, the tab's canonical
+/// The tab a connection drives: its session, the tab's canonical
 /// client id and the connection.
 #[derive(Clone, Debug, PartialEq)]
 struct Driven {
@@ -386,6 +386,8 @@ enum Access {
     /// A feature the person approved, by grant id: the workspace's tabs,
     /// without the agent's sign-ins and logins.
     Feature(String),
+    /// An app's grant: a feature that can watch and drive these tabs.
+    App(String),
     /// The owner token acting in a workspace for one call
     /// ([`Op::RunSaved`]); never stored in the token map.
     Owner,
@@ -397,6 +399,16 @@ impl<W> Clone for Grant<W> {
             Grant::Owner => Grant::Owner,
             Grant::Workspace(w, a) => Grant::Workspace(w.clone(), a.clone()),
             Grant::Pairing => Grant::Pairing,
+        }
+    }
+}
+
+impl<W> Grant<W> {
+    fn can_watch(&self, session: &str) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Workspace(w, Access::App(_)) => w.id == session,
+            _ => false,
         }
     }
 }
@@ -2229,13 +2241,14 @@ impl<E: Engine> Service<E> {
         // Held while the connection lasts: "this time" grants count it.
         let (idle, max) = *lock(&self.this_time);
         let held = match &grant {
-            Grant::Workspace(w, Access::Paired(id) | Access::Feature(id)) => match w
-                .pairing
-                .hold(id, idle, max)
-            {
-                Some(held) => Some(held),
-                None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
-            },
+            Grant::Workspace(w, Access::Paired(id) | Access::Feature(id) | Access::App(id)) => {
+                match w.pairing.hold(id, idle, max) {
+                    Some(held) => Some(held),
+                    None => {
+                        return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
+                    }
+                }
+            }
             _ => None,
         };
         let revoked = held.as_ref().map(|held| held.revoked.clone());
@@ -2247,6 +2260,9 @@ impl<E: Engine> Service<E> {
                 workspace: w.id.clone(),
             },
             Grant::Workspace(w, Access::Feature(_)) => Role::Feature {
+                workspace: w.id.clone(),
+            },
+            Grant::Workspace(w, Access::App(_)) => Role::App {
                 workspace: w.id.clone(),
             },
             Grant::Workspace(w, _) => Role::Workspace {
@@ -2315,11 +2331,15 @@ impl<E: Engine> Service<E> {
             () = flagged(closed) => Ok(()),
         };
         lock(&self.peers).remove(&conn);
-        if let Grant::Owner = &grant {
+        if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
             self.release_drive(conn).await;
         }
-        if let Grant::Workspace(w, _) = &grant {
-            w.events.tab_secrets.end_clip(conn);
+        if let Grant::Workspace(w, access) = &grant {
+            // Direct host recordings end here. Watch clips keep their own
+            // scope through any in-flight capture and viewport restoration.
+            if *access == Access::Host {
+                w.events.tab_secrets.end_clip(conn);
+            }
             w.events.claims.release_all(conn, |e| w.events.send(e));
             lock(&w.notes).disconnected(conn);
             w.pairing.closed(conn, &|e| w.events.send(e));
@@ -2596,15 +2616,13 @@ impl<E: Engine> Service<E> {
                     .profile_stream(events, &mut reader, &mut ahead, &mut write)
                     .await;
             }
-            if let (
-                Op::WatchClip {
-                    session,
-                    tab,
-                    reference,
-                },
-                Grant::Owner,
-            ) = (&op, grant)
+            if let Op::WatchClip {
+                session,
+                tab,
+                reference,
+            } = &op
                 && action.is_none()
+                && grant.can_watch(session)
             {
                 let result = match self.find_session(session).await {
                     Ok(entry) if entry.hosted.is_none() => {
@@ -2649,8 +2667,9 @@ impl<E: Engine> Service<E> {
                 .await?;
                 continue;
             }
-            if let (Op::Watch { session, tab }, Grant::Owner) = (&op, grant)
+            if let Op::Watch { session, tab } = &op
                 && action.is_none()
+                && grant.can_watch(session)
             {
                 let started = self.watch_start(conn, session, tab).await;
                 let result = match &started {
@@ -2710,6 +2729,16 @@ impl<E: Engine> Service<E> {
             (Grant::Owner, Op::RunSaved { session, .. }) => self.find_session(session).await.ok(),
             _ => None,
         };
+        let app_action = matches!(grant, Grant::Workspace(_, Access::App(_)))
+            && matches!(
+                op,
+                Op::Drive { .. }
+                    | Op::DriveEnd { .. }
+                    | Op::WatchedDialog {
+                        answer: Some(_),
+                        ..
+                    }
+            );
         let audit = match grant {
             Grant::Owner if self.journal.recording() && replay_ws.is_some() => {
                 let w = replay_ws.as_ref().expect("checked");
@@ -2727,7 +2756,7 @@ impl<E: Engine> Service<E> {
                 if *access != Access::Host
                     && self.journal.recording()
                     && receipt.is_ok()
-                    && receipts::takes_action(&op) =>
+                    && (receipts::takes_action(&op) || app_action) =>
             {
                 let retained = tab.as_deref().and_then(|t| w.events.tab_secrets.typed(t));
                 journal::Pending::new(
@@ -2749,11 +2778,16 @@ impl<E: Engine> Service<E> {
             }
             _ => None,
         };
-        // The history counts the commits it causes as its caller's (#97).
+        // The history counts the commits it causes as its caller's (#97),
+        // also an app's drive whose navigation commits after hand-back.
         let running = match (grant, &replay_ws) {
-            (Grant::Workspace(w, access), _) if receipts::takes_action(&op) => {
+            (Grant::Workspace(w, access), _) if receipts::takes_action(&op) || app_action => {
                 let by = match access {
                     Access::Host | Access::Owner => history::By::Person,
+                    Access::App(grant) => history::By::App {
+                        workspace: w.id.clone(),
+                        grant: grant.clone(),
+                    },
                     _ => history::By::Agent(w.id.clone()),
                 };
                 Some(w.events.history.call(tab.as_deref(), by))
@@ -3208,7 +3242,7 @@ impl<E: Engine> Service<E> {
                 return (Err(denied), None);
             }
             (Grant::Workspace(..), Op::Watch { .. } | Op::WatchClip { .. }) => {
-                let denied = forbidden("only the owner token watches a tab");
+                let denied = forbidden("only the owner or the session's app grant watches a tab");
                 return (Err(denied), None);
             }
             (Grant::Workspace(..), Op::AttachProfile) => {
@@ -3258,9 +3292,12 @@ impl<E: Engine> Service<E> {
             }
             (
                 Grant::Workspace(_, access),
-                Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. },
-            ) if *access != Access::Owner => {
-                let denied = forbidden("only the owner token drives a watched tab");
+                Op::Drive { session, .. }
+                | Op::DriveEnd { session, .. }
+                | Op::WatchedDialog { session, .. },
+            ) if *access != Access::Owner && !grant.can_watch(&session) => {
+                let denied =
+                    forbidden("only the owner or the session's app grant drives a watched tab");
                 return (Err(denied), None);
             }
             (
@@ -3296,7 +3333,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the host token lists local dev servers");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(_, Access::Host | Access::Feature(_)), Op::ReportContext { .. }) => {
+            (
+                Grant::Workspace(_, Access::Host | Access::Feature(_) | Access::App(_)),
+                Op::ReportContext { .. },
+            ) => {
                 let denied = forbidden("only an agent's connection reports its context");
                 return (Err(denied), None);
             }
@@ -3334,9 +3374,9 @@ impl<E: Engine> Service<E> {
             let denied = forbidden("only the workspace's host token may do this");
             return (Err(denied), None);
         }
-        // The person's sign-ins are for agents they let in, never for a
-        // feature.
-        if matches!(op, Op::RequestSiteSignin { .. }) && matches!(access, Access::Feature(_)) {
+        if matches!(op, Op::RequestSiteSignin { .. })
+            && matches!(access, Access::Feature(_) | Access::App(_))
+        {
             let denied = forbidden("only an agent's connection asks for a site sign-in");
             return (Err(denied), None);
         }
@@ -4680,7 +4720,7 @@ impl<E: Engine> Service<E> {
             // engine has events at all ([`capability`] refuses it otherwise).
             Op::Subscribe => Err(fail(EngineError::Unsupported(Capability::Events))),
             Op::Takeover { tab } => {
-                take_tab(entry, ws, epoch, conn, tab).await?;
+                take_tab(entry, ws, epoch, conn, tab, access).await?;
                 Ok(Reply::Done)
             }
             Op::HandBack { tab } | Op::DriveEnd { tab, .. } => {
@@ -4713,7 +4753,7 @@ impl<E: Engine> Service<E> {
             }
             Op::Drive {
                 tab, input, popups, ..
-            } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups)).await,
+            } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access)).await,
             Op::WatchedDialog { tab, answer, .. } => {
                 let driven = Driven {
                     session: entry.id.clone(),
@@ -4954,6 +4994,7 @@ impl<E: Engine> Service<E> {
         tab: String,
         input: &DriveInput,
         popups: bool,
+        access: &Access,
     ) -> Result<Reply, Failure> {
         use clast_browser_engine::DriveInput as D;
 
@@ -4967,6 +5008,18 @@ impl<E: Engine> Service<E> {
         // Held until the input is in: no other drive ends this one between
         // the check that it holds the tab and the dispatch.
         let _driving = self.driving.lock().await;
+        let other = self.drive.borrow().clone().filter(|d| d.conn != conn);
+        if let (Access::App(_), Some(other)) = (access, other) {
+            // A closed or handed-back tab leaves its record behind.
+            let live = match self.find_session(&other.session).await {
+                Ok(e) => e.leases.holder(&other.tab) == Some(other.conn),
+                Err(_) => false,
+            };
+            if live {
+                return Err(err(ErrorCode::Busy, "another connection is driving a tab").into());
+            }
+            self.drive.send_replace(None);
+        }
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drive.borrow().as_ref() == Some(&driven);
         // The rest of a gesture, a scroll or a density belongs to whoever
@@ -5023,7 +5076,7 @@ impl<E: Engine> Service<E> {
             // Before the takeover: should this call be dropped midway, the
             // connection's close still finds the tab to hand back.
             self.drive.send_replace(Some(driven.clone()));
-            if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone()).await {
+            if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone(), access).await {
                 self.drive.send_replace(None);
                 return Err(e);
             }
@@ -5317,7 +5370,7 @@ impl<E: Engine> Service<E> {
         });
     }
 
-    /// Hands back the tab the closed owner connection `conn` drove.
+    /// Hands back the tab the closed connection `conn` drove.
     async fn release_drive(&self, conn: u64) {
         let _driving = self.driving.lock().await;
         let driven = self.drive.borrow().clone();
@@ -7158,7 +7211,7 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    /// [`Op::IssueGrant`]: the owner lets a feature into a workspace no
+    /// [`Op::IssueGrant`]: the owner lets a feature or app into a workspace no
     /// window answers for (#528).
     async fn issue_grant(
         &self,
@@ -7166,8 +7219,8 @@ impl<E: Engine> Service<E> {
         name: String,
         role: JoinRole,
     ) -> Result<Reply, ErrorBody> {
-        if role != JoinRole::Feature {
-            let e = "the owner issues grants to features only";
+        if !matches!(role, JoinRole::Feature | JoinRole::App) {
+            let e = "the owner issues grants to features and apps only";
             return Err(err(ErrorCode::BadRequest, e));
         }
         pairing::check_label("a join name", &name)?;
@@ -7195,7 +7248,11 @@ impl<E: Engine> Service<E> {
         let mut grants = self.grants.write().await;
         ws.pairing
             .issue(who, spaces::Admission::Approved(None), approval)?;
-        let access = Access::Feature(grant.clone());
+        let access = if role == JoinRole::App {
+            Access::App(grant.clone())
+        } else {
+            Access::Feature(grant.clone())
+        };
         grants.insert(d, Grant::Workspace(ws.clone(), access));
         Ok(Reply::Joined {
             workspace: ws.id.clone(),
@@ -7755,7 +7812,7 @@ impl Drop for ClipSession {
     }
 }
 
-/// An owner's watch of one tab ([`Op::Watch`]): its session counts as held
+/// A watch of one tab ([`Op::Watch`]): its session counts as held
 /// while this lives.
 struct Watching<C> {
     entry: Arc<WorkspaceEntry<C>>,
@@ -7876,6 +7933,7 @@ async fn take_tab<C: Context>(
     epoch: u32,
     conn: u64,
     tab: String,
+    access: &Access,
 ) -> Result<(), Failure> {
     ws.tab_info(&TabId(tab.clone())).await.map_err(fail)?;
     let client = client_tab(tab.clone(), epoch);
@@ -7917,9 +7975,15 @@ async fn take_tab<C: Context>(
     let taken = Event::TakenOver {
         tab: client.clone(),
     };
-    entry
-        .leases
-        .take(conn, &client, || entry.events.send(taken))?;
+    entry.leases.take(conn, &client, || {
+        if let Access::App(grant) = access {
+            entry
+                .events
+                .history
+                .app_took_over(&client, &entry.id, grant);
+        }
+        entry.events.send(taken);
+    })?;
     // Held from here on, so no freeze pass freezes it again.
     let _ = ws.wake(&raw).await;
     let events = &entry.events;

@@ -1510,7 +1510,8 @@ pub enum Notice {
 /// exactly one workspace as an agent. A host token reaches the same
 /// workspace for the person: only it can attach as the workspace's host,
 /// take a tab over, and admit or revoke agents. A feature's grant reaches
-/// one workspace's tabs as the feature ([`JoinRole::Feature`]).
+/// one workspace's tabs as the feature ([`JoinRole::Feature`]). An app's
+/// grant also watches and drives those tabs ([`JoinRole::App`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Role {
@@ -1524,8 +1525,13 @@ pub enum Role {
     Feature {
         workspace: String,
     },
+    App {
+        workspace: String,
+    },
     /// A connection that sent [`ClientMessage::Pair`].
     Pairing,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2078,7 +2084,7 @@ pub enum Op {
     /// reads too slowly misses events and gets [`Event::Lagged`]; it never
     /// holds up the service.
     Subscribe,
-    /// Owner only: turns this connection into a live view of a session's
+    /// The owner or the session's app grant opens a live view of a session's
     /// headless tab (#9). After the [`Reply::Done`], the service sends the
     /// tab's viewport as [`ServerMessage::Frame`]s at `view.watch_fps`, a
     /// frame only when the page changed since the last one; while the tab
@@ -2093,7 +2099,8 @@ pub enum Op {
         session: String,
         tab: String,
     },
-    /// Owner only. Without a reference, pick a target in a watched tab.
+    /// For the owner or the session's app grant. Without a reference,
+    /// pick a target in a watched tab.
     /// With one, read a single visible crop without moving the page.
     WatchClip {
         session: String,
@@ -2118,15 +2125,15 @@ pub enum Op {
     HandBack {
         tab: String,
     },
-    /// Owner only: a person drives a session's headless tab from its watch
+    /// The owner or the session's app grant drives a headless tab from its watch
     /// (#10). When this connection does not hold the tab yet, it takes the
     /// tab over first as [`Op::Takeover`] does: an agent's call already
     /// running finishes, a drag stops ([`ErrorCode::Interrupted`]), and
     /// [`Event::TakenOver`] follows. Then `input` reaches the page once, at
     /// viewport CSS pixels. One tab per machine is driven: a drive of
-    /// another tab, from any connection or session, hands the earlier one
-    /// back first. A tab another connection holds answers
-    /// [`ErrorCode::UnderHumanControl`]. While driven, a watch of the tab
+    /// another tab hands the earlier one back first. An app drive answers
+    /// [`ErrorCode::Busy`] while another connection drives. A tab another
+    /// connection holds answers [`ErrorCode::UnderHumanControl`]. While driven, a watch of the tab
     /// sends Chromium's frame stream at `view.drive_fps`. Closing this
     /// connection hands the tab back ([`Event::HandedBack`],
     /// `disconnected`). An engine without drive input answers
@@ -2145,7 +2152,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         popups: bool,
     },
-    /// Owner only: ends this connection's [`Op::Drive`] of the tab as
+    /// The owner or the session's app grant ends its [`Op::Drive`] of the tab as
     /// [`Op::HandBack`] does: refs issued before are stale, and the watch
     /// returns to `view.watch_fps`. A tab nobody holds is a no-op; one
     /// another connection holds answers [`ErrorCode::UnderHumanControl`].
@@ -2153,8 +2160,8 @@ pub enum Op {
         session: String,
         tab: String,
     },
-    /// Owner only: read the current dialog, including one opened before
-    /// watching. Only the connection driving the tab may also answer.
+    /// The owner or the session's app grant reads the current dialog,
+    /// including one opened before watching. Only the driver may answer.
     /// A closed or replaced ID answers [`ErrorCode::NoDialog`].
     WatchedDialog {
         session: String,
@@ -2393,8 +2400,8 @@ pub enum Op {
     },
     /// Owner only: lets `name` into `session` as `role` with no request,
     /// for a workspace no window shows, such as one on a server. Running it
-    /// is the person's approval, so it names the role; only
-    /// [`JoinRole::Feature`] is issued for now. A workspace a window makes
+    /// is the person's approval, so it names the role. The owner can issue
+    /// [`JoinRole::Feature`] and [`JoinRole::App`]. A workspace a window makes
     /// joinable answers [`ErrorCode::Forbidden`]: the person approves in that
     /// window. Answers [`Reply::Joined`]; the grant lasts until revoked or
     /// the workspace ends.
@@ -2628,10 +2635,13 @@ pub struct HistoryEntry {
     pub title: String,
     /// Unix milliseconds, UTC.
     pub at: u64,
-    /// The session whose agent browsed here; absent for the person's own
-    /// browsing. Only stored with `history.record_agents = "on"`.
+    /// The session whose agent or app browsed here; absent for the person's
+    /// own browsing. Only stored with `history.record_agents = "on"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The app's grant id, if it browsed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_grant: Option<String>,
 }
 
 /// Position immediately after the last event in a page of results.
@@ -2680,7 +2690,7 @@ pub struct JournalEvent {
     /// The saved workflow a `run_saved` event ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The joined agent that acted; absent for the session's own agent and
+    /// The grant that acted; absent for the session's own agent and
     /// in events from before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<JournalAgent>,
@@ -2688,14 +2698,17 @@ pub struct JournalEvent {
     pub duration_ms: u64,
 }
 
-/// A joined agent as the journal names it. Agents that gave the same name
+/// An approved connection as the journal names it. Callers with the same name
 /// differ in their grant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JournalAgent {
     /// The grant's id, never its token.
     pub grant: String,
-    /// The name the agent asked under; client-chosen, so untrusted.
+    /// The name of the grant; untrusted.
     pub name: String,
+    /// Set for app grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<JoinRole>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2983,6 +2996,8 @@ pub enum JoinRole {
     /// A feature, a program of its own such as a bug reporter that works
     /// with the agent's tabs: its grant connects as [`Role::Feature`].
     Feature,
+    /// An app that watches and drives the workspace it was issued for.
+    App,
     #[serde(other)]
     Unknown,
 }
@@ -6235,6 +6250,19 @@ mod tests {
             serde_json::from_str::<HostEvent>(r#"{"kind":"opened"}"#).unwrap(),
             older
         );
+    }
+
+    #[test]
+    fn welcome_accepts_an_unknown_role_with_fields() {
+        let line =
+            r#"{"type":"welcome","role":{"kind":"future_role","workspace":"w1","extra":true}}"#;
+        let welcome: ServerMessage = serde_json::from_str(line).unwrap();
+        assert!(matches!(
+            welcome,
+            ServerMessage::Welcome {
+                role: Role::Unknown
+            }
+        ));
     }
 
     #[test]

@@ -78,7 +78,10 @@ impl Row {
                 "{} ago",
                 sessions::duration(now_ms.saturating_sub(entry.at))
             ),
-            agent: entry.agent.as_ref().map(|agent| format!("Agent {agent}")),
+            agent: match &entry.app_grant {
+                Some(grant) => Some(format!("App {grant}")),
+                None => entry.agent.as_ref().map(|agent| format!("Agent {agent}")),
+            },
         }
     }
 }

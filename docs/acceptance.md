@@ -27,6 +27,12 @@ merging, including changes from dependency updates.
 | Resize the browser's own controls | Settings → Appearance, or ⌃⌘+ and ⌃⌘− | Sidebar, tabs, toolbar and Settings are legible and unclipped at 80% and 150%, pages keep their size, and the choice survives a restart | `interface_size_scales_the_chrome_and_survives_a_relaunch`, `interface_size_survives_a_relaunch` | On a Mac, capture the tabs, the address suggestions and every Settings section at 80% and 150%, then restart the app | `crates/shell/src/macos/theme.rs`, `crates/shell/src/macos/sidebar.rs`, `crates/shell/src/macos/settings.rs`, `crates/shell/src/macos/address_suggestions.rs`, `crates/shell/src/macos/sidebar_hint.rs`, `crates/shell/src/macos/annotation.rs` |
 | Judge the agent cursor's look | Open Settings → Agent cursor | Four sample pages each repeat an action, and moving a slider shows its effect at once | `cursor_preview::tests` | Use `-- window settings_view` to see the pages play, park a cursor with a click, pause and resume. Check the narrowest window, the largest cursor and Reduce Motion | `crates/shell/src/cursor_preview.rs`, `crates/shell/src/macos/settings/preview.rs`, `crates/shell/assets/cursor-preview/` |
 
+## App grants
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Watch and drive as an app | Issue an app grant for a headless workspace | The app watches the agent's tab, gets `busy` while another client drives, and loses its stream and control on revoke. The agent can navigate again. | `an_app_watches_and_drives_only_its_workspace_until_revoked` | On a disposable service, issue the grant with the CLI. Use its token to watch and drive the agent's tab. Try a second workspace and revoke the grant while it is driving. | `crates/cli/src/main.rs`, `crates/protocol/src/lib.rs`, `crates/service/`, `crates/sdk/` |
+
 ## Service on Windows
 
 CI runs `scripts/windows-smoke.ps1` on a Windows runner. It needs an

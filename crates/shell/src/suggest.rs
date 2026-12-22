@@ -78,6 +78,7 @@ mod tests {
             title: title.into(),
             at,
             agent: None,
+            app_grant: None,
         }
     }
 

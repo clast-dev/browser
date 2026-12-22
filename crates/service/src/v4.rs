@@ -302,9 +302,9 @@ impl<'a, E: Engine> Connection<'a, E> {
             } else {
                 None
             };
-            let op = if matches!(grant, Grant::Owner) && action.is_none() {
+            let op = if action.is_none() {
                 match op {
-                    Op::Watch { session, tab } => {
+                    Op::Watch { session, tab } if grant.can_watch(&session) => {
                         return match service.watch_start(conn, &session, &tab).await {
                             Ok(watching) => Ok(Finished::Watch(watching)),
                             Err(e) => Ok(Finished::Reply(response(id, Outcome::Err(e), None)?)),
@@ -314,7 +314,7 @@ impl<'a, E: Engine> Connection<'a, E> {
                         session,
                         tab,
                         reference,
-                    } => {
+                    } if grant.can_watch(&session) => {
                         let reply =
                             watch_clip(service, clips, conn, &session, tab, reference, turn).await;
                         let outcome = reply.map_or_else(Outcome::Err, Outcome::Ok);
@@ -431,7 +431,7 @@ impl Lane {
         // A stop or dialog answer may be what lets the running call return.
         let session = match op {
             Op::Stop { .. } | Op::AnswerDialog { .. } | Op::WatchedDialog { .. } => return None,
-            Op::WatchClip { .. } if matches!(grant, Grant::Owner) => return Some(Self::Clip),
+            Op::WatchClip { session, .. } if grant.can_watch(session) => return Some(Self::Clip),
             Op::Drive { session, .. }
             | Op::DriveEnd { session, .. }
             | Op::RunSaved { session, .. }

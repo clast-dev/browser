@@ -390,8 +390,9 @@ async fn drive(
         let workspace = match session.requests.role() {
             Role::Workspace { workspace }
             | Role::Host { workspace }
-            | Role::Feature { workspace } => Some(workspace.clone()),
-            Role::Owner | Role::Pairing => None,
+            | Role::Feature { workspace }
+            | Role::App { workspace } => Some(workspace.clone()),
+            Role::Owner | Role::Pairing | Role::Unknown => None,
         };
         if updates
             .send(Update::Ready(

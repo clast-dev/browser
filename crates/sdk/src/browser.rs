@@ -1,5 +1,5 @@
 //! Running the browser for the person (feature `browser`): for now, letting
-//! a feature into a workspace no window shows, with the owner token (#528).
+//! a feature or app into a workspace no window shows, with the owner token (#528).
 
 use crate::{Client, GrantEntry, JoinGrant, JoinRole, Op, Reply, Result, unexpected};
 
@@ -15,10 +15,11 @@ impl Client {
 pub struct Browser<'a>(&'a mut Client);
 
 impl Browser<'_> {
-    /// Owner only: lets the feature `name` into workspace `session` with no
+    /// Owner only: lets the feature or app `name` into workspace `session` with no
     /// request, where no window would answer one, such as on a server.
     /// Calling it is the approval. Its grant connects as
-    /// [`Role::Feature`](crate::Role::Feature) and lasts until revoked or
+    /// [`Role::Feature`](crate::Role::Feature) or [`Role::App`](crate::Role::App)
+    /// and lasts until revoked or
     /// the workspace ends. A workspace a window shows answers
     /// [`ErrorCode::Forbidden`](crate::ErrorCode::Forbidden); approve
     /// there instead.

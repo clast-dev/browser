@@ -86,6 +86,7 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
         Some(JournalAgent {
             grant: joined[i].grant.clone(),
             name: "Claude Code".into(),
+            role: None,
         })
     };
     assert_eq!(agents, [None, named(0), named(1)]);

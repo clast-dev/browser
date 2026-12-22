@@ -659,6 +659,7 @@ mod tests {
             title: String::new(),
             at,
             agent: agent.map(Into::into),
+            app_grant: None,
         };
         let origin = Url::parse("https://wiki.example/o.xml").unwrap().origin();
         let agents = [

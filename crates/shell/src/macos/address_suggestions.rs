@@ -1194,6 +1194,7 @@ mod tests {
             title: "Atlas field notes".into(),
             at: 0,
             agent: None,
+            app_grant: None,
         };
         assert!(reply.send(vec![visited]).is_ok(), "the edit still waits");
         cx.run_until_parked();
