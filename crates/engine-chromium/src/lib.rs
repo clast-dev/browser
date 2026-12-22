@@ -6115,32 +6115,36 @@ async fn stream_frames(
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
+            let picture = frame
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                .and_then(|jpeg| movie::jpeg_size(&jpeg))
+                .map(|(w, h)| [f64::from(w), f64::from(h)]);
             // Such a frame can also give the CSS size while its picture is
             // still twice as wide (#314): a picture wider than its device
             // size was painted at a density above 1.
-            let denser = || {
-                let data = frame.get("data")?.as_str()?;
-                let jpeg = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .ok()?;
-                movie::jpeg_size(&jpeg).map(|(pixels, _)| f64::from(pixels) > width)
-            };
-            match unscaling {
-                Some((css, until))
-                    if tokio::time::Instant::now() < until
-                        && (css != [width, height] || denser() == Some(true)) =>
-                {
-                    if owed.is_none() {
-                        continue;
-                    }
-                    frame = Value::Null;
+            let denser = picture.is_some_and(|[w, _]| w > width);
+            // Or while its picture keeps the shape of the size before: after
+            // a reset the 393 by 852 phone came as 277 by 600 at 800 by 600
+            // (#574). It would replace the capture at the new size, and a
+            // page that does not change sends no other frame. A picture off
+            // by more than a pixel of rounding is such a leftover.
+            let misshapen =
+                picture.is_some_and(|[w, h]| (w * height - h * width).abs() > width.max(height));
+            let still_scaled = unscaling.is_some_and(|(css, until)| {
+                tokio::time::Instant::now() < until && (css != [width, height] || denser)
+            });
+            if misshapen || still_scaled {
+                if owed.is_none() {
+                    continue;
                 }
-                _ => {
-                    if owed.is_none() {
-                        unscaling = None;
-                    }
-                    known = Some([width, height]);
+                frame = Value::Null;
+            } else {
+                if owed.is_none() {
+                    unscaling = None;
                 }
+                known = Some([width, height]);
             }
         } else if owed.is_some() {
             frame = Value::Null;
