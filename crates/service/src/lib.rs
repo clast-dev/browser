@@ -3003,6 +3003,49 @@ impl<E: Engine> Service<E> {
                     .and_then(|entry| self.workspace_capabilities(&entry));
                 return (reply, None);
             }
+            (
+                Grant::Owner,
+                Op::IssueGrant {
+                    session,
+                    name,
+                    role,
+                },
+            ) => {
+                return (self.issue_grant(&session, name, role).await, None);
+            }
+            (
+                Grant::Owner,
+                Op::ListGrants {
+                    session: Some(session),
+                },
+            ) => {
+                let reply = self.find_session(&session).await.map(|ws| Reply::Grants {
+                    grants: ws.pairing.grants(),
+                });
+                return (reply, None);
+            }
+            (
+                Grant::Owner,
+                Op::RevokeGrant {
+                    grant,
+                    session: Some(session),
+                },
+            ) => {
+                let ws = match self.find_session(&session).await {
+                    Ok(ws) => ws,
+                    Err(e) => return (Err(e), None),
+                };
+                let ended = match ws.pairing.revoke(&grant) {
+                    Ok(ended) => ended,
+                    Err(e) => return (Err(e), None),
+                };
+                self.forget_grants(&ws, &ended).await;
+                return (Ok(Reply::Done), None);
+            }
+            (Grant::Owner, Op::ListGrants { .. } | Op::RevokeGrant { .. }) => {
+                let e = "the owner token names the session whose grants it means";
+                return (Err(err(ErrorCode::BadRequest, e)), None);
+            }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
@@ -3149,6 +3192,17 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the owner token manages site sign-ins");
                 return (Err(denied), None);
             }
+            (
+                Grant::Workspace(..),
+                Op::IssueGrant { .. }
+                | Op::ListGrants { session: Some(_) }
+                | Op::RevokeGrant {
+                    session: Some(_), ..
+                },
+            ) => {
+                let denied = forbidden("only the owner token names a session's grants");
+                return (Err(denied), None);
+            }
             (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
@@ -3260,7 +3314,7 @@ impl<E: Engine> Service<E> {
                 | Op::SetJoinable { .. }
                 | Op::Focused
                 | Op::AnswerJoin { .. }
-                | Op::ListGrants
+                | Op::ListGrants { .. }
                 | Op::RevokeGrant { .. }
         );
         if matches!(
@@ -3936,8 +3990,9 @@ impl<E: Engine> Service<E> {
             | Op::SetJoinable { .. }
             | Op::Focused
             | Op::AnswerJoin { .. }
-            | Op::ListGrants
+            | Op::ListGrants { .. }
             | Op::RevokeGrant { .. }
+            | Op::IssueGrant { .. }
             | Op::RequestSiteSignin { .. }
             | Op::AnswerSiteSignin { .. }
             | Op::AnswerLoginFill { .. }
@@ -7103,6 +7158,52 @@ impl<E: Engine> Service<E> {
         }
     }
 
+    /// [`Op::IssueGrant`]: the owner lets a feature into a workspace no
+    /// window answers for (#528).
+    async fn issue_grant(
+        &self,
+        session: &str,
+        name: String,
+        role: JoinRole,
+    ) -> Result<Reply, ErrorBody> {
+        if role != JoinRole::Feature {
+            let e = "the owner issues grants to features only";
+            return Err(err(ErrorCode::BadRequest, e));
+        }
+        pairing::check_label("a join name", &name)?;
+        let ws = self.find_session(session).await?;
+        if ws.session.is_closed() {
+            return Err(err(ErrorCode::UnknownSession, "the workspace has ended"));
+        }
+        // There the person decides, in the window.
+        if ws.pairing.advert().is_some() || ws.pairing.is_profile() {
+            let e = "a window shows this workspace: the person approves joins there";
+            return Err(forbidden(e));
+        }
+        let approval = self.mint_grant();
+        let (grant, token, d) = (
+            approval.grant.clone(),
+            approval.token.clone(),
+            approval.digest,
+        );
+        let who = pairing::Requester {
+            name,
+            project: None,
+            own_space: false,
+            role,
+        };
+        let mut grants = self.grants.write().await;
+        ws.pairing
+            .issue(who, spaces::Admission::Approved(None), approval)?;
+        let access = Access::Feature(grant.clone());
+        grants.insert(d, Grant::Workspace(ws.clone(), access));
+        Ok(Reply::Joined {
+            workspace: ws.id.clone(),
+            grant,
+            token,
+        })
+    }
+
     /// Serves a pairing connection's request.
     async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
         let all = workspaces(&*self.grants.read().await);
@@ -7338,14 +7439,14 @@ impl<E: Engine> Service<E> {
                     Err(e) => Err(e),
                 }
             }
-            Op::ListGrants => {
+            Op::ListGrants { .. } => {
                 let mut grants = ws.pairing.grants();
                 if !ws.service_host {
                     grants.extend(self.space_grants().await);
                 }
                 Ok(Reply::Grants { grants })
             }
-            Op::RevokeGrant { grant } => {
+            Op::RevokeGrant { grant, .. } => {
                 let mut revoked = ws.pairing.revoke(grant);
                 if revoked.is_err() && !ws.service_host {
                     revoked = self.revoke_in_spaces(grant).await;
@@ -8951,8 +9052,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }
-        | Op::ListGrants
+        | Op::ListGrants { .. }
         | Op::RevokeGrant { .. }
+        | Op::IssueGrant { .. }
         | Op::RequestSiteSignin { .. }
         | Op::AnswerSiteSignin { .. }
         | Op::AnswerLoginFill { .. }
@@ -9067,8 +9169,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }
-        | Op::ListGrants
+        | Op::ListGrants { .. }
         | Op::RevokeGrant { .. }
+        | Op::IssueGrant { .. }
         | Op::RequestSiteSignin { .. }
         | Op::AnswerSiteSignin { .. }
         | Op::AnswerLoginFill { .. }
@@ -9091,8 +9194,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }
-        | Op::ListGrants
+        | Op::ListGrants { .. }
         | Op::RevokeGrant { .. }
+        | Op::IssueGrant { .. }
         | Op::AnswerSiteSignin { .. }
         | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins

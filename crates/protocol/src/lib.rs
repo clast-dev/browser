@@ -2374,12 +2374,30 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
         role: JoinRole,
     },
-    /// Host only: the grants the person approved that are still valid.
-    ListGrants,
-    /// Host only: ends a grant. Its connections close and its token stops
-    /// working.
+    /// Host: the grants the person approved that are still valid. The owner
+    /// names the `session` whose grants it lists; a host names none.
+    ListGrants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Host: ends a grant. Its connections close and its token stops
+    /// working. The owner names the grant's `session`; a host names none.
     RevokeGrant {
         grant: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Owner only: lets `name` into `session` as `role` with no request,
+    /// for a workspace no window shows, such as one on a server. Running it
+    /// is the person's approval, so it names the role; only
+    /// [`JoinRole::Feature`] is issued for now. A workspace a window makes
+    /// joinable answers [`ErrorCode::Forbidden`]: the person approves in that
+    /// window. Answers [`Reply::Joined`]; the grant lasts until revoked or
+    /// the workspace ends.
+    IssueGrant {
+        session: String,
+        name: String,
+        role: JoinRole,
     },
     /// An agent's connection: asks the person to copy their sign-in to
     /// `site`, a registrable domain such as `example.com`, from the profile
@@ -6283,6 +6301,26 @@ mod tests {
             profile: false,
         };
         assert_eq!(older, plain);
+        // #528: a host's grant calls stay as they were; the owner names a
+        // session.
+        let host: Op = serde_json::from_str(r#"{"op":"list_grants"}"#).unwrap();
+        assert_eq!(host, Op::ListGrants { session: None });
+        let revoke = Op::RevokeGrant {
+            grant: "g1".into(),
+            session: None,
+        };
+        let line = serde_json::to_string(&revoke).unwrap();
+        assert_eq!(line, r#"{"op":"revoke_grant","grant":"g1"}"#);
+        let issue = Op::IssueGrant {
+            session: "w1".into(),
+            name: "reporter".into(),
+            role: JoinRole::Feature,
+        };
+        let line = serde_json::to_string(&issue).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"issue_grant","session":"w1","name":"reporter","role":"feature"}"#
+        );
         let entry: GrantEntry = serde_json::from_str(r#"{"grant":"g1","name":"a"}"#).unwrap();
         assert_eq!((entry.scope, entry.project, entry.mark), (None, None, None));
         let newer = r#"{"grant":"g1","name":"a","scope":"later","project":"/p"}"#;

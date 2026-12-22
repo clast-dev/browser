@@ -1032,3 +1032,85 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
     assert_eq!(code(reconnect.map(|_| ())), ErrorCode::Unauthorized);
     agent.list_tabs().await.unwrap();
 }
+
+/// #528: where no window would answer a request, such as on a server, the
+/// owner lets a feature in by naming it, and revokes it the same way.
+#[tokio::test]
+async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
+    let env = start_default().await;
+    let headless = env.workspace().await;
+    let session = headless.workspace.clone();
+    let mut agent = env.client(&headless.token).await;
+    let agents_tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let mut owner = env.client(&env.owner).await;
+
+    // Only a feature, named as one, and only in a workspace that exists.
+    let as_agent = owner.browser().issue_grant(&session, "x", JoinRole::Agent);
+    assert_eq!(code(as_agent.await), ErrorCode::BadRequest);
+    let nowhere = owner.browser().issue_grant("w999", "x", JoinRole::Feature);
+    assert_eq!(code(nowhere.await), ErrorCode::UnknownSession);
+    // A window shows this one: the person approves there.
+    let shown = env.shown("Clast Browser").await;
+    let windowed = owner
+        .browser()
+        .issue_grant(&shown.grant.workspace, "x", JoinRole::Feature);
+    assert_eq!(code(windowed.await), ErrorCode::Forbidden);
+
+    let joined = owner
+        .browser()
+        .issue_grant(&session, "Bug reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    assert_eq!(joined.workspace, session);
+    let listed = owner.browser().grants(&session).await.unwrap();
+    let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
+    assert_eq!(
+        (entry.name.as_str(), entry.role),
+        ("Bug reporter", JoinRole::Feature)
+    );
+
+    let mut feature = env.client(&joined.token).await;
+    let role = Role::Feature {
+        workspace: session.clone(),
+    };
+    assert_eq!(feature.role(), &role);
+    let tabs = feature.list_tabs().await.unwrap();
+    assert!(tabs.iter().any(|t| t.tab == agents_tab));
+    feature.snapshot(&agents_tab).await.unwrap();
+
+    // No workspace token names a session's grants, the feature's included.
+    for token in [&headless.token, &headless.host_token, &joined.token] {
+        let mut client = env.client(token).await;
+        let issued = client
+            .browser()
+            .issue_grant(&session, "x", JoinRole::Feature);
+        assert_eq!(code(issued.await), ErrorCode::Forbidden);
+        let mut client = env.client(token).await;
+        assert_eq!(
+            code(client.browser().grants(&session).await),
+            ErrorCode::Forbidden
+        );
+    }
+    // The owner names the session; a host's call without one is refused.
+    assert_eq!(
+        code(owner.revoke_grant(&joined.grant).await),
+        ErrorCode::BadRequest
+    );
+
+    let mut events = env.client(&joined.token).await.subscribe().await.unwrap();
+    owner
+        .browser()
+        .revoke_grant(&session, &joined.grant)
+        .await
+        .unwrap();
+    assert!(feature.list_tabs().await.is_err(), "its connection closed");
+    let closed = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+    assert!(
+        matches!(closed, Ok(Err(_) | Ok(None))),
+        "its event stream closed: {closed:?}"
+    );
+    let reconnect = Client::connect(&env.socket, &joined.token).await;
+    assert_eq!(code(reconnect.map(|_| ())), ErrorCode::Unauthorized);
+    assert!(owner.browser().grants(&session).await.unwrap().is_empty());
+    agent.list_tabs().await.unwrap();
+}

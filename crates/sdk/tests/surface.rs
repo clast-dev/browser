@@ -64,7 +64,7 @@ const CORE: &[&str] = &[
 ];
 
 /// Handles of the optional modules, one per Cargo feature.
-const MODULES: &[&str] = &["inspect", "recording"];
+const MODULES: &[&str] = &["browser", "inspect", "recording"];
 
 /// Still flat on `Client`. Each later slice of #535 moves its methods into a
 /// module and deletes them here; nothing new is added.

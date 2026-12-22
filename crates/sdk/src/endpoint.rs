@@ -395,6 +395,13 @@ impl Endpoint {
         self.owner().await
     }
 
+    /// An owner connection for the person's side of the browser, such as
+    /// letting a feature in ([`Client::browser`]).
+    #[cfg(feature = "browser")]
+    pub async fn for_person(&self) -> Result<Client> {
+        self.owner().await
+    }
+
     /// Revives the settled session `id`, with the owner token.
     pub async fn revive_session(&self, id: &str) -> Result<()> {
         self.owner().await?.revive_session(id).await

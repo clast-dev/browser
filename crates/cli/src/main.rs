@@ -62,6 +62,10 @@
 //!     # its logins and tabs; without the flag it is refused
 //! clast-browser sessions cancel-end ID   # restores a session that is ending
 //! clast-browser sessions revive ID       # a settled session is active again
+//! clast-browser sessions grant ID NAME --role feature  # lets the feature
+//!     # NAME into workspace ID, which no window shows; prints its token
+//! clast-browser sessions grants ID       # one line per grant: id, role, name
+//! clast-browser sessions revoke ID GRANT # ends the grant and its connections
 //! clast-browser journal list [--json]    # retained sessions and UTC days
 //! clast-browser journal show ID [--json] # retained changes for one session
 //! clast-browser journal save ID --from EVENT --to EVENT --name NAME [--force]
@@ -132,7 +136,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, Origin,
+    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole, Origin,
     Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
     WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine,
     settings, workspace_engine_from_env,
@@ -146,7 +150,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -291,6 +295,9 @@ fn valid(args: &[&str]) -> bool {
             | ["sessions", "end", _, "--delete-space"]
             | ["sessions", "cancel-end", _]
             | ["sessions", "revive", _]
+            | ["sessions", "grant", _, _, "--role", "feature"]
+            | ["sessions", "grants", _]
+            | ["sessions", "revoke", _, _]
             | ["journal", "list"]
             | ["journal", "list", "--json"]
             | ["journal", "show", _, "--json"]
@@ -919,6 +926,26 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         ["sessions", "end", id, "--delete-space"] => endpoint.delete_space(id).await?,
         ["sessions", "cancel-end", id] => endpoint.cancel_end(id).await?,
         ["sessions", "revive", id] => endpoint.revive_session(id).await?,
+        ["sessions", "grant", id, name, "--role", "feature"] => {
+            let mut owner = endpoint.for_person().await?;
+            let grant = owner.browser().issue_grant(id, name, JoinRole::Feature);
+            println!("{}", grant.await?.token);
+        }
+        ["sessions", "grants", id] => {
+            let mut owner = endpoint.for_person().await?;
+            for g in owner.browser().grants(id).await? {
+                let role = match g.role {
+                    JoinRole::Agent => "agent",
+                    JoinRole::Feature => "feature",
+                    JoinRole::Unknown => "unknown",
+                };
+                println!("{}\t{role}\t{}", g.grant, g.name.escape_debug());
+            }
+        }
+        ["sessions", "revoke", id, grant] => {
+            let mut owner = endpoint.for_person().await?;
+            owner.browser().revoke_grant(id, grant).await?;
+        }
         _ => {
             let time = |ms: Option<u64>| ms.map_or("-".to_owned(), |ms| ms.to_string());
             for s in endpoint.list_sessions().await? {
