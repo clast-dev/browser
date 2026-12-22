@@ -30,6 +30,8 @@ pub(super) enum PairingCommand {
         scope: Option<JoinScope>,
         /// The project's own space, not this window.
         own_space: bool,
+        /// The role the prompt showed: a feature's approval names it.
+        role: JoinRole,
     },
     ListGrants,
     Revoke(String),
@@ -60,10 +62,12 @@ impl PairingCommand {
                 allow,
                 scope,
                 own_space,
+                role,
             } => {
-                let answered = match allow {
-                    true => client.allow_join_in(request, scope, own_space).await,
-                    false => client.answer_join(request, false).await,
+                let answered = match (allow, role) {
+                    (true, JoinRole::Feature) => client.allow_feature_join(request, scope).await,
+                    (true, _) => client.allow_join_in(request, scope, own_space).await,
+                    (false, _) => client.answer_join(request, false).await,
                 };
                 match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {
@@ -358,6 +362,7 @@ impl Shell {
             allow,
             scope,
             own_space: self.pairing.pending[at].own_space,
+            role: self.pairing.pending[at].role,
         };
         if self.send(answer, cx) {
             self.pairing.pending[at].answering = true;

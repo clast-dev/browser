@@ -955,7 +955,10 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
             _ => {}
         }
     };
-    shown.host.answer_join(request, true).await.unwrap();
+    // A host that shows every request as an agent's cannot let it in.
+    let unnamed = shown.host.answer_join(request, true).await;
+    assert_eq!(code(unnamed), ErrorCode::BadRequest);
+    shown.host.allow_feature_join(request, None).await.unwrap();
     let joined = asking.await.unwrap().unwrap();
     let listed = shown.host.list_grants().await.unwrap();
     let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
@@ -994,8 +997,15 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
     assert_eq!(code(feature.snapshot(&third).await), ErrorCode::UnknownTab);
     let signin = feature.request_site_signin("example.com", None).await;
     assert_eq!(code(signin), ErrorCode::Forbidden);
+    let fill = feature.fill_login(&agents_tab, "e1").await.unwrap_err();
+    assert!(
+        fill.to_string()
+            .contains("only an agent joined by the person's approval"),
+        "refused for its role, before the window's: {fill}"
+    );
+    let context = clast_browser_sdk::agent_context("bug-reporter");
     assert_eq!(
-        code(feature.fill_login(&agents_tab, "e1").await),
+        code(feature.report_context(context).await),
         ErrorCode::Forbidden
     );
     assert_eq!(code(feature.list_grants().await), ErrorCode::Forbidden);

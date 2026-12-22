@@ -574,6 +574,11 @@ impl Pairing {
             .is_some_and(|g| this_time_end(g, idle, max).is_none_or(|end| end > SystemTime::now()))
     }
 
+    /// The role pending request `request` asked for, while it waits.
+    pub(crate) fn asked_role(&self, request: u64) -> Option<JoinRole> {
+        self.state().pending.get(&request).map(|p| p.who.role)
+    }
+
     /// Who grant `id` was issued to, while it exists.
     pub(crate) fn role(&self, id: &str) -> Option<JoinRole> {
         self.state().grants.get(id).map(|g| g.who.role)

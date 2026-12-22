@@ -2509,10 +2509,13 @@ nor an "always for this project" approval admits a feature, a feature
 cannot be approved "always" (`bad_request`), and it never gets an own
 space. The window's prompt and the menu bar name it "The feature …", and
 **Manage Approved Agents** lists it with "Feature". `join_requested` and
-`list_grants` carry `role: "feature"`; the field is absent for an agent, so
-older clients read every request as an agent's. A service from before
-features ignores the role and admits the request as an agent's: check the
-role in the connection's `welcome`.
+`list_grants` carry `role: "feature"`; the field is absent for an agent. The
+host approves a feature with `answer_join{request, allow: true, role:
+"feature"}` (SDK: `Client::allow_feature_join`): an approval that does not
+name the request's role is `bad_request`, so an older app that shows every
+request as an agent's cannot let a feature in. A service that knows features
+says `features: true` in `list_joinable`; an older one would admit a feature
+as an agent, so the SDK checks first and answers `unsupported`.
 
 Revoking a feature's grant closes its connections and event streams, and a
 reconnect with its token is `unauthorized`; the workspace's agents keep

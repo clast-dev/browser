@@ -306,6 +306,8 @@ pub struct JoinableList {
     pub workspaces: Vec<Joinable>,
     /// Whether the service knows [`Client::request_own_space`].
     pub own_spaces: bool,
+    /// Whether the service knows [`Client::request_feature_join`].
+    pub features: bool,
 }
 
 /// What [`Client::request_site_signin`] copied: `copied` cookies the
@@ -1017,10 +1019,12 @@ impl Client {
                 host_connected,
                 workspaces,
                 own_spaces,
+                features,
             } => Ok(JoinableList {
                 host_connected,
                 workspaces,
                 own_spaces,
+                features,
             }),
             other => Err(unexpected(other)),
         }
@@ -1056,9 +1060,19 @@ impl Client {
     /// that works with the agent's tabs, join `workspace`. Its grant
     /// connects as [`Role::Feature`] and sees the same tab ids as the
     /// workspace's agents. The person is always asked, also when agents
-    /// join without asking. A service too old to know features answers
-    /// with an agent grant, so check [`Client::role`] after connecting.
+    /// join without asking. A service too old to know features would
+    /// admit it as an agent, so it is not asked: [`ErrorCode::Unsupported`].
     pub async fn request_feature_join(&mut self, workspace: &str, name: &str) -> Result<JoinGrant> {
+        match self.list_joinable().await {
+            Ok(list) if list.features => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Unsupported,
+                    message: "the running browser service is too old to let a feature join".into(),
+                }));
+            }
+        }
         self.join(workspace, name, None, false, JoinRole::Feature)
             .await
     }
@@ -1173,6 +1187,7 @@ impl Client {
             allow,
             scope: None,
             own_space: None,
+            role: JoinRole::Agent,
         })
         .await
     }
@@ -1185,6 +1200,7 @@ impl Client {
             allow: true,
             scope: Some(scope),
             own_space: None,
+            role: JoinRole::Agent,
         })
         .await
     }
@@ -1208,6 +1224,26 @@ impl Client {
             allow: true,
             scope,
             own_space: Some(own_space),
+            role: JoinRole::Agent,
+        })
+        .await
+    }
+
+    /// Host only: approves a feature's [`Event::JoinRequested`] (its `role`
+    /// is [`JoinRole::Feature`]) for `scope`, or until revoked with none.
+    /// An approval that does not name the role is refused, so only a host
+    /// that showed the person it was a feature can let it in.
+    pub async fn allow_feature_join(
+        &mut self,
+        request: u64,
+        scope: Option<JoinScope>,
+    ) -> Result<()> {
+        self.done(Op::AnswerJoin {
+            request,
+            allow: true,
+            scope,
+            own_space: None,
+            role: JoinRole::Feature,
         })
         .await
     }
@@ -3737,6 +3773,7 @@ mod tests {
                         host_connected: true,
                         workspaces: vec![],
                         own_spaces: false,
+                        features: false,
                     }),
                     identity: None,
                     close_reason: None,
@@ -3753,8 +3790,14 @@ mod tests {
         // Nor does the person's window put an agent in one there.
         let refused = client.allow_join_in(1, None, true).await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        // #528: it would admit a feature as an agent, so none asks either.
+        let refused = client.request_feature_join("w1", "reporter").await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         drop(client);
-        assert_eq!(asked.await.unwrap(), ["list_joinable", "list_joinable"]);
+        assert_eq!(
+            asked.await.unwrap(),
+            ["list_joinable", "list_joinable", "list_joinable"]
+        );
     }
 
     /// #820: only a regular file is read, and never past the limit.

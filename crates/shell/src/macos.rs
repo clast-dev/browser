@@ -4320,6 +4320,7 @@ mod tests {
                 allow: true,
                 scope: None,
                 own_space: false,
+                ..
             }))
         ));
         cx.update(|window, cx| {
@@ -4691,6 +4692,7 @@ mod tests {
                 allow: true,
                 scope: Some(JoinScope::Project),
                 own_space,
+                ..
             })) if own_space == offered
         ));
     }

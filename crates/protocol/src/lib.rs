@@ -2328,6 +2328,11 @@ pub enum Op {
         /// what the agent asked for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         own_space: Option<bool>,
+        /// The role the person approved, as the request named it: approving
+        /// a [`JoinRole::Feature`] request needs it, so a host that shows
+        /// every request as an agent's cannot let a feature in.
+        #[serde(default, skip_serializing_if = "JoinRole::is_agent")]
+        role: JoinRole,
     },
     /// Host only: the grants the person approved that are still valid.
     ListGrants,
@@ -4153,6 +4158,10 @@ pub enum Reply {
         /// would let the agent into the window instead.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own_spaces: bool,
+        /// The service knows [`JoinRole::Feature`]; an older one would
+        /// admit a feature as an agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        features: bool,
     },
     /// The person approved: connect with `token`, which works until the
     /// grant is revoked or the workspace ends.
@@ -6221,6 +6230,7 @@ mod tests {
             allow: true,
             scope: Some(JoinScope::ThisTime),
             own_space: None,
+            role: JoinRole::Agent,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(

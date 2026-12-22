@@ -3242,7 +3242,7 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the host token lists local dev servers");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(_, Access::Host), Op::ReportContext { .. }) => {
+            (Grant::Workspace(_, Access::Host | Access::Feature(_)), Op::ReportContext { .. }) => {
                 let denied = forbidden("only an agent's connection reports its context");
                 return (Err(denied), None);
             }
@@ -7130,6 +7130,7 @@ impl<E: Engine> Service<E> {
                     host_connected,
                     workspaces,
                     own_spaces: true,
+                    features: true,
                 })
             }
             Op::RequestJoin {
@@ -7281,7 +7282,14 @@ impl<E: Engine> Service<E> {
                 allow: true,
                 scope,
                 own_space,
+                role,
             } => {
+                if let Some(asked) = ws.pairing.asked_role(*request)
+                    && asked != *role
+                {
+                    let e = "the answer must name the role the request asked for";
+                    return Some(Err(err(ErrorCode::BadRequest, e)));
+                }
                 if *own_space == Some(true)
                     && let Err(e) = self.can_open_spaces()
                 {
