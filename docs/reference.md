@@ -438,7 +438,7 @@ protocol names the project in `space`.
 
 ### Watching a tab
 
-`watch` (owner only, `Client::watch`) turns a connection into a live view of
+`watch` (`Client::watch`) lets the owner or the session's app grant open a live view of
 one tab of a headless session: the same tab, nothing copied, and the agent
 keeps working in it. After the reply the service sends the tab's viewport as
 `frame` messages (a PNG, its page revision, the viewport's size in CSS
@@ -2530,8 +2530,8 @@ Where no window would answer a request, for example on a server, the owner
 lets a feature in by naming it: `issue_grant{session, name, role: "feature"}`
 (SDK: `client.browser().issue_grant(..)`, feature `browser`) answers
 `joined` with the grant's token, and the grant lasts until revoked or the
-workspace ends. Running it is the approval, so it names the role; any other
-role is `bad_request`. A workspace a window makes joinable, or one on the
+workspace ends. Running it is the approval. It accepts `feature` and `app`.
+A workspace a window makes joinable, or one on the
 person's profile, is `forbidden`: the person approves there. The owner lists
 and revokes a session's grants with `list_grants{session}` and
 `revoke_grant{grant, session}`; without `session` the owner gets
@@ -2543,18 +2543,33 @@ clast-browser sessions grants w2        # grant role name
 clast-browser sessions revoke w2 g3-1a2b3c4d
 ```
 
-The token is a secret: pass it to the feature through its environment, not
-its command line.
+The token is a secret. Pass it to the program through its environment.
 
-| Operation | Owner | Host | Agent | Feature |
-| --- | --- | --- | --- | --- |
-| Create workspaces, list sessions, settings, history | yes | - | - | - |
-| Issue, list and revoke a named session's grants | yes | - | - | - |
-| Tabs: open, read, act, list, subscribe | - | yes | yes | yes |
-| Take a tab over, record a clip | - | yes | - | - |
-| Make joinable, answer joins, list and revoke grants | - | yes | - | - |
-| Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - |
-| Fill a saved login (`fill_login`) | - | - | approved grant only | - |
+#### An app in an agent's workspace
+
+An app grant adds `watch`, `watch_clip`, `drive`, `drive_end` and
+`watched_dialog` for the workspace the owner names. Issue it with
+`issue_grant{session, name, role: "app"}` or
+`clast-browser sessions grant ID NAME --role app`. The token connects as
+`app`. The service refuses an app's `request_join` even with automatic or
+remembered agent approvals.
+
+An app gets `busy` while another connection is driving. `drive_end` or
+closing the driver hands the tab back. Revoking the grant also closes its
+watch streams and hands back any tab it drove. The agent's session keeps
+running. The journal and, when `history.record_agents` is enabled, history
+identify the app's grant.
+
+| Operation | Owner | Host | Agent | Feature | App |
+| --- | --- | --- | --- | --- | --- |
+| Create workspaces, list sessions, settings, history | yes | - | - | - | - |
+| Issue, list and revoke a named session's grants | yes | - | - | - | - |
+| Tabs: open, read, act, list, subscribe | - | yes | yes | yes | yes |
+| Watch and drive headless tabs | yes | - | - | - | own workspace |
+| Take a tab over, record a clip | - | yes | - | - | - |
+| Make joinable, answer joins, list and revoke grants | - | yes | - | - | - |
+| Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - | - |
+| Fill a saved login (`fill_login`) | - | - | approved grant only | - | - |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection only lists joinable workspaces, opens

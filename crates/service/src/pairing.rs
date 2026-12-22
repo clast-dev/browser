@@ -532,6 +532,7 @@ impl Pairing {
             agent: JournalAgent {
                 grant: id.to_owned(),
                 name: issued.who.name.clone(),
+                role: (issued.who.role == JoinRole::App).then_some(JoinRole::App),
             },
             revoked: issued.revoked.subscribe(),
         })
@@ -761,6 +762,12 @@ fn check_request(who: &Requester) -> Result<(), ErrorBody> {
             return Err(body(ErrorCode::BadRequest, FEATURE_NO_SPACE));
         }
         JoinRole::Feature => {}
+        JoinRole::App => {
+            return Err(body(
+                ErrorCode::BadRequest,
+                "only the owner issues app grants",
+            ));
+        }
         JoinRole::Unknown => return Err(body(ErrorCode::BadRequest, "unknown join role")),
     }
     let Some(project) = &who.project else {

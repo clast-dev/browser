@@ -135,7 +135,7 @@ fn brief_actor(access: &Access) -> Option<Option<&str>> {
     match access {
         Access::Agent | Access::Resumed => Some(None),
         Access::Paired(grant) => Some(Some(grant)),
-        Access::Host | Access::Owner | Access::Feature(_) => None,
+        Access::Host | Access::Owner | Access::Feature(_) | Access::App(_) => None,
     }
 }
 

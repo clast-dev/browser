@@ -881,6 +881,8 @@ fn grant_lasts(entry: &GrantEntry) -> String {
         format!("{lasts} · Own space")
     } else if entry.role == JoinRole::Feature {
         format!("{lasts} · Feature")
+    } else if entry.role == JoinRole::App {
+        format!("{lasts} · App")
     } else {
         lasts
     }

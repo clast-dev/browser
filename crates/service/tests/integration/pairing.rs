@@ -5,17 +5,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::Engine;
+use clast_browser_engine::fake::{DrivingEngine, FakeEngine, KeyLog};
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription, Tab,
-    WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription,
+    Tab, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
-struct Env {
+struct Env<E: Engine = FakeEngine> {
     socket: std::path::PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service<E>>,
     owner: String,
     _dir: tempfile::TempDir,
 }
@@ -28,10 +29,14 @@ async fn start() -> Env {
 }
 
 async fn start_default() -> Env {
+    start_with(FakeEngine).await
+}
+
+async fn start_with<E: Engine>(engine: E) -> Env<E> {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
-    let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+    let (service, owner) = Service::new(engine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     Env {
         socket,
@@ -49,7 +54,7 @@ struct Shown {
     requests: Subscription,
 }
 
-impl Env {
+impl<E: Engine> Env<E> {
     async fn client(&self, token: &str) -> Client {
         Client::connect(&self.socket, token).await.unwrap()
     }
@@ -1031,6 +1036,258 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
     let reconnect = Client::connect(&env.socket, &joined.token).await;
     assert_eq!(code(reconnect.map(|_| ())), ErrorCode::Unauthorized);
     agent.list_tabs().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
+    for multiplex in [false, true] {
+        let log = KeyLog::default();
+        let env = start_with(DrivingEngine(log.clone())).await;
+        let workspace = env.workspace().await;
+        let session = &workspace.workspace;
+        let other = env.workspace().await;
+        let mut agent = env.client(&workspace.token).await;
+        let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+        let mut outsider = env.client(&other.token).await;
+        let other_tab = outsider
+            .open_tab(Some("http://fixture.test/b"))
+            .await
+            .unwrap();
+        let mut owner = env.client(&env.owner).await;
+        let app_role = JoinRole::App;
+        let grant = owner
+            .browser()
+            .issue_grant(session, "Viewer", app_role)
+            .await
+            .unwrap();
+        let listed = owner.browser().grants(session).await.unwrap();
+        assert_eq!((&listed[0].grant, listed[0].role), (&grant.grant, app_role));
+
+        let client = |token: String| {
+            let socket = &env.socket;
+            async move {
+                if multiplex {
+                    let client = Client::connect_negotiated(socket, &token).await.unwrap();
+                    assert!(client.multiplex().is_some());
+                    client
+                } else {
+                    Client::connect(socket, &token).await.unwrap()
+                }
+            }
+        };
+        let mut app = client(grant.token.clone()).await;
+        assert_eq!(
+            app.role(),
+            &Role::App {
+                workspace: session.clone()
+            }
+        );
+        assert_eq!(app.list_tabs().await.unwrap()[0].tab, tab);
+        assert_eq!(
+            code(app.request_site_signin("fixture.test", None).await),
+            ErrorCode::Forbidden
+        );
+        app.clip_frame(session, &tab, "e1").await.unwrap();
+        let mut watch = client(grant.token.clone())
+            .await
+            .watch(session, &tab)
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
+        assert!(matches!(frame, Ok(Ok(Some(_)))));
+
+        let click = DriveInput::Click {
+            x: 1.0,
+            y: 2.0,
+            count: 1,
+        };
+        let feature = owner
+            .browser()
+            .issue_grant(session, "Reporter", JoinRole::Feature)
+            .await
+            .unwrap();
+        for (token, target, target_tab) in [
+            (&grant.token, &other.workspace, &other_tab),
+            (&workspace.token, session, &tab),
+            (&feature.token, session, &tab),
+        ] {
+            let mut denied = client(token.clone()).await;
+            assert_eq!(
+                code(denied.drive(target, target_tab, click.clone()).await),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                code(denied.drive_end(target, target_tab).await),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                code(denied.watched_dialog(target, target_tab).await),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                code(denied.clip_frame(target, target_tab, "e1").await),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                code(denied.watch(target, target_tab).await.map(drop)),
+                ErrorCode::Forbidden
+            );
+        }
+
+        let owner_click = DriveInput::Click {
+            x: 3.0,
+            y: 4.0,
+            count: 1,
+        };
+        owner
+            .drive(&other.workspace, &other_tab, owner_click)
+            .await
+            .unwrap();
+        assert_eq!(
+            code(app.drive(session, &tab, click.clone()).await),
+            ErrorCode::Busy
+        );
+        owner.drive_end(&other.workspace, &other_tab).await.unwrap();
+        app.drive(session, &tab, click.clone()).await.unwrap();
+        assert!(app.watched_dialog(session, &tab).await.unwrap().driving);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == "drive_click t1 1,2 1")
+        );
+        app.drive_end(session, &tab).await.unwrap();
+        agent.navigate(&tab, "http://fixture.test/c").await.unwrap();
+        app.drive(session, &tab, click.clone()).await.unwrap();
+
+        let mut events = agent.subscribe().await.unwrap();
+        owner
+            .browser()
+            .revoke_grant(session, &grant.grant)
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match watch.next().await {
+                    Ok(Some(_)) => {}
+                    closed => break closed,
+                }
+            }
+        })
+        .await;
+        assert!(matches!(closed, Ok(Err(_) | Ok(None))));
+        assert!(app.list_tabs().await.is_err());
+        let reconnect = Client::connect(&env.socket, &grant.token).await;
+        assert_eq!(code(reconnect.map(drop)), ErrorCode::Unauthorized);
+        loop {
+            if matches!(next(&mut events).await, Event::HandedBack { tab: id, disconnected: true } if id == tab.0)
+            {
+                break;
+            }
+        }
+        env.client(&workspace.token)
+            .await
+            .navigate(&tab, "http://fixture.test/d")
+            .await
+            .unwrap();
+        env.service.flush_journal().await;
+        let (journal, _) = owner.journal_show(session, None).await.unwrap();
+        let drivers: Vec<_> = journal
+            .iter()
+            .filter(|event| event.op == "drive")
+            .map(|event| event.agent.as_ref().unwrap())
+            .collect();
+        assert_eq!(drivers.len(), 2);
+        assert!(drivers.iter().all(|actor| actor.grant == grant.grant
+            && actor.name == "Viewer"
+            && actor.role == Some(JoinRole::App)));
+
+        let next_grant = owner
+            .browser()
+            .issue_grant(session, "Next viewer", app_role)
+            .await
+            .unwrap();
+        let mut next_app = client(next_grant.token).await;
+        next_app.drive(session, &tab, click).await.unwrap();
+        drop(next_app);
+        loop {
+            if matches!(next(&mut events).await, Event::HandedBack { tab: id, disconnected: true } if id == tab.0)
+            {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
+    use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, ServerMessage};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let env = start_default().await;
+    let mut profile = env.profile().await;
+    let session = &profile.grant.workspace;
+    let project = "/work/app";
+    let asking = ask_from(&env, session, "Agent", Some(project));
+    let request = requested_from(&mut profile.requests, Some(project)).await;
+    profile
+        .host
+        .allow_join(request, JoinScope::Project)
+        .await
+        .unwrap();
+    asking.await.unwrap().unwrap();
+
+    let headless = env.workspace().await;
+    for session in [session, &headless.workspace] {
+        let stream = clast_browser_os::local::Stream::connect(&env.socket)
+            .await
+            .unwrap();
+        let mut wire = BufReader::new(stream);
+        let messages = [
+            ClientMessage::Pair {
+                protocol: PROTOCOL_VERSION,
+            },
+            ClientMessage::Request {
+                id: 1,
+                action: None,
+                op: Op::RequestJoin {
+                    workspace: session.clone(),
+                    name: "Viewer".into(),
+                    project: Some(project.into()),
+                    own_space: false,
+                    role: JoinRole::App,
+                },
+            },
+        ];
+        let mut line = String::new();
+        for message in messages {
+            let mut request = serde_json::to_vec(&message).unwrap();
+            request.push(b'\n');
+            wire.write_all(&request).await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let refused: ServerMessage = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            refused,
+            ServerMessage::Response { result: Outcome::Err(error), .. }
+                if error.code == ErrorCode::BadRequest
+                    && error.message == "only the owner issues app grants"
+        ));
+    }
+    let mut owner = env.client(&env.owner).await;
+    assert!(
+        owner
+            .browser()
+            .grants(&headless.workspace)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(profile.host.list_grants().await.unwrap().len(), 1);
 }
 
 /// #528: where no window would answer a request, such as on a server, the
