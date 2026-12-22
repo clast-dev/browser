@@ -531,8 +531,9 @@ Each commit belongs to the person or to a session's agent, first match wins:
    until the tab's navigation settles after the reply (at most one second
    after it).
 3. Otherwise the tab's previous commit's. A tab a call opened is its
-   caller's. Engines name no opener, so a tab a page opened takes the
-   attribution of a call running in the session, else of its last commit.
+   caller's. History does not follow a tab's `opener`, so a tab a page
+   opened takes the attribution of a call running in the session, else of
+   its last commit.
 
 Agent entries carry the session id in `agent` and are stored only with
 `history.record_agents = "on"`. Entries older than `history.retention` are
@@ -1811,7 +1812,11 @@ requests. Events come in order, from the subscribe on:
 
 - `tab_opened` comes first for each tab, before its first page loads. The
   tab can be listed, used and closed from then on. An open whose page fails
-  to load closes it again (`tab_closed`).
+  to load closes it again (`tab_closed`). A tab a page opened (a
+  `target="_blank"` link or `window.open`) comes this way too, and
+  `list_tabs` names the tab that opened it in `opener`. In Chromium a page
+  opens a tab only from a click or key press, one per input; others are
+  closed unlisted.
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either

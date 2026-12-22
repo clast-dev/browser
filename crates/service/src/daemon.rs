@@ -482,6 +482,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         window_size: args.window_size.map(|viewport| viewport.size),
         scale: args.window_size.map(|viewport| viewport.scale),
         profile: None,
+        adopt_popups: true,
     };
     // Each session's Chromium keeps its site data in a profile of its own
     // (#48). Profiles left by a daemon that did not end its browsers go

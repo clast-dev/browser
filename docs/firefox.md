@@ -94,7 +94,7 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
   looks for new and vanished tabs every 500 ms and after each click or key
   press, announces a popup with the `opened` host event (id `p<n>`) and so the
   service emits `tab_opened`. A context counts as a popup only when Firefox reports
-  an `originalOpener` for it, so one opened with `noopener` may not be listed. Chromium has no popup handling to match.
+  an `originalOpener` for it, so one opened with `noopener` may not be listed.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start

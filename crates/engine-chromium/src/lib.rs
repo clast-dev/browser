@@ -334,6 +334,11 @@ pub struct LaunchOptions {
     /// temporary profile that goes with it, and a fresh context for each
     /// [`Engine::create_context`].
     pub profile: Option<PathBuf>,
+    /// Each [`Engine::create_context`] context makes a tab of every popup
+    /// its pages open (#534), naming its opener ([`TabInfo::opener`]).
+    /// Off, only tabs opened through the context are its tabs, and a
+    /// caller finds popups itself ([`ChromiumContext::sync_pages`]).
+    pub adopt_popups: bool,
 }
 
 impl Default for LaunchOptions {
@@ -344,6 +349,7 @@ impl Default for LaunchOptions {
             window_size: None,
             scale: None,
             profile: None,
+            adopt_popups: false,
         }
     }
 }
@@ -393,6 +399,8 @@ pub struct Chromium {
     browser: Browser,
     /// Launched with [`LaunchOptions::profile`]: contexts are its default one.
     profiled: bool,
+    /// [`LaunchOptions::adopt_popups`].
+    adopt_popups: bool,
 }
 
 impl Chromium {
@@ -416,6 +424,7 @@ impl Chromium {
         let chromium = Self {
             browser,
             profiled: opts.profile.is_some(),
+            adopt_popups: opts.adopt_popups,
         };
         if chromium.profiled {
             // The blank page the browser starts with would sit in the one
@@ -470,17 +479,23 @@ impl Engine for Chromium {
     }
 
     async fn create_context(&self) -> Result<ChromiumContext> {
-        if !self.profiled {
-            return self.context_with(json!({ "disposeOnDetach": false })).await;
+        let context = if self.profiled {
+            // The default context keeps its site data in the profile; it is
+            // never disposed.
+            let reply = (self.browser.cdp)
+                .call(None, "Target.getBrowserContexts", json!({}))
+                .await
+                .map_err(engine)?;
+            let id = str_field(&reply, "defaultBrowserContextId")?;
+            self.context(id, false)
+        } else {
+            self.context_with(json!({ "disposeOnDetach": false }))
+                .await?
+        };
+        if self.adopt_popups {
+            context.adopt_popups().await?;
         }
-        // The default context keeps its site data in the profile; it is
-        // never disposed.
-        let reply = (self.browser.cdp)
-            .call(None, "Target.getBrowserContexts", json!({}))
-            .await
-            .map_err(engine)?;
-        let id = str_field(&reply, "defaultBrowserContextId")?;
-        Ok(self.context(id, false))
+        Ok(context)
     }
 
     fn exited(&self) -> bool {
@@ -545,6 +560,7 @@ impl Chromium {
             budget: std::sync::Mutex::default(),
             events: tokio::sync::broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
+            openers: std::sync::Mutex::default(),
         }))
     }
 }
@@ -589,6 +605,9 @@ mod shared {
         /// Tab events for [`Context::events`], from each tab's watcher.
         pub(crate) events: tokio::sync::broadcast::Sender<TabEvent>,
         pub(crate) lifecycle: TabLifecycle,
+        /// The tab that opened each popup, by the popup's id, until it
+        /// closes. Never locked across an await.
+        pub(crate) openers: std::sync::Mutex<HashMap<String, TabId>>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -1182,8 +1201,30 @@ impl Shared {
     }
 
     fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
+        self.openers_lock().remove(&tab.0);
         self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
         self.emit(tab, TabEventKind::Closed);
+    }
+
+    fn openers_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, TabId>> {
+        self.openers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tab whose page opened `tab`, if a page did.
+    fn opener(&self, tab: &TabId) -> Option<TabId> {
+        self.openers_lock().get(&tab.0).cloned()
+    }
+
+    /// The registered tab showing `target`, if any, with its session.
+    async fn tab_of_target(&self, target: &str) -> Option<(TabId, String)> {
+        self.tabs
+            .lock()
+            .await
+            .iter()
+            .find_map(|(id, slot)| match slot {
+                Slot::Live(t) if t.target == target => Some((TabId(id.clone()), t.session.clone())),
+                _ => None,
+            })
     }
 
     /// Whether tab `id` was closed by the browser; forgets it, so only the
@@ -1446,6 +1487,7 @@ impl Shared {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: std::mem::take(tab.refs.get_mut()),
                 log: tab.log.clone(),
@@ -3266,8 +3308,16 @@ impl Shared {
     }
 }
 
-/// Opt-in discovery for the window's dedicated browser. Workspace contexts
-/// continue to expose only tabs opened through their API.
+/// How long a click's or key's allowance to open a popup lasts
+/// ([`ChromiumContext::adopt_popups`]); the popup follows within
+/// milliseconds.
+const POPUP_ALLOWED_FOR: Duration = Duration::from_secs(2);
+
+/// Popups an input allowed, by the opener's session, oldest first.
+type Allowed = Vec<(String, Instant)>;
+
+/// Opt-in discovery for the window's dedicated browser, and the events
+/// [`ChromiumContext::adopt_popups`] reads.
 pub struct PageDiscovery {
     events: tokio::sync::broadcast::Receiver<cdp::Event>,
     seen: HashSet<String>,
@@ -3359,6 +3409,119 @@ impl ChromiumContext {
         })
     }
 
+    /// Makes a tab of each popup this context's pages open, until the
+    /// context goes ([`LaunchOptions::adopt_popups`]). Only adopts: closes
+    /// stay with the tab's own watcher, so it can run beside opens.
+    ///
+    /// `chrome-headless-shell` has no popup blocker, so the click rule is
+    /// kept here: Chromium reports each `window.open` or link to a new
+    /// window on the opener's session (`Page.windowOpen`) before the popup
+    /// exists, saying whether a click or key allowed it. Blink takes that
+    /// allowance with the first popup, so one input opens at most one.
+    /// Every other popup is closed.
+    async fn adopt_popups(&self) -> Result<()> {
+        let mut discovery = self.discover_pages().await?;
+        let context = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            let mut allowed = Allowed::default();
+            loop {
+                match discovery.events.recv().await {
+                    Ok(e) if e.method == "Page.windowOpen" => {
+                        if let Some(session) = e.session
+                            && e.params["userGesture"] == true
+                        {
+                            allowed.push((session, Instant::now()));
+                        }
+                        continue;
+                    }
+                    Ok(e) if e.session.is_none() && e.method == "Target.targetCreated" => {}
+                    Ok(_) => continue,
+                    // A missed popup is found by this scan.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+                let Some(shared) = context.upgrade() else {
+                    return;
+                };
+                // A failed scan is made up by the next.
+                let _ = ChromiumContext(shared)
+                    .adopt_new_popups(&mut discovery.seen, &mut allowed)
+                    .await;
+            }
+        });
+        Ok(())
+    }
+
+    /// One scan of [`ChromiumContext::adopt_popups`]; `seen` holds the
+    /// popups already adopted or refused, so a closing one stays gone.
+    async fn adopt_new_popups(
+        &self,
+        seen: &mut HashSet<String>,
+        allowed: &mut Allowed,
+    ) -> Result<()> {
+        let reply = self
+            .cdp
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
+            .await
+            .map_err(engine)?;
+        let infos = reply["targetInfos"]
+            .as_array()
+            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
+        let mut present = HashSet::new();
+        let mut popups = Vec::new();
+        for info in infos {
+            if info["browserContextId"].as_str() != Some(&self.context)
+                || info["subtype"].is_string()
+            {
+                continue;
+            }
+            let target = str_field(info, "targetId")?;
+            if let Some(opener) = info["openerId"].as_str()
+                && !seen.contains(&target)
+            {
+                popups.push((target.clone(), opener.to_owned()));
+            }
+            present.insert(target);
+        }
+        seen.retain(|target| present.contains(target));
+        let now = Instant::now();
+        allowed.retain(|(_, at)| now.duration_since(*at) < POPUP_ALLOWED_FOR);
+        for (target, opener) in popups {
+            seen.insert(target.clone());
+            if self.tab_of_target(&target).await.is_some() {
+                continue;
+            }
+            let opener = self.tab_of_target(&opener).await;
+            let allowance = opener
+                .as_ref()
+                .and_then(|(_, session)| allowed.iter().position(|(from, _)| from == session));
+            let registered = match (opener, allowance) {
+                (Some((opener, _)), Some(i)) => {
+                    allowed.remove(i);
+                    match self.admit().await {
+                        Ok(admission) => {
+                            self.register_target(target.clone(), admission, Some(opener))
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Err(EngineError::Engine("a popup no input allowed".into())),
+            };
+            if registered.is_err() {
+                // Not allowed, no room for it, or gone already: no page
+                // stays unlisted.
+                self.close_target(&target).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Run serially with open and close. A snapshot also recovers missed
     /// events. Attach to the real popup so its opener and POST data survive.
     pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
@@ -3385,7 +3548,7 @@ impl ChromiumContext {
             }
             let target = str_field(info, "targetId")?;
             if info["openerId"].is_string() && !discovery.seen.contains(&target) {
-                popups.push(target.clone());
+                popups.push((target.clone(), info["openerId"].as_str().map(str::to_owned)));
             }
             pages.insert(target);
         }
@@ -3404,9 +3567,16 @@ impl ChromiumContext {
             self.forget_gone(&mut registry, &id, &target);
         }
         drop(registry);
-        for target in popups {
+        for (target, opener) in popups {
+            let opener = match opener {
+                Some(opener) => self.tab_of_target(&opener).await.map(|(id, _)| id),
+                None => None,
+            };
             let admission = self.admit().await?;
-            if let Err(error) = self.register_target(target.clone(), admission).await {
+            if let Err(error) = self
+                .register_target(target.clone(), admission, opener)
+                .await
+            {
                 // A short-lived popup can already be gone. Still register
                 // any other popups from the same snapshot.
                 if self.live_targets().await?.contains_key(&target) {
@@ -3423,6 +3593,7 @@ impl ChromiumContext {
         &self,
         target_id: String,
         admission: Admission<'_>,
+        opener: Option<TabId>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
         let mut guard = TargetGuard {
@@ -3455,6 +3626,9 @@ impl ChromiumContext {
         // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
         registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        if let Some(opener) = opener {
+            self.openers_lock().insert(id.0.clone(), opener);
+        }
         self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
         self.emit(&id, TabEventKind::Opened);
         // Inside the registry lock, so no admission counts the tab twice.
@@ -3974,7 +4148,7 @@ impl Context for ChromiumContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         let admission = self.admit().await?;
         let target_id = self.create_target().await?;
-        let (id, tab) = self.register_target(target_id, admission).await?;
+        let (id, tab) = self.register_target(target_id, admission, None).await?;
         let Some(url) = url else {
             return Ok(id);
         };
@@ -4021,6 +4195,7 @@ impl Context for ChromiumContext {
 
     /// An unloaded tab answers with what it showed when it was unloaded.
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
+        let opener = self.opener(tab);
         let tab = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Ok(t.clone()),
@@ -4029,7 +4204,7 @@ impl Context for ChromiumContext {
             .await?
         {
             Ok(t) => t,
-            Err(info) => return Ok(info),
+            Err(info) => return Ok(TabInfo { opener, ..info }),
         };
         // URL, title and history must all belong to the revision reported.
         for _ in 0..5 {
@@ -4043,6 +4218,7 @@ impl Context for ChromiumContext {
                     revision,
                     can_go_back: history.can_go_back(),
                     can_go_forward: history.can_go_forward(),
+                    opener,
                 });
             }
         }
@@ -4104,6 +4280,7 @@ impl Context for ChromiumContext {
                     revision,
                     can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
                     can_go_forward: history.as_ref().is_some_and(|h| h.can_go_forward()),
+                    opener: None,
                 },
             ));
         }
@@ -4113,6 +4290,9 @@ impl Context for ChromiumContext {
                 Err(EngineError::UnknownTab(_)) => {}
                 Err(e) => return Err(e),
             }
+        }
+        for (id, info) in &mut tabs {
+            info.opener = self.opener(id);
         }
         tabs.sort_by_key(|(id, _)| tab_number(&id.0));
         Ok(tabs)
@@ -6923,6 +7103,7 @@ mod tests {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),
@@ -7514,6 +7695,7 @@ mod tests {
                     revision: tab.revision.get(),
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 },
                 refs: Refs::default(),
                 log: tab.log.clone(),

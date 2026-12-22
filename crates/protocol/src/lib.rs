@@ -5065,6 +5065,11 @@ pub struct TabEntry {
     /// grant lasts. Only the host token's listing carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<TabAgent>,
+    /// The tab whose page opened this one (a `target="_blank"` link or
+    /// `window.open`); absent for a tab a client opened, and from services
+    /// before #534.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

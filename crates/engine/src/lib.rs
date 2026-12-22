@@ -1049,6 +1049,9 @@ pub struct TabInfo {
     pub revision: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// The tab whose page opened this one (a `target="_blank"` link or
+    /// `window.open`); `None` for a tab a client opened.
+    pub opener: Option<TabId>,
 }
 
 /// The OpenSearch description a page links to, both addresses as the page

@@ -881,6 +881,7 @@ mod tests {
                     revision: 1,
                     can_go_back: false,
                     can_go_forward: false,
+                    opener: None,
                 };
                 shell.personal_page(&slot, info("https://old.test/"), window, cx);
                 shell.focus_address(window, cx);

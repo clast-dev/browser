@@ -1044,6 +1044,7 @@ impl Context for FirefoxContext {
             revision,
             can_go_back: false,
             can_go_forward: false,
+            opener: None,
         })
     }
 

@@ -2061,6 +2061,7 @@ mod tests {
                 revision: 7,
                 can_go_back: false,
                 can_go_forward: false,
+                opener: None,
             },
             load: LoadStatus {
                 id,

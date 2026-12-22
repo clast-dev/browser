@@ -433,6 +433,7 @@ impl Tab {
             revision: self.revision,
             can_go_back: self.can_go_back,
             can_go_forward: self.can_go_forward,
+            opener: None,
         }
     }
 

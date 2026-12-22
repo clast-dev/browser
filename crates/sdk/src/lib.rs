@@ -414,6 +414,9 @@ pub struct TabSummary {
     /// With the host token: the joined agent that opened the tab or last
     /// acted in it, while its grant lasts.
     pub agent: Option<TabAgent>,
+    /// The tab whose page opened this one, by a link or `window.open`;
+    /// `None` for a tab a client opened.
+    pub opener: Option<Tab>,
 }
 
 /// Which requests [`Client::network`] returns; the default is all of them.
@@ -1236,6 +1239,7 @@ impl Client {
                     can_go_forward: t.can_go_forward,
                     notes_claimed_by: t.notes_claimed_by,
                     agent: t.agent,
+                    opener: t.opener.map(Tab),
                 })
                 .collect()),
             other => Err(unexpected(other)),
