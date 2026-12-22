@@ -1371,3 +1371,42 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
     assert!(owner.browser().grants(&session).await.unwrap().is_empty());
     agent.list_tabs().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_closed_driven_tab_does_not_keep_other_apps_busy() {
+    let env = start_with(DrivingEngine(KeyLog::default())).await;
+    let mut owner = env.client(&env.owner).await;
+    let mut apps = Vec::new();
+    for _ in 0..2 {
+        let workspace = env.workspace().await;
+        let tab = env
+            .client(&workspace.token)
+            .await
+            .open_tab(Some("http://fixture.test/a"))
+            .await
+            .unwrap();
+        let grant = owner
+            .browser()
+            .issue_grant(&workspace.workspace, "Viewer", JoinRole::App)
+            .await
+            .unwrap();
+        let app = Client::connect(&env.socket, &grant.token).await.unwrap();
+        apps.push((app, workspace.workspace, tab));
+    }
+    let click = DriveInput::Click {
+        x: 1.0,
+        y: 2.0,
+        count: 1,
+    };
+    let (first, first_session, first_tab) = &mut apps[0];
+    first
+        .drive(first_session, first_tab, click.clone())
+        .await
+        .unwrap();
+    first.close_tab(first_tab).await.unwrap();
+    let (second, second_session, second_tab) = &mut apps[1];
+    second
+        .drive(second_session, second_tab, click)
+        .await
+        .unwrap();
+}

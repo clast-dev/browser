@@ -1266,6 +1266,34 @@ mod tests {
         assert_eq!(history.list(None, None)[0].app_grant, None);
     }
 
+    #[test]
+    fn an_app_drive_keeps_its_commit_after_handing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tabs, history) = tabs(dir.path());
+        drop(tabs.call(Some("t1"), By::Agent("w1".into())));
+        commit(&tabs, "t1", "http://fixture.test/agent", false);
+        settle(&tabs, "t1");
+        tabs.app_took_over("t1", "w1", "g1");
+        tabs.event(&Event::TakenOver { tab: "t1".into() }, false);
+        let drive = tabs.call(
+            Some("t1"),
+            By::App {
+                workspace: "w1".into(),
+                grant: "g1".into(),
+            },
+        );
+        tabs.event(
+            &Event::HandedBack {
+                tab: "t1".into(),
+                disconnected: false,
+            },
+            false,
+        );
+        drop(drive);
+        commit(&tabs, "t1", "http://fixture.test/driven", false);
+        assert_eq!(history.list(None, None)[0].app_grant.as_deref(), Some("g1"));
+    }
+
     fn tabs(dir: &Path) -> (Arc<Tabs>, Arc<History>) {
         let history = history(dir, &[("history.record_agents", "on")]);
         let tabs = Arc::new(Tabs::default());

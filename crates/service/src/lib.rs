@@ -2778,9 +2778,10 @@ impl<E: Engine> Service<E> {
             }
             _ => None,
         };
-        // The history counts the commits it causes as its caller's (#97).
+        // The history counts the commits it causes as its caller's (#97),
+        // also an app's drive whose navigation commits after hand-back.
         let running = match (grant, &replay_ws) {
-            (Grant::Workspace(w, access), _) if receipts::takes_action(&op) => {
+            (Grant::Workspace(w, access), _) if receipts::takes_action(&op) || app_action => {
                 let by = match access {
                     Access::Host | Access::Owner => history::By::Person,
                     Access::App(grant) => history::By::App {
@@ -5007,10 +5008,17 @@ impl<E: Engine> Service<E> {
         // Held until the input is in: no other drive ends this one between
         // the check that it holds the tab and the dispatch.
         let _driving = self.driving.lock().await;
-        if matches!(access, Access::App(_))
-            && self.drive.borrow().as_ref().is_some_and(|d| d.conn != conn)
-        {
-            return Err(err(ErrorCode::Busy, "another connection is driving a tab").into());
+        let other = self.drive.borrow().clone().filter(|d| d.conn != conn);
+        if let (Access::App(_), Some(other)) = (access, other) {
+            // A closed or handed-back tab leaves its record behind.
+            let live = match self.find_session(&other.session).await {
+                Ok(e) => e.leases.holder(&other.tab) == Some(other.conn),
+                Err(_) => false,
+            };
+            if live {
+                return Err(err(ErrorCode::Busy, "another connection is driving a tab").into());
+            }
+            self.drive.send_replace(None);
         }
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drive.borrow().as_ref() == Some(&driven);
