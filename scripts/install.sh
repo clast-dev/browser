@@ -18,14 +18,14 @@ mode=${1-}
 [[ $# -le 1 ]] || fail "$usage"
 if [[ -z $tag ]]; then
   # Nightlies are never deleted, so read pages until one holds a release
-  # (the first choice) or the list ends.
+  # (the first choice) or a page is not full, the last one.
   releases=
   for ((page = 1; ; page++)); do
     list=$(curl -q --proto '=https' --fail --silent --show-error --location \
       "https://api.github.com/repos/clast-dev/browser/releases?per_page=100&page=$page") || fail "cannot list the releases"
     releases+=$list$'\n'
     grep -qE "\"tag_name\": *\"v$number\"" <<< "$list" && break
-    grep -q '"tag_name"' <<< "$list" || break
+    [[ $(grep -oE '"tag_name": *"' <<< "$list" | wc -l) -eq 100 ]] || break
   done
   for channel in '' "$alpha" "$nightly"; do
     # GitHub lists the newest first.

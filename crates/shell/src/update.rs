@@ -269,7 +269,7 @@ fn check_with(installed: &Build, url: &str, token: Token) -> Result<Option<Relea
         "{}/",
         url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
     );
-    for _ in 0..MAX_PAGES {
+    for read_pages in 1..=MAX_PAGES {
         let page = reply.map_err(|error| match error {
             ureq::Error::StatusCode(code) => format!("the release list answered HTTP {code}"),
             error => error.to_string(),
@@ -285,12 +285,19 @@ fn check_with(installed: &Build, url: &str, token: Token) -> Result<Option<Relea
             .limit(MAX_FEED_BYTES)
             .read_to_string()
             .map_err(|error| error.to_string())?;
+        // GitHub lists releases newest first, so the first page with a
+        // build of the channel holds its latest ones. A build published
+        // pages after a higher version, such as a fix to an older line,
+        // hides that version, as it did when the check read one page.
         if let Some(release) = newest(&feed, installed.channel, bearer.is_some())? {
             return Ok(release.build.newer_than(installed).then_some(release));
         }
         let Some(next) = next else {
             return Ok(None);
         };
+        if read_pages == MAX_PAGES {
+            break;
+        }
         reply = read(&next, bearer.as_deref());
     }
     Err(format!("the release list has more than {MAX_PAGES} pages"))

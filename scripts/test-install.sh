@@ -12,11 +12,12 @@ cat > curl <<'EOF'
 #!/bin/bash
 url=${!#}
 if [[ $url == https://api.github.com/* ]]; then
-  # The release list, a page per file; past the last, an empty page.
+  # The release list, a page per file. Reading past the last page fails,
+  # as a rate limit would.
   page="$assets/releases-${url##*page=}.json"
   if [[ -e $page ]]; then exec cat "$page"; fi
-  echo '[]'
-  exit
+  echo "curl: (22) no page ${url##*page=}" >&2
+  exit 22
 fi
 cp "$assets/${url##*/}" "$PWD/${url##*/}"
 EOF
