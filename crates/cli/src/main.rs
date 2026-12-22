@@ -950,6 +950,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                     JoinRole::Agent => "agent",
                     JoinRole::Feature => "feature",
                     JoinRole::App => "app",
+                    JoinRole::Tab => "tab",
                     JoinRole::Unknown => "unknown",
                 };
                 println!("{}\t{role}\t{}", g.grant, g.name.escape_debug());

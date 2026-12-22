@@ -204,7 +204,8 @@ impl<'a, E: Engine> Connection<'a, E> {
 
         match (&op, grant, &action) {
             (Op::Subscribe | Op::NoteClaims { .. }, Grant::Workspace(w, access), None)
-                if service.caps(w).contains(&Capability::Events) =>
+                if service.caps(w).contains(&Capability::Events)
+                    && (matches!(op, Op::Subscribe) || grant.tab_scope().is_none()) =>
             {
                 if !self.stream_room() {
                     return self.refuse(id, stream_limit());
@@ -236,7 +237,7 @@ impl<'a, E: Engine> Connection<'a, E> {
                     output.reliable(response(id, Outcome::Ok(Reply::Done), identity)?)?;
                     self.start(id, Kind::Stream, async move {
                         let _listening = listening;
-                        subscription(id, host, events, output).await?;
+                        subscription(id, grant.event_view(), events, output).await?;
                         Ok(Finished::End(None))
                     });
                 }
@@ -428,9 +429,12 @@ enum Lane {
 
 impl Lane {
     fn for_op<C>(grant: &Grant<C>, op: &mut Op) -> Option<Self> {
-        // A stop or dialog answer may be what lets the running call return.
+        // These requests must run while another call on the tab is pending.
         let session = match op {
-            Op::Stop { .. } | Op::AnswerDialog { .. } | Op::WatchedDialog { .. } => return None,
+            Op::Stop { .. }
+            | Op::StopSharing { .. }
+            | Op::AnswerDialog { .. }
+            | Op::WatchedDialog { .. } => return None,
             Op::WatchClip { session, .. } if grant.can_watch(session) => return Some(Self::Clip),
             Op::Drive { session, .. }
             | Op::DriveEnd { session, .. }
@@ -510,20 +514,23 @@ impl Drop for ClaimScope<'_> {
 
 async fn subscription(
     id: u64,
-    host: bool,
+    view: EventView<'_>,
     mut events: broadcast::Receiver<Recorded>,
     output: &Output,
 ) -> io::Result<()> {
     let mut space = output.space.subscribe();
     loop {
         let missed = match events.recv().await {
-            Ok(record) if !visible_event(host, &record.event) => continue,
             Ok(record) => {
-                if output.subscription(event_packet(id, record.event)?) {
+                let Some(event) = view.filter(record.event) else {
+                    continue;
+                };
+                if output.subscription(event_packet(id, event)?) {
                     continue;
                 }
                 1
             }
+            Err(broadcast::error::RecvError::Lagged(_)) if view.tab.is_some() => continue,
             Err(broadcast::error::RecvError::Lagged(n)) => n,
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         };
@@ -533,7 +540,7 @@ async fn subscription(
             if output.subscription(event_packet(
                 id,
                 Event::Lagged {
-                    missed: Some(missed),
+                    missed: view.tab.is_none().then_some(missed),
                 },
             )?) {
                 break;

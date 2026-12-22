@@ -965,6 +965,7 @@ mod tests {
             own_space: false,
             mark: None,
             role: JoinRole::Agent,
+            tab: None,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -1017,6 +1018,7 @@ mod tests {
             own_space: false,
             mark: None,
             role: JoinRole::Feature,
+            tab: None,
         };
         assert_eq!(grant_lasts(&entry), "Until revoked · Feature");
     }
@@ -1032,6 +1034,7 @@ mod tests {
             own_space: false,
             mark: None,
             role: JoinRole::Agent,
+            tab: None,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

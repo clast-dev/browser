@@ -259,6 +259,7 @@ pub struct Service<E: Engine> {
     /// Site sign-in requests to the profile host, and the approvals made.
     signins: signin::Signins,
     join_timeout: std::sync::Mutex<Duration>,
+    share_code_ttl: std::sync::Mutex<Duration>,
     /// How long a "this time" grant sits unheld, and lasts at most.
     this_time: std::sync::Mutex<(Duration, Duration)>,
     /// `sessions.auto_allow_join`: a join request is granted with no prompt.
@@ -388,6 +389,11 @@ enum Access {
     Feature(String),
     /// An app's grant: a feature that can watch and drive these tabs.
     App(String),
+    /// A shared tab's root and the pairing grant it belongs to.
+    Tab {
+        grant: String,
+        root: String,
+    },
     /// The owner token acting in a workspace for one call
     /// ([`Op::RunSaved`]); never stored in the token map.
     Owner,
@@ -410,6 +416,36 @@ impl<W> Grant<W> {
             Self::Workspace(w, Access::App(_)) => w.id == session,
             _ => false,
         }
+    }
+
+    fn tab_scope(&self) -> Option<TabScope<'_>> {
+        match self {
+            Self::Workspace(w, Access::Tab { root, .. }) => Some(TabScope {
+                root,
+                tabs: &w.tabs,
+            }),
+            _ => None,
+        }
+    }
+
+    fn event_view(&self) -> EventView<'_> {
+        EventView {
+            host: matches!(self, Self::Workspace(_, Access::Host)),
+            tab: self.tab_scope(),
+        }
+    }
+}
+
+struct ShareHost<'a, E: Engine> {
+    service: &'a Service<E>,
+    pairing: Arc<pairing::Pairing>,
+    id: u64,
+}
+
+impl<E: Engine> Drop for ShareHost<'_, E> {
+    fn drop(&mut self) {
+        self.service
+            .forget_tab_tokens(self.pairing.tab_share_host_gone(self.id));
     }
 }
 
@@ -601,7 +637,7 @@ struct WorkspaceEntry<C> {
     /// waits for it, so a token never precedes a host that can serve it.
     startup: tokio::sync::watch::Sender<Startup>,
     /// Who may ask to join, who is asking, and the grants approved.
-    pairing: pairing::Pairing,
+    pairing: Arc<pairing::Pairing>,
     /// The site sign-in approval that owns each cookie its copies confirmed
     /// here. Held while a copy writes, reads back and takes ownership, and
     /// while an ended approval's cookies are removed: one at a time.
@@ -682,6 +718,8 @@ impl<C> WorkspaceEntry<C> {
 /// A workspace's event stream: each subscriber holds a receiver.
 struct Stream {
     sender: broadcast::Sender<Recorded>,
+    /// A host's open and its opener are visible together to subscribers.
+    host_opening: std::sync::Mutex<()>,
     /// The browser generation whose engine events may still reach the
     /// stream; `None` once it ended. Checked and changed under this lock,
     /// so no tab event of a browser comes after that browser's exit, and
@@ -720,6 +758,7 @@ impl Stream {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
+            host_opening: std::sync::Mutex::new(()),
             feeding: std::sync::Mutex::new(None),
             asleep: AtomicBool::new(false),
             claims: claims::Claims::default(),
@@ -864,7 +903,11 @@ impl<C: Context> Pipe<C> {
                 Err(broadcast::error::RecvError::Closed) => return,
             };
             let lagged = matches!(event, Event::Lagged { .. });
-            self.to.feed(generation, event, person);
+            {
+                let _opening =
+                    matches!(event, Event::TabOpened { .. }).then(|| lock(&self.to.host_opening));
+                self.to.feed(generation, event, person);
+            }
             if lagged {
                 self.reconcile().await;
             }
@@ -1029,6 +1072,7 @@ impl<E: Engine> Service<E> {
             spaces,
             signins: signin::Signins::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
+            share_code_ttl: std::sync::Mutex::new(pairing::SHARE_CODE_TTL),
             this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
             auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
@@ -1579,7 +1623,7 @@ impl<E: Engine> Service<E> {
     /// subscribers only.
     async fn stream_events(
         mut events: broadcast::Receiver<Recorded>,
-        host: bool,
+        view: EventView<'_>,
         reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
         write: &mut WriteHalf,
@@ -1591,11 +1635,11 @@ impl<E: Engine> Service<E> {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
-                        Ok(ref e) if !visible_event(host, &e.event) => continue,
-                        Ok(e) => e.event,
-                        Err(broadcast::error::RecvError::Lagged(n)) => Event::Lagged { missed: Some(n) },
+                        Ok(e) => view.filter(e.event),
+                        Err(broadcast::error::RecvError::Lagged(n)) => view.lagged(n),
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     };
+                    let Some(event) = event else { continue };
                     // A client that stops reading can still end the stream.
                     let message = ServerMessage::Event { event };
                     tokio::select! {
@@ -2241,14 +2285,21 @@ impl<E: Engine> Service<E> {
         // Held while the connection lasts: "this time" grants count it.
         let (idle, max) = *lock(&self.this_time);
         let held = match &grant {
-            Grant::Workspace(w, Access::Paired(id) | Access::Feature(id) | Access::App(id)) => {
-                match w.pairing.hold(id, idle, max) {
-                    Some(held) => Some(held),
-                    None => {
-                        return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
-                    }
-                }
+            Grant::Workspace(w, Access::Tab { .. }) if w.session.is_closed() => {
+                return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
             }
+            Grant::Workspace(
+                w,
+                Access::Paired(id)
+                | Access::Feature(id)
+                | Access::App(id)
+                | Access::Tab { grant: id, .. },
+            ) => match w.pairing.hold(id, idle, max) {
+                Some(held) => Some(held),
+                None => {
+                    return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
+                }
+            },
             _ => None,
         };
         let revoked = held.as_ref().map(|held| held.revoked.clone());
@@ -2264,6 +2315,10 @@ impl<E: Engine> Service<E> {
             },
             Grant::Workspace(w, Access::App(_)) => Role::App {
                 workspace: w.id.clone(),
+            },
+            Grant::Workspace(w, Access::Tab { root, .. }) => Role::Tab {
+                workspace: w.id.clone(),
+                tab: root.clone(),
             },
             Grant::Workspace(w, _) => Role::Workspace {
                 workspace: w.id.clone(),
@@ -2326,9 +2381,10 @@ impl<E: Engine> Service<E> {
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
-            served = requests => served,
+            biased;
             () = flagged(revoked) => Ok(()),
             () = flagged(closed) => Ok(()),
+            served = requests => served,
         };
         lock(&self.peers).remove(&conn);
         if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
@@ -2395,6 +2451,17 @@ impl<E: Engine> Service<E> {
             let e = "this workspace already has a live host";
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
+        let _sharing = (engine == "webkit").then(|| {
+            let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+            self.forget_tab_tokens(ws.pairing.tab_share_host(id));
+            ShareHost {
+                service: self,
+                pairing: ws.pairing.clone(),
+                id,
+            }
+        });
+        let tabs = ws.tabs.clone();
+        let events = ws.events.clone();
         drop(handshake);
         self.settle_copied(&ws);
         let role = Role::Host {
@@ -2430,6 +2497,16 @@ impl<E: Engine> Service<E> {
                                 outcome,
                             }) => session.answer(id, revision, refused, outcome),
                             Ok(ClientMessage::HostEvent { tab, event }) => {
+                                if let clast_browser_protocol::HostEvent::Opened { opener: Some(opener) } = &event {
+                                    let _opening = lock(&events.host_opening);
+                                    let existed = lock(&tabs).is_open(&tab);
+                                    let opener = opener.clone();
+                                    session.event(&tab, event);
+                                    if !existed {
+                                        lock(&tabs).opened_from(&tab, &opener);
+                                    }
+                                    continue;
+                                }
                                 session.event(&tab, event);
                             }
                             Ok(_) => {
@@ -2555,11 +2632,18 @@ impl<E: Engine> Service<E> {
                     close_reason: None,
                 };
                 send(&mut write, &done).await?;
-                return Self::stream_events(events, host, &mut reader, &mut ahead, &mut write)
-                    .await;
+                return Self::stream_events(
+                    events,
+                    grant.event_view(),
+                    &mut reader,
+                    &mut ahead,
+                    &mut write,
+                )
+                .await;
             }
             if let (Op::NoteClaims { holder }, Grant::Workspace(w, _)) = (&op, grant)
                 && action.is_none()
+                && grant.tab_scope().is_none()
                 && self.caps(w).contains(&Capability::Events)
             {
                 let result = validate_holder(holder)
@@ -2710,6 +2794,17 @@ impl<E: Engine> Service<E> {
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<ServerMessage>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
+        if let Some(scope) = grant.tab_scope()
+            && (action.is_some() || !scope.allows(&op, tab.as_deref()))
+        {
+            return Ok(Some(ServerMessage::Response {
+                id,
+                result: Outcome::Err(forbidden("operation is outside this tab grant")),
+                notice: None,
+                identity: None,
+                close_reason: None,
+            }));
+        }
         let sent_as = action.clone();
         // The receipt starts before the call and, should the client hang
         // up, records it as unknown wherever it stood.
@@ -2987,7 +3082,10 @@ impl<E: Engine> Service<E> {
             (Grant::Workspace(_, Access::Host), Op::ListJoinable) => {
                 return (self.pair(Op::ListJoinable).await, None);
             }
-            (_, Op::ListJoinable | Op::OpenBrowser | Op::RequestJoin { .. }) => {
+            (
+                _,
+                Op::ListJoinable | Op::OpenBrowser | Op::RequestJoin { .. } | Op::ClaimTab { .. },
+            ) => {
                 let denied =
                     forbidden("only a connection that sent pair can use pairing operations");
                 return (Err(denied), None);
@@ -3356,6 +3454,8 @@ impl<E: Engine> Service<E> {
                 | Op::AnswerJoin { .. }
                 | Op::ListGrants { .. }
                 | Op::RevokeGrant { .. }
+                | Op::ShareTab { .. }
+                | Op::StopSharing { .. }
         );
         if matches!(
             &op,
@@ -4027,6 +4127,9 @@ impl<E: Engine> Service<E> {
             | Op::ListJoinable
             | Op::OpenBrowser
             | Op::RequestJoin { .. }
+            | Op::ClaimTab { .. }
+            | Op::ShareTab { .. }
+            | Op::StopSharing { .. }
             | Op::SetJoinable { .. }
             | Op::Focused
             | Op::AnswerJoin { .. }
@@ -6058,6 +6161,17 @@ impl<E: Engine> Service<E> {
         let _ = events.identity.set(session.identity.clone());
         let id = format!("w{n}");
         events.history.start(self.history.clone(), id.clone());
+        let pairing = Arc::new(pairing::Pairing::default());
+        let weak = self.me.clone();
+        let shares = pairing.clone();
+        lock(&tabs).on_close(Box::new(move |tab| {
+            let ended = shares.stop_sharing(tab);
+            if !ended.is_empty()
+                && let Some(service) = weak.upgrade()
+            {
+                service.forget_tab_tokens(ended);
+            }
+        }));
         WorkspaceEntry {
             id,
             show_revealed_passwords: false,
@@ -6077,7 +6191,7 @@ impl<E: Engine> Service<E> {
             space: None,
             rehosting: Arc::default(),
             startup: tokio::sync::watch::channel(Some(Ok(()))).0,
-            pairing: pairing::Pairing::default(),
+            pairing,
             cookie_owners: tokio::sync::Mutex::default(),
             uploads: uploads::Uploads::default(),
             receipts: receipts::Receipts::default(),
@@ -6672,6 +6786,27 @@ impl<E: Engine> Service<E> {
         *lock(&self.join_timeout) = timeout;
     }
 
+    /// Overrides ten-minute tab code expiry for service integration tests.
+    #[doc(hidden)]
+    pub fn set_share_code_ttl(&self, ttl: Duration) {
+        *lock(&self.share_code_ttl) = ttl;
+    }
+
+    /// Revocation already closed the grant synchronously. Forget its digest
+    /// even if the request or host connection that ended it is dropped.
+    fn forget_tab_tokens(&self, ended: Vec<[u8; 32]>) {
+        if !ended.is_empty()
+            && let Some(service) = self.me.upgrade()
+        {
+            tokio::spawn(async move {
+                let mut grants = service.grants.write().await;
+                for digest in ended {
+                    grants.remove(&digest);
+                }
+            });
+        }
+    }
+
     /// Whether a join request is granted with no prompt; starts from
     /// `sessions.auto_allow_join`.
     pub fn set_auto_allow_join(&self, on: bool) {
@@ -7263,6 +7398,9 @@ impl<E: Engine> Service<E> {
 
     /// Serves a pairing connection's request.
     async fn pair(&self, op: Op) -> Result<Reply, ErrorBody> {
+        if let Op::ClaimTab { code } = op {
+            return self.claim_tab(&code.0).await;
+        }
         let all = workspaces(&*self.grants.read().await);
         match op {
             Op::OpenBrowser => {
@@ -7411,9 +7549,44 @@ impl<E: Engine> Service<E> {
                 }
             }
             _ => Err(forbidden(
-                "a pairing connection may only list joinable workspaces, open a window, and ask to join",
+                "a pairing connection may only list joinable workspaces, open a window, ask to join, or claim a tab",
             )),
         }
+    }
+
+    async fn claim_tab(&self, code: &str) -> Result<Reply, ErrorBody> {
+        let code = digest(code);
+        let approval = self.mint_grant();
+        let mut grants = self.grants.write().await;
+        for w in workspaces(&grants) {
+            if w.session.is_closed() {
+                continue;
+            }
+            if let Some(root) = w.pairing.claim_tab(&code, &approval) {
+                let pairing::Approval {
+                    grant,
+                    token,
+                    digest,
+                } = approval;
+                let workspace = w.id.clone();
+                grants.insert(
+                    digest,
+                    Grant::Workspace(
+                        w,
+                        Access::Tab {
+                            grant: grant.clone(),
+                            root,
+                        },
+                    ),
+                );
+                return Ok(Reply::Joined {
+                    workspace,
+                    grant,
+                    token,
+                });
+            }
+        }
+        Err(err(ErrorCode::InvalidCode, "invalid tab share code"))
     }
 
     /// Serves the host-only operations that admit agents; `None` for any
@@ -7426,6 +7599,25 @@ impl<E: Engine> Service<E> {
     ) -> Option<Result<Reply, ErrorBody>> {
         let announce = |e| ws.events.send(e);
         let reply = match op {
+            Op::ShareTab { tab } => {
+                let tab = canonical_tab(tab);
+                let ttl = *lock(&self.share_code_ttl);
+                let code = random_hex();
+                let tabs = lock(&ws.tabs);
+                if !tabs.is_open(&tab) {
+                    return Some(Err(error(EngineError::UnknownTab(tab))));
+                }
+                ws.pairing
+                    .share_tab(&tab, digest(&code), ttl)
+                    .map(|expires_at| Reply::TabShared {
+                        code: SecretValue(code),
+                        expires_at,
+                    })
+            }
+            Op::StopSharing { tab } => {
+                self.forget_tab_tokens(ws.pairing.stop_sharing(&canonical_tab(tab)));
+                Ok(Reply::Done)
+            }
             Op::SetJoinable { title, profile } => {
                 if let Some(title) = title
                     && let Err(e) = pairing::check_label("a window title", title)
@@ -7533,15 +7725,100 @@ fn validate_holder(holder: &str) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-fn visible_event(host: bool, event: &Event) -> bool {
-    host || !matches!(
-        event,
-        Event::JoinRequested { .. }
-            | Event::JoinEnded { .. }
-            | Event::Joined { .. }
-            | Event::PairedTabOpened { .. }
-            | Event::TabAgent { .. }
-    )
+struct TabScope<'a> {
+    root: &'a str,
+    tabs: &'a std::sync::Mutex<tab_lifecycle::Tabs>,
+}
+
+impl TabScope<'_> {
+    fn allows(&self, op: &Op, tab: Option<&str>) -> bool {
+        match op {
+            Op::ListTabs
+            | Op::Subscribe
+            | Op::UploadStart { .. }
+            | Op::UploadChunk { .. }
+            | Op::UploadDiscard { .. } => true,
+            Op::TabInfo { .. }
+            | Op::CloseTab { .. }
+            | Op::Navigate { .. }
+            | Op::SetViewport { .. }
+            | Op::Back { .. }
+            | Op::Forward { .. }
+            | Op::Reload { .. }
+            | Op::Stop { .. }
+            | Op::Snapshot { .. }
+            | Op::Inspect { .. }
+            | Op::Click { .. }
+            | Op::Type { .. }
+            | Op::Press { .. }
+            | Op::Fill { .. }
+            | Op::SelectOption { .. }
+            | Op::Paste { .. }
+            | Op::Upload { .. }
+            | Op::Pointer { .. }
+            | Op::AnswerDialog { .. }
+            | Op::KeyDown { .. }
+            | Op::KeyUp { .. }
+            | Op::Screenshot { .. } => {
+                tab.is_some_and(|tab| lock(self.tabs).within(self.root, tab))
+            }
+            _ => false,
+        }
+    }
+}
+
+struct EventView<'a> {
+    host: bool,
+    tab: Option<TabScope<'a>>,
+}
+
+impl EventView<'_> {
+    fn filter(&self, mut event: Event) -> Option<Event> {
+        if let Some(scope) = &self.tab {
+            let tab = match &mut event {
+                Event::TabOpened { tab, identity } => {
+                    *identity = None;
+                    tab
+                }
+                Event::TabClosed { tab }
+                | Event::NavigationStarted { tab, .. }
+                | Event::NavigationCommitted { tab, .. }
+                | Event::NavigationFailed { tab, .. }
+                | Event::UrlChanged { tab, .. }
+                | Event::TitleChanged { tab, .. }
+                | Event::LoadState { tab, .. }
+                | Event::TakenOver { tab }
+                | Event::HandedBack { tab, .. }
+                | Event::DialogOpened { tab, .. }
+                | Event::DialogClosed { tab }
+                | Event::Notice {
+                    notice: Notice::Reloaded { tab, .. },
+                } => tab,
+                _ => return None,
+            };
+            if !lock(scope.tabs).within(scope.root, tab) {
+                return None;
+            }
+        } else if !self.host
+            && matches!(
+                event,
+                Event::JoinRequested { .. }
+                    | Event::JoinEnded { .. }
+                    | Event::Joined { .. }
+                    | Event::PairedTabOpened { .. }
+                    | Event::TabAgent { .. }
+            )
+        {
+            return None;
+        }
+        Some(event)
+    }
+
+    fn lagged(&self, missed: u64) -> Option<Event> {
+        self.tab.is_none().then_some(Event::Lagged {
+            missed: Some(missed),
+        })
+    }
 }
 
 fn claim_events(
@@ -8839,6 +9116,20 @@ fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply
             t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
         }
     }
+    if let (Access::Tab { root, .. }, Reply::Tabs { tabs }) = (access, &mut reply) {
+        let scope = lock(&ws.tabs);
+        tabs.retain_mut(|tab| {
+            tab.notes_claimed_by = None;
+            if tab
+                .opener
+                .as_ref()
+                .is_some_and(|opener| !scope.within(root, opener))
+            {
+                tab.opener = None;
+            }
+            scope.within(root, &tab.tab)
+        });
+    }
     reply
 }
 
@@ -9068,6 +9359,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteClaim { tab, .. }
         | Op::NoteRelease { tab }
         | Op::RequestHuman { tab, .. }
+        | Op::ShareTab { tab }
+        | Op::StopSharing { tab }
         | Op::SelectTab { tab } => Some(tab),
         Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
@@ -9113,6 +9406,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ListJoinable
         | Op::OpenBrowser
         | Op::RequestJoin { .. }
+        | Op::ClaimTab { .. }
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }
@@ -9230,6 +9524,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListJoinable
         | Op::OpenBrowser
         | Op::RequestJoin { .. }
+        | Op::ClaimTab { .. }
+        | Op::ShareTab { .. }
+        | Op::StopSharing { .. }
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }
@@ -9255,6 +9552,9 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::ListJoinable
         | Op::OpenBrowser
         | Op::RequestJoin { .. }
+        | Op::ClaimTab { .. }
+        | Op::ShareTab { .. }
+        | Op::StopSharing { .. }
         | Op::SetJoinable { .. }
         | Op::Focused
         | Op::AnswerJoin { .. }

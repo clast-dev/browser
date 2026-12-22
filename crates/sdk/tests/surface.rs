@@ -23,6 +23,7 @@ const CORE: &[&str] = &[
     "create_keyed_workspace",
     "resume_session",
     "request_join",
+    "claim_tab",
     "request_join_from",
     "request_feature_join",
     "workspace_capabilities",

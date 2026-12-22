@@ -981,6 +981,20 @@ impl Client {
         self.request_join_from(workspace, name, None).await
     }
 
+    /// Claims a tab-share code on a pairing connection and connects with
+    /// the resulting tab grant.
+    pub async fn claim_tab(socket: impl AsRef<Path>, code: &str) -> Result<Self> {
+        let socket = socket.as_ref();
+        let mut pairing = Self::pair(socket).await?;
+        let op = Op::ClaimTab {
+            code: clast_browser_protocol::SecretValue(code.to_owned()),
+        };
+        match pairing.request(op).await? {
+            Reply::Joined { token, .. } => Self::connect(socket, &token).await,
+            _ => Err(Error::Protocol("expected a tab grant".into())),
+        }
+    }
+
     /// [`Self::request_join`], reporting the agent's `project` path: the
     /// person can approve it "always for this project", and a later request
     /// from the same project then joins with no prompt.

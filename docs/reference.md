@@ -2560,20 +2560,64 @@ watch streams and hands back any tab it drove. The agent's session keeps
 running. The journal and, when `history.record_agents` is enabled, history
 identify the app's grant.
 
-| Operation | Owner | Host | Agent | Feature | App |
-| --- | --- | --- | --- | --- | --- |
-| Create workspaces, list sessions, settings, history | yes | - | - | - | - |
-| Issue, list and revoke a named session's grants | yes | - | - | - | - |
-| Tabs: open, read, act, list, subscribe | - | yes | yes | yes | yes |
-| Watch and drive headless tabs | yes | - | - | - | own workspace |
-| Take a tab over, record a clip | - | yes | - | - | - |
-| Make joinable, answer joins, list and revoke grants | - | yes | - | - | - |
-| Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - | - |
-| Fill a saved login (`fill_login`) | - | - | approved grant only | - | - |
+#### An agent in a shared tab
+
+The host of a live WebKit window can send `share_tab { tab }`. The reply
+`tab_shared { code, expires_at }` carries a secret and its expiry in Unix
+milliseconds. The code works once and expires after ten minutes. Sharing
+again replaces an unused code. A tab with an active grant returns `busy`.
+
+A client sends `claim_tab { code }` over a pairing connection. The service
+answers `joined` with a grant ID and token, with no second prompt. Unknown,
+used, expired, replaced and cancelled codes all return `invalid_code`.
+Connect with the token to get the role `tab { workspace, tab }`. The SDK
+provides `Client::claim_tab`, `browser().share_tab` and
+`browser().stop_sharing`.
+
+The grant reaches the shared tab and tabs its pages open, including further
+descendants. The tab keeps the person's sign-ins. An agent can visit
+another site in the tab and act there as the person if they are signed in.
+The host and owner see the shared tab in the grant listing. The journal
+attributes actions to the grant ID and role.
+
+`stop_sharing { tab }` cancels any unused code and ends the tab's grant.
+The host can also revoke the grant by ID. Closing the shared tab, losing
+its WebKit host, or ending the workspace or service ends access. Revocation
+closes the grant's connections and streams and cancels in-flight calls.
+Reconnecting with the token returns `unauthorized`. The host's
+`takeover` pauses changes to the tab and `hand_back` restores them.
+
+| Operation | Owner | Host | Agent | Feature | App | Tab grant |
+| --- | --- | --- | --- | --- | --- | --- |
+| Create workspaces, list sessions, settings, history | yes | - | - | - | - | - |
+| Issue, list and revoke a named session's grants | yes | - | - | - | - | - |
+| Tabs: open, read, act, list, subscribe | - | yes | yes | yes | yes | scoped read, act, list and subscribe |
+| Watch and drive headless tabs | yes | - | - | - | own workspace | - |
+| Take a tab over, record a clip | - | yes | - | - | - | - |
+| Make joinable, answer joins, list and revoke grants | - | yes | - | - | - | - |
+| Share a WebKit tab, stop sharing | - | yes | - | - | - | - |
+| Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - | - | - |
+| Fill a saved login (`fill_login`) | - | - | approved grant only | - | - | - |
+
+| Tab grant operations | Result |
+| --- | --- |
+| `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
+| `tab_info`, `snapshot`, `inspect`, `screenshot` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
+| `close_tab`, `navigate`, `set_viewport`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
+| `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
+| `upload_start`, `upload_chunk`, `upload_discard` | Stage or discard an upload on the caller's connection. |
+| `open_tab`, `select_tab`, `pick_start`, `pick_cancel`, `request_human` | Forbidden. A page can still open a descendant. |
+| `console`, `network`, `network_messages`, `response_body`, `request_details`, `scripts`, `site_brief`, `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start`, `chromium_record_stop` | Forbidden. |
+| `workflow`, `run_saved`, `receipt`, `evidence` | Forbidden, as is attaching an action ID to a request. |
+| `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
+| `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
+| `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
+| `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
+| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
-approved grant. A pairing connection only lists joinable workspaces, opens
-the browser and asks to join.
+approved grant. A pairing connection lists joinable workspaces, opens
+the browser, asks to join or claims a tab.
 
 A window on the person's profile advertises with
 `set_joinable{title, profile: true}` (SDK: `Client::set_profile_joinable`).

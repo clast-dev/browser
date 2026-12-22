@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{CloseReason as EngineReason, Context, TabLifecycleEvent};
@@ -8,11 +8,15 @@ use crate::{client_tab, lock};
 
 const CLOSED_TABS_KEPT: usize = 64;
 
+type Closed = Box<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Tabs {
     generation: Option<u64>,
     open: Vec<String>,
     closed: VecDeque<(String, CloseReason)>,
+    ancestors: HashMap<String, Vec<String>>,
+    on_close: Option<Closed>,
 }
 
 impl Tabs {
@@ -37,7 +41,10 @@ impl Tabs {
             }
             let tab = client_tab(tab.0.clone(), epoch);
             match event {
-                TabLifecycleEvent::Opened => state.open.push(tab),
+                TabLifecycleEvent::Opened => {
+                    state.ancestors.remove(&tab);
+                    state.open.push(tab);
+                }
                 TabLifecycleEvent::Closed(reason) => {
                     state.open.retain(|id| *id != tab);
                     let reason = match reason {
@@ -70,10 +77,38 @@ impl Tabs {
     }
 
     fn remember(&mut self, tab: String, reason: CloseReason) {
-        if self.closed.len() == CLOSED_TABS_KEPT {
-            self.closed.pop_front();
+        if let Some(close) = &self.on_close {
+            close(&tab);
+        }
+        if self.closed.len() == CLOSED_TABS_KEPT
+            && let Some((old, _)) = self.closed.pop_front()
+            && !self.is_open(&old)
+        {
+            self.ancestors.remove(&old);
         }
         self.closed.push_back((tab, reason));
+    }
+
+    pub(crate) fn on_close(&mut self, close: Closed) {
+        self.on_close = Some(close);
+    }
+
+    /// Copies the opener's lineage while both tabs are live, so closing an
+    /// intermediate tab does not orphan its descendants.
+    pub(crate) fn opened_from(&mut self, tab: &str, opener: &str) {
+        if tab != opener && self.is_open(tab) && self.is_open(opener) {
+            let mut ancestors = self.ancestors.get(opener).cloned().unwrap_or_default();
+            ancestors.push(opener.to_owned());
+            self.ancestors.insert(tab.to_owned(), ancestors);
+        }
+    }
+
+    pub(crate) fn within(&self, root: &str, tab: &str) -> bool {
+        tab == root
+            || self
+                .ancestors
+                .get(tab)
+                .is_some_and(|ids| ids.iter().any(|id| id == root))
     }
 
     /// The engine saw a client's close; the service knows that client was

@@ -391,6 +391,7 @@ async fn drive(
             Role::Workspace { workspace }
             | Role::Host { workspace }
             | Role::Feature { workspace }
+            | Role::Tab { workspace, .. }
             | Role::App { workspace } => Some(workspace.clone()),
             Role::Owner | Role::Pairing | Role::Unknown => None,
         };

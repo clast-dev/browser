@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clast_browser_engine::Engine;
 use clast_browser_engine::fake::{DrivingEngine, FakeEngine, KeyLog};
-use clast_browser_sdk::host::Host;
+use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription,
     Tab, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
@@ -1409,4 +1409,384 @@ async fn a_closed_driven_tab_does_not_keep_other_apps_busy() {
         .drive(second_session, second_tab, click)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_current_share_code_can_be_claimed_once() {
+    let env = start().await;
+    let (grant, mut host, _calls, _send, tab) = hosted_tab(&env).await;
+    let old = host.browser().share_tab(&tab).await.unwrap();
+    let current = host.browser().share_tab(&tab).await.unwrap();
+    assert!(current.code.len() >= 32 && current.code.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!format!("{current:?}").contains(&current.code));
+    let remaining = std::time::UNIX_EPOCH + Duration::from_millis(current.expires_at);
+    let remaining = remaining
+        .duration_since(std::time::SystemTime::now())
+        .unwrap();
+    assert!((Duration::from_secs(590)..=Duration::from_secs(600)).contains(&remaining));
+
+    let replaced = Client::claim_tab(&env.socket, &old.code).await;
+    assert_eq!(replaced.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+
+    let mut claimed = Client::claim_tab(&env.socket, &current.code).await.unwrap();
+    assert_eq!(
+        claimed.role(),
+        &Role::Tab {
+            workspace: grant.workspace,
+            tab: tab.0.clone(),
+        }
+    );
+    let tabs = claimed.list_tabs().await.unwrap();
+    assert_eq!(tabs.iter().map(|t| &t.tab).collect::<Vec<_>>(), [&tab]);
+    let reused = Client::claim_tab(&env.socket, &current.code).await;
+    assert_eq!(reused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+    assert_eq!(
+        code(claimed.browser().stop_sharing(&tab).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(claimed.browser().share_tab(&tab).await),
+        ErrorCode::Forbidden
+    );
+}
+
+async fn hosted_tab(env: &Env) -> (WorkspaceGrant, Client, HostCalls, HostSender, Tab) {
+    let grant = env
+        .client(&env.owner)
+        .await
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
+    let (calls, send) = Host::connect(
+        &env.socket,
+        &grant.host_token,
+        "webkit",
+        &["open", "navigate", "snapshot", "input", "takeover"],
+    )
+    .await
+    .unwrap();
+    let host = env.client(&grant.host_token).await;
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    let tab = Tab("fixture-shared".into());
+    send.event(&tab.0, HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut events).await, Event::TabOpened { tab: id, .. } if id == tab.0));
+    (grant, host, calls, send, tab)
+}
+
+#[tokio::test]
+async fn an_expired_tab_share_code_is_invalid() {
+    let env = start().await;
+    let (_, mut host, _calls, _send, tab) = hosted_tab(&env).await;
+    env.service.set_share_code_ttl(Duration::ZERO);
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let expired = Client::claim_tab(&env.socket, &shared.code).await;
+    assert_eq!(expired.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+}
+
+/// Keep the token to check reconnects and both protocol versions.
+async fn claim_token(env: &Env, code: &str) -> String {
+    use clast_browser_protocol::{
+        ClientMessage, Op, Outcome, PROTOCOL_VERSION, Reply, ServerMessage,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let socket = clast_browser_os::local::Stream::connect(&env.socket)
+        .await
+        .unwrap();
+    let (read, mut write) = socket.into_split();
+    let mut read = BufReader::new(read);
+    let hello = ClientMessage::Pair {
+        protocol: PROTOCOL_VERSION,
+    };
+    let claim = ClientMessage::Request {
+        id: 1,
+        action: None,
+        op: Op::ClaimTab {
+            code: clast_browser_protocol::SecretValue(code.to_owned()),
+        },
+    };
+    for msg in [hello, claim] {
+        let mut line = serde_json::to_vec(&msg).unwrap();
+        line.push(b'\n');
+        write.write_all(&line).await.unwrap();
+    }
+    let mut line = String::new();
+    read.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(&line).unwrap(),
+        ServerMessage::Welcome {
+            role: Role::Pairing
+        }
+    ));
+    line.clear();
+    read.read_line(&mut line).await.unwrap();
+    match serde_json::from_str::<ServerMessage>(&line).unwrap() {
+        ServerMessage::Response {
+            id: 1,
+            result: Outcome::Ok(Reply::Joined { token, .. }),
+            ..
+        } => token,
+        _ => panic!("expected a tab grant"),
+    }
+}
+
+#[tokio::test]
+async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
+    for multiplex in [false, true] {
+        let env = start().await;
+        let (grant, mut host, _calls, send, tab) = hosted_tab(&env).await;
+        let other = Tab("fixture-other".into());
+        let child = Tab("fixture-child".into());
+        let grandchild = Tab("fixture-grandchild".into());
+        let mut everyone = env.client(&grant.token).await.subscribe().await.unwrap();
+        send.event(&other.0, HostEvent::Opened { opener: None })
+            .await
+            .unwrap();
+        assert!(
+            matches!(next(&mut everyone).await, Event::TabOpened { tab, .. } if tab == other.0)
+        );
+        let shared = host.browser().share_tab(&tab).await.unwrap();
+        let token = claim_token(&env, &shared.code).await;
+        let connect = || async {
+            if multiplex {
+                let client = Client::connect_negotiated(&env.socket, &token)
+                    .await
+                    .unwrap();
+                assert!(client.multiplex().is_some());
+                client
+            } else {
+                env.client(&token).await
+            }
+        };
+        let mut agent = connect().await;
+        let mut events = connect().await.subscribe().await.unwrap();
+        assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
+        assert_eq!(code(agent.tab_info(&other).await), ErrorCode::Forbidden);
+        assert_eq!(code(agent.snapshot(&other).await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(agent.navigate(&other, "http://fixture.test/private").await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(code(agent.open_tab(None).await), ErrorCode::Forbidden);
+        assert_eq!(code(agent.list_grants().await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(agent.fill_login(&tab, "fixture-ref").await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(agent.receipt("fixture-action").await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(connect().await.note_claims("Fixture").await.map(drop)),
+            ErrorCode::Forbidden
+        );
+        agent.set_action("fixture-action");
+        assert_eq!(
+            code(agent.navigate(&tab, "http://fixture.test/action").await),
+            ErrorCode::Forbidden
+        );
+        send.event(
+            &other.0,
+            HostEvent::Title {
+                url: "http://fixture.test/private".into(),
+                title: "Other tab".into(),
+            },
+        )
+        .await
+        .unwrap();
+        send.event(
+            &child.0,
+            HostEvent::Opened {
+                opener: Some(tab.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        send.event(
+            &grandchild.0,
+            HostEvent::Opened {
+                opener: Some(child.0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        send.event(&child.0, HostEvent::Closed).await.unwrap();
+        assert!(matches!(next(&mut events).await, Event::TabOpened { tab, .. } if tab == child.0));
+        assert!(
+            matches!(next(&mut events).await, Event::TabOpened { tab, .. } if tab == grandchild.0)
+        );
+        assert!(matches!(next(&mut events).await, Event::TabClosed { tab } if tab == child.0));
+        assert_eq!(
+            agent
+                .list_tabs()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.tab)
+                .collect::<Vec<_>>(),
+            [tab.clone(), grandchild.clone()]
+        );
+        agent.tab_info(&grandchild).await.unwrap();
+        send.event(&tab.0, HostEvent::Closed).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), events.next()).await,
+            Ok(Err(_) | Ok(None))
+        ));
+        assert_eq!(
+            code(Client::connect(&env.socket, &token).await.map(drop)),
+            ErrorCode::Unauthorized
+        );
+    }
+}
+
+#[tokio::test]
+async fn takeover_and_stop_sharing_apply_to_a_running_tab_agent() {
+    let env = start().await;
+    let (grant, mut host, mut calls, send, tab) = hosted_tab(&env).await;
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let token = claim_token(&env, &shared.code).await;
+    let mut agent = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let entries = host.list_grants().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].role, JoinRole::Tab);
+    assert_eq!(entries[0].tab.as_deref(), Some(tab.0.as_str()));
+    let grant_id = &entries[0].grant;
+
+    host.take_over(&tab).await.unwrap();
+    assert!(matches!(next(&mut events).await, Event::TakenOver { .. }));
+    assert_eq!(
+        code(agent.navigate(&tab, "http://fixture.test/paused").await),
+        ErrorCode::UnderHumanControl
+    );
+    host.hand_back(&tab).await.unwrap();
+    assert!(matches!(next(&mut events).await, Event::HandedBack { .. }));
+
+    let go = |mut agent: Client, tab: Tab| {
+        tokio::spawn(async move {
+            agent.navigate(&tab, "http://fixture.test/next").await?;
+            Ok::<_, clast_browser_sdk::Error>(agent)
+        })
+    };
+    let running = go(agent, tab.clone());
+    let call = tokio::time::timeout(Duration::from_secs(5), calls.next_call())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(call.call, HostOp::Navigate { .. }));
+    send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
+    let agent = running.await.unwrap().unwrap();
+    env.service.flush_journal().await;
+    let (journal, _) = env
+        .client(&env.owner)
+        .await
+        .journal_show(&grant.workspace, None)
+        .await
+        .unwrap();
+    assert!(journal.iter().any(|entry| {
+        entry.op == "navigate"
+            && entry
+                .agent
+                .as_ref()
+                .is_some_and(|actor| actor.role == Some(JoinRole::Tab) && &actor.grant == grant_id)
+    }));
+    assert!(
+        !serde_json::to_string(&journal)
+            .unwrap()
+            .contains(&shared.code)
+    );
+
+    let running = go(agent, tab.clone());
+    let call = tokio::time::timeout(Duration::from_secs(5), calls.next_call())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(call.call, HostOp::Navigate { .. }));
+    host.browser().stop_sharing(&tab).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), events.next()).await,
+        Ok(Err(_) | Ok(None))
+    ));
+    assert_eq!(
+        code(Client::connect(&env.socket, &token).await.map(drop)),
+        ErrorCode::Unauthorized
+    );
+    assert!(host.list_grants().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn webkit_host_disconnect_ends_claimed_and_unclaimed_shares() {
+    let env = start().await;
+    let (grant, mut host, calls, send, tab) = hosted_tab(&env).await;
+    let mut everyone = env.client(&grant.token).await.subscribe().await.unwrap();
+    let other = Tab("fixture-unclaimed".into());
+    send.event(&other.0, HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut everyone).await, Event::TabOpened { tab, .. } if tab == other.0));
+    let pending = host.browser().share_tab(&other).await.unwrap();
+    let current = host.browser().share_tab(&tab).await.unwrap();
+    let token = claim_token(&env, &current.code).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    drop((calls, send));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), events.next()).await,
+        Ok(Err(_) | Ok(None))
+    ));
+    let refused = Client::claim_tab(&env.socket, &pending.code).await;
+    assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+    assert_eq!(
+        code(Client::connect(&env.socket, &token).await.map(drop)),
+        ErrorCode::Unauthorized
+    );
+    assert!(host.list_grants().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stop_sharing_does_not_wait_behind_a_multiplexed_hosts_tab_call() {
+    let env = start().await;
+    let (grant, _, mut calls, _send, tab) = hosted_tab(&env).await;
+    let mut host = Client::connect_negotiated(&env.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+    let mut events = agent.subscribe().await.unwrap();
+    let multiplex = host.multiplex().unwrap().clone();
+    let id = tab.0.clone();
+    let pending = tokio::spawn(async move {
+        multiplex
+            .request(clast_browser_sdk::Op::Navigate {
+                tab: id,
+                url: "http://fixture.test/slow".into(),
+            })
+            .await
+    });
+    let call = tokio::time::timeout(Duration::from_secs(5), calls.next_call())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(call.call, HostOp::Navigate { .. }));
+    tokio::time::timeout(Duration::from_secs(2), host.browser().stop_sharing(&tab))
+        .await
+        .expect("stop sharing bypasses the host's pending navigation")
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), events.next()).await,
+        Ok(Err(_) | Ok(None))
+    ));
+    pending.abort();
 }
