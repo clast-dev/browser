@@ -1,15 +1,18 @@
 //! Browser chrome state and its SDK session.
 
-pub mod address_prefix;
+// Moved to the kit; re-exported so the shell's own paths stay as they were.
+#[cfg(any(target_os = "linux", windows))]
+use clast_browser_kit::popup_panel;
+pub use clast_browser_kit::{
+    ActionError, address_prefix, logins, navigation_url, search, search_engines,
+};
+use clast_browser_kit::{drive, watched_input};
+
 #[cfg(unix)]
 pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]
 mod clip;
-// The watched window uses only its popup rules. The Mac build still finds dead code here.
-#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
-mod drive;
 pub mod history;
 #[cfg(target_os = "macos")]
 pub mod install;
@@ -17,13 +20,8 @@ pub mod instance;
 #[cfg(unix)]
 pub mod launch;
 pub mod login;
-pub mod logins;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(test, target_os = "linux", windows))]
-mod popup_panel;
-pub mod search;
-pub mod search_engines;
 pub mod sessions;
 pub mod settings;
 pub mod settings_search;
@@ -40,8 +38,6 @@ pub mod suggest;
 pub mod update;
 #[cfg(any(target_os = "linux", windows))]
 pub mod watch_window;
-#[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
-mod watched_input;
 #[cfg(any(target_os = "macos", test))]
 mod window_frame;
 
@@ -77,14 +73,6 @@ pub enum Action {
     TakeControl(Tab),
     HandBack(Tab),
     Notes(NotesAction),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ActionError {
-    #[error("Enter an HTTP or HTTPS address.")]
-    InvalidAddress,
-    #[error(transparent)]
-    Sdk(#[from] Error),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -942,31 +930,6 @@ pub fn interface_size(state_dir: &Path) -> u32 {
 
 pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()> {
     std::fs::write(state_dir.join(INTERFACE_SIZE_FILE), format!("{percent}\n"))
-}
-
-pub fn navigation_url(address: &str) -> std::result::Result<String, ActionError> {
-    let address = address.trim();
-    let full = if has_scheme(address) || address == "about:blank" {
-        address.to_owned()
-    } else {
-        format!("https://{address}")
-    };
-    let url = url::Url::parse(&full).map_err(|_| ActionError::InvalidAddress)?;
-    match url.scheme() {
-        "http" | "https" => Ok(url.into()),
-        "about" if address == "about:blank" => Ok(full),
-        _ => Err(ActionError::InvalidAddress),
-    }
-}
-
-/// A scheme only counts at the start, so a bare host may carry a URL in its query.
-fn has_scheme(address: &str) -> bool {
-    address.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
 }
 
 #[cfg(test)]

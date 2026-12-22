@@ -52,6 +52,7 @@ commands in this reference from the repository root.
 | `crates/cursor`          | The agent cursor shown over a hosted page: settings, motion, wgpu renderer ([docs](agent-cursor.md)). |
 | `crates/avatar`          | A session's avatar from its seed, silhouette and recipe: rounded rectangles on a 32-unit grid.             |
 | `crates/movie`           | Writes QuickTime movies from JPEG or PNG frames for Chromium and the Mac shell.                           |
+| `crates/kit`             | A browser UI's logic without its widgets: page input and popups, address-bar search, saved logins.        |
 | `crates/import`          | Reads cookies and saved logins from a Chrome, Arc, Brave or Edge profile, never writing it.                |
 | `crates/service`         | `clast-browser serve`: the socket, token grants, one workspace (engine context) per token.                 |
 | `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |

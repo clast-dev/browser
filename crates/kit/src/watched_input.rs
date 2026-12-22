@@ -6,10 +6,10 @@ use clast_browser_sdk::{DriveInput, Error, ErrorCode};
 use std::io::ErrorKind;
 
 /// The service went away under a window connected to it.
-pub(crate) const SERVICE_STOPPED: &str = "The browser service stopped.";
+pub const SERVICE_STOPPED: &str = "The browser service stopped.";
 
 /// Why there is no owner connection to the service, for the person.
-pub(crate) fn connection_message(error: &Error) -> Option<&'static str> {
+pub fn connection_message(error: &Error) -> Option<&'static str> {
     match error {
         Error::Rejected(_) => Some("The browser service refused the window's connection."),
         Error::Io(error)
@@ -26,7 +26,7 @@ pub(crate) fn connection_message(error: &Error) -> Option<&'static str> {
 
 /// Why the window lost its own connection to the service, for the person.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn disconnect_message(error: &Error) -> String {
+pub fn disconnect_message(error: &Error) -> String {
     match error {
         Error::Protocol(message) => message.clone(),
         _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
@@ -34,7 +34,7 @@ pub(crate) fn disconnect_message(error: &Error) -> String {
 }
 
 /// Why the watch of a tab ended, for the person.
-pub(crate) fn ended_message(error: &Error) -> String {
+pub fn ended_message(error: &Error) -> String {
     if let Some(message) = connection_message(error) {
         return message.into();
     }
@@ -57,7 +57,7 @@ pub(crate) fn ended_message(error: &Error) -> String {
 /// view's top left corner. `None` in the bars beside the drawn frame. The
 /// frame's pixel density does not matter: it shows the whole viewport, so
 /// only its aspect does.
-pub(crate) fn page_point(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 2]> {
+pub fn page_point(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 2]> {
     if css[0] <= 0.0 || css[1] <= 0.0 {
         return None;
     }
@@ -77,11 +77,7 @@ pub(crate) fn page_point(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Opti
 /// the nearest page point, so a drag that leaves the view, and the release
 /// outside it, still reach the page at its edge. `None` only for a viewport
 /// without a size.
-pub(crate) fn page_point_clamped(
-    point: [f64; 2],
-    view: [f64; 2],
-    css: [f64; 2],
-) -> Option<[f64; 2]> {
+pub fn page_point_clamped(point: [f64; 2], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 2]> {
     if css[0] <= 0.0 || css[1] <= 0.0 {
         return None;
     }
@@ -101,7 +97,7 @@ pub(crate) fn page_point_clamped(
 /// The cursor the page shows under the pointer, as the view draws it: the
 /// CSS keywords a person can tell apart, the arrow for the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum PageCursor {
+pub enum PageCursor {
     #[default]
     Arrow,
     Hand,
@@ -121,7 +117,7 @@ pub(crate) enum PageCursor {
 
 impl PageCursor {
     /// The cursor for a CSS `cursor` keyword ([`clast_browser_sdk::Reply::Cursor`]).
-    pub(crate) fn from_css(keyword: &str) -> Self {
+    pub fn from_css(keyword: &str) -> Self {
         match keyword {
             "pointer" => Self::Hand,
             "text" | "vertical-text" => Self::Text,
@@ -145,7 +141,7 @@ impl PageCursor {
 /// queue of them costs one round trip: a pointer move replaces an earlier
 /// move with the same button state, and a wheel adds to an earlier wheel.
 /// Gives `next` back when it is something else.
-pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInput> {
+pub fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInput> {
     match (&mut *last, next) {
         (
             DriveInput::Move { pressed, .. },
@@ -188,7 +184,7 @@ pub(crate) fn merge(last: &mut DriveInput, next: DriveInput) -> Option<DriveInpu
 /// composed text (a dead key's accent, an input method's candidates) shows
 /// in the page as a composition until committed text replaces it.
 #[derive(Debug, Default)]
-pub(crate) struct Composer {
+pub struct Composer {
     marked: String,
     /// The input method's selected segment of `marked`, in UTF-16 units;
     /// `None` is the caret at its end.
@@ -197,19 +193,19 @@ pub(crate) struct Composer {
 
 impl Composer {
     /// The text being composed, empty when none is.
-    pub(crate) fn marked(&self) -> &str {
+    pub fn marked(&self) -> &str {
         &self.marked
     }
 
     /// The selected segment of the composition, in UTF-16 units: the
     /// caret at its end unless the input method selected one.
-    pub(crate) fn selected(&self) -> Range<usize> {
+    pub fn selected(&self) -> Range<usize> {
         let end = self.marked.encode_utf16().count();
         self.selected.map_or(end..end, |[start, end]| start..end)
     }
 
     /// The input method committed `text` in place of any composition.
-    pub(crate) fn commit(&mut self, text: &str) -> Option<DriveInput> {
+    pub fn commit(&mut self, text: &str) -> Option<DriveInput> {
         self.selected = None;
         let composed = !std::mem::take(&mut self.marked).is_empty();
         if !text.is_empty() {
@@ -224,11 +220,7 @@ impl Composer {
 
     /// The input method shows `text` as the composition, with `selected`
     /// (UTF-16 units within `text`) as its active segment or caret.
-    pub(crate) fn mark(
-        &mut self,
-        text: &str,
-        selected: Option<Range<usize>>,
-    ) -> Option<DriveInput> {
+    pub fn mark(&mut self, text: &str, selected: Option<Range<usize>>) -> Option<DriveInput> {
         if self.marked.is_empty() && text.is_empty() {
             return None;
         }
@@ -249,14 +241,14 @@ impl Composer {
     }
 
     /// The input method keeps the composition as typed text.
-    pub(crate) fn unmark(&mut self) -> Option<DriveInput> {
+    pub fn unmark(&mut self) -> Option<DriveInput> {
         self.selected = None;
         let marked = std::mem::take(&mut self.marked);
         (!marked.is_empty()).then_some(DriveInput::Text { text: marked })
     }
 
     /// The keys left the page mid-composition: it goes, uncommitted.
-    pub(crate) fn cancel(&mut self) -> Option<DriveInput> {
+    pub fn cancel(&mut self) -> Option<DriveInput> {
         self.selected = None;
         let marked = std::mem::take(&mut self.marked);
         (!marked.is_empty()).then(|| DriveInput::Compose {
@@ -269,7 +261,7 @@ impl Composer {
 /// A field of the window that typing goes to.
 #[cfg(any(test, target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Field {
+pub enum Field {
     /// The prompt of the page dialog with this id.
     Prompt(u64),
     /// The address, in the edit with this number.
@@ -284,14 +276,14 @@ pub(crate) enum Field {
 /// it sends goes to the field it started in, or nowhere.
 #[cfg(any(test, target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Composition(Option<Field>);
+pub struct Composition(Option<Field>);
 
 #[cfg(any(test, target_os = "linux", windows))]
 impl Composition {
     /// Whether an edit of the input method may go to `now`, the field
     /// typing goes to. `ends`: the edit commits or cancels; an edit refused
     /// so ends the composition all the same.
-    pub(crate) fn admits(&mut self, now: Option<Field>, ends: bool) -> bool {
+    pub fn admits(&mut self, now: Option<Field>, ends: bool) -> bool {
         let left = self.left_behind(now);
         if left && ends {
             self.0 = None;
@@ -301,23 +293,23 @@ impl Composition {
 
     /// Whether the input method still composes for a field other than `now`,
     /// as far as it has said.
-    pub(crate) fn left_behind(&self, now: Option<Field>) -> bool {
+    pub fn left_behind(&self, now: Option<Field>) -> bool {
         self.0.is_some_and(|started| Some(started) != now)
     }
 
     /// The edit went to `now`, and leaves a composition there or none.
-    pub(crate) fn composed(&mut self, now: Option<Field>, composing: bool) {
+    pub fn composed(&mut self, now: Option<Field>, composing: bool) {
         self.0 = now.filter(|_| composing);
     }
 
     /// The window watches another tab: a composition stays with the old one.
-    pub(crate) fn switch_tab(&mut self) {
+    pub fn switch_tab(&mut self) {
         self.0 = self.0.map(|_| Field::OtherTab);
     }
 }
 
 #[cfg(any(test, target_os = "linux", windows))]
-pub(crate) mod dialogs {
+pub mod dialogs {
     use clast_browser_sdk::{DialogKind, WatchedDialog};
     use std::{
         collections::{HashMap, HashSet},
@@ -328,7 +320,7 @@ pub(crate) mod dialogs {
     const ANSWER_DELAY: Duration = Duration::from_millis(400);
 
     #[derive(Default)]
-    pub(crate) struct DialogInput {
+    pub struct DialogInput {
         dialog: Option<u64>,
         ready_at: Option<Instant>,
         keys: HashMap<String, bool>,
@@ -338,7 +330,7 @@ pub(crate) mod dialogs {
     }
 
     impl DialogInput {
-        pub(crate) fn track(&mut self, dialog: Option<u64>) {
+        pub fn track(&mut self, dialog: Option<u64>) {
             if self.dialog == dialog {
                 return;
             }
@@ -350,7 +342,7 @@ pub(crate) mod dialogs {
             self.page_keys.clear();
         }
 
-        pub(crate) fn show(&mut self, now: Instant) -> Option<Instant> {
+        pub fn show(&mut self, now: Instant) -> Option<Instant> {
             if self.dialog.is_none() || self.ready_at.is_some() {
                 return None;
             }
@@ -359,11 +351,11 @@ pub(crate) mod dialogs {
             Some(ready_at)
         }
 
-        pub(crate) fn ready(&self, now: Instant) -> bool {
+        pub fn ready(&self, now: Instant) -> bool {
             self.ready_at.is_some_and(|ready_at| now >= ready_at)
         }
 
-        pub(crate) fn key_down(&mut self, key: &str, held: bool, enabled: bool) -> bool {
+        pub fn key_down(&mut self, key: &str, held: bool, enabled: bool) -> bool {
             let allowed = self.keys.entry(key.to_owned()).or_default();
             if !held {
                 *allowed = enabled;
@@ -371,14 +363,14 @@ pub(crate) mod dialogs {
             enabled && *allowed
         }
 
-        pub(crate) fn key_up(&mut self, key: &str) {
+        pub fn key_up(&mut self, key: &str) {
             self.keys.remove(key);
             self.page_keys.remove(key);
         }
 
         /// Whether a key does not go to the page: a repeat does only if its
         /// press went there too, not to a dialog or another tab.
-        pub(crate) fn blocks_page_key(&mut self, key: &str, held: bool) -> bool {
+        pub fn blocks_page_key(&mut self, key: &str, held: bool) -> bool {
             if !held {
                 self.key_up(key);
                 self.page_keys.insert(key.to_owned());
@@ -386,17 +378,17 @@ pub(crate) mod dialogs {
             self.keys.contains_key(key) || !self.page_keys.contains(key)
         }
 
-        pub(crate) fn press_button(&mut self, accept: bool, enabled: bool) {
+        pub fn press_button(&mut self, accept: bool, enabled: bool) {
             self.button_press = enabled.then_some(accept);
         }
 
-        pub(crate) fn take_button_press(&mut self, accept: bool) -> bool {
+        pub fn take_button_press(&mut self, accept: bool) -> bool {
             self.button_press.take() == Some(accept)
         }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum DialogKey {
+    pub enum DialogKey {
         Answer(bool),
         Paste,
         SelectAll,
@@ -405,7 +397,7 @@ pub(crate) mod dialogs {
         ScrollPage(i8),
     }
 
-    pub(crate) fn dialog_key(
+    pub fn dialog_key(
         kind: DialogKind,
         key: &str,
         control: bool,
@@ -431,9 +423,7 @@ pub(crate) mod dialogs {
         }
     }
 
-    pub(crate) fn dialog_labels(
-        kind: DialogKind,
-    ) -> (&'static str, &'static str, Option<&'static str>) {
+    pub fn dialog_labels(kind: DialogKind) -> (&'static str, &'static str, Option<&'static str>) {
         match kind {
             DialogKind::Alert => ("Alert", "OK", None),
             DialogKind::Confirm => ("Confirmation", "OK", Some("Cancel")),
@@ -442,7 +432,7 @@ pub(crate) mod dialogs {
         }
     }
 
-    pub(crate) fn dialog_origin(origin: &str) -> Option<String> {
+    pub fn dialog_origin(origin: &str) -> Option<String> {
         let clean: String = origin.chars().map(visible_char).collect();
         if clean.contains(' ') {
             return None;
@@ -452,7 +442,7 @@ pub(crate) mod dialogs {
     }
 
     /// Limit the text the window lays out and preserve the page's line breaks.
-    pub(crate) fn dialog_message(text: &str) -> (String, bool) {
+    pub fn dialog_message(text: &str) -> (String, bool) {
         const MAX_CHARS: usize = 2048;
         let mut clean = String::new();
         let mut chars = text.chars().peekable();
@@ -467,7 +457,7 @@ pub(crate) mod dialogs {
         (clean, chars.peek().is_some())
     }
 
-    pub(crate) fn visible_char(ch: char) -> char {
+    pub fn visible_char(ch: char) -> char {
         match ch {
             // Explicit bidirectional formatting and line separators cannot
             // rearrange chrome or expand a single line.
@@ -482,7 +472,7 @@ pub(crate) mod dialogs {
     }
 
     /// The prompt belongs to this dialog ID and this stint of human control.
-    pub(crate) fn prompt_for(
+    pub fn prompt_for(
         prompt: Option<Prompt>,
         dialog: Option<&WatchedDialog>,
         driving: bool,
@@ -502,21 +492,21 @@ pub(crate) mod dialogs {
     }
 
     #[derive(Debug)]
-    pub(crate) struct Prompt {
+    pub struct Prompt {
         id: u64,
-        pub(crate) line: LineEdit,
+        pub line: LineEdit,
     }
 
     impl Prompt {
         /// Omit an untouched default so the browser uses the page's full value.
-        pub(crate) fn answer(&self) -> Option<String> {
+        pub fn answer(&self) -> Option<String> {
             self.line.edited.then(|| self.line.text.clone())
         }
     }
 
     /// One line of text being edited in the window.
     #[derive(Debug)]
-    pub(crate) struct LineEdit {
+    pub struct LineEdit {
         text: String,
         selection: Range<usize>,
         edited: bool,
@@ -524,7 +514,7 @@ pub(crate) mod dialogs {
 
     impl LineEdit {
         /// `text` with the caret at its end.
-        pub(crate) fn new(text: &str) -> Self {
+        pub fn new(text: &str) -> Self {
             Self {
                 text: text.to_owned(),
                 selection: text.len()..text.len(),
@@ -533,11 +523,11 @@ pub(crate) mod dialogs {
         }
 
         #[cfg(any(target_os = "linux", windows))]
-        pub(crate) fn text(&self) -> &str {
+        pub fn text(&self) -> &str {
             &self.text
         }
 
-        pub(crate) fn parts(&self) -> (&str, &str, &str) {
+        pub fn parts(&self) -> (&str, &str, &str) {
             (
                 &self.text[..self.selection.start],
                 &self.text[self.selection.clone()],
@@ -545,13 +535,13 @@ pub(crate) mod dialogs {
             )
         }
 
-        pub(crate) fn selection_utf16(&self) -> Range<usize> {
+        pub fn selection_utf16(&self) -> Range<usize> {
             let (before, selected, _) = self.parts();
             let start = before.encode_utf16().count();
             start..start + selected.encode_utf16().count()
         }
 
-        pub(crate) fn insert(&mut self, text: &str) {
+        pub fn insert(&mut self, text: &str) {
             // Keep Unicode input intact.
             let text: String = text
                 .chars()
@@ -563,11 +553,11 @@ pub(crate) mod dialogs {
             self.edited = true;
         }
 
-        pub(crate) fn select_all(&mut self) {
+        pub fn select_all(&mut self) {
             self.selection = 0..self.text.len();
         }
 
-        pub(crate) fn edit(&mut self, key: &str) {
+        pub fn edit(&mut self, key: &str) {
             let (before, _, after) = self.parts();
             let start = self.selection.start;
             let end = self.selection.end;

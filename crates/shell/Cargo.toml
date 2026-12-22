@@ -22,11 +22,11 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 clast-browser-avatar.workspace = true
 clast-browser-cursor.workspace = true
 clast-browser-import.workspace = true
+clast-browser-kit.workspace = true
 clast-browser-os.workspace = true
 clast-browser-sdk.workspace = true
 clast-browser-movie.workspace = true
 png.workspace = true
-roxmltree = "=0.21.3"
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

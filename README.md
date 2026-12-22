@@ -97,6 +97,7 @@ Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 | `crates/engine-hosted` | Forwards calls to the app that hosts a workspace. |
 | `crates/view` | Hosts native page views and presents the active tab. |
 | `crates/shell` | [Native macOS app](crates/shell/README.md). |
+| `crates/kit` | Page input, address bar and saved logins for any browser UI, without its widgets. |
 | `crates/cursor` | [Agent cursor](docs/agent-cursor.md) settings, motion, and rendering. |
 | `crates/avatar` | Session avatars. |
 | `crates/movie` | QuickTime movie writer for Chromium and the Mac app. |

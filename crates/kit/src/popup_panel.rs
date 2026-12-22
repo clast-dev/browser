@@ -15,7 +15,7 @@ const MAX_LABEL_CHARS: usize = 200;
 /// Whether `input` may go to the page while a popup is open there. Keys,
 /// text, moves and scrolls queued before the window showed the popup were
 /// not meant for the page: a key could even open the popup anew.
-pub(crate) fn passes_open_popup(input: &DriveInput) -> bool {
+pub fn passes_open_popup(input: &DriveInput) -> bool {
     matches!(
         input,
         DriveInput::Down { .. }
@@ -30,12 +30,7 @@ pub(crate) fn passes_open_popup(input: &DriveInput) -> bool {
 /// page area of `area`: `[x, y, width, height]`. Below the control, else
 /// above it. Where it fits on neither side it takes the larger one, unless
 /// that leaves less than `min_height`: then it covers the control.
-pub(crate) fn place(
-    anchor: [f64; 4],
-    content: [f64; 2],
-    min_height: f64,
-    area: [f64; 2],
-) -> [f64; 4] {
+pub fn place(anchor: [f64; 4], content: [f64; 2], min_height: f64, area: [f64; 2]) -> [f64; 4] {
     // Not `clamp`: a compositor may make the window smaller than its minimum.
     let within = |at: f64, end: f64| at.min(end - MARGIN).max(MARGIN);
     let width = content[0].min(area[0] - 2. * MARGIN).max(0.);
@@ -60,13 +55,13 @@ pub(crate) fn place(
 }
 
 /// A `<select>`'s menu: its rows and the one the keyboard or pointer is on.
-pub(crate) struct Menu {
-    pub(crate) rows: Vec<MenuRow>,
-    pub(crate) active: Option<usize>,
+pub struct Menu {
+    pub rows: Vec<MenuRow>,
+    pub active: Option<usize>,
 }
 
 impl Menu {
-    pub(crate) fn new(options: &[PopupOption], selected: Option<u32>) -> Self {
+    pub fn new(options: &[PopupOption], selected: Option<u32>) -> Self {
         let mut rows = menu_rows(options, selected);
         for row in &mut rows {
             let (MenuRow::Group(text) | MenuRow::Option { title: text, .. }) = row;
@@ -84,7 +79,7 @@ impl Menu {
 
     /// The option a person picks with `row`; none for a heading or a
     /// disabled option.
-    pub(crate) fn option(&self, row: usize) -> Option<u32> {
+    pub fn option(&self, row: usize) -> Option<u32> {
         match self.rows.get(row)? {
             MenuRow::Option {
                 index,
@@ -97,7 +92,7 @@ impl Menu {
 
     /// Moves to another option for `key`, `page` options at once for the
     /// page keys. False for any other key.
-    pub(crate) fn step(&mut self, key: &str, page: usize) -> bool {
+    pub fn step(&mut self, key: &str, page: usize) -> bool {
         let options: Vec<usize> = (0..self.rows.len())
             .filter(|row| self.option(*row).is_some())
             .collect();
@@ -123,15 +118,15 @@ impl Menu {
 
 /// A color input's picker: hue, saturation and value from 0 to 1, and the
 /// digits of its `#rrggbb` field.
-pub(crate) struct ColorPicker {
-    pub(crate) hsv: [f64; 3],
-    pub(crate) digits: String,
+pub struct ColorPicker {
+    pub hsv: [f64; 3],
+    pub digits: String,
     /// The person edits the field: until then a digit replaces it whole.
     editing: bool,
 }
 
 impl ColorPicker {
-    pub(crate) fn new(value: &str) -> Self {
+    pub fn new(value: &str) -> Self {
         let mut picker = Self {
             hsv: [0.; 3],
             digits: String::new(),
@@ -141,17 +136,17 @@ impl ColorPicker {
         picker
     }
 
-    pub(crate) fn value(&self) -> Option<String> {
+    pub fn value(&self) -> Option<String> {
         let value = format!("#{}", self.digits);
         color_components(&value).map(|_| value)
     }
 
-    pub(crate) fn set_hue(&mut self, hue: f64) {
+    pub fn set_hue(&mut self, hue: f64) {
         self.hsv[0] = hue;
         self.show_hsv();
     }
 
-    pub(crate) fn set_shade(&mut self, saturation: f64, value: f64) {
+    pub fn set_shade(&mut self, saturation: f64, value: f64) {
         self.hsv = [self.hsv[0], saturation, value];
         self.show_hsv();
     }
@@ -161,7 +156,7 @@ impl ColorPicker {
         self.editing = false;
     }
 
-    pub(crate) fn type_text(&mut self, text: &str) {
+    pub fn type_text(&mut self, text: &str) {
         for digit in text.chars().filter(char::is_ascii_hexdigit) {
             if !std::mem::replace(&mut self.editing, true) {
                 self.digits.clear();
@@ -173,13 +168,13 @@ impl ColorPicker {
         self.read_digits();
     }
 
-    pub(crate) fn backspace(&mut self) {
+    pub fn backspace(&mut self) {
         self.editing = true;
         self.digits.pop();
     }
 
     /// Takes a whole color, with or without its `#`, and nothing else.
-    pub(crate) fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         let text = text.trim();
         let value = format!("#{}", text.strip_prefix('#').unwrap_or(text)).to_ascii_lowercase();
         if color_components(&value).is_some() {

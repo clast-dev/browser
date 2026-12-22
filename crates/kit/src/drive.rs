@@ -3,14 +3,14 @@
 //! on, and how the input method's composition reaches the page (#14).
 //! Pure, so it is tested without a window.
 
-pub(crate) use crate::watched_input::{PageCursor, merge, page_point, page_point_clamped};
+pub use crate::watched_input::{PageCursor, merge, page_point, page_point_clamped};
 use clast_browser_sdk::{DriveInput, Popup, PopupOption};
 
 /// Where the page box `bounds` (CSS pixels, `[x, y, width, height]`) shows
 /// in a view `view` points large drawing a `css` viewport as
 /// [`page_point`] has it: `[x, y, width, height]` in view points from the
 /// top left corner. `None` for a viewport without a size.
-pub(crate) fn view_rect(bounds: [f64; 4], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 4]> {
+pub fn view_rect(bounds: [f64; 4], view: [f64; 2], css: [f64; 2]) -> Option<[f64; 4]> {
     if css[0] <= 0.0 || css[1] <= 0.0 {
         return None;
     }
@@ -29,7 +29,7 @@ pub(crate) fn view_rect(bounds: [f64; 4], view: [f64; 2], css: [f64; 2]) -> Opti
 
 /// One row of the native menu shown for a `<select>` (#15).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum MenuRow {
+pub enum MenuRow {
     /// An `<optgroup>`'s label: a heading, never chosen.
     Group(String),
     Option {
@@ -46,7 +46,7 @@ pub(crate) enum MenuRow {
 
 /// The menu for a select's options, as a Mac pop-up button shows one: each
 /// group's label as a heading before its options, which are indented.
-pub(crate) fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<MenuRow> {
+pub fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<MenuRow> {
     let mut rows = Vec::with_capacity(options.len());
     let mut group = None;
     for option in options {
@@ -68,7 +68,7 @@ pub(crate) fn menu_rows(options: &[PopupOption], selected: Option<u32>) -> Vec<M
 }
 
 /// A color input's value, `#rrggbb`, for sRGB components from 0 to 1.
-pub(crate) fn color_value(rgb: [f64; 3]) -> String {
+pub fn color_value(rgb: [f64; 3]) -> String {
     let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!(
         "#{:02x}{:02x}{:02x}",
@@ -79,7 +79,7 @@ pub(crate) fn color_value(rgb: [f64; 3]) -> String {
 }
 
 /// The sRGB components, from 0 to 1, of a color input's `#rrggbb` value.
-pub(crate) fn color_components(value: &str) -> Option<[f64; 3]> {
+pub fn color_components(value: &str) -> Option<[f64; 3]> {
     let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
     let channel = |i: usize| {
         let byte = u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?;
@@ -92,11 +92,11 @@ pub(crate) fn color_components(value: &str) -> Option<[f64; 3]> {
 /// current drive answered last. A new press or the drive's end closes it,
 /// so a pick from a menu or panel still on screen, sent late, is dropped.
 #[derive(Debug, Default)]
-pub(crate) struct OpenPopup(Option<u64>);
+pub struct OpenPopup(Option<u64>);
 
 impl OpenPopup {
     /// Before `input` goes to the page: a press closes the popup.
-    pub(crate) fn sending(&mut self, input: &DriveInput) {
+    pub fn sending(&mut self, input: &DriveInput) {
         if matches!(
             input,
             DriveInput::Click { .. } | DriveInput::Down { .. } | DriveInput::RightClick { .. }
@@ -105,17 +105,17 @@ impl OpenPopup {
         }
     }
 
-    pub(crate) fn answered(&mut self, popup: &Popup) {
+    pub fn answered(&mut self, popup: &Popup) {
         self.0 = Some(popup.id());
     }
 
     /// The drive ended: handed back, or it failed.
-    pub(crate) fn close(&mut self) {
+    pub fn close(&mut self) {
         self.0 = None;
     }
 
     /// Whether `input` may go to the page: a pick only to the open popup.
-    pub(crate) fn admits(&self, input: &DriveInput) -> bool {
+    pub fn admits(&self, input: &DriveInput) -> bool {
         match input {
             DriveInput::Choose { popup, .. } | DriveInput::Color { popup, .. } => {
                 self.0 == Some(*popup)
@@ -125,7 +125,7 @@ impl OpenPopup {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn id(&self) -> Option<u64> {
+    pub fn id(&self) -> Option<u64> {
         self.0
     }
 }
@@ -137,7 +137,7 @@ impl OpenPopup {
 /// change, as when the window moves to another display (#91). Later
 /// gestures aim at frames at the density.
 #[derive(Debug)]
-pub(crate) struct DensityPlan {
+pub struct DensityPlan {
     wanted: Option<f64>,
     /// The density the tab renders at now: 1 for its own.
     applied: f64,
@@ -159,13 +159,13 @@ impl Default for DensityPlan {
 
 impl DensityPlan {
     /// The display's pixels per point, as the view reports it.
-    pub(crate) fn display(&mut self, scale: f64) {
+    pub fn display(&mut self, scale: f64) {
         self.changed |= self.wanted != Some(scale);
         self.wanted = Some(scale);
     }
 
     /// A new connection drives: the tab has its own density again.
-    pub(crate) fn new_driver(&mut self) {
+    pub fn new_driver(&mut self) {
         self.applied = 1.0;
         self.pressed = false;
         self.changed = true;
@@ -173,7 +173,7 @@ impl DensityPlan {
 
     /// `input` reached the tab. Any input but a press ends a gesture once
     /// no button is down.
-    pub(crate) fn sent(&mut self, input: &DriveInput) {
+    pub fn sent(&mut self, input: &DriveInput) {
         match input {
             DriveInput::Down { .. } => self.pressed = true,
             DriveInput::Up { .. } | DriveInput::Click { .. } => self.pressed = false,
@@ -189,29 +189,29 @@ impl DensityPlan {
     /// changed. A move to a display of 1 sends 1, which restores the tab's
     /// own density. It stays due until [`DensityPlan::applied`] says the
     /// tab took it.
-    pub(crate) fn due(&self) -> Option<f64> {
+    pub fn due(&self) -> Option<f64> {
         let scale = self.wanted.filter(|scale| *scale != self.applied)?;
         (!self.pressed && !self.changed).then_some(scale)
     }
 
     /// The tab took `scale`; a refused one stays due for the next gesture.
-    pub(crate) fn applied(&mut self, scale: f64) {
+    pub fn applied(&mut self, scale: f64) {
         self.applied = scale;
     }
 }
 
 /// The modifier keys held during a key press.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Modifiers {
-    pub(crate) command: bool,
-    pub(crate) control: bool,
-    pub(crate) option: bool,
-    pub(crate) shift: bool,
+pub struct Modifiers {
+    pub command: bool,
+    pub control: bool,
+    pub option: bool,
+    pub shift: bool,
 }
 
 /// What a key press in the view does while the page has the keys.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ViewInput {
+pub enum ViewInput {
     /// Sent to the page as is.
     Drive(DriveInput),
     /// Copies the page's selection to the Mac clipboard; `cut` deletes it.
@@ -305,7 +305,7 @@ const LINE: f64 = 40.0;
 
 /// An event over the watch view, as [`ViewFocus::input`] reads it. `at` is
 /// the page point under the pointer, `None` off the drawn frame.
-pub(crate) enum ViewEvent<'a> {
+pub enum ViewEvent<'a> {
     MouseDown {
         at: Option<[f64; 2]>,
         clicks: isize,
@@ -341,17 +341,17 @@ pub(crate) enum ViewEvent<'a> {
 /// press or a key takes the tab: a scroll or a hover drives a tab already
 /// driven.
 #[derive(Default)]
-pub(crate) struct ViewFocus {
+pub struct ViewFocus {
     /// The person clicked into the frame last, so keys go to the page.
-    pub(crate) keys: bool,
+    pub keys: bool,
     /// The person drives the watched tab.
-    pub(crate) driving: bool,
+    pub driving: bool,
     /// The click count of the press the page has, until its release.
     pressed: Option<u8>,
 }
 
 impl ViewFocus {
-    pub(crate) fn new(driving: bool) -> Self {
+    pub fn new(driving: bool) -> Self {
         Self {
             driving,
             ..Self::default()
@@ -362,7 +362,7 @@ impl ViewFocus {
     /// page does not take (a window shortcut, Escape) gives the keyboard
     /// back to the window, as a click elsewhere does. The Mac clipboard is
     /// read or written only while the person drives the tab.
-    pub(crate) fn input(&mut self, event: ViewEvent) -> Option<ViewInput> {
+    pub fn input(&mut self, event: ViewEvent) -> Option<ViewInput> {
         let input = match event {
             ViewEvent::MouseDown { at, clicks } => {
                 self.keys = at.is_some();

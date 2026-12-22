@@ -63,6 +63,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-avatar", &[]),
     // The Chrome-family importer (#100) reads files and knows no other crate.
     ("clast-browser-import", &[]),
+    // A browser UI's logic without its widgets (#524); `crates/kit/tests`
+    // keeps UI crates out of its whole graph.
+    (
+        "clast-browser-kit",
+        &["clast-browser-sdk", "clast-browser-import"],
+    ),
     (
         "clast-browser-view",
         &[
@@ -90,6 +96,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "clast-browser-shell",
         &[
             "clast-browser-sdk",
+            "clast-browser-kit",
             "clast-browser-view",
             "clast-browser-cursor",
             "clast-browser-avatar",

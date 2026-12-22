@@ -165,6 +165,8 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
                 "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
                 "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
                 | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
+                // Builds everywhere, but the Mac shell is most of its callers.
+                "kit" => MAC,
                 _ => MAC | LICENSES,
             };
             let manifest = if rest == ["Cargo.toml"] { LICENSES } else { 0 };
@@ -548,6 +550,18 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
+    }
+
+    #[test]
+    fn a_kit_change_needs_a_mac_without_an_os_gate() {
+        let change = Change {
+            path: "crates/kit/src/drive.rs".to_owned(),
+            mac_gated: false,
+            linux_gated: false,
+        };
+        let plan = plan(&[change], &programs());
+        assert_eq!(split(&plan, LINUX).1, ["macos"]);
+        assert!(!plan.mac_only);
     }
 
     #[test]
