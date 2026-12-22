@@ -3316,6 +3316,20 @@ const POPUP_ALLOWED_FOR: Duration = Duration::from_secs(2);
 /// Popups an input allowed, by the opener's session, oldest first.
 type Allowed = Vec<(String, Instant)>;
 
+/// Whether `e` is a `Page.windowOpen`; one a click or key allowed counts
+/// in `allowed` ([`ChromiumContext::adopt_popups`]).
+fn allow(e: &cdp::Event, allowed: &mut Allowed) -> bool {
+    if e.method != "Page.windowOpen" {
+        return false;
+    }
+    if let Some(session) = &e.session
+        && e.params["userGesture"] == true
+    {
+        allowed.push((session.clone(), Instant::now()));
+    }
+    true
+}
+
 /// Opt-in discovery for the window's dedicated browser, and the events
 /// [`ChromiumContext::adopt_popups`] reads.
 pub struct PageDiscovery {
@@ -3427,14 +3441,7 @@ impl ChromiumContext {
             let mut allowed = Allowed::default();
             loop {
                 match discovery.events.recv().await {
-                    Ok(e) if e.method == "Page.windowOpen" => {
-                        if let Some(session) = e.session
-                            && e.params["userGesture"] == true
-                        {
-                            allowed.push((session, Instant::now()));
-                        }
-                        continue;
-                    }
+                    Ok(e) if allow(&e, &mut allowed) => continue,
                     Ok(e) if e.session.is_none() && e.method == "Target.targetCreated" => {}
                     Ok(_) => continue,
                     // A missed popup is found by this scan.
@@ -3444,22 +3451,24 @@ impl ChromiumContext {
                 let Some(shared) = context.upgrade() else {
                     return;
                 };
+                // Dropped before the next wait, so the context can go.
+                let live = ChromiumContext(shared);
                 // A failed scan is made up by the next.
-                let _ = ChromiumContext(shared)
-                    .adopt_new_popups(&mut discovery.seen, &mut allowed)
-                    .await;
+                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut allowed).await {}
             }
         });
         Ok(())
     }
 
-    /// One scan of [`ChromiumContext::adopt_popups`]; `seen` holds the
-    /// popups already adopted or refused, so a closing one stays gone.
+    /// One scan of [`ChromiumContext::adopt_popups`]. The discovery's
+    /// `seen` holds the popups already adopted or refused, so a closing one
+    /// stays gone. True when a popup may have come after the scan.
     async fn adopt_new_popups(
         &self,
-        seen: &mut HashSet<String>,
+        discovery: &mut PageDiscovery,
         allowed: &mut Allowed,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        use tokio::sync::broadcast::error::TryRecvError;
         let reply = self
             .cdp
             .call(
@@ -3469,6 +3478,19 @@ impl ChromiumContext {
             )
             .await
             .map_err(engine)?;
+        // The pipe sent each listed popup's `Page.windowOpen` before this
+        // reply: count the ones still queued, or a popup that opened during
+        // the scan would be refused.
+        let mut again = false;
+        loop {
+            match discovery.events.try_recv() {
+                Ok(e) if allow(&e, allowed) => {}
+                Ok(e) => again |= e.session.is_none() && e.method == "Target.targetCreated",
+                Err(TryRecvError::Lagged(_)) => again = true,
+                Err(_) => break,
+            }
+        }
+        let seen = &mut discovery.seen;
         let infos = reply["targetInfos"]
             .as_array()
             .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
@@ -3519,7 +3541,7 @@ impl ChromiumContext {
                 self.close_target(&target).await;
             }
         }
-        Ok(())
+        Ok(again)
     }
 
     /// Run serially with open and close. A snapshot also recovers missed
