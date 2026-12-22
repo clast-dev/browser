@@ -342,6 +342,10 @@ impl Session {
         // is dropped, and the workspace with it.
         // The call and the state it publishes share one budget.
         let deadline = tokio::time::Instant::now() + budget(&call);
+        if matches!(call.call, HostOp::CloseTab) {
+            // A popup the tab opened just before is named its opener.
+            self.announce_popups().await?;
+        }
         let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
@@ -584,7 +588,40 @@ impl Session {
             .filter(|(_, tab)| !listed.contains(&tab.page))
             .map(|(name, _)| name.clone())
             .collect();
-        for page in listed {
+        for name in gone {
+            self.close(&name).await?;
+        }
+        self.announce_popups().await?;
+        // A new tab is read as it loads, each time within its own bound: a
+        // page that does not answer is left alone, and costs the others
+        // nothing.
+        let loading: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.refreshes > 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in loading {
+            self.refresh(&name, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Tells the service a tab is gone. Popups not yet announced are
+    /// announced first, while the closing tab still has its name: a page
+    /// that opens a tab and closes at once is that tab's opener.
+    async fn close(&mut self, name: &str) -> clast_browser_sdk::Result<()> {
+        self.announce_popups().await?;
+        if self.tabs.remove(name).is_some() {
+            self.sender.event(name, HostEvent::Closed).await?;
+        }
+        Ok(())
+    }
+
+    /// Announces each tab a page opened that the service has not been told
+    /// of, as `p<n>`, naming its opener when that tab is still known.
+    async fn announce_popups(&mut self) -> clast_browser_sdk::Result<()> {
+        for page in self.context.tab_ids() {
             if self.tabs.values().any(|tab| tab.page == page) {
                 continue;
             }
@@ -608,24 +645,6 @@ impl Session {
             self.sender
                 .event(&name, HostEvent::Opened { opener })
                 .await?;
-        }
-        // Closed after the new tabs are announced: a tab that opened one and
-        // closed at once is still there to be named its opener.
-        for name in gone {
-            self.tabs.remove(&name);
-            self.sender.event(&name, HostEvent::Closed).await?;
-        }
-        // A new tab is read as it loads, each time within its own bound: a
-        // page that does not answer is left alone, and costs the others
-        // nothing.
-        let loading: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|(_, tab)| tab.refreshes > 0)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in loading {
-            self.refresh(&name, deadline).await?;
         }
         Ok(())
     }
@@ -772,8 +791,7 @@ impl Session {
                 revision: info.revision,
             },
             Ok(Err(EngineError::UnknownTab(_))) => {
-                self.tabs.remove(tab);
-                self.sender.event(tab, HostEvent::Closed).await?;
+                self.close(tab).await?;
                 return Ok(None);
             }
             // Without an answer the title waits for a later read; a new

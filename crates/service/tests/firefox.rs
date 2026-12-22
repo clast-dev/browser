@@ -783,6 +783,21 @@ async fn a_popup_that_hands_off_and_closes_is_still_the_opener() {
         .await;
     let relayed = wait_for_tab(&mut ws, "popup-target.html?relayed").await;
     assert_eq!(relayed.opener.as_ref(), Some(&relay.tab), "{relayed:?}");
+    // The relay did close: the opener named is a tab that is gone.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.tab == relay.tab)
+    {
+        assert!(Instant::now() < deadline, "the relay closes");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let tabs = ws.list_tabs().await.unwrap();
+    let relayed = tabs.iter().find(|t| t.tab == relayed.tab).unwrap();
+    assert_eq!(relayed.opener.as_ref(), Some(&relay.tab), "{tabs:?}");
 }
 
 /// The listed tab whose URL ends with `url`, within 15 s.
