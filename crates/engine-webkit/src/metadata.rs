@@ -128,6 +128,12 @@ impl Metadata {
         }
     }
 
+    /// Sends the tab's metadata as it is, for a tab a page opened: it may
+    /// never load a document (`javascript:` URLs) to send any.
+    pub(super) fn announce(&self) {
+        self.publish(|_| {});
+    }
+
     fn publish(&self, change: impl FnOnce(&mut TabMetadata)) {
         let update = {
             let mut current = self.current.borrow_mut();

@@ -234,6 +234,10 @@ impl NavigationDelegate {
         }
     }
 
+    pub(super) fn announce(&self) {
+        self.ivars().metadata.announce();
+    }
+
     pub(super) fn metadata(&self, view: &WKWebView) -> TabMetadata {
         self.ivars().metadata.refresh(view, self.revision(), false);
         self.ivars().metadata.current()

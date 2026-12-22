@@ -13,6 +13,45 @@ pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
     a_persistent_store_keeps_cookies_until_removed(engine).await;
     a_blank_link_opens_a_listed_tab_that_names_its_opener(engine).await;
     a_page_opens_one_tab_per_click_and_none_on_load(engine).await;
+    a_popup_that_loads_nothing_is_announced(engine).await;
+}
+
+/// #534: a popup whose `javascript:` URL loads no document still sends one
+/// update, which is how a host hears of it.
+async fn a_popup_that_loads_nothing_is_announced(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let mut updates = context.tab_updates();
+    let page =
+        "data:text/html,<button onclick=\"window.open('javascript:void(0)')\">Open blank</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let snapshot = context.snapshot(&opener).await.unwrap();
+    let line = snapshot
+        .text
+        .lines()
+        .find(|l| l.contains("Open blank"))
+        .unwrap();
+    context.click(&opener, ref_of(line)).await.unwrap();
+    let (popup, metadata) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (tab, metadata) = updates.recv().await.unwrap();
+            if tab != opener {
+                return (tab, metadata);
+            }
+        }
+    })
+    .await
+    .expect("the popup sends an update");
+    assert_eq!(metadata.info.opener.as_ref(), Some(&opener), "{metadata:?}");
+    assert!(
+        context
+            .list_tabs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(t, _)| *t == popup),
+        "the popup is listed"
+    );
+    println!("a_popup_that_loads_nothing_is_announced passed");
 }
 
 /// Polls the context's tabs until `done` accepts them or 10 s passed.

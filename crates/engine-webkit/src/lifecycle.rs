@@ -734,7 +734,9 @@ pub(crate) fn open_popup(
     );
     tab.published.store(true, Ordering::Relaxed);
     let view = tab.view.clone();
+    let delegate = tab.delegate.clone();
     context.tabs.borrow_mut().push(Rc::new(tab));
+    delegate.announce();
     Some(view)
 }
 
