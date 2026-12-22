@@ -19,6 +19,7 @@ tokio.workspace = true
 
 [features]
 # Optional modules beside the core (#535), each off by default.
+browser = []
 inspect = []
 recording = []
 

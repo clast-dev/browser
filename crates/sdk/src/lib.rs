@@ -16,6 +16,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(feature = "browser")]
+mod browser;
 mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
@@ -26,6 +28,8 @@ mod site_brief;
 mod start;
 mod unit;
 mod v4;
+#[cfg(feature = "browser")]
+pub use browser::Browser;
 pub use clast_browser_protocol::settings;
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
@@ -1171,7 +1175,7 @@ impl Client {
 
     /// Host only: approved grants that still work.
     pub async fn list_grants(&mut self) -> Result<Vec<GrantEntry>> {
-        match self.request(Op::ListGrants).await? {
+        match self.request(Op::ListGrants { session: None }).await? {
             Reply::Grants { grants } => Ok(grants),
             other => Err(unexpected(other)),
         }
@@ -1180,7 +1184,11 @@ impl Client {
     /// Host only: ends a grant and closes its connections.
     pub async fn revoke_grant(&mut self, grant: &str) -> Result<()> {
         let grant = grant.to_owned();
-        self.done(Op::RevokeGrant { grant }).await
+        self.done(Op::RevokeGrant {
+            grant,
+            session: None,
+        })
+        .await
     }
 
     /// An agent's connection: asks the person to copy their sign-in to

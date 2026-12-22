@@ -2526,9 +2526,30 @@ reconnect with its token is `unauthorized`; the workspace's agents keep
 working. The roles only limit mistakes. They do not protect against a
 malicious program running as the same user, which can read the owner token.
 
+Where no window would answer a request, for example on a server, the owner
+lets a feature in by naming it: `issue_grant{session, name, role: "feature"}`
+(SDK: `client.browser().issue_grant(..)`, feature `browser`) answers
+`joined` with the grant's token, and the grant lasts until revoked or the
+workspace ends. Running it is the approval, so it names the role; any other
+role is `bad_request`. A workspace a window makes joinable, or one on the
+person's profile, is `forbidden`: the person approves there. The owner lists
+and revokes a session's grants with `list_grants{session}` and
+`revoke_grant{grant, session}`; without `session` the owner gets
+`bad_request`, and a workspace token that names one gets `forbidden`.
+
+```sh
+clast-browser sessions grant w2 "Bug reporter" --role feature  # prints only the token
+clast-browser sessions grants w2        # grant role name
+clast-browser sessions revoke w2 g3-1a2b3c4d
+```
+
+The token is a secret: pass it to the feature through its environment, not
+its command line.
+
 | Operation | Owner | Host | Agent | Feature |
 | --- | --- | --- | --- | --- |
 | Create workspaces, list sessions, settings, history | yes | - | - | - |
+| Issue, list and revoke a named session's grants | yes | - | - | - |
 | Tabs: open, read, act, list, subscribe | - | yes | yes | yes |
 | Take a tab over, record a clip | - | yes | - | - |
 | Make joinable, answer joins, list and revoke grants | - | yes | - | - |
