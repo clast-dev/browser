@@ -6112,14 +6112,15 @@ async fn stream_frames(
         }
         was_scaled = scaled;
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
+        // The frame's picture, decoded once for its size and for sending.
+        let mut decoded = None;
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
-            let picture = frame
-                .get("data")
-                .and_then(Value::as_str)
-                .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
-                .and_then(|jpeg| movie::jpeg_size(&jpeg))
+            decoded = decode_frame(&frame);
+            let picture = decoded
+                .as_deref()
+                .and_then(movie::jpeg_size)
                 .map(|(w, h)| [f64::from(w), f64::from(h)]);
             // Such a frame can also give the CSS size while its picture is
             // still twice as wide (#314): a picture wider than its device
@@ -6140,6 +6141,7 @@ async fn stream_frames(
                     continue;
                 }
                 frame = Value::Null;
+                decoded = None;
             } else {
                 if owed.is_none() {
                     unscaling = None;
@@ -6231,10 +6233,7 @@ async fn stream_frames(
         if unchanged > 0 || (owed.is_some() && !resize_waits_for_release) {
             continue;
         }
-        let jpeg = shot.or_else(|| {
-            let data = frame.get("data")?.as_str()?;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
-        });
+        let jpeg = shot.or(decoded).or_else(|| decode_frame(&frame));
         // A frame of a density that has ended meanwhile is not sent (#314):
         // the change's own wakeup takes the next. Held while sending, so a
         // change returns either before this check or after the frame went.
@@ -6360,6 +6359,12 @@ async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Opt
         .await
         .ok()?;
     let data = shot.get("data")?.as_str()?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
+/// The JPEG a screencast frame carries.
+fn decode_frame(frame: &Value) -> Option<Vec<u8>> {
+    let data = frame.get("data")?.as_str()?;
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
