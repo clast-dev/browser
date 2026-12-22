@@ -31,9 +31,9 @@ use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
-    DialogKind, ErrorBody, ErrorCode, Joinable, JournalAgent, Level, LoginField, Notice, Op,
-    Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody, Role,
-    ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
+    DialogKind, ErrorBody, ErrorCode, JoinRole, Joinable, JournalAgent, Level, LoginField, Notice,
+    Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody,
+    Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
     monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
@@ -383,6 +383,9 @@ enum Access {
     Host,
     /// An agent the person approved, by grant id.
     Paired(String),
+    /// A feature the person approved, by grant id: the workspace's tabs,
+    /// without the agent's sign-ins and logins.
+    Feature(String),
     /// The owner token acting in a workspace for one call
     /// ([`Op::RunSaved`]); never stored in the token map.
     Owner,
@@ -2226,7 +2229,10 @@ impl<E: Engine> Service<E> {
         // Held while the connection lasts: "this time" grants count it.
         let (idle, max) = *lock(&self.this_time);
         let held = match &grant {
-            Grant::Workspace(w, Access::Paired(id)) => match w.pairing.hold(id, idle, max) {
+            Grant::Workspace(w, Access::Paired(id) | Access::Feature(id)) => match w
+                .pairing
+                .hold(id, idle, max)
+            {
                 Some(held) => Some(held),
                 None => return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await,
             },
@@ -2238,6 +2244,9 @@ impl<E: Engine> Service<E> {
             Grant::Owner => Role::Owner,
             Grant::Pairing => Role::Pairing,
             Grant::Workspace(w, Access::Host) => Role::Host {
+                workspace: w.id.clone(),
+            },
+            Grant::Workspace(w, Access::Feature(_)) => Role::Feature {
                 workspace: w.id.clone(),
             },
             Grant::Workspace(w, _) => Role::Workspace {
@@ -3269,6 +3278,12 @@ impl<E: Engine> Service<E> {
         }
         if host_only && *access != Access::Host {
             let denied = forbidden("only the workspace's host token may do this");
+            return (Err(denied), None);
+        }
+        // The person's sign-ins are for agents they let in, never for a
+        // feature.
+        if matches!(op, Op::RequestSiteSignin { .. }) && matches!(access, Access::Feature(_)) {
+            let denied = forbidden("only an agent's connection asks for a site sign-in");
             return (Err(denied), None);
         }
         if matches!(op, Op::FillLogin { .. }) {
@@ -7122,11 +7137,13 @@ impl<E: Engine> Service<E> {
                 name,
                 project,
                 own_space,
+                role,
             } => {
                 let who = pairing::Requester {
                     name,
                     project,
                     own_space,
+                    role,
                 };
                 if own_space {
                     self.can_open_spaces()?;
@@ -7281,8 +7298,11 @@ impl<E: Engine> Service<E> {
                     .answer(*request, Some(approval), *scope, *own_space, &announce)
                 {
                     Ok(true) => {
-                        let paired = Access::Paired(grant.clone());
-                        grants.insert(d, Grant::Workspace(ws.clone(), paired));
+                        let access = match ws.pairing.role(&grant) {
+                            Some(JoinRole::Feature) => Access::Feature(grant.clone()),
+                            _ => Access::Paired(grant.clone()),
+                        };
+                        grants.insert(d, Grant::Workspace(ws.clone(), access));
                         drop(grants);
                         self.end_this_time(ws.clone(), grant);
                         Ok(Reply::Done)

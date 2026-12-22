@@ -8,7 +8,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Step, Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription, Tab,
+    WorkspaceGrant,
 };
 use clast_browser_service::Service;
 
@@ -919,4 +920,101 @@ async fn a_project_is_bounded_plain_text() {
             .await;
         assert_eq!(code(refused), ErrorCode::BadRequest, "{project:?}");
     }
+}
+
+/// #528: a feature, such as a bug reporter, joins an agent's workspace by
+/// the person's approval with a token of its own, even where agents join
+/// without asking, and sees the same tabs; revoking it leaves the agent.
+#[tokio::test]
+async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
+    let env = start_default().await;
+    let mut shown = env.shown("Clast Browser").await;
+    let workspace = shown.grant.workspace.clone();
+    let mut agent = env.client(&shown.grant.token).await;
+    let url = Some("http://fixture.test/a");
+    let agents_tab = agent.open_tab(url).await.unwrap();
+
+    let socket = env.socket.clone();
+    let asked = workspace.clone();
+    let asking = tokio::spawn(async move {
+        let mut pairing = Client::pair(&socket).await?;
+        pairing.request_feature_join(&asked, "Bug reporter").await
+    });
+    let request = loop {
+        match next(&mut shown.requests).await {
+            Event::JoinRequested {
+                request,
+                name,
+                role,
+                ..
+            } => {
+                assert_eq!((name.as_str(), role), ("Bug reporter", JoinRole::Feature));
+                break request;
+            }
+            Event::Joined { .. } => panic!("a feature joined without asking"),
+            _ => {}
+        }
+    };
+    shown.host.answer_join(request, true).await.unwrap();
+    let joined = asking.await.unwrap().unwrap();
+    let listed = shown.host.list_grants().await.unwrap();
+    let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
+    assert_eq!(entry.role, JoinRole::Feature);
+
+    let mut feature = env.client(&joined.token).await;
+    let role = Role::Feature {
+        workspace: workspace.clone(),
+    };
+    assert_eq!(feature.role(), &role);
+    let ids = |tabs: Vec<clast_browser_sdk::TabSummary>| {
+        let mut ids: Vec<_> = tabs.into_iter().map(|t| t.tab).collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        ids
+    };
+    let features_tab = feature.open_tab(url).await.unwrap();
+    let seen = ids(feature.list_tabs().await.unwrap());
+    assert_eq!(seen, ids(agent.list_tabs().await.unwrap()));
+    assert!(seen.contains(&agents_tab) && seen.contains(&features_tab));
+    feature.snapshot(&agents_tab).await.unwrap();
+
+    // Its token reaches no other workspace, and none of the agent's or
+    // the host's rights.
+    // Tab ids count per workspace, so the other one's third tab has an id
+    // this workspace never gave out.
+    let other = env.workspace().await;
+    let mut there = env.client(&other.token).await;
+    let elsewhere = "http://fixture.test/b";
+    for _ in 0..3 {
+        there.open_tab(Some(elsewhere)).await.unwrap();
+    }
+    let third = there.list_tabs().await.unwrap().pop().unwrap().tab;
+    assert!(!seen.contains(&third));
+    let listed = feature.list_tabs().await.unwrap();
+    assert!(listed.iter().all(|t| t.url != elsewhere));
+    assert_eq!(code(feature.snapshot(&third).await), ErrorCode::UnknownTab);
+    let signin = feature.request_site_signin("example.com", None).await;
+    assert_eq!(code(signin), ErrorCode::Forbidden);
+    assert_eq!(
+        code(feature.fill_login(&agents_tab, "e1").await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(code(feature.list_grants().await), ErrorCode::Forbidden);
+    assert_eq!(
+        code(feature.set_joinable(Some("x")).await),
+        ErrorCode::Forbidden
+    );
+    let refused = Host::connect(&env.socket, &joined.token, "fake", &["open"]).await;
+    assert!(refused.is_err(), "a feature never attaches as the host");
+
+    let mut events = env.client(&joined.token).await.subscribe().await.unwrap();
+    shown.host.revoke_grant(&joined.grant).await.unwrap();
+    assert!(feature.list_tabs().await.is_err(), "its connection closed");
+    let closed = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+    assert!(
+        matches!(closed, Ok(Err(_) | Ok(None))),
+        "its event stream closed: {closed:?}"
+    );
+    let reconnect = Client::connect(&env.socket, &joined.token).await;
+    assert_eq!(code(reconnect.map(|_| ())), ErrorCode::Unauthorized);
+    agent.list_tabs().await.unwrap();
 }

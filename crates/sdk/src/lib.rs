@@ -43,7 +43,7 @@ pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
-    GrantEntry, JoinEnd, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
+    GrantEntry, JoinEnd, JoinRole, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
     MAX_EXTRACT_BYTES, MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer,
     NoteCapture, NoteCaptureTarget, NoteImage, NoteMarkers, NoteRound, NoteStatus, Notice,
     Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState, Snapshot, SnapshotScope,
@@ -1048,7 +1048,19 @@ impl Client {
         name: &str,
         project: Option<&str>,
     ) -> Result<JoinGrant> {
-        self.join(workspace, name, project, false).await
+        self.join(workspace, name, project, false, JoinRole::Agent)
+            .await
+    }
+
+    /// Pairing only: asks the person to let the feature `name`, a program
+    /// that works with the agent's tabs, join `workspace`. Its grant
+    /// connects as [`Role::Feature`] and sees the same tab ids as the
+    /// workspace's agents. The person is always asked, also when agents
+    /// join without asking. A service too old to know features answers
+    /// with an agent grant, so check [`Client::role`] after connecting.
+    pub async fn request_feature_join(&mut self, workspace: &str, name: &str) -> Result<JoinGrant> {
+        self.join(workspace, name, None, false, JoinRole::Feature)
+            .await
     }
 
     /// Pairing only: asks, through the window `workspace`, for `project`'s
@@ -1065,7 +1077,8 @@ impl Client {
         project: &str,
     ) -> Result<JoinGrant> {
         self.knows_own_spaces().await?;
-        self.join(workspace, name, Some(project), true).await
+        self.join(workspace, name, Some(project), true, JoinRole::Agent)
+            .await
     }
 
     /// Fails with [`ErrorCode::Unsupported`] on a service that would ignore
@@ -1088,12 +1101,14 @@ impl Client {
         name: &str,
         project: Option<&str>,
         own_space: bool,
+        role: JoinRole,
     ) -> Result<JoinGrant> {
         let op = Op::RequestJoin {
             workspace: workspace.to_owned(),
             name: name.to_owned(),
             project: project.map(str::to_owned),
             own_space,
+            role,
         };
         match self.request(op).await? {
             Reply::Joined {

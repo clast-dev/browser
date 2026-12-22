@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
-    AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinScope, JournalAgent, TabAgent,
+    AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinRole, JoinScope, JournalAgent,
+    TabAgent,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -79,6 +80,7 @@ pub(crate) struct Requester {
     pub(crate) project: Option<String>,
     /// For its project's own space instead of the window.
     pub(crate) own_space: bool,
+    pub(crate) role: JoinRole,
 }
 
 struct Issued {
@@ -131,6 +133,7 @@ impl Issued {
     /// Whether it is an "always" approval that covers `who`'s request.
     fn always(&self, who: &Requester) -> bool {
         self.scope == Some(JoinScope::Project)
+            && who.role.is_agent()
             && who.project.is_some()
             && self.who.project == who.project
             && self.who.own_space == who.own_space
@@ -310,6 +313,7 @@ impl Pairing {
             name: who.name,
             project: who.project,
             own_space: who.own_space,
+            role: who.role,
         });
         Ok(Waiting {
             pairing: self,
@@ -325,8 +329,8 @@ impl Pairing {
         check_listening(&self.state())
     }
 
-    /// Grants a join with no prompt when nobody needs to be asked: a
-    /// project the person approved "always" here, or `auto_allow`
+    /// Grants an agent's join with no prompt when nobody needs to be asked:
+    /// a project the person approved "always" here, or `auto_allow`
     /// (`sessions.auto_allow_join`) outside a profile window. Checks the
     /// same conditions as [`Pairing::ask`] and tells the host who joined.
     /// `None` when the person must be asked. Admitted under a project, it
@@ -343,6 +347,9 @@ impl Pairing {
         check_request(&who)?;
         let mut st = self.state();
         check_listening(&st)?;
+        if !who.role.is_agent() {
+            return Ok(None);
+        }
         let profile = st.profile;
         let always = st
             .grants
@@ -445,6 +452,16 @@ impl Pairing {
         let own_space = own_space.unwrap_or(asked.who.own_space);
         if approval.is_some() && own_space && asked.who.project.is_none() {
             return Err(no_project());
+        }
+        if approval.is_some() && !asked.who.role.is_agent() {
+            if own_space {
+                return Err(body(ErrorCode::BadRequest, FEATURE_NO_SPACE));
+            }
+            if scope == Some(JoinScope::Project) {
+                let e =
+                    "a feature is approved each time it asks; allow it this time or until revoked";
+                return Err(body(ErrorCode::BadRequest, e));
+            }
         }
         let Some(Pending {
             who,
@@ -557,6 +574,11 @@ impl Pairing {
             .is_some_and(|g| this_time_end(g, idle, max).is_none_or(|end| end > SystemTime::now()))
     }
 
+    /// Who grant `id` was issued to, while it exists.
+    pub(crate) fn role(&self, id: &str) -> Option<JoinRole> {
+        self.state().grants.get(id).map(|g| g.who.role)
+    }
+
     pub(crate) fn name(&self, id: &str) -> Option<String> {
         self.state().grants.get(id).map(|g| g.who.name.clone())
     }
@@ -582,6 +604,7 @@ impl Pairing {
                 project: g.who.project.clone(),
                 own_space: false,
                 mark: Some(g.mark.clone()),
+                role: g.who.role,
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));
@@ -721,8 +744,20 @@ fn no_project() -> ErrorBody {
     body(ErrorCode::BadRequest, e)
 }
 
+/// A feature works with the agent's tabs, so it never gets a space of its own.
+const FEATURE_NO_SPACE: &str =
+    "a feature joins the window it asked through, never a space of its own";
+
 fn check_request(who: &Requester) -> Result<(), ErrorBody> {
     check_label("a join name", &who.name)?;
+    match who.role {
+        JoinRole::Agent => {}
+        JoinRole::Feature if who.own_space => {
+            return Err(body(ErrorCode::BadRequest, FEATURE_NO_SPACE));
+        }
+        JoinRole::Feature => {}
+        JoinRole::Unknown => return Err(body(ErrorCode::BadRequest, "unknown join role")),
+    }
     let Some(project) = &who.project else {
         return if who.own_space {
             Err(no_project())
@@ -788,11 +823,19 @@ mod tests {
             name: name.into(),
             project: project.map(str::to_owned),
             own_space,
+            role: JoinRole::Agent,
         }
     }
 
     fn agent() -> Requester {
         who("agent", None, false)
+    }
+
+    fn feature(project: Option<&str>) -> Requester {
+        Requester {
+            role: JoinRole::Feature,
+            ..who("reporter", project, false)
+        }
     }
 
     /// "Always" covers the request it answered: one for the window never
@@ -853,6 +896,84 @@ mod tests {
             kept.answer.try_recv().unwrap(),
             Answer::Allow { .. }
         ));
+    }
+
+    /// #528: a feature always asks the person, never gets an "always"
+    /// approval or a space, and an agent's "always" never admits it.
+    #[test]
+    fn a_feature_is_always_asked() {
+        let pairing = Pairing::default();
+        let events = Mutex::new(Vec::new());
+        let send = |e| events.lock().unwrap().push(e);
+        pairing.set_advert(1, Some("w".into()), false, &send);
+        let _host = pairing.host_subscribed(&send);
+        let always = Some(JoinScope::Project);
+        let project = who("a", Some("/p"), false);
+        let waiting = pairing.ask(project.clone(), &send).unwrap();
+        assert!(
+            pairing
+                .answer(waiting.request, Some(approval("g1")), always, None, &send)
+                .unwrap()
+        );
+        assert!(
+            pairing
+                .admit(project, false, approval("g2"), &send)
+                .unwrap()
+                .is_some()
+        );
+
+        let asked = feature(Some("/p"));
+        assert!(
+            pairing
+                .admit(asked.clone(), true, approval("g3"), &send)
+                .unwrap()
+                .is_none()
+        );
+        let space = Requester {
+            own_space: true,
+            ..asked.clone()
+        };
+        assert_eq!(
+            pairing.ask(space, &send).err().unwrap().code,
+            ErrorCode::BadRequest
+        );
+        let unknown = Requester {
+            role: JoinRole::Unknown,
+            ..agent()
+        };
+        assert_eq!(
+            pairing.ask(unknown, &send).err().unwrap().code,
+            ErrorCode::BadRequest
+        );
+
+        let waiting = pairing.ask(asked, &send).unwrap();
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(Event::JoinRequested {
+                role: JoinRole::Feature,
+                ..
+            })
+        ));
+        let refused = |scope, own_space| {
+            let answer = pairing.answer(
+                waiting.request,
+                Some(approval("g4")),
+                scope,
+                own_space,
+                &send,
+            );
+            answer.unwrap_err().code
+        };
+        assert_eq!(refused(always, None), ErrorCode::BadRequest);
+        assert_eq!(refused(None, Some(true)), ErrorCode::BadRequest);
+        assert!(
+            pairing
+                .answer(waiting.request, Some(approval("g4")), None, None, &send)
+                .unwrap()
+        );
+        assert_eq!(pairing.role("g4"), Some(JoinRole::Feature));
+        let listed = pairing.grants().into_iter().find(|g| g.grant == "g4");
+        assert_eq!(listed.unwrap().role, JoinRole::Feature);
     }
 
     #[test]

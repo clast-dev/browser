@@ -96,6 +96,7 @@ mod tests {
                 name: "Claude Code".into(),
                 project: None,
                 own_space: false,
+                role: Default::default(),
             };
             let approval = Approval {
                 grant: (*grant).into(),
