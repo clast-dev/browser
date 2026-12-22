@@ -342,10 +342,6 @@ impl Session {
         // is dropped, and the workspace with it.
         // The call and the state it publishes share one budget.
         let deadline = tokio::time::Instant::now() + budget(&call);
-        if matches!(call.call, HostOp::CloseTab) {
-            // A popup the tab opened just before is named its opener.
-            self.announce_popups().await?;
-        }
         let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
