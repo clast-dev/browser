@@ -12,6 +12,7 @@
 //! after its declared payload length, with no newline. An image's metadata
 //! line and binary record are adjacent. Other replies and streams interleave
 //! at message boundaries. The service runs changes to a tab in request order.
+//! Stop and dialog answers can interrupt work already running on that tab.
 //!
 //! Bound in-flight requests, streams, and queued output per connection by
 //! count and bound output by bytes. Producers never wait for socket writes.

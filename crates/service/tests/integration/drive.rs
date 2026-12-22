@@ -2,6 +2,8 @@
 //! socket with the fake engine. The owner token drives and watches; agents
 //! use the workspace token. What the engine saw is read from its log.
 
+mod multiplex;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
