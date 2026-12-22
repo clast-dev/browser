@@ -67,6 +67,13 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --locked --test '*' -- -D warnings
 
+      # The workspace build above unifies the SDK's features; build it alone
+      # as an outside project gets it, with its default features and with all.
+      - name: SDK features
+        run: |
+          cargo clippy -p clast-browser-sdk --all-targets --locked -- -D warnings
+          cargo clippy -p clast-browser-sdk --all-targets --all-features --locked -- -D warnings
+
       # scripts/check is its own workspace: nothing above reaches it.
       - name: Check rules
         run: |

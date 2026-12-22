@@ -496,7 +496,7 @@ async fn an_operation_firefox_lacks_answers_unsupported() {
         .await
         .unwrap_err();
     assert_eq!(pointer.code(), Some(ErrorCode::Unsupported), "{pointer}");
-    let trace = ws.chromium_trace_start(&tab).await.unwrap_err();
+    let trace = ws.recording().chromium_trace_start(&tab).await.unwrap_err();
     assert_eq!(trace.code(), Some(ErrorCode::Unsupported), "{trace}");
 }
 

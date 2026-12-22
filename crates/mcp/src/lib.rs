@@ -1732,9 +1732,9 @@ impl Session {
             }
             "chromium_trace_start" | "chromium_record_start" => {
                 let done = if name == "chromium_trace_start" {
-                    c.chromium_trace_start(&tab).await
+                    c.recording().chromium_trace_start(&tab).await
                 } else {
-                    c.chromium_record_start(&tab).await
+                    c.recording().chromium_record_start(&tab).await
                 };
                 main.capture(c);
                 done?;
@@ -1745,12 +1745,12 @@ impl Session {
                 ))]
             }
             "chromium_trace_stop" => {
-                let summary = c.chromium_trace_stop(&tab).await;
+                let summary = c.recording().chromium_trace_stop(&tab).await;
                 main.capture(c);
                 vec![text_item(trace_text(&summary?))]
             }
             "chromium_record_stop" => {
-                let rec = c.chromium_record_stop(&tab).await;
+                let rec = c.recording().chromium_record_stop(&tab).await;
                 main.capture(c);
                 let rec = rec?;
                 let cut = if rec.truncated {

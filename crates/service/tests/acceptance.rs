@@ -427,19 +427,21 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
             .collect()
     };
     for _ in 0..16 {
-        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.recording().chromium_trace_start(&tab).await.unwrap();
         ws.click(&tab, &button).await.unwrap();
-        ws.chromium_trace_stop(&tab).await.unwrap();
+        ws.recording().chromium_trace_stop(&tab).await.unwrap();
     }
 
     // Hang up at growing delays until one lands inside a stop: after the
     // service started it, before it answered.
     for delay in (1..=40).map(|i| Duration::from_millis(i * 2)) {
-        ws.chromium_trace_start(&tab).await.unwrap();
+        ws.recording().chromium_trace_start(&tab).await.unwrap();
         ws.click(&tab, &button).await.unwrap();
         let before = traces();
         assert_eq!(before.len(), 16);
-        if let Ok(reply) = tokio::time::timeout(delay, ws.chromium_trace_stop(&tab)).await {
+        if let Ok(reply) =
+            tokio::time::timeout(delay, ws.recording().chromium_trace_stop(&tab)).await
+        {
             reply.unwrap();
             continue; // answered: not a hang-up
         }
@@ -461,7 +463,7 @@ async fn a_dropped_trace_stop_still_prunes_old_traces() {
         let Ok(saved) = saved else {
             // The request may have been dropped before the daemon took it.
             // End that trace before trying again, and surface any stop error.
-            ws.chromium_trace_stop(&tab).await.unwrap();
+            ws.recording().chromium_trace_stop(&tab).await.unwrap();
             continue;
         };
         let raw: serde_json::Value =
@@ -2749,10 +2751,14 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
         .await
         .unwrap();
 
-    ws.chromium_trace_start(&tab).await.unwrap();
+    ws.recording().chromium_trace_start(&tab).await.unwrap();
     // #48: another session traces at the same time, in its own browser.
     let theirs = other.open_tab(None).await.unwrap();
-    other.chromium_trace_start(&theirs).await.unwrap();
+    other
+        .recording()
+        .chromium_trace_start(&theirs)
+        .await
+        .unwrap();
     // A cross-site navigation moves the tab to a new renderer process.
     let base = base.replace("127.0.0.1", "localhost");
     let page = format!("{base}/longtask.html");
@@ -2766,7 +2772,7 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     ws.click(&tab, &ref_of(&snap.content.text, "Spin"))
         .await
         .unwrap();
-    let trace = ws.chromium_trace_stop(&tab).await.unwrap();
+    let trace = ws.recording().chromium_trace_stop(&tab).await.unwrap();
 
     let long = trace
         .long_tasks
@@ -2816,9 +2822,13 @@ async fn a_trace_names_a_deliberate_long_task_and_keeps_to_its_tab() {
     }
 
     // A stop without a start fails; the other session's trace ends apart.
-    let err = ws.chromium_trace_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_trace_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
-    let theirs = other.chromium_trace_stop(&theirs).await.unwrap();
+    let theirs = other
+        .recording()
+        .chromium_trace_stop(&theirs)
+        .await
+        .unwrap();
     let raw = std::fs::read_to_string(&theirs.file).unwrap();
     assert!(!raw.contains("deliberateLongTask"), "{}", theirs.file);
 }
@@ -2834,10 +2844,14 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     let add = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "Add one");
 
     let before = Instant::now();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     let started = Instant::now();
     // One recording per tab.
-    let err = ws.chromium_record_start(&tab).await.unwrap_err();
+    let err = ws
+        .recording()
+        .chromium_record_start(&tab)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2845,7 +2859,7 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let stopping = Instant::now();
-    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    let rec = ws.recording().chromium_record_stop(&tab).await.unwrap();
     let after = Instant::now();
 
     // As long as the recording ran: at least from the start's reply to the
@@ -2910,10 +2924,10 @@ async fn a_recording_of_a_scripted_interaction_is_a_playable_movie() {
     }
 
     // A stop without a recording fails; a new one can start.
-    let err = ws.chromium_record_stop(&tab).await.unwrap_err();
+    let err = ws.recording().chromium_record_stop(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Engine), "{err}");
     // Closing a tab discards its recording and the unfinished file.
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     let dir = service.state.path().join("state/recordings");
     let count = || std::fs::read_dir(&dir).unwrap().count();
     assert_eq!(count(), 2, "the finished movie and the one being written");
@@ -3021,10 +3035,10 @@ async fn a_tab_being_traced_is_never_unloaded() {
         .open_tab(Some(&format!("{base}/counter.html")))
         .await
         .unwrap();
-    ws.chromium_trace_start(&tab).await.unwrap();
+    ws.recording().chromium_trace_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     // Unloading would have closed the traced session and lost the trace.
-    ws.chromium_trace_stop(&tab).await.unwrap();
+    ws.recording().chromium_trace_stop(&tab).await.unwrap();
     assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
     // Once the trace stopped, the tab unloads like any other.
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3047,10 +3061,10 @@ async fn a_tab_being_recorded_is_never_unloaded() {
         .open_tab(Some(&format!("{base}/counter.html")))
         .await
         .unwrap();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     // Unloading would have ended the screencast and discarded the movie.
-    let rec = ws.chromium_record_stop(&tab).await.unwrap();
+    let rec = ws.recording().chromium_record_stop(&tab).await.unwrap();
     assert_eq!(ws.take_notice(), None, "the tab stayed loaded");
     assert!(rec.duration_ms >= 3000, "{rec:?}");
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3230,9 +3244,9 @@ async fn a_tab_being_recorded_is_never_frozen() {
         .open_tab(Some(&format!("{base}/busy.html")))
         .await
         .unwrap();
-    ws.chromium_record_start(&tab).await.unwrap();
+    ws.recording().chromium_record_start(&tab).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    ws.chromium_record_stop(&tab).await.unwrap();
+    ws.recording().chromium_record_stop(&tab).await.unwrap();
     let snap = ws.snapshot(&tab).await.unwrap().content.text;
     assert!(heading_of(&snap).contains("Freezes: 0"), "{snap}");
 }
