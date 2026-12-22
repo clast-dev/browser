@@ -116,6 +116,8 @@ pub(super) struct HostedViews {
     state_dir: Option<PathBuf>,
     /// The workspace's own store, for a site sign-in's cookies.
     own_store: Option<StoreId>,
+    /// Random per host, in the ids of the tabs its pages open.
+    popup_prefix: u32,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
@@ -356,6 +358,7 @@ impl HostedViews {
             actions: ActionLog::default(),
             state_dir,
             own_store,
+            popup_prefix: RandomState::new().hash_one(0) as u32,
         }
     }
 
@@ -946,8 +949,10 @@ impl HostedViews {
                 .await?;
         } else if update.info.opener.is_some() && self.service_tab(page).is_none() {
             // A window a page opened: a tab of its own, under an id the
-            // service never gives (`p` and the native id).
-            let id = format!("p{}", page.0);
+            // service never gives. Native ids restart with each host, and
+            // the service keeps an earlier host's popups, so the id also
+            // names this host.
+            let id = format!("p{:08x}-{}", self.popup_prefix, page.0);
             let TabMetadata {
                 sequence,
                 info,
@@ -967,6 +972,9 @@ impl HostedViews {
             };
             sender.event(&id, HostEvent::Opened).await?;
             self.publish_tab(sender, &id, tab, None).await?;
+            // As for a tab the service opened: the app parks the view, so
+            // its page draws frames.
+            let _ = self.events.send(ViewEvent::Ready(Tab(id)));
         }
         Ok(())
     }

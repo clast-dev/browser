@@ -689,7 +689,9 @@ async fn popup_server() -> String {
             let mut request = vec![0; 4096];
             let n = stream.read(&mut request).await.unwrap_or(0);
             let body = if request[..n].starts_with(b"GET /popup ") {
-                "<title>Popup</title><button>Inside popup</button>"
+                "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
+                 <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
+                 requestAnimationFrame(f)</script>"
             } else {
                 "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
             };
@@ -739,5 +741,13 @@ async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
     let popup = tabs.iter().find(|t| t.url.ends_with("/popup")).unwrap();
     let page = agent.snapshot(&popup.tab).await.unwrap();
     assert!(page.content.text.contains("Inside popup"), "{page:?}");
+    // The app parks the popup's view as it does any tab, so it draws.
+    timeout(Duration::from_secs(10), async {
+        while ticks(&mut agent, &popup.tab).await.is_none_or(|n| n == 0) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the popup draws frames");
     owner.end_session(&grant.workspace).await.unwrap();
 }
