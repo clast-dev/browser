@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_os::local::{Listener, Stream};
-use clast_browser_sdk::{Client, Tab, session_key};
+use clast_browser_sdk::{Client, Tab, WorkspaceOptions, session_key};
 use clast_browser_service::Service;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -207,7 +207,7 @@ async fn watch_finds_the_harness_session_again_after_a_restart() {
     let daemon = Daemon::start(&state);
     let agent = owner(&state)
         .await
-        .create_keyed_workspace(&key)
+        .create_keyed_workspace(&key, WorkspaceOptions::default())
         .await
         .unwrap();
     let mut person = Client::connect(state.join("browser.sock"), &agent.token)
@@ -236,7 +236,7 @@ async fn watch_finds_the_harness_session_again_after_a_restart() {
 
     let agent = owner(&state)
         .await
-        .create_keyed_workspace(&key)
+        .create_keyed_workspace(&key, WorkspaceOptions::default())
         .await
         .unwrap();
     let mut person = Client::connect(state.join("browser.sock"), &agent.token)

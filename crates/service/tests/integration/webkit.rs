@@ -11,7 +11,7 @@ use std::time::Duration;
 use clast_browser_engine::{Engine, fake::FakeEngine};
 use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostCalls, HostSender};
-use clast_browser_sdk::{Client, ErrorCode};
+use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::{Config, Service};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -104,7 +104,12 @@ async fn a_running_app_hosts_the_workspace_and_no_client_gets_its_host_token() {
     env.service.set_webkit_host(app, env.socket.clone(), None);
     let attached = fake_app(Listener::bind(env.instance()).unwrap(), env.socket.clone());
 
-    let grant = env.owner().await.create_webkit_workspace().await.unwrap();
+    let grant = env
+        .owner()
+        .await
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     assert_eq!(grant.host_token, "", "no client hosts this workspace");
     let _host = attached.await.unwrap();
     let mut agent = Client::connect(&env.socket, &grant.token).await.unwrap();
@@ -120,7 +125,11 @@ async fn a_workspace_whose_app_quit_is_handed_again_with_its_store() {
         .set_webkit_host(env.dir.path().join("no-app"), env.socket.clone(), None);
     let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
-    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let create = tokio::spawn(async move {
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+    });
     let (first, store) = take_host_and_store(&listener).await;
     let host = Host::connect(&env.socket, &first, "webkit", &["open"])
         .await
@@ -184,7 +193,11 @@ async fn ending_tells_the_app_to_forget(attached: bool) {
     env.service.set_end_grace(Duration::ZERO);
     let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
-    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let create = tokio::spawn(async move {
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+    });
     let (token, store) = take_host_and_store(&listener).await;
     let host = Host::connect(&env.socket, &token, "webkit", &["open"])
         .await
@@ -220,7 +233,11 @@ async fn forget_waits_for_a_handoff_whose_call_hung_up() {
     env.service.set_end_grace(Duration::ZERO);
     let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
-    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let create = tokio::spawn(async move {
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+    });
     let (token, store) = take_host_and_store(&listener).await;
     let host = Host::connect(&env.socket, &token, "webkit", &["open"])
         .await
@@ -281,7 +298,12 @@ async fn with_no_app_running_the_service_starts_one_windowless() {
         (started, host)
     });
 
-    let grant = env.owner().await.create_webkit_workspace().await.unwrap();
+    let grant = env
+        .owner()
+        .await
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     let (started, _host) = listening.await.unwrap();
     let mut lines = started.lines();
     assert_eq!(lines.next(), Some("--engine-host"), "{started}");
@@ -310,7 +332,7 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
     let refused = env
         .owner()
         .await
-        .create_webkit_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Timeout), "{refused}");
@@ -338,7 +360,11 @@ async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
         .set_webkit_host_timing(Duration::from_millis(200), Duration::from_secs(2));
     let listener = Listener::bind(env.instance()).unwrap();
     let mut owner = env.owner().await;
-    let create = tokio::spawn(async move { owner.create_webkit_workspace().await });
+    let create = tokio::spawn(async move {
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+    });
     let (host_token, store) = take_host_and_store(&listener).await;
     // The creator hangs up while the service waits for the app to attach.
     create.abort();
@@ -371,7 +397,9 @@ async fn an_app_that_cannot_start_is_an_engine_error() {
     let result = if cfg!(target_os = "macos") {
         owner.create_workspace().await
     } else {
-        owner.create_webkit_workspace().await
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
     };
     let refused = result.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Engine), "{refused}");
@@ -384,7 +412,7 @@ async fn an_app_that_cannot_start_is_an_engine_error() {
     assert!(owner.list_sessions().await.unwrap().is_empty());
     assert!(
         !owner
-            .create_chromium_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap()
             .host_token
@@ -398,7 +426,7 @@ async fn a_service_that_reaches_no_app_refuses_webkit() {
     let refused = env
         .owner()
         .await
-        .create_webkit_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Unsupported), "{refused}");

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_import::{Browser, KeySource};
-use clast_browser_sdk::{Client, Endpoint, Tab};
+use clast_browser_sdk::{Client, Endpoint, Tab, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_shell::{Shell, open_shell};
 use gpui::{AppContext as _, AsyncApp, Entity, OwnedMenuItem, WindowHandle};
 use gpui_component::Root;
@@ -439,7 +439,10 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     let (first, text) = on_runtime(runtime, async move {
         let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, owner.trim()).await.unwrap();
-        let grant = owner.create_webkit_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+            .await
+            .unwrap();
         let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
         let tab = agent.open_tab(Some(&read)).await.unwrap();
         let agents = agent.snapshot(&tab).await.unwrap().content.text;
@@ -623,7 +626,10 @@ async fn a_profile_window_answers_site_sign_in_requests(
     let grant = on_runtime(runtime, async move {
         let owner = std::fs::read_to_string(state_dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, owner.trim()).await.unwrap();
-        owner.create_chromium_workspace().await.unwrap()
+        owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap()
     })
     .await;
     let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, Some("/work/app"));

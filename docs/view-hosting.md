@@ -682,7 +682,8 @@ idle, display sleep and a locked screen are checked by hand.
 ### The app as engine host
 
 New workspaces on macOS default to `webkit`, even with no visible window.
-The SDK can also request it explicitly with `Client::create_webkit_workspace`.
+To request it explicitly, pass `WorkspaceOptions::new(WorkspaceEngine::Webkit)`
+to `Client::create_workspace_on`.
 A WebKit workspace is hosted by the Mac app, like a Firefox workspace is
 hosted by a process the service starts. The service hands the host token to
 the app as one `host <token>` line on the app's one-instance

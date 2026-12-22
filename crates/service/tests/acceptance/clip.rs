@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use clast_browser_sdk::{Area, DriveInput, Endpoint, ErrorCode, Gesture, Origin, Screenshot, Unit};
+use clast_browser_sdk::{
+    Area, DriveInput, Endpoint, ErrorCode, Gesture, Origin, Screenshot, Unit, WorkspaceEngine,
+    WorkspaceOptions,
+};
 
 use super::{Service, decode, frame_as, ref_of};
 
@@ -88,7 +91,10 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         host_token: None,
     };
     let mut driver = endpoint.driver().await.unwrap();
-    let grant = driver.create_chromium_workspace().await.unwrap();
+    let grant = driver
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let session = grant.workspace;
     let mut agent = clast_browser_sdk::Client::connect(&endpoint.socket, &grant.token)
         .await

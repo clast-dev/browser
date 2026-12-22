@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::Client;
+use clast_browser_sdk::{Client, WorkspaceEngine, WorkspaceOptions};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -246,7 +246,10 @@ impl Daemon {
         let mut owner = Client::connect(&self.socket, &self.owner_token)
             .await
             .map_err(err)?;
-        let grant = owner.create_chromium_workspace().await.map_err(err)?;
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .map_err(err)?;
         Client::connect(&self.socket, &grant.token)
             .await
             .map_err(err)

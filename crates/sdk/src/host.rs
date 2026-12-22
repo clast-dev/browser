@@ -16,7 +16,8 @@
 //! ```
 //!
 //! The workspace is made hosted by an owner connection
-//! ([`Client::create_hosted_workspace`](crate::Client::create_hosted_workspace));
+//! (choose [`WorkspaceEngine::Hosted`](crate::WorkspaceEngine::Hosted)
+//! with [`Client::create_workspace_on`](crate::Client::create_workspace_on));
 //! agents and the app's own client reach its tabs with the same token on
 //! ordinary connections. One host at a time: a second gets
 //! [`ErrorCode::HostTaken`](crate::ErrorCode::HostTaken).

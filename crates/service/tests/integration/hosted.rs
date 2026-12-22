@@ -17,7 +17,7 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error, ErrorBody,
     ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope,
-    Step, Subscription, Tab, Target, WorkspaceEngine,
+    Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -54,7 +54,10 @@ impl Env {
     /// its host token.
     async fn hosted_workspace(&self) -> String {
         let mut owner = Client::connect(&self.socket, &self.owner).await.unwrap();
-        let grant = owner.create_hosted_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
         let mut hosts = self.host_tokens.lock().unwrap();
         hosts.insert(grant.token.clone(), grant.host_token);
         grant.token
@@ -1177,11 +1180,16 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
     for opt_in in [false, true] {
         let grant = if opt_in {
             owner
-                .create_workspace_showing_revealed_passwords(Some(WorkspaceEngine::Hosted))
+                .create_workspace_on(
+                    WorkspaceOptions::new(WorkspaceEngine::Hosted).show_revealed_passwords(),
+                )
                 .await
                 .unwrap()
         } else {
-            owner.create_hosted_workspace().await.unwrap()
+            owner
+                .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+                .await
+                .unwrap()
         };
         let caps = ["open", "snapshot", "input"];
         let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
@@ -3757,7 +3765,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
     let grant = env
         .client(&env.owner)
         .await
-        .create_hosted_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
     let (host_token, workspace) = (grant.host_token, grant.workspace);
@@ -3912,7 +3920,10 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
         std::fs::write(files.join("settings.toml"), text).unwrap();
     };
     let mut owner = env.client(&env.owner).await;
-    let grant = owner.create_hosted_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let caps = ["open", "screenshot", "drive"];
     let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "fake", &caps)
         .await

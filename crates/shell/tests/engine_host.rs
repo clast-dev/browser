@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
     Client, CookieSameSite, Endpoint, Event, ProfileHost, SigninScope, SiteCookie, Tab,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::time::{sleep, timeout};
 
@@ -195,7 +196,10 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let owner =
         std::fs::read_to_string(endpoint.state_dir.as_ref().unwrap().join("owner-token")).unwrap();
     let mut owner = Client::connect(&endpoint.socket, &owner).await.unwrap();
-    let grant = owner.create_webkit_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
         .await
         .unwrap();
@@ -294,7 +298,10 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
     let instance = endpoint.socket.with_extension("shell.sock");
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
-    let grant = owner(&endpoint).await.create_webkit_workspace().await;
+    let grant = owner(&endpoint)
+        .await
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await;
     let mut agent = Client::connect(&endpoint.socket, &grant.unwrap().token)
         .await
         .unwrap();
@@ -307,7 +314,10 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
     assert!(store_exists(&left), "no app ran to delete it");
 
     let mut owner = owner(&endpoint).await;
-    let grant = owner.create_webkit_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
     let mut agent = Client::connect(&endpoint.socket, &grant.token)
         .await
         .unwrap();
@@ -327,7 +337,10 @@ async fn owner(endpoint: &Endpoint) -> Client {
 /// Agents of `projects` in their own spaces, let in by a stand-in for the
 /// person's window: outside the profile, joins are allowed at once.
 async fn own_spaces(endpoint: &Endpoint, projects: [&str; 2]) -> [(String, Client); 2] {
-    let window = owner(endpoint).await.create_hosted_workspace().await;
+    let window = owner(endpoint)
+        .await
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await;
     let window = window.unwrap();
     let _views = Host::connect(&endpoint.socket, &window.host_token, "webkit", &["open"])
         .await
@@ -637,7 +650,7 @@ async fn the_bundled_app_keeps_a_hidden_page_running_while_idle() {
     let grant = Client::connect(&endpoint.socket, &owner)
         .await
         .unwrap()
-        .create_webkit_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap();
     let mut agent = Client::connect(&endpoint.socket, &grant.token)

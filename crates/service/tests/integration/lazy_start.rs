@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::Engine as _;
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::{Client, ErrorCode};
+use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::{Config, Installer, Service};
 
 use crate::processes;
@@ -46,7 +46,7 @@ async fn workspace(socket: &Path, owner: &str) -> Client {
     let grant = Client::connect(socket, owner)
         .await
         .unwrap()
-        .create_chromium_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     Client::connect(socket, &grant.token).await.unwrap()
@@ -310,7 +310,10 @@ async fn a_stopped_daemon_exits_promptly_during_a_download() {
     }
     let token = std::fs::read_to_string(daemon.dir.path().join("state/owner-token")).unwrap();
     let mut owner = Client::connect(&daemon.socket(), &token).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut ws = Client::connect(&daemon.socket(), &grant.token)
         .await
         .unwrap();

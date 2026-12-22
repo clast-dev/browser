@@ -11,6 +11,7 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{
     BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
+    WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -80,7 +81,11 @@ impl Env {
 async fn sessions_list_every_workspace_and_only_the_owner_asks() {
     let mut env = start().await;
     let explicit = env.owner.create_workspace().await.unwrap();
-    let auto = env.owner.create_auto_workspace().await.unwrap();
+    let auto = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
 
     let mut agent = env.agent(&explicit).await;
     let second = env.agent(&explicit).await;
@@ -268,8 +273,16 @@ const KEEP: Duration = Duration::from_millis(200);
 async fn sessions_settle_once_their_agents_leave_and_mcp_auto_ones_end_later() {
     let mut env = start().await;
     let explicit = env.owner.create_workspace().await.unwrap();
-    let idle = env.owner.create_auto_workspace().await.unwrap();
-    let busy = env.owner.create_auto_workspace().await.unwrap();
+    let idle = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
+    let busy = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
     let agent = env.agent(&busy).await;
 
     let after = Duration::from_millis(100);
@@ -390,12 +403,20 @@ async fn claim_requests_count_as_agent_calls() {
 #[tokio::test]
 async fn a_session_key_resumes_only_its_own_live_session() {
     let mut env = start().await;
-    let made = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let made = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     let id = made.workspace.clone();
     let mut first = Client::connect(&env.socket, &made.token).await.unwrap();
     let tab = first.open_tab(None).await.unwrap();
 
-    let again = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let again = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_eq!(again.workspace, id, "the same key gets the same session");
     assert_ne!(again.token, made.token, "with a new agent token");
     // A process of the same harness session still running keeps opening
@@ -411,7 +432,11 @@ async fn a_session_key_resumes_only_its_own_live_session() {
         "an open connection stays up"
     );
 
-    let other = env.owner.create_keyed_workspace("key-b").await.unwrap();
+    let other = env
+        .owner
+        .create_keyed_workspace("key-b", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_ne!(other.workspace, id);
     let mut other = Client::connect(&env.socket, &other.token).await.unwrap();
     assert!(other.list_tabs().await.unwrap().is_empty());
@@ -438,7 +463,11 @@ async fn a_session_key_resumes_only_its_own_live_session() {
         let refused = Client::connect(&env.socket, token).await;
         assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
     }
-    let fresh = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let fresh = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_ne!(fresh.workspace, id);
     let mut fresh = Client::connect(&env.socket, &fresh.token).await.unwrap();
     assert!(fresh.list_tabs().await.unwrap().is_empty());
@@ -455,9 +484,17 @@ async fn a_session_key_resumes_only_its_own_live_session() {
 #[tokio::test]
 async fn a_cancelled_end_does_not_take_the_key_back() {
     let mut env = start().await;
-    let old = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let old = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     env.owner.end_session(&old.workspace).await.unwrap();
-    let new = env.owner.create_keyed_workspace("key-a").await.unwrap();
+    let new = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     assert_ne!(new.workspace, old.workspace);
     env.owner.cancel_end(&old.workspace).await.unwrap();
     for _ in 0..3 {
@@ -474,7 +511,11 @@ async fn a_cancelled_end_does_not_take_the_key_back() {
 async fn a_settled_mcp_auto_session_reports_when_it_ends() {
     let mut env = start().await;
     let explicit = env.owner.create_workspace().await.unwrap();
-    let auto = env.owner.create_auto_workspace().await.unwrap();
+    let auto = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
     let keep = Duration::from_secs(3600);
     let after = Duration::from_millis(50);
 

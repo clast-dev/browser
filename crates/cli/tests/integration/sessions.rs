@@ -2,7 +2,7 @@
 //! from the state directory, against a running service.
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::Client;
+use clast_browser_sdk::{Client, WorkspaceOptions};
 use clast_browser_service::Service;
 
 /// Runs the CLI against `state_dir`: exit code, stdout, stderr.
@@ -75,7 +75,10 @@ async fn list_end_and_cancel_end_reach_the_running_service() {
 
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     owner.create_workspace().await.unwrap();
-    let auto = owner.create_auto_workspace().await.unwrap();
+    let auto = owner
+        .create_workspace_on(WorkspaceOptions::default().auto_cleanup())
+        .await
+        .unwrap();
     let mut agent = Client::connect(&socket, &auto.token).await.unwrap();
     agent.open_tab(None).await.unwrap();
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use clast_browser_engine::fake::{CookieEngine, FakeJars};
 use clast_browser_sdk::{
     Client, CookieSameSite, ErrorCode, Event, JoinEnd, ProfileHost, SigninScope, SiteCookie,
-    SiteSignin,
+    SiteSignin, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -654,7 +654,10 @@ async fn this_time_survives_a_resumed_reconnect_and_ends_idle_after_the_last_con
         .set_this_time_limits(idle, Duration::from_secs(60));
     let mut host = env.host().await;
     let mut owner = env.client(&env.owner).await;
-    let made = owner.create_keyed_workspace("thread-a").await.unwrap();
+    let made = owner
+        .create_keyed_workspace("thread-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
     let agent = env.client(&made.token).await;
     // A connection to another workspace never holds it.
     let (_, _elsewhere) = env.agent().await;

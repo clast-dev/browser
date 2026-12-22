@@ -6,7 +6,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Client, ErrorCode, NetworkFilter, SecretValue, Step, Tab, Target, Text, describe_request,
+    Client, ErrorCode, NetworkFilter, SecretValue, Step, Tab, Target, Text, WorkspaceEngine,
+    WorkspaceOptions, describe_request,
 };
 
 #[path = "../../../../tests/support/request_details.rs"]
@@ -48,7 +49,10 @@ impl Service {
         }
         let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
-        let grant = owner.create_chromium_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             child,

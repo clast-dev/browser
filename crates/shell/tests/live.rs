@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::{
     Client, Endpoint, ErrorCode, Event, NoteImage, NoteStatus, Tab, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use clast_browser_shell::{
     Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
@@ -101,7 +102,10 @@ async fn prepare_workspace((daemon, mut endpoint): (Daemon, Endpoint)) -> (Daemo
     let mut owner = Client::connect(&endpoint.socket, owner.trim())
         .await
         .unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     // The session acts for the person; peers use the agents' token.
     endpoint.token = Some(grant.token);
     endpoint.host_token = Some(grant.host_token);

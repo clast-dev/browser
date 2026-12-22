@@ -11,7 +11,9 @@ use clast_browser_engine::fake::{DrivingEngine, FakeEngine};
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use clast_browser_sdk::host::{Host, HostCalls, HostOp, HostResult, HostSender};
-use clast_browser_sdk::{Client, Event, JoinEnd, Subscription, WorkspaceGrant};
+use clast_browser_sdk::{
+    Client, Event, JoinEnd, Subscription, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+};
 use clast_browser_service::{Config, Service};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
@@ -304,7 +306,11 @@ impl PairingFixture {
     }
 
     async fn hosted(&mut self, title: Option<&str>) -> ShownWorkspace {
-        let grant = self.owner.create_hosted_workspace().await.unwrap();
+        let grant = self
+            .owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
         let (calls, sender) = Host::connect(&self.socket, &grant.host_token, "webkit", &["open"])
             .await
             .unwrap();
@@ -1986,7 +1992,10 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
     let socket = state.join("browser.sock");
     let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let mut mcp = Mcp::start_with(|cmd| {
         cmd.env("CLAST_BROWSER_STATE_DIR", state)
@@ -2055,7 +2064,10 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         sdk.site_brief(&joined_tab).await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
-    let other = owner.create_chromium_workspace().await.unwrap();
+    let other = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut other = Client::connect(&socket, &other.token).await.unwrap();
     other
         .open_tab(Some(&shop.url("/otherprivate")))
@@ -2419,7 +2431,10 @@ async fn site_brief_reports_unloaded_selectors_without_loading_the_tab() {
     let socket = state.join("browser.sock");
     let owner = std::fs::read_to_string(state.join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let tab = sdk.open_tab(Some(&shop.url("/"))).await.unwrap();
     sdk.inspect(&tab, Target::Selector("#results".into()), None, None)
@@ -2441,7 +2456,10 @@ async fn brief_clients(browser: &Browser) -> (Client, Client) {
     let socket = browser.state.path().join("browser.sock");
     let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     (
         Client::connect(&socket, &grant.token).await.unwrap(),
         Client::connect(&socket, &grant.token).await.unwrap(),
@@ -2663,7 +2681,10 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
     let socket = browser.state.path().join("browser.sock");
     let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
     let shared = sdk
@@ -2737,7 +2758,10 @@ async fn site_brief_uses_caller_workflow_secrets_from_a_host_tab_until_close() {
     let socket = browser.state.path().join("browser.sock");
     let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
     let shared = host
@@ -2792,7 +2816,10 @@ async fn site_brief_password_evidence_stops_at_tab_ownership_boundary() {
     let socket = browser.state.path().join("browser.sock");
     let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let grant = owner.create_chromium_workspace().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut sdk = Client::connect(&socket, &grant.token).await.unwrap();
     let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
 
@@ -2987,7 +3014,11 @@ async fn site_brief_leaves_a_tab_available_for_concurrent_eviction() {
 #[tokio::test]
 async fn site_brief_reports_unsupported_when_the_engine_has_no_traffic_record() {
     let mut fixture = PairingFixture::start().await;
-    let grant = fixture.owner.create_chromium_workspace().await.unwrap();
+    let grant = fixture
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
     let mut mcp = Mcp::start_with(|cmd| {
         cmd.env("CLAST_BROWSER_STATE_DIR", fixture.state.path())
             .env("CLAST_BROWSER_SOCKET", &fixture.socket)

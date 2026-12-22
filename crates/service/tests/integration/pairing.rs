@@ -8,7 +8,8 @@ use std::time::Duration;
 use clast_browser_engine::fake::FakeEngine;
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Step, Subscription, Tab, WorkspaceGrant,
+    Client, ErrorCode, Event, JoinEnd, JoinScope, Role, Step, Subscription, Tab, WorkspaceEngine,
+    WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -379,7 +380,7 @@ async fn agent_tokens_and_grants_never_act_for_the_person() {
     let hosted = env
         .client(&env.owner)
         .await
-        .create_hosted_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
     for token in [&hosted.token, &joined.token] {
@@ -479,7 +480,7 @@ async fn discovery_reports_a_connected_host_with_nothing_joinable() {
     let hosted = env
         .client(&env.owner)
         .await
-        .create_hosted_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
     let _host = Host::connect(&env.socket, &hosted.host_token, "fake", &["open"])

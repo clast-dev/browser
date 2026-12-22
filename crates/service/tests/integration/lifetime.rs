@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::Client;
+use clast_browser_sdk::{Client, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -73,7 +73,10 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut admin = Client::connect(&socket, &owner).await.unwrap();
-    let shell = admin.create_hosted_workspace().await.unwrap();
+    let shell = admin
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let stop = |spare: &str| json!({ "type": "stop", "token": owner, "spare": spare });
 
     let agent = admin.create_workspace().await.unwrap();
@@ -101,7 +104,10 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
     let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.clone().serve(listener));
     let mut admin = Client::connect(&socket, &owner).await.unwrap();
-    let shell = admin.create_hosted_workspace().await.unwrap();
+    let shell = admin
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let plain = ask(&socket, json!({ "type": "stop", "token": owner })).await;
     assert_eq!(plain["error"]["code"], "service_busy", "{plain}");
     let message = json!({ "type": "stop", "token": owner, "spare": shell.host_token });
@@ -152,7 +158,10 @@ async fn an_app_stops_the_service_under_its_own_workspace() {
     std::fs::write(dir.path().join("owner-token"), &owner).unwrap();
     let serving = tokio::spawn(service.clone().serve(listener));
     let mut admin = Client::connect(&socket, &owner).await.unwrap();
-    let shell = admin.create_hosted_workspace().await.unwrap();
+    let shell = admin
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
     let agent = admin.create_workspace().await.unwrap();
     let endpoint = clast_browser_sdk::Endpoint {
         socket: socket.clone(),
@@ -178,7 +187,7 @@ async fn an_app_stops_the_service_under_its_own_workspace() {
     let shell = Client::connect(&socket, &owner)
         .await
         .unwrap()
-        .create_hosted_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
     tokio::spawn(async move {

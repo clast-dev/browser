@@ -2247,8 +2247,9 @@ A step its status does not allow, such as answering a draft, is `note_state`.
 
 ## Hosted workspaces
 
-An owner can create a workspace with `create_workspace{engine: "hosted"}` (SDK:
-`Client::create_hosted_workspace`). Its tabs live in an app that shows the page
+An owner can create a workspace with `create_workspace{engine: "hosted"}`.
+In the SDK, pass `WorkspaceOptions::new(WorkspaceEngine::Hosted)` to
+`Client::create_workspace_on`. Its tabs live in an app that shows the page
 views, not in the service's browser; the service stays the one authority for
 tab ids, titles, URLs and page revisions. The app connects with the
 workspace's host token as its host (`sdk::host::Host::connect`, a second connection
@@ -2404,7 +2405,8 @@ approval ends with its grant. The owner token lists and revokes them with
 ### Firefox workspaces
 
 On Linux an owner can create a workspace on the pinned Firefox with
-`create_workspace{engine: "firefox"}` (SDK: `Client::create_firefox_workspace`).
+`create_workspace{engine: "firefox"}`. In the SDK, pass
+`WorkspaceOptions::new(WorkspaceEngine::Firefox)` to `Client::create_workspace_on`.
 Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
 press, select_option, screenshot, console and network work, and replies name
 the engine `firefox` in their identity. The owner can watch and drive its tabs,

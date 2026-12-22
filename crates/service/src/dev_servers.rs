@@ -231,7 +231,7 @@ mod tests {
         fake::{FakeContext, FakeEngine},
     };
     use clast_browser_protocol::settings::Source;
-    use clast_browser_sdk::{Client, ErrorCode};
+    use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -358,7 +358,10 @@ mod tests {
         let ours = clast_browser_os::local::Listener::bind(&socket).unwrap();
         tokio::spawn(service.serve(ours));
         let mut owner = Client::connect(&socket, &token).await.unwrap();
-        let grant = owner.create_hosted_workspace().await.unwrap();
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
         let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
         assert_eq!(
             agent.list_dev_servers().await.unwrap_err().code(),

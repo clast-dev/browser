@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -90,7 +91,7 @@ impl Service {
         let grant = Client::connect(&self.socket, &self.owner_token())
             .await
             .unwrap()
-            .create_firefox_workspace()
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
             .await
             .unwrap();
         assert_eq!(grant.host_token, "", "no client hosts this workspace");
@@ -384,7 +385,7 @@ async fn concurrent_keyed_creates_share_one_started_firefox() {
             .await
             .unwrap();
         let grant = owner
-            .create_keyed_firefox_workspace("one-key")
+            .create_keyed_workspace("one-key", WorkspaceOptions::new(WorkspaceEngine::Firefox))
             .await
             .unwrap();
         let mut agent = Client::connect(&service.socket, &grant.token)
@@ -788,7 +789,7 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
     let grant = owner()
         .await
         .unwrap()
-        .create_firefox_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
         .await
         .unwrap();
     let session = &grant.workspace;
@@ -902,7 +903,10 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
     let service = Service::start().await;
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -970,7 +974,10 @@ async fn a_person_sees_that_a_tab_loads_and_stops_it() {
     let never = never_answers().await;
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
@@ -1011,7 +1018,10 @@ async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
     let (service, base) = (Service::start().await, fixtures().await);
     let token = service.owner_token();
     let mut person = Client::connect(&service.socket, &token).await.unwrap();
-    let grant = person.create_firefox_workspace().await.unwrap();
+    let grant = person
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
     let session = &grant.workspace;
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
