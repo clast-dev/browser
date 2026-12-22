@@ -144,6 +144,10 @@ struct Page {
 struct ViewportSizing {
     explicit: Option<Viewport>,
     automatic_scale: Option<f64>,
+    /// A call was sent but its answer never came (dropped at a deadline, or
+    /// failed): Firefox may hold another size than `explicit`, so the next
+    /// call is sent even when it asks for the same.
+    unsure: bool,
 }
 
 struct Opening {
@@ -1203,16 +1207,18 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         let sizing = self.page(&context, |page| page.sizing.clone())?;
         let mut sizing = sizing.lock().await;
-        if sizing.explicit == viewport {
+        if sizing.explicit == viewport && !sizing.unsure {
             return Ok(());
         }
         let size = viewport.map(|view| json!({ "width": view.width, "height": view.height }));
         let ratio = viewport.map(|view| view.scale).or(sizing.automatic_scale);
         let params = json!({ "context": context, "viewport": size, "devicePixelRatio": ratio });
         clast_browser_engine::may_start()?;
+        sizing.unsure = true;
         self.call("browsingContext.setViewport", params, CALL)
             .await?;
         sizing.explicit = viewport;
+        sizing.unsure = false;
         Ok(())
     }
 
