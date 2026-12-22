@@ -823,7 +823,10 @@ mod tests {
         title(&mut rx, "ä").await;
         watch
             .drive
-            .send(DriveCommand::Paste(Some("bc".into())))
+            .send(DriveCommand::Paste {
+                held: Some("bc".into()),
+                after_copy: false,
+            })
             .unwrap();
         title(&mut rx, "äbc").await;
         input(DriveInput::Wheel {

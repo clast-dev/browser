@@ -328,7 +328,9 @@ impl Drive for PersonalDrive {
         !self.pressed && self.context.set_view(&self.tab, size, scale).await.is_ok()
     }
 
-    async fn hand_back(&mut self) {}
+    async fn hand_back(&mut self) -> Result<(), DriveError> {
+        Ok(())
+    }
 
     fn hang_up(&mut self) {}
 }

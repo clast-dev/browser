@@ -124,10 +124,23 @@ impl OpenPopup {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
     pub fn id(&self) -> Option<u64> {
         self.0
     }
+}
+
+/// Whether `input` may go to the page while a popup is open there. Keys,
+/// text, moves and scrolls queued before the window showed the popup were
+/// not meant for the page: a key could even open the popup anew.
+pub fn passes_open_popup(input: &DriveInput) -> bool {
+    matches!(
+        input,
+        DriveInput::Down { .. }
+            | DriveInput::Up { .. }
+            | DriveInput::RightClick { .. }
+            | DriveInput::Choose { .. }
+            | DriveInput::Color { .. }
+    )
 }
 
 /// When the display's density reaches a driven tab (#15): only once the

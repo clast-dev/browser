@@ -2,7 +2,7 @@
 //! pointer, and where they open (#488). Pure, so it is tested without a
 //! window.
 
-use clast_browser_sdk::{DriveInput, PopupOption};
+use clast_browser_sdk::PopupOption;
 
 use crate::drive::{MenuRow, color_components, color_value, menu_rows};
 use crate::watched_input::dialogs::visible_char;
@@ -11,20 +11,6 @@ use crate::watched_input::dialogs::visible_char;
 const MARGIN: f64 = 4.;
 /// A page can make a label of any length; more than this is never readable.
 const MAX_LABEL_CHARS: usize = 200;
-
-/// Whether `input` may go to the page while a popup is open there. Keys,
-/// text, moves and scrolls queued before the window showed the popup were
-/// not meant for the page: a key could even open the popup anew.
-pub fn passes_open_popup(input: &DriveInput) -> bool {
-    matches!(
-        input,
-        DriveInput::Down { .. }
-            | DriveInput::Up { .. }
-            | DriveInput::RightClick { .. }
-            | DriveInput::Choose { .. }
-            | DriveInput::Color { .. }
-    )
-}
 
 /// Where a panel of `content` size opens for the control at `anchor` in a
 /// page area of `area`: `[x, y, width, height]`. Below the control, else
@@ -218,6 +204,8 @@ fn rgb_to_hsv([red, green, blue]: [f64; 3], hue: f64) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive::passes_open_popup;
+    use clast_browser_sdk::DriveInput;
 
     const AREA: [f64; 2] = [420., 218.];
 

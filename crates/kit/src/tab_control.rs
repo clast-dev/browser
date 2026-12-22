@@ -4,37 +4,49 @@
 //! opens, and handing the tab back.
 //!
 //! The loop knows the tab only as [`Frames`] and [`Drive`], and the window
-//! only as [`Window`]. [`sdk`] implements the first two for a tab of the
-//! service; a browser that hosts its own tabs implements them itself.
+//! only as [`Screen`] and [`Window`]. [`sdk`] implements the first two for
+//! a tab of the service; a browser that hosts its own tabs implements them
+//! itself. A window that draws from one state, and not from every
+//! [`Update`], keeps a [`State`].
 //!
 //! # One loop, separate drivers
 //!
-//! The state every tab needs is here: which input takes the tab, the
+//! The state every tab needs is here: which input reaches the page, the
 //! popup the person may pick from, when the display's density and the
 //! page area reach the tab, and what a refused input means. Who has the
 //! tab, and what stopping costs, is the driver's, because it differs:
 //!
-//! - A service tab is driven through an owner connection. The first press
-//!   or key opens it, a failed input drops it, and closing it hands the
-//!   tab back. Its window may drop [`run`] at any await: the connection
-//!   closes with it and the service releases what was held.
+//! - [`sdk::Driver`] drives a service tab through an owner connection that
+//!   is the hold on the tab. The first press or key opens it, a failed
+//!   input drops it, and closing it hands the tab back.
+//! - [`sdk::DialogDriver`] drives a service tab for a window that shows
+//!   the tab's dialogs. Its connection reads them before the person takes
+//!   the tab and after they gave it back, so the hold is not the
+//!   connection: the person asks for the tab, and the service says whether
+//!   they still have it.
 //! - A tab the app hosts itself is the person's from the start and is
 //!   never handed back, so its driver always reports [`Drive::driving`].
-//!   Nothing releases a held button or an open composition for it, so its
-//!   window stops [`run`] between inputs and settles the driver itself
-//!   before it lets the frames go.
+//!
+//! A window may drop the loop of a service tab at any await: the
+//! connection closes with it and the service releases what was held.
+//! Nothing does that for a tab the app hosts, so its window stops [`run`]
+//! between inputs and settles the driver itself before it lets the frames
+//! go.
 
 pub mod sdk;
+mod state;
 
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clast_browser_sdk::{DriveInput, MAX_DRIVE_SCALE, Popup};
+use clast_browser_sdk::{DriveInput, MAX_DRIVE_SCALE, Popup, WatchedDialogState};
 use tokio::sync::mpsc;
 
-use crate::drive::{DensityPlan, OpenPopup};
+pub use state::{State, Step};
+
+use crate::drive::{DensityPlan, OpenPopup, passes_open_popup};
 use crate::watched_input::{PageCursor, merge};
 
 /// A frame to draw: the encoded image (PNG or JPEG), the viewport it
@@ -50,16 +62,39 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Input(DriveInput),
+    /// Takes the tab for the person, with no input to its page.
+    TakeControl,
+    HandBack,
+    /// Answers the tab's dialog `id`, if it is still the one open.
+    Answer {
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+    },
+    /// Sends the tab to another page, or stops that. `id` counts the
+    /// window's loads, to tell which of them failed.
+    Load {
+        id: u64,
+        input: DriveInput,
+    },
+    /// The window closed this popup ([`Window::holds_popups`]): input is
+    /// the page's again.
+    ClosePopup(u64),
     /// Copies the page's selection to the window's clipboard; `done` is
-    /// set once it has, or has failed.
+    /// set once it has, or has failed. `after_copy`: an earlier copy was
+    /// still running when the person asked for this one.
     Copy {
         cut: bool,
+        after_copy: bool,
         done: CopyDone,
     },
-    /// Pastes text the clipboard held when the person pasted, or, with
-    /// `None` for a paste while a copy still ran, what the clipboard holds
-    /// once the loop takes it: the copied text.
-    Paste(Option<String>),
+    /// Pastes `held`, the text the clipboard held when the person pasted.
+    /// With `after_copy`, for a paste while a copy still ran, the copied
+    /// text comes first ([`Window::paste_text`]).
+    Paste {
+        held: Option<String>,
+        after_copy: bool,
+    },
     /// Cancels the page's composition while the person still drives; never
     /// takes the tab, so a cancel after Hand back leaves it to the agents
     /// (the service cancels on hand back itself).
@@ -79,7 +114,8 @@ pub enum Command {
     /// sent: a popup one of them answers is shown only while no later
     /// dismissal (a press elsewhere) has come.
     Dismissed(u64),
-    HandBack,
+    /// The window watches no more: the loop ends.
+    Stop,
 }
 
 /// Set when a [`Command::Copy`] has finished with the clipboard.
@@ -105,9 +141,10 @@ impl PartialEq for CopyDone {
 /// What the loop tells the window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
-    /// The window holds a frame to draw ([`Window::put_frame`]).
+    /// The window holds a frame to draw ([`Screen::put_frame`]).
     Frame,
-    /// The person's first input took the tab: the window offers Hand back.
+    /// The person took the tab, by their first input or by asking: the
+    /// window offers Hand back.
     Driving,
     /// A later click landed in the page: its keys go there again.
     Clicked,
@@ -117,11 +154,22 @@ pub enum Update {
     /// no frame shows it (#15): the window shows it, unless a dismissal
     /// came after the input it answers ([`Command::Dismissed`]).
     Popup(Popup, u64),
+    /// The popup the window holds is no longer the page's
+    /// ([`Window::holds_popups`]).
+    PopupClosed,
     /// The tab refused the person's input; it is not driven.
     DriveFailed(String),
     /// The input landed and opened a dialog the view cannot show; the tab
     /// stays driven. True when it was the input that took the tab.
     Dialog(bool, String),
+    /// What the service says of the tab ([`Drive::watched`]): its dialog,
+    /// whether the person has it, and whether it loads.
+    Watched(WatchedDialogState),
+    /// The tab did not go where load `id` sent it, and why.
+    LoadFailed(u64, String),
+    /// The tab's service cannot take the input the person made
+    /// ([`Sent::Unsupported`]).
+    Unsupported,
     /// The watch ended: the tab closed, its session ended, or the service
     /// refused or went away.
     Ended(String),
@@ -141,14 +189,17 @@ pub enum Sent {
     Popup(Popup),
     /// The CSS cursor of the page under a hover.
     Cursor(String),
+    /// Not sent: the tab's service does not know this input.
+    Unsupported,
 }
 
 /// Why an input did not go through.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriveError {
-    /// The input landed and the page opened a dialog: the person keeps the
-    /// tab. The notice is for the person; `None` when the window hears of
-    /// the tab's dialogs another way.
+    /// A dialog is in the way: the input landed and the page opened it, or
+    /// it was open already. The person keeps the tab. The notice is for
+    /// the person; `None` when the window hears of the tab's dialogs
+    /// another way.
     Dialog(Option<String>),
     /// What the input was for is gone: a popup that closed meanwhile.
     NotInteractable(String),
@@ -168,16 +219,49 @@ impl DriveError {
     }
 }
 
+/// Whether the person's input reaches the page of a tab they drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Open,
+    /// The tab waits for another page. The browser holds input to this
+    /// one back until the server answers, and everything sent after it
+    /// waits too. So the page gets none, which leaves a hand back, a stop
+    /// and another address free to go out.
+    Opening,
+    /// A dialog is open over the page.
+    Blocked,
+}
+
 /// The person's side of a tab: who has it, and their input to its page.
 /// See the module on why that is the driver's and not the loop's.
-pub trait Drive {
-    /// Whether the person has the tab. Until then only a press or a key
-    /// reaches [`Drive::send`], which takes it.
+pub trait Drive: Send {
+    /// Whether the person has the tab.
     fn driving(&self) -> bool;
+
+    /// Whether a press or a key takes a tab nobody drives. Otherwise only
+    /// [`Drive::take`] does, and input to such a tab goes nowhere.
+    fn taken_by_input(&self) -> bool {
+        true
+    }
+
+    /// Whether input reaches the page of the tab the person drives.
+    fn reach(&self) -> Reach {
+        Reach::Open
+    }
+
+    /// Takes the tab for the person, with no input to its page.
+    fn take(&mut self) -> impl Future<Output = Result<(), DriveError>> + Send {
+        async { Ok(()) }
+    }
 
     /// Sends `input` to the page, first taking the tab if nobody drives it
     /// through here yet.
     fn send(&mut self, input: DriveInput) -> impl Future<Output = Result<Sent, DriveError>> + Send;
+
+    /// Sends the tab to another page, or stops that.
+    fn load(&mut self, input: DriveInput) -> impl Future<Output = Result<(), DriveError>> + Send {
+        async move { self.send(input).await.map(drop) }
+    }
 
     /// The page's selection, removed from the page with `cut`. Only while
     /// driving, as are the three methods below.
@@ -206,27 +290,77 @@ pub trait Drive {
         async { true }
     }
 
+    /// Whether the loop asks [`Drive::watched`] every [`DIALOG_POLL`]: a
+    /// dialog a timer opens, or an agent answers, comes with no input.
+    fn polls(&self) -> bool {
+        false
+    }
+
+    /// What the service says of the tab now, for a window that shows its
+    /// dialogs; `None` from a driver that does not ask. `poll` when the
+    /// loop asks on its own and not after the person's command.
+    fn watched(
+        &mut self,
+        poll: bool,
+    ) -> impl Future<Output = Result<Option<WatchedDialogState>, DriveError>> + Send {
+        let _ = poll;
+        async { Ok(None) }
+    }
+
+    /// Answers the tab's dialog `id`, if the person may and it is still
+    /// the one open, and says what the tab shows then.
+    fn answer(
+        &mut self,
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+    ) -> impl Future<Output = Result<Option<WatchedDialogState>, DriveError>> + Send {
+        let _ = (id, accept, text);
+        async { Ok(None) }
+    }
+
     /// Gives the tab back to the agents.
-    fn hand_back(&mut self) -> impl Future<Output = ()> + Send;
+    fn hand_back(&mut self) -> impl Future<Output = Result<(), DriveError>> + Send;
 
     /// An input failed: the tab is no longer the person's, unless it
     /// always is.
     fn hang_up(&mut self);
 }
 
-/// What the loop needs of the window showing the tab.
-pub trait Window {
+/// Where the window keeps the frame it draws next.
+pub trait Screen {
     /// Keeps `frame` as the newest to draw, in place of one not drawn yet;
     /// true when the window needs telling ([`Update::Frame`]).
     fn put_frame(&self, frame: Frame) -> bool;
+}
 
+/// What the loop needs of the window showing the tab.
+pub trait Window {
     /// Tells the window; false once it is gone.
     fn update(&self, update: Update) -> impl Future<Output = bool> + Send;
 
-    /// The clipboard's text, when it holds any.
-    fn clipboard_text(&self) -> Option<String>;
+    /// A [`Command::Copy`] is through with `text`, the page's selection:
+    /// empty when nothing was selected or the copy did not happen, which
+    /// keeps the clipboard as it was.
+    fn copied(&self, text: &str, after_copy: bool);
 
-    fn set_clipboard_text(&self, text: &str);
+    /// The text a [`Command::Paste`] pastes, if any.
+    fn paste_text(&self, held: Option<String>, after_copy: bool) -> Option<String>;
+
+    /// Whether the window shows a popup in the page area until it is
+    /// closed there ([`Command::ClosePopup`], [`Update::PopupClosed`]).
+    /// Meanwhile only presses and picks reach the page: keys, text, moves
+    /// and scrolls queued before the window showed the popup were not
+    /// meant for the page.
+    fn holds_popups(&self) -> bool {
+        false
+    }
+
+    /// A step of the loop is through, with every [`Update`] it had; a
+    /// window that draws from one [`State`] publishes it now.
+    fn settled(&self, step: Step, driving: bool) {
+        let _ = (step, driving);
+    }
 }
 
 /// Shows the tab's frames in `window` and sends the person's `commands`
@@ -236,7 +370,7 @@ pub trait Window {
 pub async fn run(
     frames: &mut impl Frames,
     driver: &mut impl Drive,
-    window: &impl Window,
+    window: &(impl Window + Screen),
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> Result<(), String> {
     let show = async {
@@ -249,7 +383,7 @@ pub async fn run(
     };
     let drive = async {
         // No more input: the watch goes on.
-        if Control::default().run(driver, window, commands).await {
+        if drive(driver, window, commands).await {
             std::future::pending::<()>().await;
         }
     };
@@ -257,6 +391,17 @@ pub async fn run(
         ended = show => ended,
         () = drive => Ok(()),
     }
+}
+
+/// Sends the person's `commands` to the tab's page: [`run`] without the
+/// frames, for a window that reads them elsewhere. True when the commands
+/// ended, false when the window is gone or stopped watching.
+pub async fn drive(
+    driver: &mut impl Drive,
+    window: &impl Window,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    Control::default().run(driver, window, commands).await
 }
 
 /// Folds the commands queued behind the first into as few as it can:
@@ -300,6 +445,9 @@ fn takes_the_tab(input: &DriveInput) -> bool {
 /// sent again.
 const VIEW_RETRY: Duration = Duration::from_millis(250);
 
+/// How often a driver that [`Drive::polls`] is asked what its tab shows.
+pub const DIALOG_POLL: Duration = Duration::from_millis(150);
+
 /// A popup and the dismissal count its input was sent under.
 type Answered = (Popup, u64);
 
@@ -310,23 +458,36 @@ struct Control {
     view: Option<([f64; 2], f64)>,
     open_popup: OpenPopup,
     /// A popup a press answered, shown once its button is up: a menu shown
-    /// under a held button would swallow the release.
+    /// under a held button would swallow the release. Until then it holds
+    /// back no input: the release may never come.
     pressed_popup: Option<Answered>,
+    /// The popup a window that holds popups shows.
+    shown: Option<u64>,
+    /// A release that came while the tab waited for another page. Sent
+    /// then, it would wait behind the load, and so would a stop and a
+    /// hand back.
+    owed_release: Option<DriveInput>,
     dismissed: u64,
 }
 
 impl Control {
-    /// True when the commands ended, false when the window is gone.
+    /// True when the commands ended, false when the window is gone or
+    /// stopped watching.
     async fn run(
         &mut self,
         driver: &mut impl Drive,
         window: &impl Window,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> bool {
+        let mut poll = tokio::time::interval(DIALOG_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // `None` is a poll.
             let first = tokio::select! {
+                biased;
+                _ = poll.tick(), if driver.polls() => None,
                 first = commands.recv() => match first {
-                    Some(first) => first,
+                    Some(first) => Some(first),
                     None => return true,
                 },
                 () = tokio::time::sleep(VIEW_RETRY), if self.view.is_some() => {
@@ -334,23 +495,85 @@ impl Control {
                     continue;
                 }
             };
-            for command in coalesce(first, commands) {
-                let (update, mut popup) = self.command(command, driver, window).await;
-                // Handed back or failed: no popup of that drive is shown
-                // or picked from.
-                if !driver.driving() {
-                    self.pressed_popup = None;
-                    self.open_popup.close();
-                    popup = None;
-                }
-                let popup = popup.map(|(popup, dismissed)| Update::Popup(popup, dismissed));
-                for update in update.into_iter().chain(popup) {
-                    if !window.update(update).await {
-                        return false;
-                    }
+            let mut batch = Vec::new();
+            if driver.reach() != Reach::Opening
+                && let Some(release) = self.owed_release.take()
+            {
+                batch.push(Some(Command::Input(release)));
+            }
+            match first {
+                Some(first) => batch.extend(coalesce(first, commands).into_iter().map(Some)),
+                None => batch.push(None),
+            }
+            for command in batch {
+                if command == Some(Command::Stop) || !self.step(command, driver, window).await {
+                    return false;
                 }
             }
         }
+    }
+
+    /// One command, or a poll; false when the window is gone.
+    async fn step(
+        &mut self,
+        command: Option<Command>,
+        driver: &mut impl Drive,
+        window: &impl Window,
+    ) -> bool {
+        let step = match command {
+            None => Step::Poll,
+            Some(Command::TakeControl | Command::HandBack | Command::Answer { .. }) => Step::Asked,
+            Some(_) => Step::Other,
+        };
+        let mut updates = Vec::new();
+        let mut popup = match command {
+            Some(command) => self.command(command, driver, window, &mut updates).await,
+            None => {
+                match driver.watched(true).await {
+                    Ok(watched) => updates.extend(watched.map(Update::Watched)),
+                    Err(error) => refused(driver, error, false, &mut updates).await,
+                }
+                None
+            }
+        };
+        // Handed back or failed: no popup of that drive is shown or
+        // picked from, and its hand back released a button still down.
+        if !driver.driving() {
+            self.pressed_popup = None;
+            self.owed_release = None;
+        }
+        // Nor is one a dialog covers.
+        if !driver.driving() || driver.reach() == Reach::Blocked {
+            self.open_popup.close();
+            popup = None;
+        }
+        if self
+            .shown
+            .is_some_and(|shown| self.open_popup.id() != Some(shown))
+        {
+            self.shown = None;
+            updates.push(Update::PopupClosed);
+        }
+        if let Some((popup, dismissed)) = popup {
+            if !window.holds_popups() {
+                updates.push(Update::Popup(popup, dismissed));
+            } else if self.open_popup.id() == Some(popup.id()) {
+                self.shown = Some(popup.id());
+                updates.push(Update::Popup(popup, dismissed));
+            }
+        }
+        for update in updates {
+            if !window.update(update).await {
+                return false;
+            }
+        }
+        window.settled(step, driver.driving());
+        true
+    }
+
+    /// Whether a copy or a paste reaches the page. Neither takes the tab.
+    fn reaches_page(&self, driver: &impl Drive) -> bool {
+        driver.driving() && driver.reach() == Reach::Open && self.shown.is_none()
     }
 
     async fn command(
@@ -358,79 +581,119 @@ impl Control {
         command: Command,
         driver: &mut impl Drive,
         window: &impl Window,
-    ) -> (Option<Update>, Option<Answered>) {
-        // The clipboard is read and written here, in command order: a
-        // paste after a copy pastes what it copied. Only while driving: a
-        // copy or paste never takes the tab.
-        let update = match command {
-            Command::Input(input) => return self.input(input, driver).await,
-            Command::Copy { cut, done } => {
-                let copied = match driver.driving() {
+        updates: &mut Vec<Update>,
+    ) -> Option<Answered> {
+        match command {
+            Command::Input(input) => return self.input(input, driver, updates).await,
+            Command::TakeControl => {
+                if !driver.driving() {
+                    if let Err(error) = driver.take().await {
+                        refused(driver, error, false, updates).await;
+                        return None;
+                    }
+                    self.density.new_driver();
+                    updates.push(Update::Driving);
+                }
+                reread(driver, updates).await;
+            }
+            Command::HandBack => match driver.hand_back().await {
+                Ok(()) => reread(driver, updates).await,
+                Err(error) => refused(driver, error, false, updates).await,
+            },
+            Command::Answer { id, accept, text } => match driver.answer(id, accept, text).await {
+                Ok(watched) => updates.extend(watched.map(Update::Watched)),
+                Err(error) => refused(driver, error, false, updates).await,
+            },
+            Command::Load { id, input } => {
+                // A popup the window has not shown yet goes too.
+                self.open_popup.close();
+                self.pressed_popup = None;
+                if driver.driving() && driver.reach() != Reach::Blocked {
+                    match driver.load(input).await {
+                        Ok(()) => {}
+                        Err(DriveError::NavigationFailed(why)) => {
+                            updates.push(Update::LoadFailed(id, why));
+                        }
+                        Err(error) => {
+                            refused(driver, error, false, updates).await;
+                            return None;
+                        }
+                    }
+                }
+                reread(driver, updates).await;
+            }
+            Command::ClosePopup(id) => {
+                if self.open_popup.id() == Some(id) {
+                    self.open_popup.close();
+                }
+            }
+            // The clipboard is read and written here, in command order: a
+            // paste after a copy pastes what it copied.
+            Command::Copy {
+                cut,
+                after_copy,
+                done,
+            } => {
+                let copied = match self.reaches_page(driver) {
                     true => driver.copy(cut).await,
                     false => Ok(String::new()),
                 };
-                let update = match copied {
-                    // Nothing selected keeps the clipboard as it was.
-                    Ok(text) if text.is_empty() => None,
-                    Ok(text) => {
-                        window.set_clipboard_text(&text);
-                        None
-                    }
-                    Err(error) => refused(driver, error, false),
-                };
+                window.copied(copied.as_deref().unwrap_or_default(), after_copy);
+                if let Err(error) = copied {
+                    refused(driver, error, false, updates).await;
+                }
                 done.set();
-                update
             }
-            // Nothing to paste: as a browser does, nothing happens.
-            Command::Paste(held) if driver.driving() => {
-                match held.or_else(|| window.clipboard_text()) {
-                    Some(text) => match driver.paste(text).await {
-                        Ok(()) => None,
-                        Err(error) => refused(driver, error, false),
-                    },
-                    None => None,
+            Command::Paste { held, after_copy } => {
+                // Nothing to paste: as a browser does, nothing happens.
+                if self.reaches_page(driver)
+                    && let Some(text) = window.paste_text(held, after_copy)
+                    && let Err(error) = driver.paste(text).await
+                {
+                    refused(driver, error, false, updates).await;
                 }
             }
-            Command::Paste(_) => None,
             Command::CancelComposition => {
                 if driver.driving() {
                     driver.cancel_composition().await;
                 }
-                None
             }
             // Sent after the next gesture, so the press that follows lands
             // on the layout it was aimed at.
-            Command::Density(scale) => {
-                self.density.display(scale.clamp(1.0, MAX_DRIVE_SCALE));
-                None
-            }
+            Command::Density(scale) => self.density.display(scale.clamp(1.0, MAX_DRIVE_SCALE)),
             Command::View { size, scale } => {
                 self.view = Some((size, scale.clamp(1.0, MAX_DRIVE_SCALE)));
                 self.lay_out(driver).await;
-                None
             }
-            Command::Dismissed(count) => {
-                self.dismissed = count;
-                None
-            }
-            Command::HandBack => {
-                driver.hand_back().await;
-                None
-            }
-        };
-        (update, None)
+            Command::Dismissed(count) => self.dismissed = count,
+            Command::Stop => {}
+        }
+        None
     }
 
     async fn input(
         &mut self,
         input: DriveInput,
         driver: &mut impl Drive,
-    ) -> (Option<Update>, Option<Answered>) {
+        updates: &mut Vec<Update>,
+    ) -> Option<Answered> {
         let first = !driver.driving();
-        // A hover of a tab nobody drives, or a pick for a popup this drive
-        // no longer has open.
-        if (first && !takes_the_tab(&input)) || !self.open_popup.admits(&input) {
-            return (None, None);
+        if !first && driver.reach() == Reach::Opening && matches!(input, DriveInput::Up { .. }) {
+            self.owed_release = Some(input);
+            return None;
+        }
+        // A hover of a tab nobody drives, or input to a page that takes
+        // none now.
+        let reaches = match first {
+            true => driver.taken_by_input() && takes_the_tab(&input),
+            false => driver.reach() == Reach::Open,
+        };
+        // A pick for a popup this drive no longer has open, or input
+        // queued before the window showed the one that is.
+        let admitted =
+            self.open_popup.admits(&input) && (self.shown.is_none() || passes_open_popup(&input));
+        if !reaches || !admitted {
+            return None;
         }
         if first {
             self.density.new_driver();
@@ -442,10 +705,14 @@ impl Control {
             self.pressed_popup = None;
         }
         let sent = match driver.send(input.clone()).await {
+            Ok(Sent::Unsupported) => {
+                updates.push(Update::Unsupported);
+                return None;
+            }
             Ok(sent) => sent,
             // The popup closed meanwhile (another press, another page):
             // there is nothing to set.
-            Err(DriveError::NotInteractable(_)) if pick => return (None, None),
+            Err(DriveError::NotInteractable(_)) if pick => return None,
             // No history that way: the tab stays with whoever has it.
             Err(DriveError::NavigationFailed(_))
                 if matches!(input, DriveInput::Back | DriveInput::Forward) =>
@@ -453,16 +720,20 @@ impl Control {
                 if first {
                     driver.hang_up();
                 }
-                return (None, None);
+                return None;
             }
-            Err(error) => return (refused(driver, error, first), None),
+            Err(error) => {
+                refused(driver, error, first, updates).await;
+                return None;
+            }
         };
         if let DriveInput::Move { pressed: false, .. } = input {
             let cursor = match sent {
                 Sent::Cursor(cursor) => PageCursor::from_css(&cursor),
                 _ => PageCursor::Arrow,
             };
-            return (Some(Update::Cursor(cursor)), None);
+            updates.push(Update::Cursor(cursor));
+            return None;
         }
         if !pick {
             self.density.sent(&input);
@@ -482,19 +753,18 @@ impl Control {
             }
             _ => None,
         };
-        let popup = match input {
+        updates.extend(match first {
+            true => Some(Update::Driving),
+            false => click.then_some(Update::Clicked),
+        });
+        match input {
             DriveInput::Down { .. } => {
                 self.pressed_popup = answered;
                 None
             }
             DriveInput::Up { .. } => answered.or(self.pressed_popup.take()),
             _ => answered,
-        };
-        let update = match first {
-            true => Some(Update::Driving),
-            false => click.then_some(Update::Clicked),
-        };
-        (update, popup)
+        }
     }
 
     /// Lays the tab out for the page area last reported, if it is not yet.
@@ -509,12 +779,29 @@ impl Control {
 
 /// What a refused input tells the person. `first` when it was to take the
 /// tab.
-fn refused(driver: &mut impl Drive, error: DriveError, first: bool) -> Option<Update> {
+async fn refused(
+    driver: &mut impl Drive,
+    error: DriveError,
+    first: bool,
+    updates: &mut Vec<Update>,
+) {
     if let DriveError::Dialog(notice) = error {
-        return notice.map(|notice| Update::Dialog(first, notice));
+        updates.extend(notice.map(|notice| Update::Dialog(first, notice)));
+        return reread(driver, updates).await;
     }
     driver.hang_up();
-    error.message().map(Update::DriveFailed)
+    updates.extend(error.message().map(Update::DriveFailed));
+}
+
+/// Asks what the tab shows after a command that may have changed it.
+async fn reread(driver: &mut impl Drive, updates: &mut Vec<Update>) {
+    match driver.watched(false).await {
+        Ok(watched) => updates.extend(watched.map(Update::Watched)),
+        Err(error) => {
+            driver.hang_up();
+            updates.extend(error.message().map(Update::DriveFailed));
+        }
+    }
 }
 
 #[cfg(test)]
