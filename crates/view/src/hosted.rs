@@ -916,13 +916,21 @@ impl HostedViews {
             self.adopt(&page, update, sender).await?;
         }
         if lagged {
-            let awake: Vec<_> = self
+            let mut awake: Vec<_> = self
                 .tabs
                 .lock()
                 .unwrap()
                 .values()
                 .filter_map(|tab| tab.page.clone())
                 .collect();
+            // A popup whose first update was lost is in no mapping yet.
+            if let Ok(listed) = self.context.list_tabs().await {
+                for (page, _) in listed {
+                    if !awake.contains(&page) {
+                        awake.push(page);
+                    }
+                }
+            }
             for page in awake {
                 if let Ok(latest) = self.context.tab_metadata(&page).await {
                     self.adopt(&page, latest, sender).await?;
