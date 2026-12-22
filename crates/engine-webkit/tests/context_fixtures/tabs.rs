@@ -11,6 +11,122 @@ pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
     fragment_history_preserves_the_document(engine).await;
     stop_interrupts_a_held_load(engine).await;
     a_persistent_store_keeps_cookies_until_removed(engine).await;
+    a_blank_link_opens_a_listed_tab_that_names_its_opener(engine).await;
+    a_page_opens_one_tab_per_click_and_none_on_load(engine).await;
+    a_popup_that_loads_nothing_is_announced(engine).await;
+}
+
+/// #534: a popup whose `javascript:` URL loads no document still sends one
+/// update, which is how a host hears of it.
+async fn a_popup_that_loads_nothing_is_announced(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let mut updates = context.tab_updates();
+    let page =
+        "data:text/html,<button onclick=\"window.open('javascript:void(0)')\">Open blank</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let snapshot = context.snapshot(&opener).await.unwrap();
+    let line = snapshot
+        .text
+        .lines()
+        .find(|l| l.contains("Open blank"))
+        .unwrap();
+    context.click(&opener, ref_of(line)).await.unwrap();
+    let (popup, metadata) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (tab, metadata) = updates.recv().await.unwrap();
+            if tab != opener {
+                return (tab, metadata);
+            }
+        }
+    })
+    .await
+    .expect("the popup sends an update");
+    assert_eq!(metadata.info.opener.as_ref(), Some(&opener), "{metadata:?}");
+    assert!(
+        context
+            .list_tabs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(t, _)| *t == popup),
+        "the popup is listed"
+    );
+    println!("a_popup_that_loads_nothing_is_announced passed");
+}
+
+/// Polls the context's tabs until `done` accepts them or 10 s passed.
+async fn tabs_until(
+    context: &impl Context,
+    done: impl Fn(&[(clast_browser_engine::TabId, clast_browser_engine::TabInfo)]) -> bool,
+) -> Vec<(clast_browser_engine::TabId, clast_browser_engine::TabInfo)> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let tabs = context.list_tabs().await.unwrap();
+        if done(&tabs) || std::time::Instant::now() >= deadline {
+            return tabs;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #534: a `target="_blank"` link a click follows opens a listed tab that
+/// names its opener, with `noopener` too.
+async fn a_blank_link_opens_a_listed_tab_that_names_its_opener(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let opener = context
+        .open_tab(Some(&fixture_url("popup-link.html")))
+        .await
+        .unwrap();
+    let page = context.snapshot(&opener).await.unwrap();
+    for (link, url, count) in [
+        ("Open in a new tab", "popup-target.html", 2),
+        ("Open without opener", "popup-target.html?noopener", 3),
+    ] {
+        let line = page.text.lines().find(|l| l.contains(link)).unwrap();
+        context.click(&opener, ref_of(line)).await.unwrap();
+        let tabs = tabs_until(&context, |tabs| {
+            tabs.iter().any(|(_, info)| info.url.ends_with(url))
+        })
+        .await;
+        assert_eq!(tabs.len(), count, "{link}: {tabs:?}");
+        let (popup, info) = tabs.iter().find(|(_, i)| i.url.ends_with(url)).unwrap();
+        assert_eq!(info.opener.as_ref(), Some(&opener), "{link}: {info:?}");
+        assert_eq!(tabs[0].1.opener, None, "{tabs:?}");
+        let snapshot = context.snapshot(popup).await.unwrap();
+        assert!(snapshot.text.contains("Inside popup"), "{snapshot:?}");
+    }
+    println!("a_blank_link_opens_a_listed_tab_that_names_its_opener passed");
+}
+
+/// #534: a page opens no tab without a click, and one click opens one.
+async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let opener = context
+        .open_tab(Some(&fixture_url("popup-on-load.html")))
+        .await
+        .unwrap();
+    let page = context.snapshot(&opener).await.unwrap();
+    let line = page.text.lines().find(|l| l.contains("Open two")).unwrap();
+    context.click(&opener, ref_of(line)).await.unwrap();
+    let tabs = tabs_until(&context, |tabs| {
+        tabs.iter().any(|(_, info)| info.url.ends_with("?one"))
+    })
+    .await;
+    assert!(
+        tabs.iter().any(|(_, i)| i.url.ends_with("?one")),
+        "{tabs:?}"
+    );
+    // The second open and the one on load would have come by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let urls: Vec<_> = context
+        .list_tabs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, info)| info.url.rsplit('/').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+    println!("a_page_opens_one_tab_per_click_and_none_on_load passed");
 }
 
 /// Fails when a macOS update drops or changes a WebKit switch;

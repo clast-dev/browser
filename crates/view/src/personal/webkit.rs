@@ -22,6 +22,8 @@ impl PrivatePage {
         let engine = WebKitEngine::new(mtm);
         async move {
             let context = Arc::new(engine.create_context().await?);
+            // One page and no tab strip: a page's new window has no place.
+            context.refuse_popups();
             let tab = context.open_tab(None).await?;
             // This personal view has no dialog sheet. Refuse prompts so the
             // renderer never waits indefinitely for an answer.

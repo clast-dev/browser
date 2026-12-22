@@ -1816,9 +1816,9 @@ requests. Events come in order, from the subscribe on:
   `target="_blank"` link or `window.open`) comes this way too, though its
   first page may have started loading already, so that page's navigation
   events can be missing. In Chromium, `list_tabs` names the tab that opened
-  it in `opener`; other engines leave `opener` out for now. In Chromium a page
-  opens a tab only from a click or key press, one per input; others are
-  closed unlisted.
+  it in `opener`; other engines leave `opener` out for now. In Chromium and
+  WebKit a page opens a tab only from a click or key press, one per input;
+  others are closed unlisted (Chromium) or never open (WebKit).
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either

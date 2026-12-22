@@ -39,7 +39,11 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn new(tab: TabId, sender: broadcast::WeakSender<(TabId, TabMetadata)>) -> Self {
+    pub(super) fn new(
+        tab: TabId,
+        opener: Option<TabId>,
+        sender: broadcast::WeakSender<(TabId, TabMetadata)>,
+    ) -> Self {
         Self {
             tab,
             current: RefCell::new(TabMetadata {
@@ -50,7 +54,7 @@ impl Metadata {
                     revision: 0,
                     can_go_back: false,
                     can_go_forward: false,
-                    opener: None,
+                    opener,
                 },
                 load: LoadStatus {
                     id: 0,
@@ -85,7 +89,7 @@ impl Metadata {
                 revision,
                 can_go_back: view.canGoBack(),
                 can_go_forward: view.canGoForward(),
-                opener: None,
+                opener: self.current.borrow().info.opener.clone(),
             }
         };
         let changed = {
@@ -122,6 +126,12 @@ impl Metadata {
         if self.current.borrow().load.phase == LoadPhase::Running {
             self.publish(|current| current.load.phase = phase);
         }
+    }
+
+    /// Sends the tab's metadata as it is, for a tab a page opened: it may
+    /// never load a document (`javascript:` URLs) to send any.
+    pub(super) fn announce(&self) {
+        self.publish(|_| {});
     }
 
     fn publish(&self, change: impl FnOnce(&mut TabMetadata)) {

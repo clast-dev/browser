@@ -13,12 +13,12 @@ use clast_browser_engine::{
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSDragOperation, NSEvent, NSImage, NSPasteboard, NSView, NSWindow};
 use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
-    WKMediaCaptureState, WKMediaPlaybackState, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore,
+    WKMediaCaptureState, WKMediaPlaybackState, WKUserContentController, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -55,6 +55,8 @@ struct NativeContext {
     logins: broadcast::Sender<(TabId, LoginEvent)>,
     /// Each tab's open dialog, shared with the context's async handle.
     dialogs: Dialogs,
+    /// Whether a window a page opens becomes a tab, shared with that handle.
+    popups: Arc<AtomicBool>,
 }
 
 /// Each tab's open dialog, readable off the AppKit thread.
@@ -180,13 +182,38 @@ define_class!(
 );
 
 impl Tab {
-    fn new(mtm: MainThreadMarker, id: TabId, context: &NativeContext) -> Self {
+    /// A tab in `context`, numbered `context_id`. A popup's view must be
+    /// made from the configuration WebKit gave for it (`popup`), which
+    /// already has the store; it gets its own scripts and handlers.
+    fn new(
+        mtm: MainThreadMarker,
+        id: TabId,
+        context_id: u64,
+        context: &NativeContext,
+        popup: Option<(&WKWebViewConfiguration, TabId)>,
+    ) -> Self {
         let frame = NSRect::new(NSPoint::ZERO, context.page_size.get());
+        let (base, opener) = popup.unzip();
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
         let (view, delegate, console, passwords) = unsafe {
-            let config = WKWebViewConfiguration::new(mtm);
-            config.setWebsiteDataStore(&context.store);
+            let config = match base {
+                Some(base) => {
+                    // The opener's scripts would name the opener's tab.
+                    base.setUserContentController(&WKUserContentController::new(mtm));
+                    base.retain()
+                }
+                None => {
+                    let config = WKWebViewConfiguration::new(mtm);
+                    config.setWebsiteDataStore(&context.store);
+                    config
+                }
+            };
+            // WebKit on macOS lets a page open windows without a click
+            // unless asked; with this its popup blocker decides.
+            config
+                .preferences()
+                .setJavaScriptCanOpenWindowsAutomatically(false);
             crate::keys::install(&config);
             crate::pointer::install(&config);
             let missing = crate::unthrottle::configure(&config);
@@ -194,7 +221,7 @@ impl Tab {
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
             let console = ConsoleHandler::install(&config);
             let passwords = PasswordHandler::install(&config);
-            let metadata = Metadata::new(id.clone(), context.metadata.downgrade());
+            let metadata = Metadata::new(id.clone(), opener, context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let view: Retained<PageView> =
                 msg_send![PageView::alloc(mtm), initWithFrame: frame, configuration: &*config];
@@ -205,7 +232,7 @@ impl Tab {
             (view, delegate, console, passwords)
         };
         let network = NetworkDelegate::install(mtm, &view, delegate.revision_cell());
-        let dialogs = DialogDelegate::new(mtm, id.clone(), context.events.downgrade());
+        let dialogs = DialogDelegate::new(mtm, context_id, id.clone(), context.events.downgrade());
         // SAFETY: the view and its weak UI delegate, retained by this tab,
         // stay on the AppKit thread.
         unsafe { view.setUIDelegate(Some(ProtocolObject::from_ref(&*dialogs))) };
@@ -525,6 +552,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
         let (metadata, _) = broadcast::channel(EVENT_BUFFER);
         let (logins, _) = broadcast::channel(EVENT_BUFFER);
         let dialogs = Dialogs::default();
+        let popups = Arc::new(AtomicBool::new(true));
         let context = NativeContext {
             store,
             next_tab: Cell::new(0),
@@ -534,6 +562,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             metadata: metadata.clone(),
             logins: logins.clone(),
             dialogs: dialogs.clone(),
+            popups: popups.clone(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
         // A dropped reply owns this handle and so also cleans up the native context.
@@ -546,6 +575,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             saved: OnceLock::new(),
             bindings: Mutex::default(),
             input_needs_window: Default::default(),
+            popups,
         }));
     })
     .await
@@ -652,7 +682,7 @@ pub(super) async fn open_tab(id: u64, url: &str) -> Result<TabId> {
             return;
         };
         let tab_id = TabId(format!("t{number}"));
-        let tab = Tab::new(mtm, tab_id.clone(), context);
+        let tab = Tab::new(mtm, tab_id.clone(), id, context, None);
         let published = tab.published.clone();
         let shown = tab.dialogs.shown();
         context.tabs.borrow_mut().push(Rc::new(tab));
@@ -680,6 +710,34 @@ pub(super) async fn open_tab(id: u64, url: &str) -> Result<TabId> {
     }
     opening.published.store(true, Ordering::Relaxed);
     Ok(opening.id.take().unwrap())
+}
+
+/// Makes a listed tab of the window tab `opener` of context `id` opens, from
+/// the configuration WebKit gave for it; WebKit then loads the page there.
+/// `None` refuses the window.
+pub(crate) fn open_popup(
+    mtm: MainThreadMarker,
+    id: u64,
+    opener: &TabId,
+    config: &WKWebViewConfiguration,
+) -> Option<Retained<WKWebView>> {
+    let context = context(id, mtm)
+        .ok()
+        .filter(|context| context.popups.load(Ordering::Relaxed))?;
+    let number = next_id(&context.next_tab)?;
+    let tab = Tab::new(
+        mtm,
+        TabId(format!("t{number}")),
+        id,
+        &context,
+        Some((config, opener.clone())),
+    );
+    tab.published.store(true, Ordering::Relaxed);
+    let view = tab.view.clone();
+    let delegate = tab.delegate.clone();
+    context.tabs.borrow_mut().push(Rc::new(tab));
+    delegate.announce();
+    Some(view)
 }
 
 pub(super) async fn list_tabs(id: u64) -> Result<Vec<(TabId, TabInfo)>> {
