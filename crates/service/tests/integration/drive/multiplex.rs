@@ -1,3 +1,5 @@
+mod sdk;
+
 use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_PNG};
