@@ -72,6 +72,16 @@ fn fixture() -> String {
 }
 
 #[tokio::test]
+async fn chromium_workspace_reports_its_declared_capabilities() {
+    let mut service = Service::start().await;
+    let reply = service.client.workspace_capabilities().await.unwrap();
+    assert_eq!(
+        reply.capabilities,
+        clast_browser_engine_chromium::CAPABILITIES
+    );
+}
+
+#[tokio::test]
 async fn an_element_shows_its_html_and_selectors_a_workflow_takes() {
     let mut service = Service::start().await;
     let c = &mut service.client;

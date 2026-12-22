@@ -147,6 +147,73 @@ fn navigate(tab: &str, url: &str) -> Op {
     }
 }
 
+async fn unknown_operation_preserves_connection(protocol: u32) {
+    timeout(WAIT, async {
+        let env = start().await;
+        let mut socket = BufReader::new(Stream::connect(&env.socket).await.unwrap());
+        let requests = [
+            serde_json::json!({"type": "hello", "protocol": protocol, "token": env.token}),
+            serde_json::json!({"type": "request", "id": 41, "op": {"op": "future_operation"}}),
+            serde_json::json!({"type": "request", "id": 42, "op": {"op": "list_tabs"}}),
+        ];
+        let mut replies = Vec::new();
+        for request in requests {
+            socket
+                .get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            assert_ne!(
+                socket.read_line(&mut line).await.unwrap(),
+                0,
+                "unexpected EOF"
+            );
+            replies.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+        assert_eq!(replies[0]["type"], "welcome");
+        if protocol == PROTOCOL_VERSION {
+            assert_eq!(replies[0]["protocol"], protocol);
+        }
+        assert_eq!(replies[1]["type"], "response");
+        assert_eq!(replies[1]["id"], 41);
+        assert_eq!(replies[1]["result"]["err"]["code"], "bad_request");
+        assert_eq!(
+            replies[1]["result"]["err"]["message"],
+            "unknown or malformed operation"
+        );
+        assert_eq!(replies[2]["id"], 42);
+        assert_eq!(replies[2]["result"]["ok"]["kind"], "tabs");
+
+        socket
+            .get_mut()
+            .write_all(b"{\"type\":\"request\",\"op\":{\"op\":\"list_tabs\"}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        if protocol == clast_browser_protocol::PROTOCOL_VERSION {
+            socket.read_line(&mut line).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["type"], "rejected");
+            assert_eq!(reply["error"]["code"], "bad_request");
+            line.clear();
+        }
+        assert_eq!(socket.read_line(&mut line).await.unwrap(), 0);
+    })
+    .await
+    .expect("request timed out");
+}
+
+#[tokio::test]
+async fn v3_unknown_operation_preserves_connection() {
+    unknown_operation_preserves_connection(clast_browser_protocol::PROTOCOL_VERSION).await;
+}
+
+#[tokio::test]
+async fn v4_unknown_operation_preserves_connection() {
+    unknown_operation_preserves_connection(PROTOCOL_VERSION).await;
+}
+
 async fn claims(wire: &mut Wire, id: u64, holder: &str) {
     wire.request(
         id,

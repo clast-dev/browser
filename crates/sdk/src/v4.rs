@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use super::{
     Area, CloseReason, Error, ErrorBody, ErrorCode, Event, NoteClaims, Notice, Op, ProfileHost,
     Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Watch, WatchFrame,
-    reply_result, unexpected,
+    WorkspaceCapabilities, reply_result, unexpected,
 };
 
 #[cfg(test)]
@@ -144,6 +144,28 @@ impl MultiplexClient {
         }
         let (_call, reply) = self.submit(op, action, None)?;
         self.response(reply).await
+    }
+
+    /// Ask which capabilities the caller's workspace supports.
+    pub async fn workspace_capabilities(&self) -> Result<WorkspaceCapabilities> {
+        self.request_capabilities(None).await
+    }
+
+    /// Ask which capabilities a named session supports. Owner only.
+    pub async fn session_capabilities(&self, session: &str) -> Result<WorkspaceCapabilities> {
+        self.request_capabilities(Some(session.to_owned())).await
+    }
+
+    async fn request_capabilities(&self, session: Option<String>) -> Result<WorkspaceCapabilities> {
+        match self
+            .request(Op::WorkspaceCapabilities { session })
+            .await?
+            .result?
+            .into_reply()
+        {
+            Reply::WorkspaceCapabilities(caps) => Ok(caps),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Capture the viewport, full page or an element as raw PNG bytes.

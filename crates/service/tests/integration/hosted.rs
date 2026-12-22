@@ -1122,14 +1122,30 @@ async fn a_hosted_snapshot_scopes_to_a_root_after_a_host_change() {
 
 #[tokio::test]
 async fn a_hosted_root_is_unsupported_without_the_host_capability() {
+    use clast_browser_sdk::Capability;
+
     let env = start().await;
     let token = env.hosted_workspace().await;
     let host_token = env.host_token(&token);
+    let mut client = env.client(&token).await;
+    assert_eq!(
+        client.workspace_capabilities().await.unwrap_err().code(),
+        Some(ErrorCode::HostUnavailable)
+    );
     let (_calls, _host) =
         Host::connect(&env.socket, &host_token, "old host", &["open", "snapshot"])
             .await
             .unwrap();
-    let mut client = env.client(&token).await;
+    assert_eq!(
+        client.workspace_capabilities().await.unwrap().capabilities,
+        [
+            Capability::Open,
+            Capability::Snapshot,
+            Capability::Events,
+            Capability::Budget,
+            Capability::Takeover
+        ]
+    );
     let scope = SnapshotScope {
         root: Some(Target::Ref("e1".into())),
         ..Default::default()

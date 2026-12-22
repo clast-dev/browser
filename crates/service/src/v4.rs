@@ -66,12 +66,16 @@ impl<E: Engine> Service<E> {
                 loop {
                     tokio::select! {
                         message = read(&mut reader, &mut line) => match message? {
-                            Some(ClientMessage::Request { id, action, op }) => connection.request(id, action, op)?,
-                            Some(ClientMessage::Cancel { id }) => {
+                            Some(Ok(ClientMessage::Request { id, action, op })) => connection.request(id, action, Ok(op))?,
+                            Some(Ok(ClientMessage::Cancel { id })) => {
                                 if let Some(active) = connection.active.get(&id) {
                                     active.abort.abort();
                                 }
                             }
+                            Some(Err(MalformedMessage { request_id: Some(id), .. })) => {
+                                connection.request(id, None, Err(malformed_operation()))?;
+                            }
+                            Some(Err(e)) => return Err(io::Error::other(e.message)),
                             None => return Ok(()),
                         },
                         Some((id, done)) = connection.jobs.next() => connection.finished(id, done?)?,
@@ -87,7 +91,7 @@ impl<E: Engine> Service<E> {
 async fn read(
     reader: &mut BufReader<ReadHalf>,
     line: &mut Vec<u8>,
-) -> io::Result<Option<ClientMessage>> {
+) -> io::Result<Option<Result<ClientMessage, MalformedMessage>>> {
     // read_until retains a partial line when select polls a completed job first.
     let remaining = MAX_LINE - line.len() as u64;
     (&mut *reader)
@@ -103,7 +107,7 @@ async fn read(
             "incomplete or oversized request",
         ));
     }
-    let message = serde_json::from_slice(line).map_err(io::Error::other)?;
+    let message = decode_message(line);
     line.clear();
     Ok(Some(message))
 }
@@ -167,13 +171,22 @@ impl<'a, E: Engine> Connection<'a, E> {
             < MAX_STREAMS
     }
 
-    fn request(&mut self, id: u64, action: Option<String>, mut op: Op) -> io::Result<()> {
+    fn request(
+        &mut self,
+        id: u64,
+        action: Option<String>,
+        op: Result<Op, ErrorBody>,
+    ) -> io::Result<()> {
         if self.active.contains_key(&id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request id already active",
             ));
         }
+        let mut op = match op {
+            Ok(op) => op,
+            Err(e) => return self.refuse(id, e),
+        };
         if self
             .active
             .values()

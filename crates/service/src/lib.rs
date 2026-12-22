@@ -49,7 +49,7 @@ use clast_browser_protocol::{
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
 };
-use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer};
+use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer, WorkspaceCapabilities};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
@@ -2020,7 +2020,12 @@ impl<E: Engine> Service<E> {
                         let e = "a note_claims connection takes only requests";
                         return reject(write, ErrorCode::BadRequest, e).await;
                     }
-                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                    Err(e) => {
+                        if reply_malformed_request(write, e).await? {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                 };
                 agent_called(grant);
                 let tab = match &op {
@@ -2214,7 +2219,7 @@ impl<E: Engine> Service<E> {
                 )
                 .await;
             }
-            Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+            Some(Err(e)) => return reject(&mut write, ErrorCode::BadRequest, e.message).await,
             None => return Ok(()),
         };
         // A grant revoked between the lookup and here has no watch left.
@@ -2494,7 +2499,12 @@ impl<E: Engine> Service<E> {
                     let e = "host replies and events belong on a host connection";
                     return reject(&mut write, ErrorCode::BadRequest, e).await;
                 }
-                Err(e) => return reject(&mut write, ErrorCode::BadRequest, e).await,
+                Err(e) => {
+                    if reply_malformed_request(&mut write, e).await? {
+                        continue;
+                    }
+                    return Ok(());
+                }
             };
             agent_called(grant);
             // With an action id these fall through to its refusal below.
@@ -2972,6 +2982,18 @@ impl<E: Engine> Service<E> {
                 };
                 return (reply, None);
             }
+            (
+                Grant::Owner,
+                Op::WorkspaceCapabilities {
+                    session: Some(session),
+                },
+            ) => {
+                let reply = self
+                    .find_session(&session)
+                    .await
+                    .and_then(|entry| self.workspace_capabilities(&entry));
+                return (reply, None);
+            }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
@@ -3158,6 +3180,7 @@ impl<E: Engine> Service<E> {
                 Grant::Workspace(..),
                 Op::ListSessions
                 | Op::ListSessionTabs { .. }
+                | Op::WorkspaceCapabilities { session: Some(_) }
                 | Op::EndSession { .. }
                 | Op::CancelEnd { .. }
                 | Op::ReviveSession { .. }
@@ -3190,6 +3213,9 @@ impl<E: Engine> Service<E> {
             // close; they run nothing more.
             (Grant::Workspace(w, _), _) if w.session.is_closed() => {
                 return (Err(err(ErrorCode::Unauthorized, "invalid token")), None);
+            }
+            (Grant::Workspace(w, _), Op::WorkspaceCapabilities { session: None }) => {
+                return (self.workspace_capabilities(w), None);
             }
             (Grant::Workspace(_, Access::Host), Op::ListDevServers) => {
                 // The service listens only on a Unix socket. Leave out any
@@ -3858,6 +3884,7 @@ impl<E: Engine> Service<E> {
             | Op::Stats
             | Op::ListSessions
             | Op::ListSessionTabs { .. }
+            | Op::WorkspaceCapabilities { .. }
             | Op::Watch { .. }
             | Op::WatchClip { .. }
             | Op::AttachProfile
@@ -5557,13 +5584,32 @@ impl<E: Engine> Service<E> {
     /// host can have, so its calls answer `host_unavailable` rather than
     /// `unsupported`.
     fn caps(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Cow<'static, [Capability]> {
+        self.declared_capabilities(ws)
+            .unwrap_or(Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES))
+    }
+
+    fn declared_capabilities(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+    ) -> Option<Cow<'static, [Capability]>> {
         match &ws.hosted {
-            None => Cow::Borrowed(self.capabilities),
-            Some(h) => h.capabilities().map_or(
-                Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES),
-                Cow::Owned,
-            ),
+            None => Some(Cow::Borrowed(self.capabilities)),
+            Some(h) => h.capabilities().map(Cow::Owned),
         }
+    }
+
+    fn workspace_capabilities(
+        &self,
+        ws: &WorkspaceEntry<Ctx<E::Context>>,
+    ) -> Result<Reply, ErrorBody> {
+        self.declared_capabilities(ws)
+            .map(|caps| Reply::WorkspaceCapabilities(WorkspaceCapabilities::new(caps.into_owned())))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::HostUnavailable,
+                    "workspace has no connected host",
+                )
+            })
     }
 
     /// How long a host gets to answer a call, and how long one that missed
@@ -6637,7 +6683,12 @@ impl<E: Engine> Service<E> {
                         let e = "a profile host connection takes only requests, with no action id";
                         return reject(write, ErrorCode::BadRequest, e).await;
                     }
-                    Err(e) => return reject(write, ErrorCode::BadRequest, e).await,
+                    Err(e) => {
+                        if reply_malformed_request(write, e).await? {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                 };
                 let result = self.profile_answer(op);
                 let reply = ServerMessage::Response {
@@ -7417,7 +7468,7 @@ async fn read_message(
     reader: &mut BufReader<ReadHalf>,
     ahead: &mut Vec<u8>,
     max: u64,
-) -> std::io::Result<Option<Result<ClientMessage, String>>> {
+) -> std::io::Result<Option<Result<ClientMessage, MalformedMessage>>> {
     let mut line = std::mem::take(ahead);
     match line.iter().position(|&b| b == b'\n') {
         Some(end) => *ahead = line.split_off(end + 1),
@@ -7433,11 +7484,69 @@ async fn read_message(
         return Ok(None);
     }
     if !line.ends_with(b"\n") && line.len() as u64 >= max {
-        return Ok(Some(Err(format!("message longer than {max} bytes"))));
+        return Ok(Some(Err(MalformedMessage {
+            request_id: None,
+            message: format!("message longer than {max} bytes"),
+        })));
     }
-    Ok(Some(
-        serde_json::from_slice(&line).map_err(|e| format!("malformed message: {e}")),
-    ))
+    Ok(Some(decode_message(&line)))
+}
+
+struct MalformedMessage {
+    request_id: Option<u64>,
+    message: String,
+}
+
+fn decode_message<M: serde::de::DeserializeOwned>(line: &[u8]) -> Result<M, MalformedMessage> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Envelope {
+        Request {
+            id: u64,
+            #[serde(rename = "action")]
+            _action: Option<String>,
+            #[serde(rename = "op")]
+            _op: serde::de::IgnoredAny,
+        },
+    }
+
+    serde_json::from_slice(line).map_err(|error| {
+        let request_id = match serde_json::from_slice(line) {
+            Ok(Envelope::Request { id, .. }) => Some(id),
+            Err(_) => None,
+        };
+        MalformedMessage {
+            request_id,
+            message: format!("malformed message: {error}"),
+        }
+    })
+}
+
+fn malformed_operation() -> ErrorBody {
+    err(ErrorCode::BadRequest, "unknown or malformed operation")
+}
+
+/// Returns whether the request could be answered without closing the socket.
+async fn reply_malformed_request(
+    write: &mut WriteHalf,
+    malformed: MalformedMessage,
+) -> std::io::Result<bool> {
+    let Some(id) = malformed.request_id else {
+        reject(write, ErrorCode::BadRequest, malformed.message).await?;
+        return Ok(false);
+    };
+    send(
+        write,
+        &ServerMessage::Response {
+            id,
+            result: Outcome::Err(malformed_operation()),
+            identity: None,
+            notice: None,
+            close_reason: None,
+        },
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The first line of `buf`, taken out of it, if it holds a whole one.
@@ -8753,6 +8862,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
@@ -8860,6 +8970,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
         | Op::JournalList
@@ -8944,6 +9055,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Stats
         | Op::ListSessions
         | Op::ListSessionTabs { .. }
+        | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile

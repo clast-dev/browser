@@ -2554,8 +2554,9 @@ the in-memory fake engine; `crates/service/tests/integration/hosted.rs` does the
 hosted workspaces, with the fake engine behind an `sdk::host` connection. `crates/service/tests/acceptance.rs` starts the real
 service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
-`sdk → protocol ← service → engine ← engine-chromium` (and `engine-hosted`). CI runs format, lint
-and these tests on Linux for every pull request.
+`sdk → protocol ← engine ← engine-chromium`, with the service depending on
+both `engine` and `protocol`. The engine uses the protocol's `Capability`
+type. CI runs format, lint and these tests on Linux for every pull request.
 
 ## Licences and advisories
 
