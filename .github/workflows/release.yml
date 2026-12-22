@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'nightly: prerelease from the newest green main (keeps 14 builds). alpha: prerelease v<version>-alpha.<n>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
+        description: 'nightly: prerelease from the newest green main; every nightly is kept. alpha: prerelease v<version>-alpha.<n>. release: Developer ID signed and notarized v<version> (needs the Apple secrets).'
         type: choice
         options: [nightly, alpha, release]
         default: nightly
@@ -60,6 +60,8 @@ jobs:
 
       - name: Version, tag and checks
         id: plan
+        # With pipefail, so a failed release lookup stops the run.
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel || 'nightly' }}
@@ -82,10 +84,11 @@ jobs:
               short=$(git rev-parse --short HEAD)
               # Skip only a complete nightly of this commit: a failed publish
               # can leave a draft or a tag alone, which this run replaces.
-              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[]
+              # Every page, since nightlies are never deleted: one number per page.
+              assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[]
                 | select(.draft | not)
                 | select(.tag_name | startswith(\"v$version-nightly.\") and endswith(\".$short\"))
-                | .assets | length] | max // 0")
+                | .assets | length] | max // 0" | sort -n | tail -1)
               if [ "$assets" -eq 3 ]; then
                 echo "skip=true" >> "$GITHUB_OUTPUT"
                 echo "$sha already has a nightly; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
@@ -339,7 +342,7 @@ jobs:
           cd ..
           {
             if [ "$CHANNEL" = nightly ]; then
-              echo "**Nightly build of $SHA**, the newest \`main\` commit whose CI passed. The 14 newest nightlies are kept. Nightlies may break at any time."
+              echo "**Nightly build of $SHA**, the newest \`main\` commit whose CI passed. Every nightly is kept. Nightlies may break at any time."
               echo
             fi
             if [ "$CHANNEL" != release ]; then
@@ -395,38 +398,3 @@ jobs:
           fi
           url=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url --jq .url)
           echo "Release: $url" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Prune older nightlies
-        if: (inputs.channel || 'nightly') == 'nightly' && !inputs.draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          # Match the updater's date and version order. Break ties by publication
-          # time, then by tag if two releases were published in the same second.
-          older=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | {tag_name, draft, published_at}' |
-            jq -sr --arg current "$TAG" '
-              14 as $keep
-              | [ .[]
-                  | select(.draft == false)
-                  | .tag_name as $tag
-                  | .published_at as $published
-                  | $tag
-                  | capture("^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)-nightly\\.(?<date>[0-9]{8})\\.[0-9a-fA-F]+$")
-                  | {tag: $tag, date, version: (.version | split(".") | map(tonumber)), published: $published}
-                ]
-              | sort_by(.date, .version, .published, .tag)
-              | reverse
-              | map(.tag)
-              | if (.[0:$keep] | index($current)) == null then
-                  error("Published nightly \($current) is missing from the \($keep) newest nightlies")
-                else .[$keep:][] end
-            ')
-          if [ -n "$older" ]; then
-            while IFS= read -r tag; do
-              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
-              echo "Deleted the older nightly $tag." >> "$GITHUB_STEP_SUMMARY"
-            done <<< "$older"
-          fi

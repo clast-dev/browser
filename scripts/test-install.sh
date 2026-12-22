@@ -11,7 +11,13 @@ mkdir -p "$assets" "$HOME/.local/bin"
 cat > curl <<'EOF'
 #!/bin/bash
 url=${!#}
-[[ $url != https://api.github.com/* ]] || exec cat "$assets/releases.json"
+if [[ $url == https://api.github.com/* ]]; then
+  # The release list, a page per file; past the last, an empty page.
+  page="$assets/releases-${url##*page=}.json"
+  if [[ -e $page ]]; then exec cat "$page"; fi
+  echo '[]'
+  exit
+fi
 cp "$assets/${url##*/}" "$PWD/${url##*/}"
 EOF
 chmod +x curl
@@ -86,7 +92,25 @@ package=("$PWD"/*.tgz)
 test -s project/node_modules/clast-browser/THIRD-PARTY-NOTICES.md
 
 # Piped without a tag: an alpha before any nightly, a release before any alpha.
-list() { printf '[{"tag_name": "%s"}]\n' "$@" > "$assets/releases.json"; }
+list() { rm -f "$assets"/releases-*.json; page 1 "$@"; }
+page() {
+  local n=$1; shift
+  printf '{"tag_name": "%s"}\n' "$@" | paste -sd, - | sed 's/.*/[&]/' > "$assets/releases-$n.json"
+}
+# Behind more than a page of newer nightlies, a release and else an alpha
+# are still found.
+nightlies() { for i in $(seq "$1" "$2"); do printf 'v0.3.0-nightly.20270101.%07x\n' "$i"; done; }
+make_release 0.1.9-alpha.3 +abc1234
+mapfile -t newer < <(nightlies 1 100)
+list "${newer[@]}"
+mapfile -t newer < <(nightlies 101 140)
+page 2 "${newer[@]}" v0.1.9-alpha.3 v0.1.0-nightly.20261219.def1234
+bash < "$installer"
+[[ $("$link" --version) == 0.1.9-alpha.3+abc1234 ]]
+make_release 0.1.9 +abc1234
+page 2 "${newer[@]}" v0.1.9 v0.1.9-alpha.3
+bash < "$installer"
+[[ $("$link" --version) == 0.1.9+abc1234 ]]
 list v0.1.0-preview.abc1234
 if bash < "$installer"; then echo "installed a preview" >&2; exit 1; fi
 make_release 0.2.0-alpha.2 +abc1234
