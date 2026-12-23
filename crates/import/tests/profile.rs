@@ -173,8 +173,9 @@ fn an_exclusive_lock_is_reported_within_seconds() {
         "{e}"
     );
     // 50 sleeps of 20 ms, which a hosted Mac stretches to over 5 s.
+    let limit = if cfg!(target_os = "macos") { 15 } else { 3 };
     assert!(
-        started.elapsed() < Duration::from_secs(15),
+        started.elapsed() < Duration::from_secs(limit),
         "{:?}",
         started.elapsed()
     );

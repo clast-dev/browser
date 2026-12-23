@@ -563,7 +563,7 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
-        // CI's `macos` job runs it. No job runs a pull request's window tests.
+        // CI's `macos` job runs it, and does not stand in for `window`.
         let place = |plan: &Plan| {
             checks(plan, host(LINUX.0, LINUX.1))
                 .into_iter()

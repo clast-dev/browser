@@ -237,7 +237,6 @@ jobs:
             target
             .browser-cache
           key: window-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
-          restore-keys: window-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Lint
         run: |
