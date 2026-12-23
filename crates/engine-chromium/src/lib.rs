@@ -5415,17 +5415,25 @@ impl Context for ChromiumContext {
         let revision = tab.revision.get();
         let element = self.element(&tab, r).await?;
         let group = "clast-visible";
-        let seen = async {
-            let object = self.isolated_element(&tab, r, &element, group).await?;
-            self.on_isolated(&tab, &object, VISIBLE_CHECK, json!([]))
-                .await
+        let mut visible = Ok(true);
+        // A document cannot tell that the frame around it is hidden.
+        for part in element.outwards() {
+            let seen = async {
+                let object = self.isolated_element(&tab, r, part, group).await?;
+                self.on_isolated(&tab, &object, VISIBLE_CHECK, json!([]))
+                    .await
+            }
+            .await;
+            self.release(&tab, part, group).await;
+            visible = seen.map(|seen| seen == "visible");
+            if !matches!(visible, Ok(true)) {
+                break;
+            }
         }
-        .await;
-        self.release(&tab, &element, group).await;
         if self.moved(&tab, revision, &element).await? {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
-        Ok(seen? == "visible")
+        visible
     }
 
     async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
