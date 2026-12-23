@@ -504,6 +504,12 @@ async fn a_popup_a_page_opens_is_a_tab_of_its_context_only() {
     .expect("the popup is listed");
     let page = a.snapshot(&popup).await.unwrap();
     assert!(page.text.contains("Inside popup"), "{}", page.text);
+    assert_eq!(a.opener(&popup), Some(opener.clone()));
+    assert_eq!(
+        a.tab_info(&popup).await.unwrap().opener,
+        Some(opener.clone())
+    );
+    assert_eq!(a.tab_info(&opener).await.unwrap().opener, None);
     assert!(b.list_tabs().await.unwrap().is_empty());
 
     // Listed once: a second list does not make another tab of it.

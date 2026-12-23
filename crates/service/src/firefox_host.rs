@@ -585,26 +585,9 @@ impl Session {
             .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
-            self.tabs.remove(&name);
-            self.sender.event(&name, HostEvent::Closed).await?;
+            self.close(&name).await?;
         }
-        for page in listed {
-            if self.tabs.values().any(|tab| tab.page == page) {
-                continue;
-            }
-            self.popups += 1;
-            let name = format!("p{}", self.popups);
-            let tab = Tab {
-                page,
-                seen: None,
-                refreshes: REFRESHES,
-                told: Told::default(),
-            };
-            self.tabs.insert(name.clone(), tab);
-            self.sender
-                .event(&name, HostEvent::Opened { opener: None })
-                .await?;
-        }
+        self.announce_popups().await?;
         // A new tab is read as it loads, each time within its own bound: a
         // page that does not answer is left alone, and costs the others
         // nothing.
@@ -616,6 +599,48 @@ impl Session {
             .collect();
         for name in loading {
             self.refresh(&name, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Tells the service a tab is gone. Popups not yet announced are
+    /// announced first, while the closing tab still has its name: a page
+    /// that opens a tab and closes at once is that tab's opener.
+    async fn close(&mut self, name: &str) -> clast_browser_sdk::Result<()> {
+        self.announce_popups().await?;
+        if self.tabs.remove(name).is_some() {
+            self.sender.event(name, HostEvent::Closed).await?;
+        }
+        Ok(())
+    }
+
+    /// Announces each tab a page opened that the service has not been told
+    /// of, as `p<n>`, naming its opener when that tab is still known.
+    async fn announce_popups(&mut self) -> clast_browser_sdk::Result<()> {
+        for page in self.context.tab_ids() {
+            if self.tabs.values().any(|tab| tab.page == page) {
+                continue;
+            }
+            // Listed in the order they opened, so an opener that is a popup
+            // itself already has its name.
+            let opener = self.context.opener(&page).and_then(|opener| {
+                self.tabs
+                    .iter()
+                    .find(|(_, tab)| tab.page == opener)
+                    .map(|(name, _)| name.clone())
+            });
+            self.popups += 1;
+            let name = format!("p{}", self.popups);
+            let tab = Tab {
+                page,
+                seen: None,
+                refreshes: REFRESHES,
+                told: Told::default(),
+            };
+            self.tabs.insert(name.clone(), tab);
+            self.sender
+                .event(&name, HostEvent::Opened { opener })
+                .await?;
         }
         Ok(())
     }
@@ -762,8 +787,7 @@ impl Session {
                 revision: info.revision,
             },
             Ok(Err(EngineError::UnknownTab(_))) => {
-                self.tabs.remove(tab);
-                self.sender.event(tab, HostEvent::Closed).await?;
+                self.close(tab).await?;
                 return Ok(None);
             }
             // Without an answer the title waits for a later read; a new

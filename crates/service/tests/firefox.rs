@@ -758,6 +758,10 @@ async fn a_popup_a_page_opens_is_a_tab_the_agent_can_use() {
     .await
     .expect("the popup is listed with its URL");
     assert_eq!(tabs.len(), 2, "{tabs:?}");
+    for tab in &tabs {
+        let expected = (tab.tab == popup).then_some(&opener);
+        assert_eq!(tab.opener.as_ref(), expected, "{tabs:?}");
+    }
     let page = ws.snapshot(&popup).await.unwrap();
     assert!(page.content.text.contains("Inside popup"), "{page:?}");
 
@@ -765,6 +769,93 @@ async fn a_popup_a_page_opens_is_a_tab_the_agent_can_use() {
     let tabs = ws.list_tabs().await.unwrap();
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0].tab, opener);
+}
+
+/// #534: a `target="_blank"` link opens a listed tab that names its opener,
+/// with `noopener` too, as in Chromium and WebKit.
+#[tokio::test]
+async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-link.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    for (link, url, count) in [
+        ("Open in a new tab", "popup-target.html", 2),
+        ("Open without opener", "popup-target.html?noopener", 3),
+    ] {
+        ws.click(&opener, &ref_of(&page.content.text, link))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let tabs = loop {
+            let tabs = ws.list_tabs().await.unwrap();
+            if tabs.iter().any(|t| t.url.ends_with(url)) || Instant::now() >= deadline {
+                break tabs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(tabs.len(), count, "{link}: {tabs:?}");
+        let popup = tabs.iter().find(|t| t.url.ends_with(url)).unwrap();
+        assert_eq!(popup.opener.as_ref(), Some(&opener), "{link}: {popup:?}");
+        assert_eq!(tabs[0].opener, None, "{tabs:?}");
+    }
+}
+
+/// #534: a popup that opens a tab and closes itself in the same click is
+/// still named as that tab's opener.
+#[tokio::test]
+async fn a_popup_that_hands_off_and_closes_is_still_the_opener() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let first = ws
+        .open_tab(Some(&format!("{base}/popup-relay.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&first).await.unwrap();
+    ws.click(&first, &ref_of(&page.content.text, "Open relay"))
+        .await
+        .unwrap();
+    let relay = wait_for_tab(&mut ws, "popup-relay.html?relay").await;
+    assert_eq!(relay.opener.as_ref(), Some(&first), "{relay:?}");
+    let page = ws.snapshot(&relay.tab).await.unwrap();
+    // The relay closes itself as it opens the next tab, so the click's own
+    // reply may report the tab gone.
+    let _ = ws
+        .click(&relay.tab, &ref_of(&page.content.text, "Hand off"))
+        .await;
+    let relayed = wait_for_tab(&mut ws, "popup-target.html?relayed").await;
+    assert_eq!(relayed.opener.as_ref(), Some(&relay.tab), "{relayed:?}");
+    // The relay did close: the opener named is a tab that is gone.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ws
+        .list_tabs()
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.tab == relay.tab)
+    {
+        assert!(Instant::now() < deadline, "the relay closes");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let tabs = ws.list_tabs().await.unwrap();
+    let relayed = tabs.iter().find(|t| t.tab == relayed.tab).unwrap();
+    assert_eq!(relayed.opener.as_ref(), Some(&relay.tab), "{tabs:?}");
+}
+
+/// The listed tab whose URL ends with `url`, within 15 s.
+async fn wait_for_tab(ws: &mut Client, url: &str) -> clast_browser_sdk::TabSummary {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        if let Some(tab) = tabs.into_iter().find(|t| t.url.ends_with(url)) {
+            return tab;
+        }
+        assert!(Instant::now() < deadline, "{url} is listed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A page that hangs its own thread cannot hide a popup it opened: the host
