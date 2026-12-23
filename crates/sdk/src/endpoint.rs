@@ -59,6 +59,28 @@ pub fn unattended_from_env() -> bool {
     std::env::var_os("CLAST_BROWSER_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// The private test workspace `client` reaches runs `engine`, when its
+/// replies say which engine it runs. Its own token is enough: a tab list
+/// answers without starting a browser.
+#[cfg(feature = "browser")]
+async fn check_engine(client: &mut Client, engine: WorkspaceEngine) -> Result<()> {
+    client.list_tabs().await?;
+    let wanted = format!("{engine:?}").to_ascii_lowercase();
+    let runs = client
+        .last_identity()
+        .and_then(|i| i.engine.as_deref())
+        .map(str::to_ascii_lowercase);
+    match runs {
+        Some(runs) if runs != wanted => Err(Error::Service(crate::ErrorBody {
+            code: crate::ErrorCode::BadRequest,
+            message: format!(
+                "CLAST_BROWSER_TOKEN names a private test workspace on {runs}, not {wanted}; drop the engine choice or make a new one with `clast-browser workspace --unattended --engine {wanted}`"
+            ),
+        })),
+        _ => Ok(()),
+    }
+}
+
 /// Resolves an engine flag and the calling process's environment. With
 /// neither set, the service looks up the saved default at workspace creation.
 pub fn workspace_engine_from_env(
@@ -326,9 +348,9 @@ impl Endpoint {
         if let Some(token) = &self.token {
             // Refused by the service unless it is an agent token of a
             // private test workspace, before the connection counts.
-            let client = Client::hello_private(&self.socket, token).await?;
-            if let (Some(engine), crate::Role::Workspace { workspace }) = (engine, client.role()) {
-                self.check_engine(workspace, engine).await?;
+            let mut client = Client::hello_private(&self.socket, token).await?;
+            if let Some(engine) = engine {
+                check_engine(&mut client, engine).await?;
             }
             return Ok(token.clone());
         }
@@ -347,29 +369,7 @@ impl Endpoint {
         made.map_err(crate::private_refusal)
     }
 
-    /// The private test workspace `workspace` runs `engine`, when the
-    /// service says which engine it runs.
-    #[cfg(feature = "browser")]
-    async fn check_engine(&self, workspace: &str, engine: WorkspaceEngine) -> Result<()> {
-        let sessions = self.list_sessions().await?;
-        let wanted = format!("{engine:?}").to_ascii_lowercase();
-        let runs = sessions
-            .iter()
-            .find(|s| s.id == workspace)
-            .and_then(|s| s.engine.as_deref())
-            .map(str::to_ascii_lowercase);
-        match runs {
-            Some(runs) if runs != wanted => Err(Error::Service(crate::ErrorBody {
-                code: crate::ErrorCode::BadRequest,
-                message: format!(
-                    "CLAST_BROWSER_TOKEN names a private test workspace on {runs}, not {wanted}; drop the engine choice or make a new one with `clast-browser workspace --unattended --engine {wanted}`"
-                ),
-            })),
-            _ => Ok(()),
-        }
-    }
-
-    /// The token an app acting for the person uses: the configured host
+    /// The private test workspace `workspace` runs `eng configured host
     /// token, else the configured workspace token, else a new Chromium
     /// workspace's host token (which alone may take tabs over).
     pub async fn person_token(&self) -> Result<String> {

@@ -1977,9 +1977,12 @@ fn unexpected(reply: Reply) -> Error {
 pub(crate) fn private_refusal(e: Error) -> Error {
     let unknown = match &e {
         Error::Rejected(b) | Error::Service(b) => {
+            // A request an older service cannot parse it answers with
+            // exactly "unknown or malformed operation".
             b.code == ErrorCode::BadRequest
                 && (b.message.contains("private_hello")
-                    || b.message.contains("create_private_workspace"))
+                    || b.message.contains("create_private_workspace")
+                    || b.message == "unknown or malformed operation")
         }
         _ => false,
     };
@@ -2426,6 +2429,41 @@ pub fn site_signin_error(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #610: what a service from before private workspaces answers becomes
+    /// a restart hint; a current service's own refusals pass through.
+    #[test]
+    fn an_older_services_refusal_of_private_work_says_to_restart_it() {
+        let body = |code, message: &str| ErrorBody {
+            code,
+            message: message.into(),
+        };
+        let legacy = [
+            Error::Service(body(
+                ErrorCode::BadRequest,
+                "unknown or malformed operation",
+            )),
+            Error::Rejected(body(
+                ErrorCode::BadRequest,
+                "unknown variant `private_hello`, expected one of `hello`, `pair`",
+            )),
+        ];
+        for e in legacy {
+            let mapped = private_refusal(e).to_string();
+            assert!(mapped.contains("restart it with this build"), "{mapped}");
+        }
+        let current = [
+            body(
+                ErrorCode::BadRequest,
+                "a private test workspace is the service's own, never hosted by an app",
+            ),
+            body(ErrorCode::Unsupported, "WebKit workspaces require macOS"),
+        ];
+        for b in current {
+            let mapped = private_refusal(Error::Service(b.clone()));
+            assert_eq!(mapped.code(), Some(b.code));
+        }
+    }
 
     #[test]
     fn workspace_options_preserve_create_workspace_requests() {
