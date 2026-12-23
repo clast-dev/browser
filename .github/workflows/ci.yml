@@ -148,10 +148,14 @@ jobs:
   # The service, CLI and MCP server. The shell and the memory benchmark have no
   # Windows build.
   windows:
-    name: windows
+    name: windows ${{ matrix.copy }}
     if: github.event_name != 'schedule'
     runs-on: windows-2025
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     defaults:
       run:
         shell: pwsh
@@ -200,7 +204,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-window
+          name: windows-window-${{ matrix.copy }}
           path: target/windows-window
           retention-days: 14
 
