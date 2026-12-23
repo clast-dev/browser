@@ -193,9 +193,9 @@ async fn the_journal_hides_a_password_no_call_typed() {
         .await
         .unwrap();
     // A check of the address, written as the page has it.
-    let there = [Step::Assert {
-        that: Condition::Url(format!("//hunter22.localhost:{port}")),
-    }];
+    let there = ["//hunter22.localhost", "hunter22.localhost:"].map(|part| Step::Assert {
+        that: Condition::Url(part.into()),
+    });
     let report = agent.automation().workflow(&tab, there).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     // The journal writes a moment later.
@@ -227,7 +227,12 @@ async fn the_journal_hides_a_password_no_call_typed() {
     let workflow = std::fs::read_to_string(&saved.path).unwrap();
     assert!(workflow.contains("\"copy\""), "{workflow}");
     // The hidden addresses are the replay's to give.
-    assert!(workflow.contains("\"url\": \"{url_"), "{workflow}");
+    let given: std::collections::BTreeSet<_> = saved.variables.iter().collect();
+    assert!(given.len() >= 2, "{saved:?}");
+    for variable in given {
+        let uses = workflow.matches(&format!("{{{variable}}}")).count();
+        assert_eq!(uses, 1, "{variable}: {workflow}");
+    }
     assert!(!workflow.contains("[secret]"), "{workflow}");
     let journal = std::fs::read_dir(service.state.path().join("state/journal"))
         .unwrap()

@@ -939,8 +939,12 @@ fn scrub(
     secrets: Option<&secrets::Redactor>,
     passwords: &[String],
 ) {
+    // One typed as the lowercase form too has a variable for it.
+    let untyped = passwords
+        .iter()
+        .filter(|p| !values.typed(&p.to_ascii_lowercase()));
     let hidden = secrets::Redactor::combined(
-        (secrets.into_iter()).chain(secrets::Redactor::held(passwords.iter()).as_deref()),
+        (secrets.into_iter()).chain(secrets::Redactor::held(untyped).as_deref()),
     )
     .and_then(|all| all.for_host());
     // A host is lowercase, however a value was typed.
@@ -1051,9 +1055,11 @@ fn scrub(
         }
     };
     let address = |url: &mut Option<String>| {
-        input_field(url, false);
+        // Before variables go in: a typed value can be a start of a password.
         if url.as_deref().is_some_and(in_lowercase) {
             *url = Some(SECRET_MARK.to_owned());
+        } else {
+            input_field(url, false);
         }
     };
     input_field(&mut event.action, false);
@@ -1765,6 +1771,32 @@ mod tests {
         let target = parsed.target.unwrap();
         assert!(target.name.is_none());
         assert_eq!(target.css.as_deref(), Some(SECRET_MARK));
+    }
+
+    #[test]
+    fn an_address_hides_a_password_whose_start_was_typed() {
+        let journal = Journal::new(Path::new("/unused"), &[]);
+        for (typed, password, shown) in [
+            // The user name is the start of the password.
+            (["hunter", "Hunter22"], "Hunter22", SECRET_MARK),
+            (["hunter", "other"], "Hunter22", SECRET_MARK),
+            // Typed as the host has it, it is a replay's variable.
+            (["hunter", "hunter22"], "hunter22", "https://{value_2}.test"),
+        ] {
+            let session = Session::default();
+            for value in typed {
+                lock(&session.values).variable(value);
+            }
+            let op = Op::Navigate {
+                tab: "t1".into(),
+                url: "https://hunter22.test/".into(),
+            };
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &op, None, None).unwrap();
+            pending.hide(vec![password.into()]);
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            assert_eq!(event.url.as_deref(), Some(shown), "{typed:?}");
+        }
     }
 
     #[test]

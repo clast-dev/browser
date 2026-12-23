@@ -660,9 +660,10 @@ impl Builder {
     }
 
     /// The `{url_N}` variable standing for a URL recorded as an origin only,
-    /// the same one for the same origin.
+    /// the same one for the same origin. Hidden ones can differ.
     fn origin(&mut self, origin: &str) -> String {
-        let at = self.origins.iter().position(|o| o == origin);
+        let same = |o: &String| o == origin && !origin.contains(SECRET_MARK);
+        let at = self.origins.iter().position(same);
         let n = at.unwrap_or_else(|| {
             self.origins.push(origin.to_owned());
             self.origins.len() - 1
