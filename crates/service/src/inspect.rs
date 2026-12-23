@@ -217,8 +217,13 @@ pub(crate) fn reply(
         *name = unescaped(name);
         hide(name);
     }
+    // A frame's host is the page's choice, and always lowercase.
+    let mut origin = crate::origin(&found.url);
+    if let Some(known) = known.and_then(Redactor::for_host) {
+        known.str(&mut origin);
+    }
     Inspected {
-        origin: crate::origin(&found.url),
+        origin,
         nonce,
         place: match found.place {
             InspectedPlace::Document => ElementPlace::Document,
@@ -424,6 +429,18 @@ mod tests {
             shown.html,
             r#"<a data-access-token="[redacted]" href="/a?api_key=[redacted]&amp;b=1">[secret] &amp; &lt;more></a>"#
         );
+    }
+
+    #[test]
+    fn a_known_value_in_a_frames_host_is_hidden() {
+        let origin = |url: &str| {
+            let mut found = found(element("p", &[], ""), &[]);
+            found.url = url.into();
+            let known = Redactor::from_values(["Hunter22"].into_iter());
+            reply(found, None, None, known.as_deref(), String::new(), 1000).origin
+        };
+        assert_eq!(origin("https://pay.test/a"), "https://pay.test");
+        assert_eq!(origin("https://hunter22.test/a"), "https://[secret].test");
     }
 
     /// Cutting first would leave a start of the value that matches nothing.

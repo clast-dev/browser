@@ -301,6 +301,16 @@ impl Values {
             })
     }
 
+    /// Whether an origin holds a typed value. Its host is lowercase, however
+    /// the value was typed.
+    fn origin_contains_value(&self, origin: &str) -> bool {
+        self.overflowed
+            || self.indices.keys().any(|value| {
+                let value = secrets::norm(value).to_ascii_lowercase();
+                !value.is_empty() && value_matches(origin, &value).next().is_some()
+            })
+    }
+
     fn replace(&self, text: &mut String) {
         // Match the original text so a placeholder cannot hide another value
         // or become input to another replacement.
@@ -977,15 +987,14 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             input_field(&mut t.test_id, true);
             css_field(&mut t.css);
             if let Some(origin) = &mut t.frame {
-                // A host is lowercase. Hidden or not, the target stays one in
-                // a frame.
-                let plain = origin.clone();
+                // Hidden or not, the target stays one in a frame.
+                let mut shown = origin.clone();
                 if let Some(redactor) = secrets.and_then(|s| s.for_host()) {
-                    redactor.str(origin);
+                    redactor.str(&mut shown);
                 }
-                let mut shown = (*origin == plain).then_some(plain);
-                input_field(&mut shown, true);
-                *origin = shown.unwrap_or_else(|| SECRET_MARK.to_owned());
+                if shown != *origin || values.origin_contains_value(origin) {
+                    *origin = SECRET_MARK.to_owned();
+                }
             }
             // A ref alone names no element a replay can find.
             if (JournalTarget {
@@ -1761,8 +1770,15 @@ mod tests {
 
         // No snapshot was kept: the engine says the target is in a frame. A
         // typed value in the origin is hidden, the frame is not.
+        let fill = Op::Fill {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+            text: "PrivateValue".into(),
+        };
+        Pending::new(&journal, &session, "w1", Some("t1"), &fill, None, None).unwrap();
         for (origin, shown) in [
             ("https://pay.test", "https://pay.test"),
+            ("https://privatevalue.test", SECRET_MARK),
             ("https://fictional-typed-value.test", SECRET_MARK),
         ] {
             let mut pending =
