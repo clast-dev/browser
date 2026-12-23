@@ -12,10 +12,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
-    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, NoteClaims, Notice, Op, ProfileHost,
-    Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, Watch, WatchFrame,
-    WorkspaceCapabilities, reply_result, unexpected,
+    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, Notice, Op, Reply, ReplyIdentity,
+    Result, Role, Screenshot, Subscription, Tab, Viewport, WatchFrame, WorkspaceCapabilities,
+    reply_result, unexpected,
 };
+#[cfg(feature = "browser")]
+use super::{ProfileHost, Watch};
 
 #[cfg(test)]
 mod tests;
@@ -201,6 +203,8 @@ impl MultiplexClient {
     }
 
     /// Owner only. A slow consumer receives the newest available frame.
+    /// Feature `browser`.
+    #[cfg(feature = "browser")]
     pub async fn watch(&self, session: &str, tab: &Tab) -> Result<Watch> {
         let op = Op::Watch {
             session: session.to_owned(),
@@ -212,16 +216,20 @@ impl MultiplexClient {
     }
 
     /// Open the connection's note claims stream. Claims last until it ends.
-    pub async fn note_claims(&self, holder: &str) -> Result<NoteClaims> {
+    /// Feature `unstable-notes`.
+    #[cfg(feature = "unstable-notes")]
+    pub async fn note_claims(&self, holder: &str) -> Result<super::NoteClaims> {
         let op = Op::NoteClaims {
             holder: holder.to_owned(),
         };
         let (stream, reply) = self.open(op, StreamKind::ReliableEvents).await?;
         expect_done(reply)?;
-        Ok(NoteClaims::multiplexed(stream))
+        Ok(super::NoteClaims::multiplexed(stream))
     }
 
     /// Owner only. Register as the profile host until this stream ends.
+    /// Feature `browser`.
+    #[cfg(feature = "browser")]
     pub async fn attach_profile(&self) -> Result<ProfileHost> {
         let (stream, reply) = self
             .open(Op::AttachProfile, StreamKind::ReliableEvents)
@@ -457,7 +465,12 @@ impl MuxStream {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamKind {
     Subscription,
+    #[cfg_attr(
+        not(any(feature = "browser", feature = "unstable-notes")),
+        allow(dead_code)
+    )]
     ReliableEvents,
+    #[cfg_attr(not(feature = "browser"), allow(dead_code))]
     Watch,
 }
 

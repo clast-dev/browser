@@ -84,6 +84,8 @@ pub enum Capability {
     /// Find a picked element again by its DOM anchor
     /// (`Context::find_anchor`).
     Anchor,
+    /// Save a picked element's anchor and look it up by a unique match.
+    AnchorLookup,
     /// Show a tab in the window of the app that hosts it
     /// (`Context::select_tab`).
     SelectTab,
@@ -144,6 +146,7 @@ impl Capability {
             Capability::Pick => "pick",
             Capability::Markers => "markers",
             Capability::Anchor => "anchor",
+            Capability::AnchorLookup => "anchor_lookup",
             Capability::SelectTab => "select_tab",
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",

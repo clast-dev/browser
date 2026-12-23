@@ -9,8 +9,9 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
-    NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target, Untrusted, WorkflowStep,
+    AnchorLookup, Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence,
+    EvidenceKind, LoadState, NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target,
+    Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -644,6 +645,7 @@ async fn a_workflow_runs_its_steps_in_one_call() {
     let tab = ws.open_tab(None).await.unwrap();
 
     let report = ws
+        .automation()
         .workflow(
             &tab,
             steps(json!([
@@ -665,7 +667,7 @@ async fn a_workflow_runs_its_steps_in_one_call() {
         panic!("{:?}", report.evidence)
     };
     assert_eq!(handle.kind, EvidenceKind::Snapshot);
-    match ws.evidence(&handle.handle).await.unwrap() {
+    match ws.automation().evidence(&handle.handle).await.unwrap() {
         Evidence::Snapshot(snap) => {
             assert_eq!(snap.url, "http://fixture.test/a");
             assert_eq!(snap.content.text, FAKE_SNAPSHOT);
@@ -682,6 +684,7 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
 
     // Were the third step run, it would never finish.
     let report = ws
+        .automation()
         .workflow(
             &tab,
             steps(json!([
@@ -709,13 +712,13 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
 
     let failed = |r: clast_browser_sdk::WorkflowReport| r.failed.unwrap().error.code;
     let wait = steps(json!([{ "step": "wait", "text": "never", "timeout_ms": 250 }]));
-    let r = ws.workflow(&tab, wait).await.unwrap();
+    let r = ws.automation().workflow(&tab, wait).await.unwrap();
     assert_eq!(failed(r), ErrorCode::Timeout);
     let hidden = steps(json!([{ "step": "assert", "visible": { "selector": "#none" } }]));
-    let r = ws.workflow(&tab, hidden).await.unwrap();
+    let r = ws.automation().workflow(&tab, hidden).await.unwrap();
     assert_eq!(failed(r), ErrorCode::AssertionFailed);
     let broken = steps(json!([{ "step": "wait", "visible": { "selector": "a((" } }]));
-    let r = ws.workflow(&tab, broken).await.unwrap();
+    let r = ws.automation().workflow(&tab, broken).await.unwrap();
     assert_eq!(
         failed(r),
         ErrorCode::BadRequest,
@@ -723,7 +726,7 @@ async fn a_failing_step_stops_the_workflow_and_is_named() {
     );
     // The fake engine cannot click: the step says so instead of the call.
     let click = steps(json!([{ "step": "click", "selector": "button" }]));
-    let r = ws.workflow(&tab, click).await.unwrap();
+    let r = ws.automation().workflow(&tab, click).await.unwrap();
     assert_eq!(failed(r), ErrorCode::Unsupported);
 }
 
@@ -745,7 +748,8 @@ async fn a_running_workflow_keeps_its_tabs_from_freezing() {
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
     let sleep = steps(json!([{ "step": "sleep", "ms": 500 }]));
-    let workflow = tokio::spawn(async move { ws.workflow(&tab, sleep).await.unwrap() });
+    let workflow =
+        tokio::spawn(async move { ws.automation().workflow(&tab, sleep).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(service.freeze_idle_once(Duration::ZERO).await, 0);
     assert_eq!(workflow.await.unwrap().passed, 1);
@@ -758,15 +762,20 @@ async fn a_malformed_workflow_runs_no_step() {
     let mut ws = service.workspace().await;
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
-    let err = ws.workflow(&tab, steps(json!([]))).await.unwrap_err();
+    let err = ws
+        .automation()
+        .workflow(&tab, steps(json!([])))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     let long = steps(json!([
         { "step": "navigate", "url": FAKE_BLOCKING_URL },
         { "step": "wait", "text": "x", "timeout_ms": 600_000 },
     ]));
-    let err = ws.workflow(&tab, long).await.unwrap_err();
+    let err = ws.automation().workflow(&tab, long).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     let err = ws
+        .automation()
         .workflow(
             &Tab("t99".into()),
             steps(json!([{ "step": "assert", "text": "x" }])),
@@ -799,15 +808,18 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     let mut other = running.workspace().await;
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
     let assert = steps(json!([{ "step": "assert", "text": "Fake" }]));
-    let report = ws.workflow(&tab, assert).await.unwrap();
+    let report = ws.automation().workflow(&tab, assert).await.unwrap();
     let handle = report.evidence[0].handle.clone();
 
-    let err = other.evidence(&handle).await.unwrap_err();
+    let err = other.automation().evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
-    assert!(ws.evidence(&handle).await.is_ok(), "the owner still has it");
+    assert!(
+        ws.automation().evidence(&handle).await.is_ok(),
+        "the owner still has it"
+    );
 
     assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
-    let err = ws.evidence(&handle).await.unwrap_err();
+    let err = ws.automation().evidence(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownEvidence), "{err}");
     assert_eq!(ws.take_notice(), Some(clast_browser_sdk::Notice::Restarted));
 }
@@ -939,6 +951,54 @@ async fn a_pick_ends_in_an_event_for_its_tab() {
     assert_eq!(next(&mut events).await, want);
     // Nothing runs now: a cancel sends nothing.
     ws.pick_cancel(&tab).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws.open_tab(Some("http://FIXTURE.test:80")).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(
+        ws.anchors().picked(&tab, "e1").await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRef)
+    );
+    for _ in 0..7 {
+        next(&mut events).await;
+    }
+    ws.pick_start(&tab).await.unwrap();
+    let Event::Picked { r#ref, .. } = next(&mut events).await else {
+        panic!("expected a pick");
+    };
+    let anchor = ws.anchors().picked(&tab, &r#ref).await.unwrap();
+
+    let other = "http://fixture.test/?utm_source=other";
+    ws.navigate(&tab, other).await.unwrap();
+    assert_eq!(
+        ws.anchors().lookup(&tab, &anchor).await.unwrap(),
+        AnchorLookup::OtherPage { url: other.into() }
+    );
+    assert_eq!(
+        ws.anchors().picked(&tab, &r#ref).await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRef)
+    );
+
+    ws.navigate(&tab, "http://fixture.test/#choices")
+        .await
+        .unwrap();
+    let found = ws.anchors().lookup(&tab, &anchor).await.unwrap();
+    let AnchorLookup::Found {
+        r#ref: found_ref,
+        revision,
+    } = found
+    else {
+        panic!("expected a match, got {found:?}");
+    };
+    let now = ws.snapshot(&tab).await.unwrap();
+    assert_ne!(found_ref, r#ref);
+    assert!(now.content.text.contains(&format!("[ref={found_ref}]")));
+    assert_eq!(revision, now.revision);
+    assert_ne!(revision, snap.revision);
 }
 
 /// A cancel settles a running pick with an event, once; a start while one
@@ -1132,19 +1192,20 @@ async fn sending_one_tab_leaves_the_other_tabs_drafts() {
         let tab = ws.open_tab(Some(url)).await.unwrap();
         let revision = ws.tab_info(&tab).await.unwrap().revision;
         let note = ws
+            .notes()
             .create_note(&tab, "e1", revision, "make it blue", false)
             .await
             .unwrap();
         drafts.push((tab, note.note));
     }
-    let sent = ws.send_tab_notes(&drafts[1].0).await.unwrap();
+    let sent = ws.notes().send_tab_notes(&drafts[1].0).await.unwrap();
     assert_eq!(
         sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
         [&drafts[1].1]
     );
-    let open = ws.list_notes(false).await.unwrap();
+    let open = ws.notes().list_notes(false).await.unwrap();
     assert_eq!(open.len(), 1, "the first tab's draft stays with the person");
-    let rest = ws.send_notes().await.unwrap();
+    let rest = ws.notes().send_notes().await.unwrap();
     assert_eq!(
         rest.iter().map(|n| &n.note).collect::<Vec<_>>(),
         [&drafts[0].1]
@@ -1169,26 +1230,29 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
         .unwrap();
     let page = person.snapshot(&tab).await.unwrap();
     let draft = person
+        .notes()
         .create_note(&tab, "e1", page.revision, "original", false)
         .await
         .unwrap();
     let id = &draft.note;
     let edited = person
+        .notes()
         .edit_note(id, draft.request_revision.unwrap(), "private edit")
         .await
         .unwrap();
-    assert!(person.list_notes(false).await.unwrap().is_empty());
-    let published = person.send_notes().await.unwrap().remove(0);
+    assert!(person.notes().list_notes(false).await.unwrap().is_empty());
+    let published = person.notes().send_notes().await.unwrap().remove(0);
     let revision = published.request_revision.unwrap();
     assert_ne!(published.request_revision, edited.request_revision);
     assert!(
         person
+            .notes()
             .edit_note(id, edited.request_revision.unwrap(), "late draft")
             .await
             .is_err()
     );
-    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
-    assert!(person.acknowledge_note(id).await.is_err());
+    assert!(!person.notes().list_notes(false).await.unwrap()[0].legacy_locked);
+    assert!(person.notes().acknowledge_note(id).await.is_err());
     let mut host = tokio::io::BufReader::new(
         clast_browser_os::local::Stream::connect(&running.socket)
             .await
@@ -1204,7 +1268,7 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     host.read_line(&mut replies).await.unwrap();
     host.read_line(&mut replies).await.unwrap();
     assert!(replies.contains("private edit"));
-    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
+    assert!(!person.notes().list_notes(false).await.unwrap()[0].legacy_locked);
     let mut raw = tokio::io::BufReader::new(
         clast_browser_os::local::Stream::connect(&running.socket)
             .await
@@ -1222,12 +1286,18 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     line.clear();
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("private edit"), "{line}");
-    let locked = person.list_notes(false).await.unwrap().remove(0);
+    let locked = person.notes().list_notes(false).await.unwrap().remove(0);
     assert!(locked.legacy_locked);
     assert_eq!(locked.status, NoteStatus::Open);
-    assert!(person.edit_note(id, revision, "too late").await.is_err());
     assert!(
-        person.acknowledge_note(id).await.is_err(),
+        person
+            .notes()
+            .edit_note(id, revision, "too late")
+            .await
+            .is_err()
+    );
+    assert!(
+        person.notes().acknowledge_note(id).await.is_err(),
         "another reader did not receive this revision"
     );
     let ack = json!({"type":"request","id":2,"op":{"op":"note_ack","note":id}});
@@ -1238,8 +1308,8 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     line.clear();
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("acknowledged"), "{line}");
-    person.resolve_note(id).await.unwrap();
-    person.reopen_note(id).await.unwrap();
+    person.notes().resolve_note(id).await.unwrap();
+    person.notes().reopen_note(id).await.unwrap();
     let late = json!({"type":"request","id":3,"op":{"op":"note_ack","note":id}});
     raw.get_mut()
         .write_all(format!("{late}\n").as_bytes())
@@ -1249,14 +1319,14 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("note_state"), "{line}");
     assert_eq!(
-        person.list_notes(false).await.unwrap()[0].status,
+        person.notes().list_notes(false).await.unwrap()[0].status,
         NoteStatus::Open
     );
-    let follow = person.follow_up_note(id, "unsent").await.unwrap();
+    let follow = person.notes().follow_up_note(id, "unsent").await.unwrap();
     assert_eq!(follow.status, NoteStatus::Draft);
     assert!(!follow.legacy_locked);
     assert_eq!(follow.tab, draft.tab);
-    assert_eq!(person.list_notes(false).await.unwrap().len(), 1);
+    assert_eq!(person.notes().list_notes(false).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1269,22 +1339,36 @@ async fn a_save_notifies_once_and_pickup_freezes_the_exact_request() {
         .unwrap();
     let page = client.snapshot(&tab).await.unwrap();
     let draft = client
+        .notes()
         .create_note(&tab, "e1", page.revision, "a", false)
         .await
         .unwrap();
     let id = &draft.note;
-    let sent = client.send_notes().await.unwrap().remove(0);
+    let sent = client.notes().send_notes().await.unwrap().remove(0);
     assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
     let before = sent.request_revision.unwrap();
-    let saved = client.edit_note(id, before, "b").await.unwrap();
+    let saved = client.notes().edit_note(id, before, "b").await.unwrap();
     assert_eq!(saved.revision, page.revision);
     let current = saved.request_revision.unwrap();
     assert_eq!(current, before + 1);
-    assert_eq!(client.edit_note(id, current, "b").await.unwrap(), saved);
-    assert!(client.edit_note(id, before, "c").await.is_err());
-    assert!(client.acknowledge_note_at(id, before).await.is_err());
-    client.acknowledge_note_at(id, current).await.unwrap();
-    assert!(client.edit_note(id, current, "c").await.is_err());
+    assert_eq!(
+        client.notes().edit_note(id, current, "b").await.unwrap(),
+        saved
+    );
+    assert!(client.notes().edit_note(id, before, "c").await.is_err());
+    assert!(
+        client
+            .notes()
+            .acknowledge_note_at(id, before)
+            .await
+            .is_err()
+    );
+    client
+        .notes()
+        .acknowledge_note_at(id, current)
+        .await
+        .unwrap();
+    assert!(client.notes().edit_note(id, current, "c").await.is_err());
     assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
     assert_eq!(
         next_note(&mut events).await,
@@ -1300,17 +1384,18 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
     let revision = ws.tab_info(&tab).await.unwrap().revision;
 
     let note = ws
+        .notes()
         .create_note(&tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
     assert_eq!(note.status, NoteStatus::Draft);
     assert_eq!(note.element.text, "- button \"Fake button\"");
     assert_eq!(note.element.origin, "http://fixture.test");
-    assert_eq!(ws.list_notes(false).await.unwrap(), []);
-    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(ws.notes().list_notes(false).await.unwrap(), []);
+    let err = ws.notes().acknowledge_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
 
-    let sent = ws.send_notes().await.unwrap();
+    let sent = ws.notes().send_notes().await.unwrap();
     assert_eq!(sent.len(), 1);
     // The first note event is the send: creating the draft sent none.
     assert_eq!(
@@ -1318,6 +1403,7 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
         (note.note.clone(), NoteStatus::Open)
     );
     let acked = ws
+        .notes()
         .acknowledge_note_at(&note.note, sent[0].request_revision.unwrap())
         .await
         .unwrap();
@@ -1326,24 +1412,27 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
         next_note(&mut events).await,
         (note.note.clone(), NoteStatus::Acknowledged)
     );
-    let resolved = ws.resolve_note(&note.note).await.unwrap();
+    let resolved = ws.notes().resolve_note(&note.note).await.unwrap();
     assert_eq!(resolved.status, NoteStatus::Resolved);
-    let err = ws.resolve_note(&note.note).await.unwrap_err();
+    let err = ws.notes().resolve_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
 
     // A ref of another revision, or one the page never had, pins nothing.
     let err = ws
+        .notes()
         .create_note(&tab, "e1", revision + 1, "x", false)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
     let err = ws
+        .notes()
         .create_note(&tab, "e9", revision, "x", false)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
     // The fake engine takes no screenshots, so it cannot keep one.
     let err = ws
+        .notes()
         .create_note(&tab, "e1", revision, "x", true)
         .await
         .unwrap_err();
@@ -1373,24 +1462,29 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
     let revision = ws.tab_info(&tab).await.unwrap().revision;
     let note = ws
+        .notes()
         .create_note(&tab, "e1", revision, "fix", false)
         .await
         .unwrap();
-    ws.send_notes().await.unwrap();
+    ws.notes().send_notes().await.unwrap();
 
-    assert_eq!(other.list_notes(true).await.unwrap(), []);
-    let err = other.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(other.notes().list_notes(true).await.unwrap(), []);
+    let err = other
+        .notes()
+        .acknowledge_note(&note.note)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
     assert_eq!(
-        ws.list_notes(false).await.unwrap().len(),
+        ws.notes().list_notes(false).await.unwrap().len(),
         1,
         "still the owner's"
     );
 
     assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
-    assert_eq!(ws.list_notes(true).await.unwrap(), []);
+    assert_eq!(ws.notes().list_notes(true).await.unwrap(), []);
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
-    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    let err = ws.notes().acknowledge_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
 }
 
@@ -1406,7 +1500,9 @@ async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
         .await
         .unwrap();
     let connect = || Client::connect(&running.socket, &grant.token);
-    let claims = async |holder: &str| connect().await.unwrap().note_claims(holder).await;
+    let claims = async |holder: &str| {
+        clast_browser_sdk::NoteClaims::open(connect().await.unwrap(), holder).await
+    };
     let mut person = connect().await.unwrap();
     let (tab, other, kept) = (
         person
@@ -1449,13 +1545,14 @@ async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
     let mut pin = async |t: &Tab| {
         let revision = person.tab_info(t).await.unwrap().revision;
         person
+            .notes()
             .create_note(t, "e1", revision, "make it blue", false)
             .await
             .unwrap()
     };
     pin(&other).await;
     let note = pin(&tab).await;
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     let heard = tokio::time::timeout(Duration::from_secs(5), first.next())
         .await
         .unwrap()
@@ -1501,7 +1598,9 @@ async fn the_workspace_hears_who_claims_a_tabs_notes() {
     let mut person = connect().await.unwrap();
     let tab = person.open_tab(None).await.unwrap();
     let mut events = connect().await.unwrap().subscribe().await.unwrap();
-    let mut claims = connect().await.unwrap().note_claims("agent").await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(connect().await.unwrap(), "agent")
+        .await
+        .unwrap();
     let mut next_claim = async || loop {
         let event = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
@@ -1557,10 +1656,8 @@ async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
         .unwrap();
     let mut person = Client::connect(&socket, &grant.token).await.unwrap();
     let tab = person.open_tab(None).await.unwrap();
-    let mut claims = Client::connect(&socket, &grant.token)
-        .await
-        .unwrap()
-        .note_claims("agent")
+    let agent = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(agent, "agent")
         .await
         .unwrap();
     claims.claim(&tab).await.unwrap();
@@ -1595,10 +1692,10 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
         .open_tab(Some("http://fixture.test/a"))
         .await
         .unwrap();
-    let mut claims = Client::connect(&running.socket, &grant.token)
+    let agent = Client::connect(&running.socket, &grant.token)
         .await
-        .unwrap()
-        .note_claims("agent")
+        .unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(agent, "agent")
         .await
         .unwrap();
     claims.claim(&tab).await.unwrap();
@@ -1606,10 +1703,11 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
     // Neither is read until both happened.
     let revision = person.tab_info(&tab).await.unwrap().revision;
     let note = person
+        .notes()
         .create_note(&tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     person.close_tab(&tab).await.unwrap();
 
     let mut heard = Vec::new();
@@ -1649,14 +1747,14 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     let opened = clast_browser_sdk::new_action_id();
     ws.set_action(opened.clone());
     let tab = ws.open_tab(None).await.unwrap();
-    let receipt = other.receipt(&opened).await.unwrap();
+    let receipt = other.automation().receipt(&opened).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Done);
     // It names its tab, apart from one another client opened.
     let theirs = clast_browser_sdk::new_action_id();
     other.set_action(theirs.clone());
     let their_tab = other.open_tab(None).await.unwrap();
     assert_eq!(receipt.tab.as_deref(), Some(tab.0.as_str()));
-    let receipt = ws.receipt(&theirs).await.unwrap();
+    let receipt = ws.automation().receipt(&theirs).await.unwrap();
     assert_eq!(receipt.tab.as_deref(), Some(their_tab.0.as_str()));
     assert_ne!(their_tab, tab);
     ws.set_action(opened.clone());
@@ -1678,7 +1776,7 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
-    let receipt = other.receipt(&refused).await.unwrap();
+    let receipt = other.automation().receipt(&refused).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Failed);
     assert!(receipt.before_dispatch);
     let engine = clast_browser_sdk::new_action_id();
@@ -1688,7 +1786,7 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownTab), "{err}");
-    let receipt = other.receipt(&engine).await.unwrap();
+    let receipt = other.automation().receipt(&engine).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Failed);
     assert!(!receipt.before_dispatch);
 
@@ -1703,13 +1801,13 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     .await;
     assert!(stuck.is_err());
     assert_eq!(
-        other.receipt(&lost).await.unwrap().state,
+        other.automation().receipt(&lost).await.unwrap().state,
         ReceiptState::Running
     );
     drop(ws);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        let receipt = other.receipt(&lost).await.unwrap();
+        let receipt = other.automation().receipt(&lost).await.unwrap();
         if receipt.state != ReceiptState::Running {
             assert_eq!(receipt.state, ReceiptState::Unknown);
             assert!(!receipt.before_dispatch);
@@ -1722,14 +1820,14 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     // An id never sent is not found; a read takes no id.
     let never = clast_browser_sdk::new_action_id();
     assert_eq!(
-        other.receipt(&never).await.unwrap().state,
+        other.automation().receipt(&never).await.unwrap().state,
         ReceiptState::NotFound
     );
     other.set_action(never.clone());
     let err = other.snapshot(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     assert_eq!(
-        other.receipt(&never).await.unwrap().state,
+        other.automation().receipt(&never).await.unwrap().state,
         ReceiptState::NotFound
     );
 
@@ -1746,11 +1844,11 @@ async fn a_lost_reply_is_answered_by_its_receipt() {
     let err = other.reload(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::ReceiptsFull), "{err}");
     assert_eq!(
-        other.receipt(&opened).await.unwrap().state,
+        other.automation().receipt(&opened).await.unwrap().state,
         ReceiptState::Done
     );
     assert_eq!(
-        other.receipt(&fresh).await.unwrap().state,
+        other.automation().receipt(&fresh).await.unwrap().state,
         ReceiptState::NotFound
     );
 }

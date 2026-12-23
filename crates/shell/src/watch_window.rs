@@ -7,13 +7,12 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use clast_browser_sdk::{
-    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Popup,
-    Tab, WatchedDialog, WatchedDialogState,
+    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
@@ -36,16 +35,16 @@ use background::Background;
 use home::HomeWindow;
 use strip::StripTab;
 
-use crate::drive::OpenPopup;
+use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
+use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
+
 use crate::instance::{Claim, Request, claim};
-use crate::popup_panel::passes_open_popup;
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for, visible_char,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, SERVICE_STOPPED, connection_message, ended_message,
-    merge, page_point, page_point_clamped,
+    Composer, Composition, Field, PageCursor, page_point, page_point_clamped,
 };
 
 const BAR: Pixels = px(42.0);
@@ -232,6 +231,7 @@ async fn poll_tabs(
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
+                .browser()
                 .session_tabs(&session)
                 .await
         })
@@ -285,82 +285,43 @@ async fn read_frames(
     svg: SvgRenderer,
     updates: watch::Sender<Feed>,
 ) {
-    let result = async {
-        let mut watch = loop {
-            match endpoint.watch(&session, &tab).await {
-                Ok(watch) => break watch,
-                // Chromium cannot take a first frame while a dialog blocks
-                // the page. The control connection can show and answer it.
-                Err(error) if is_dialog_open(&error) => tokio::time::sleep(DIALOG_POLL).await,
-                Err(error) => return Err(ended_message(&error)),
-            }
+    let mut watch = Watched::new(endpoint, session, tab).waiting_for_dialogs();
+    let mut bad = 0;
+    let message = loop {
+        let frame = match watch.shot().await {
+            Ok(frame) => frame,
+            Err(message) => break message,
         };
-        let mut bad = 0;
-        while let Some(frame) = watch.next().await.map_err(|error| ended_message(&error))? {
-            let format = match frame.format {
-                FrameFormat::Jpeg => ImageFormat::Jpeg,
-                FrameFormat::Png => ImageFormat::Png,
-            };
-            match Image::from_bytes(format, frame.image).to_image_data(svg.clone()) {
-                Ok(image) => {
-                    bad = 0;
-                    let size = image.size(0);
-                    let css = frame
-                        .css_size
-                        .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
-                    let frame = Frame {
-                        image,
-                        css,
-                        revision: frame.revision,
-                        url: frame.url.unwrap_or_default(),
-                    };
-                    if updates.send(Feed::Frame(frame)).is_err() {
-                        return Ok(());
-                    }
+        let format = match frame.format {
+            FrameFormat::Jpeg => ImageFormat::Jpeg,
+            FrameFormat::Png => ImageFormat::Png,
+        };
+        match Image::from_bytes(format, frame.image).to_image_data(svg.clone()) {
+            Ok(image) => {
+                bad = 0;
+                let size = image.size(0);
+                let css = frame
+                    .css_size
+                    .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
+                let frame = Frame {
+                    image,
+                    css,
+                    revision: frame.revision,
+                    url: frame.url.unwrap_or_default(),
+                };
+                if updates.send(Feed::Frame(frame)).is_err() {
+                    return;
                 }
-                Err(error) => {
-                    bad += 1;
-                    if bad == MAX_BAD_FRAMES {
-                        return Err(format!("Watching stopped: {error}"));
-                    }
+            }
+            Err(error) => {
+                bad += 1;
+                if bad == MAX_BAD_FRAMES {
+                    break format!("Watching stopped: {error}");
                 }
             }
         }
-        Ok::<(), String>(())
-    }
-    .await;
-    let message = result.err().unwrap_or_else(|| SERVICE_STOPPED.into());
+    };
     updates.send(Feed::Ended(message)).ok();
-}
-
-#[derive(Debug)]
-enum Command {
-    Stop,
-    RefreshDialog,
-    TakeControl,
-    HandBack,
-    Answer {
-        id: u64,
-        accept: bool,
-        text: Option<String>,
-    },
-    Input(DriveInput),
-    /// Sends the tab to another page, or stops that. `id` counts the loads.
-    Load {
-        id: u64,
-        input: DriveInput,
-    },
-    /// The window closed this popup: input is the page's again.
-    ClosePopup(u64),
-    /// `after_copy`, here and on a paste: an earlier copy was still running.
-    Copy {
-        cut: bool,
-        after_copy: bool,
-    },
-    Paste {
-        fallback: Option<String>,
-        after_copy: bool,
-    },
 }
 
 /// The text a paste queued behind this copy gets: an empty copy leaves the
@@ -373,8 +334,6 @@ fn copied_text(earlier: Option<String>, after_copy: bool, text: &str) -> Option<
     }
 }
 
-const DIALOG_POLL: Duration = Duration::from_millis(150);
-
 fn paste_text(
     fallback: Option<String>,
     after_copy: bool,
@@ -386,50 +345,58 @@ fn paste_text(
     fallback
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Control {
-    driving: bool,
-    right_click: bool,
-    right_click_notice: bool,
-    cursor: PageCursor,
-    dialog: Option<WatchedDialog>,
-    popup: Option<Arc<Popup>>,
-    /// The tab waits for another page. Chromium holds back input to this one
-    /// until the server answers, and everything sent after that input waits
-    /// too. So the page gets none, which leaves Hand back, Stop and another
-    /// address free to go out.
-    opening: bool,
-    /// The tab loads: as `opening`, or the page it shows has not finished.
-    /// Stop shows meanwhile.
-    loading: bool,
-    /// The load that failed last, and why.
-    load_failure: Option<(u64, String)>,
-    error: Option<String>,
-    /// The error answers the person or says why control ended: a later
-    /// dialog poll that succeeds does not clear it.
-    keep_error: bool,
-    transition: u64,
+/// The drive task's side of the window, for [`tab_control::drive`]: it
+/// keeps the [`Control`] the window draws from and hands it the copied
+/// text, which only the window's thread may put on the clipboard.
+struct Controls {
+    state: Mutex<(Control, Option<String>)>,
+    updates: watch::Sender<Control>,
+    copied: mpsc::UnboundedSender<Option<String>>,
 }
 
-impl Control {
-    fn update_dialog(&mut self, next: WatchedDialogState) {
-        self.driving = next.driving;
-        self.right_click = next.right_click;
-        // A page asking whether to leave is not left yet.
-        self.opening = next.driving && next.opening && next.dialog.is_none();
-        self.loading = next.driving && next.loading && next.dialog.is_none();
-        self.dialog = next.dialog;
-        if !self.driving || self.dialog.is_some() {
-            self.cursor = PageCursor::Arrow;
-        }
+impl Controls {
+    /// The state, and the text of the last copy for a paste queued
+    /// behind it.
+    fn state(&self) -> MutexGuard<'_, (Control, Option<String>)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl tab_control::Window for Controls {
+    async fn update(&self, update: Update) -> bool {
+        self.state().0.apply(&update);
+        !self.updates.is_closed()
     }
 
-    fn update_error(&mut self, error: Option<String>, refresh: bool, was_driving: bool) {
-        if !refresh || !self.keep_error || self.driving {
-            let lost = was_driving && !self.driving;
-            self.keep_error = error.is_some() && (!refresh || lost);
-            self.error = error;
+    fn copied(&self, text: &str, after_copy: bool) {
+        let last_copy = &mut self.state().1;
+        *last_copy = copied_text(last_copy.take(), after_copy, text);
+        self.copied
+            .send((!text.is_empty()).then(|| text.to_owned()))
+            .ok();
+    }
+
+    fn paste_text(&self, held: Option<String>, after_copy: bool) -> Option<String> {
+        paste_text(held, after_copy, self.state().1.as_deref())
+    }
+
+    fn holds_popups(&self) -> bool {
+        true
+    }
+
+    fn settled(&self, step: Step, driving: bool) {
+        let mut state = self.state();
+        state.0.settle(step, driving);
+        if !driving {
+            state.1 = None;
         }
+        self.updates.send_if_modified(|shown| {
+            let changed = *shown != state.0;
+            if changed {
+                *shown = state.0.clone();
+            }
+            changed
+        });
     }
 }
 
@@ -441,296 +408,14 @@ async fn drive(
     updates: watch::Sender<Control>,
     copied: mpsc::UnboundedSender<Option<String>>,
 ) {
-    let mut client = None;
-    let mut state = Control::default();
-    let mut open_popup = OpenPopup::default();
-    // A popup a press answered shows once its button is up, so the rest of
-    // the press goes to the page and not to the popup. Until then it holds
-    // back no input: the release may never come.
-    let mut pressed_popup = None;
-    // A release that came while the tab waited for another page. Sent then,
-    // it would wait behind the load, and so would Stop and Hand back.
-    let mut owed_release = None;
-    let mut last_copy = None;
-    let mut legacy = false;
-    let mut poll = tokio::time::interval(DIALOG_POLL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let first = tokio::select! {
-            biased;
-            _ = poll.tick(), if !legacy => Command::RefreshDialog,
-            command = commands.recv() => match command {
-                Some(command) => command,
-                None => return,
-            },
-        };
-        let mut batch = vec![first];
-        if !state.opening
-            && let Some(release) = owed_release.take()
-        {
-            batch.insert(0, Command::Input(release));
-        }
-        while let Ok(next) = commands.try_recv() {
-            match (batch.last_mut(), next) {
-                (Some(Command::Input(last)), Command::Input(next)) => {
-                    if let Some(next) = merge(last, next) {
-                        batch.push(Command::Input(next));
-                    }
-                }
-                (_, next) => batch.push(next),
-            }
-        }
-        for command in batch {
-            if matches!(command, Command::Stop) {
-                return;
-            }
-            let previous = state.clone();
-            let limit = match command {
-                Command::TakeControl => Some((30, "Taking control of the tab timed out.")),
-                Command::HandBack => Some((10, "Handing the tab back timed out.")),
-                Command::Answer { .. } => Some((10, "Answering the page dialog timed out.")),
-                Command::RefreshDialog => Some((3, "Could not read the page dialog in time.")),
-                _ => None,
-            };
-            let refresh = matches!(command, Command::RefreshDialog);
-            let answer = matches!(command, Command::Answer { .. });
-            let changes_control = matches!(command, Command::TakeControl | Command::HandBack);
-            let loads = matches!(command, Command::Load { .. });
-            let run = async {
-                match command {
-                    Command::RefreshDialog => {
-                        let client = connect_driver(&mut client, &endpoint).await?;
-                        state.update_dialog(client.watched_dialog(&session, &tab).await?);
-                    }
-                    Command::TakeControl if !state.driving => {
-                        let client = connect_driver(&mut client, &endpoint).await?;
-                        // Chromium treats cancellation with no composition as a no-op.
-                        // The first drive acquires the lease without a page click or key.
-                        client
-                            .drive(
-                                &session,
-                                &tab,
-                                DriveInput::Compose {
-                                    text: String::new(),
-                                    selection: None,
-                                },
-                            )
-                            .await?;
-                        state.driving = true;
-                    }
-                    Command::HandBack => {
-                        if let Some(client) = client.as_mut().filter(|_| state.driving) {
-                            client.drive_end(&session, &tab).await?;
-                        }
-                        state.driving = false;
-                        state.cursor = PageCursor::Arrow;
-                    }
-                    Command::Answer { id, accept, text } => {
-                        if let Some(client) = client.as_mut().filter(|_| state.driving)
-                            && state.dialog.as_ref().is_some_and(|open| open.id == id)
-                        {
-                            state.update_dialog(
-                                client
-                                    .answer_watched_dialog(&session, &tab, id, accept, text)
-                                    .await?,
-                            );
-                        }
-                    }
-                    Command::Input(input @ DriveInput::Up { .. }) if state.opening => {
-                        owed_release = Some(input);
-                    }
-                    Command::Input(input) => {
-                        if let Some(client) = page_driver(&mut client, &state)
-                            && !state.opening
-                            && open_popup.admits(&input)
-                            && (state.popup.is_none() || passes_open_popup(&input))
-                        {
-                            open_popup.sending(&input);
-                            match input {
-                                DriveInput::RightClick { .. } if !state.right_click => {
-                                    state.right_click_notice = true;
-                                }
-                                DriveInput::Move {
-                                    x,
-                                    y,
-                                    pressed: false,
-                                } => {
-                                    let cursor = client.drive_hover(&session, &tab, [x, y]).await?;
-                                    state.cursor = PageCursor::from_css(&cursor);
-                                }
-                                DriveInput::Choose { .. } | DriveInput::Color { .. } => {
-                                    match client.drive(&session, &tab, input).await {
-                                        // The page changed or removed the control meanwhile.
-                                        Err(error)
-                                            if error.code() == Some(ErrorCode::NotInteractable) => {
-                                        }
-                                        sent => sent?,
-                                    }
-                                }
-                                _ => {
-                                    let down = matches!(input, DriveInput::Down { .. });
-                                    let up = matches!(input, DriveInput::Up { .. });
-                                    let mut popup =
-                                        client.drive_popups(&session, &tab, input).await?;
-                                    if let Some(popup) = &popup {
-                                        open_popup.answered(popup);
-                                    }
-                                    if down {
-                                        pressed_popup = popup.take();
-                                    } else if up {
-                                        popup = popup.or(pressed_popup.take());
-                                    }
-                                    if let Some(popup) = popup {
-                                        state.popup = Some(Arc::new(popup));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Command::Load { id, input } => {
-                        // A popup the window has not shown yet goes too.
-                        open_popup.close();
-                        pressed_popup = None;
-                        if let Some(client) = page_driver(&mut client, &state) {
-                            match client.drive(&session, &tab, input.clone()).await {
-                                Err(error) if error.code() == Some(ErrorCode::NavigationFailed) => {
-                                    state.load_failure =
-                                        Some((id, address::failure(&input, &error)));
-                                }
-                                sent => sent?,
-                            }
-                        }
-                    }
-                    Command::ClosePopup(id) => {
-                        if open_popup.id() == Some(id) {
-                            open_popup.close();
-                        }
-                    }
-                    Command::Copy { cut, after_copy } => {
-                        let page = page_driver(&mut client, &state)
-                            .filter(|_| state.popup.is_none() && !state.opening);
-                        let result = match page {
-                            Some(client) => client.drive_copy(&session, &tab, cut).await,
-                            None => Ok(String::new()),
-                        };
-                        let text = result.as_deref().unwrap_or_default();
-                        last_copy = copied_text(last_copy.take(), after_copy, text);
-                        copied
-                            .send((!text.is_empty()).then(|| text.to_owned()))
-                            .ok();
-                        result?;
-                    }
-                    Command::Paste {
-                        fallback,
-                        after_copy,
-                    } => {
-                        if let Some(client) = page_driver(&mut client, &state)
-                            && state.popup.is_none()
-                            && !state.opening
-                            && let Some(text) =
-                                paste_text(fallback, after_copy, last_copy.as_deref())
-                        {
-                            client
-                                .drive(&session, &tab, DriveInput::Paste { text })
-                                .await?;
-                        }
-                    }
-                    Command::TakeControl | Command::Stop => {}
-                }
-                Ok::<(), Error>(())
-            };
-            let result = match limit {
-                Some((seconds, message)) => timeout(Duration::from_secs(seconds), run)
-                    .await
-                    .map_err(|_| message),
-                None => Ok(run.await),
-            };
-            let mut reread = false;
-            let (mut error, disconnect) = match result {
-                Ok(Ok(())) => {
-                    reread = (changes_control || loads) && !legacy;
-                    (None, false)
-                }
-                Ok(Err(error))
-                    if is_dialog_open(&error)
-                        || (answer && error.code() == Some(ErrorCode::NoDialog)) =>
-                {
-                    reread = !legacy;
-                    (legacy.then(|| "A page dialog is open. Update the browser service to answer it here.".into()), false)
-                }
-                Ok(Err(error)) if refresh && error.code() == Some(ErrorCode::Unsupported) => {
-                    legacy = true;
-                    (
-                        Some(
-                            "Update the browser service to show dialogs in the watched tab.".into(),
-                        ),
-                        true,
-                    )
-                }
-                // A service from before the address bar does not know its input.
-                Ok(Err(Error::Rejected(body))) if loads && body.code == ErrorCode::BadRequest => (
-                    Some("Update the browser service to use the address bar.".into()),
-                    true,
-                ),
-                Ok(Err(_)) if answer => (Some("Could not answer the page dialog.".into()), true),
-                Ok(Err(error)) => (
-                    Some(
-                        connection_message(&error).map_or_else(|| error.to_string(), str::to_owned),
-                    ),
-                    true,
-                ),
-                Err(message) => (Some(message.into()), true),
-            };
-            if disconnect {
-                client = None;
-                state.driving = false;
-                state.dialog = None;
-                state.cursor = PageCursor::Arrow;
-            }
-            if reread && let Some(connection) = client.as_mut() {
-                match timeout(
-                    Duration::from_secs(3),
-                    connection.watched_dialog(&session, &tab),
-                )
-                .await
-                {
-                    Ok(Ok(dialog)) => state.update_dialog(dialog),
-                    _ => {
-                        client = None;
-                        state.driving = false;
-                        state.dialog = None;
-                        state.cursor = PageCursor::Arrow;
-                        error = Some("Could not read the page dialog.".into());
-                    }
-                }
-            }
-            if !state.driving {
-                last_copy = None;
-                state.opening = false;
-                state.loading = false;
-                // The hand back releases a button still down.
-                owed_release = None;
-            }
-            if !state.driving || state.dialog.is_some() {
-                open_popup.close();
-            }
-            state.popup = state
-                .popup
-                .take()
-                .filter(|popup| open_popup.id() == Some(popup.id()));
-            state.update_error(error, refresh, previous.driving);
-            if limit.is_some() && !refresh {
-                state.transition += 1;
-            }
-            if state != previous && updates.send(state.clone()).is_err() {
-                return;
-            }
-        }
-    }
-}
-
-fn is_dialog_open(error: &Error) -> bool {
-    error.code() == Some(ErrorCode::DialogOpen)
+    // Dropped with this task, the connection hands the tab back.
+    let mut driver = DialogDriver::new(endpoint, session, tab);
+    let window = Controls {
+        state: Mutex::default(),
+        updates,
+        copied,
+    };
+    tab_control::drive(&mut driver, &window, &mut commands).await;
 }
 
 async fn connect_driver<'a>(
@@ -741,12 +426,6 @@ async fn connect_driver<'a>(
         *client = Some(endpoint.driver().await?);
     }
     Ok(client.as_mut().expect("connected above"))
-}
-
-fn page_driver<'a>(client: &'a mut Option<Client>, state: &Control) -> Option<&'a mut Client> {
-    client
-        .as_mut()
-        .filter(|_| state.driving && state.dialog.is_none())
 }
 
 enum Pending {
@@ -2016,7 +1695,12 @@ impl Render for WatchWindow {
                     Some(KeyInput::Drive(input)) => view.input(input),
                     Some(KeyInput::Copy { cut }) => {
                         let after_copy = view.copies_pending != 0;
-                        if view.send.send(Command::Copy { cut, after_copy }).is_ok() {
+                        let copy = Command::Copy {
+                            cut,
+                            after_copy,
+                            done: CopyDone::default(),
+                        };
+                        if view.send.send(copy).is_ok() {
                             view.copies_pending += 1;
                         }
                     }
@@ -2024,7 +1708,7 @@ impl Render for WatchWindow {
                         let fallback = cx.read_from_clipboard().and_then(|item| item.text());
                         view.send
                             .send(Command::Paste {
-                                fallback,
+                                held: fallback,
                                 after_copy: view.copies_pending != 0,
                             })
                             .ok();
@@ -2397,26 +2081,6 @@ mod tests {
         assert!(!press.lost(None));
         press.other_button_released = false;
         assert!(press.lost(None));
-    }
-
-    #[test]
-    fn successful_dialog_polls_clear_only_the_errors_of_polls() {
-        let mut control = Control::default();
-        control.update_error(Some("Transient failure".into()), true, false);
-        control.update_error(None, true, false);
-        assert_eq!(control.error, None);
-
-        control.update_error(Some("Take control refused".into()), false, false);
-        control.update_error(None, true, false);
-        assert_eq!(control.error.as_deref(), Some("Take control refused"));
-        control.update_error(None, false, false);
-
-        control.update_error(Some("Control lost".into()), true, true);
-        control.update_error(None, true, false);
-        assert_eq!(control.error.as_deref(), Some("Control lost"));
-        control.driving = true;
-        control.update_error(None, false, false);
-        assert_eq!(control.error, None);
     }
 
     #[test]

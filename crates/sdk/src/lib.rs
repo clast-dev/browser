@@ -13,15 +13,20 @@
 //! # Ok(()) }
 //! ```
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(feature = "anchors")]
+mod anchors;
+#[cfg(feature = "automation")]
+mod automation;
 #[cfg(feature = "browser")]
 mod browser;
 mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
 mod inspect;
+#[cfg(feature = "unstable-notes")]
+mod notes;
 #[cfg(feature = "recording")]
 mod recording;
 #[cfg(feature = "signin")]
@@ -30,6 +35,10 @@ mod site_brief;
 mod start;
 mod unit;
 mod v4;
+#[cfg(feature = "anchors")]
+pub use anchors::Anchors;
+#[cfg(feature = "automation")]
+pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
 pub use browser::Browser;
 pub use clast_browser_protocol::settings;
@@ -42,6 +51,8 @@ pub use endpoint::{
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
+#[cfg(feature = "unstable-notes")]
+pub use notes::Notes;
 #[cfg(feature = "recording")]
 pub use recording::Recorder;
 #[cfg(feature = "signin")]
@@ -56,6 +67,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub use clast_browser_protocol::WatchedDialog;
 pub use clast_browser_protocol::{AgentMark, TabAgent};
+pub use clast_browser_protocol::{AnchorLookup, ElementAnchor};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
@@ -139,6 +151,19 @@ pub fn new_action_id() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("system randomness");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// This process's working directory as the project a join request
+/// reports ([`Client::request_join_from`]); `None` when it is unreadable,
+/// not UTF-8, or longer than a project may be.
+pub fn working_project() -> Option<String> {
+    let dir = std::env::current_dir()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    let plain = !dir.chars().any(char::is_control) && dir.chars().count() <= 1024;
+    plain.then_some(dir)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -397,18 +422,6 @@ pub struct TabInfo {
     pub can_go_forward: bool,
 }
 
-/// What [`Client::journal_save`] wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedWorkflow {
-    /// The file, on the service's machine.
-    pub path: String,
-    pub steps: u32,
-    /// The `value_N` variables a replay needs.
-    pub variables: Vec<String>,
-    /// The `secret_N` references a replay needs.
-    pub secrets: Vec<String>,
-}
-
 /// PNG bytes and the tab-local page revision they show.
 #[derive(Debug, Clone)]
 pub struct Screenshot {
@@ -440,7 +453,7 @@ impl Screenshot {
     }
 }
 
-/// One open tab from [`Client::list_tabs`] or [`Client::session_tabs`].
+/// One open tab from [`Client::list_tabs`] or `Browser::session_tabs`.
 /// The title is page text.
 #[derive(Debug, Clone)]
 pub struct TabSummary {
@@ -487,14 +500,6 @@ pub struct MessageFilter<'a> {
     pub limit: Option<u64>,
     /// Bytes of text, all messages together.
     pub max_bytes: Option<u64>,
-}
-
-/// Evidence a workflow captured, from [`Client::evidence`].
-#[derive(Debug, Clone)]
-pub enum Evidence {
-    Snapshot(Snapshot),
-    /// PNG bytes of the viewport.
-    Screenshot(Screenshot),
 }
 
 /// The sequential SDK API. Use [Self::connect_negotiated] and
@@ -557,24 +562,12 @@ impl Client {
     /// Sends `action` with the next request, which must be a change
     /// (navigate, click, type, open_tab, workflow...), so the service keeps
     /// a receipt of what became of it. Should the reply be lost, ask any
-    /// connection of the workspace with [`Client::receipt`]. Use a fresh
-    /// [`new_action_id`] per change, and the same id to repeat one after
-    /// [`ReceiptState::NotFound`] (see [`Receipt`]).
+    /// connection of the workspace with `Automation::receipt` (feature
+    /// `automation`). Use a fresh [`new_action_id`] per change, and the same
+    /// id to repeat one after [`ReceiptState::NotFound`] (see [`Receipt`]).
+    /// [`NetworkFilter::since`] also takes the id.
     pub fn set_action(&mut self, action: impl Into<String>) {
         self.action = Some(action.into());
-    }
-
-    /// What became of the change sent with `action`
-    /// ([`ReceiptState::NotFound`] when the workspace never received it in
-    /// the last [`RECEIPT_TTL_MS`]).
-    pub async fn receipt(&mut self, action: &str) -> Result<Receipt> {
-        let op = Op::Receipt {
-            action: action.to_owned(),
-        };
-        match self.request(op).await? {
-            Reply::Receipt(receipt) => Ok(receipt),
-            other => Err(unexpected(other)),
-        }
     }
 
     /// Connect using the sequential v3 protocol.
@@ -762,15 +755,6 @@ impl Client {
         }
     }
 
-    /// Owner only: the service's effective settings and the source of each.
-    pub async fn settings(&mut self) -> Result<Vec<settings::Setting>> {
-        match self.request(Op::Settings).await? {
-            Reply::Settings { settings } => Ok(settings),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: every workspace.
     /// Tells the service who this agent is (#907); [`agent_context`] gathers
     /// it. The service checks the pid against this connection's peer and
     /// picks the session's color and glyph itself.
@@ -779,156 +763,6 @@ impl Client {
             Reply::Done => Ok(()),
             other => Err(unexpected(other)),
         }
-    }
-
-    pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
-        match self.request(Op::ListSessions).await? {
-            Reply::Sessions { sessions } => Ok(sessions),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: what the browser's processes and each session's tabs
-    /// cost. Takes about a second, the CPU sample.
-    pub async fn stats(&mut self) -> Result<Stats> {
-        match self.request(Op::Stats).await? {
-            Reply::Stats(stats) => Ok(stats),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: history entries, newest first; with `text`, those whose
-    /// URL or title contains it, ignoring case.
-    pub async fn history(
-        &mut self,
-        text: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<Vec<HistoryEntry>> {
-        let text = text.map(str::to_owned);
-        match self.request(Op::HistoryList { text, limit }).await? {
-            Reply::History { entries } => Ok(entries),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: removes the history entries with these ids.
-    pub async fn history_delete(&mut self, ids: &[String]) -> Result<()> {
-        let ids = ids.to_vec();
-        match self.request(Op::HistoryDelete { ids }).await? {
-            Reply::Done => Ok(()),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: removes every history entry, or those visited at or
-    /// after `since` (Unix milliseconds).
-    pub async fn history_clear(&mut self, since: Option<u64>) -> Result<()> {
-        match self.request(Op::HistoryClear { since }).await? {
-            Reply::Done => Ok(()),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: the UTC days and event counts of retained session journals.
-    pub async fn journal_list(&mut self) -> Result<Vec<JournalDay>> {
-        match self.request(Op::JournalList).await? {
-            Reply::JournalList { days } => Ok(days),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: one page of retained events in a session, oldest first.
-    pub async fn journal_show(
-        &mut self,
-        session: &str,
-        cursor: Option<JournalCursor>,
-    ) -> Result<(Vec<JournalEvent>, Option<JournalCursor>)> {
-        match self
-            .request(Op::JournalShow {
-                session: session.to_owned(),
-                cursor,
-            })
-            .await?
-        {
-            Reply::JournalShow { events, next } => Ok((events, next)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: saves the retained events of `session` from event id
-    /// `from` to `to` as the replayable workflow `name`.
-    pub async fn journal_save(
-        &mut self,
-        session: &str,
-        from: &str,
-        to: &str,
-        name: &str,
-        force: bool,
-    ) -> Result<SavedWorkflow> {
-        match self
-            .request(Op::JournalSave {
-                session: session.to_owned(),
-                from: from.to_owned(),
-                to: to.to_owned(),
-                name: name.to_owned(),
-                force,
-            })
-            .await?
-        {
-            Reply::JournalSaved {
-                path,
-                steps,
-                variables,
-                secrets,
-            } => Ok(SavedWorkflow {
-                path,
-                steps,
-                variables,
-                secrets,
-            }),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Host only: the local dev servers to show on a new tab.
-    pub async fn list_dev_servers(&mut self) -> Result<Vec<DevServerProject>> {
-        match self.request(Op::ListDevServers).await? {
-            Reply::DevServers { projects } => Ok(projects),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: puts the session in `ending`; ten seconds later its tabs
-    /// close and its tokens and connections end, unless
-    /// [`Client::cancel_end`] comes first.
-    pub async fn end_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession {
-            id: id.to_owned(),
-            delete_space: false,
-        })
-        .await
-    }
-
-    /// Owner only: [`Self::end_session`] for a project's own space
-    /// ([`SessionInfo::space`]), which deletes its logins and tabs. Ask the
-    /// person first.
-    pub async fn delete_space(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession {
-            id: id.to_owned(),
-            delete_space: true,
-        })
-        .await
-    }
-
-    /// Owner only: restores a session that is `ending`.
-    pub async fn cancel_end(&mut self, id: &str) -> Result<()> {
-        self.done(Op::CancelEnd { id: id.to_owned() }).await
-    }
-
-    /// Owner only: a `settled` session is active again; its tabs load
-    /// their last URLs on their next use, still signed in.
-    pub async fn revive_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::ReviveSession { id: id.to_owned() }).await
     }
 
     /// Pairing or host: workspaces open to join requests, most recently
@@ -1072,121 +906,6 @@ impl Client {
         }
     }
 
-    /// This process's working directory as the project a join request
-    /// reports ([`Self::request_join_from`]); `None` when it is unreadable,
-    /// not UTF-8, or longer than a project may be.
-    pub fn working_project() -> Option<String> {
-        let dir = std::env::current_dir()
-            .ok()?
-            .into_os_string()
-            .into_string()
-            .ok()?;
-        let plain = !dir.chars().any(char::is_control) && dir.chars().count() <= 1024;
-        plain.then_some(dir)
-    }
-
-    /// Host only: lets agents ask to join under `title`, or stops that
-    /// with `None`, for as long as this connection lasts.
-    pub async fn set_joinable(&mut self, title: Option<&str>) -> Result<()> {
-        let title = title.map(str::to_owned);
-        self.done(Op::SetJoinable {
-            title,
-            profile: false,
-        })
-        .await
-    }
-
-    /// Host only: [`Self::set_joinable`] for a window on the person's
-    /// profile. Every join asks the person, whatever
-    /// `sessions.auto_allow_join` says, and grants the person did not
-    /// approve that way end now.
-    pub async fn set_profile_joinable(&mut self, title: &str) -> Result<()> {
-        let title = Some(title.to_owned());
-        self.done(Op::SetJoinable {
-            title,
-            profile: true,
-        })
-        .await
-    }
-
-    /// Host only: the person focused the workspace's window.
-    pub async fn focused(&mut self) -> Result<()> {
-        self.done(Op::Focused).await
-    }
-
-    /// Host only: approves or denies an [`Event::JoinRequested`].
-    pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
-        self.done(Op::AnswerJoin {
-            request,
-            allow,
-            scope: None,
-            own_space: None,
-            role: JoinRole::Agent,
-        })
-        .await
-    }
-
-    /// Host only: approves an [`Event::JoinRequested`] for `scope`.
-    /// [`JoinScope::Project`] needs a request that reported a project.
-    pub async fn allow_join(&mut self, request: u64, scope: JoinScope) -> Result<()> {
-        self.done(Op::AnswerJoin {
-            request,
-            allow: true,
-            scope: Some(scope),
-            own_space: None,
-            role: JoinRole::Agent,
-        })
-        .await
-    }
-
-    /// Host only: approves an [`Event::JoinRequested`], choosing where the
-    /// agent works: its project's own space, or this window. With no
-    /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
-    /// too old to know spaces would let the agent into the window, so the
-    /// request stays unanswered there: [`ErrorCode::Unsupported`].
-    ///
-    /// `role` must be the request's: the service refuses an approval that
-    /// names another, so only a host that showed the person a feature as a
-    /// feature can let it in. For a feature `own_space` must be false and
-    /// `scope` this time or none (until revoked); the service refuses others.
-    pub async fn allow_join_in(
-        &mut self,
-        request: u64,
-        scope: Option<JoinScope>,
-        own_space: bool,
-        role: JoinRole,
-    ) -> Result<()> {
-        if own_space {
-            self.knows_own_spaces().await?;
-        }
-        self.done(Op::AnswerJoin {
-            request,
-            allow: true,
-            scope,
-            own_space: Some(own_space),
-            role,
-        })
-        .await
-    }
-
-    /// Host only: approved grants that still work.
-    pub async fn list_grants(&mut self) -> Result<Vec<GrantEntry>> {
-        match self.request(Op::ListGrants { session: None }).await? {
-            Reply::Grants { grants } => Ok(grants),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Host only: ends a grant and closes its connections.
-    pub async fn revoke_grant(&mut self, grant: &str) -> Result<()> {
-        let grant = grant.to_owned();
-        self.done(Op::RevokeGrant {
-            grant,
-            session: None,
-        })
-        .await
-    }
-
     pub async fn open_tab(&mut self, url: Option<&str>) -> Result<Tab> {
         match self
             .request(Op::OpenTab {
@@ -1243,15 +962,6 @@ impl Client {
     /// The workspace's open tabs, in the order they were opened.
     pub async fn list_tabs(&mut self) -> Result<Vec<TabSummary>> {
         self.request_tabs(Op::ListTabs).await
-    }
-
-    /// One session's open tabs, in the order they were opened. Owner only.
-    /// Does not start or wake its browser.
-    pub async fn session_tabs(&mut self, session: &str) -> Result<Vec<TabSummary>> {
-        self.request_tabs(Op::ListSessionTabs {
-            session: session.to_owned(),
-        })
-        .await
     }
 
     async fn request_tabs(&mut self, op: Op) -> Result<Vec<TabSummary>> {
@@ -1371,185 +1081,6 @@ impl Client {
     /// in-flight navigation.
     pub async fn stop(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::Stop { tab: tab.0.clone() }).await
-    }
-
-    /// Takes control of the tab for a person: other clients' mutations of
-    /// it answer [`ErrorCode::UnderHumanControl`] until [`Client::hand_back`]
-    /// or this connection closes. Reads still work for everyone.
-    pub async fn take_over(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::Takeover { tab: tab.0.clone() }).await
-    }
-
-    /// Gives control of the tab back to every client; refs issued before
-    /// are stale.
-    pub async fn hand_back(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::HandBack { tab: tab.0.clone() }).await
-    }
-
-    /// The owner or the session's app grant sends `input` to `tab` of the headless
-    /// session `session` (#10). The first input takes the tab over for this
-    /// connection: an agent's call already running finishes first, and
-    /// another driven tab is handed back. An app drive answers
-    /// [`ErrorCode::Busy`] while another connection drives. Agents' changes of the tab answer
-    /// [`ErrorCode::UnderHumanControl`] until [`Client::drive_end`] or this
-    /// connection closes, and a [`Watch`] of it streams at
-    /// `view.drive_fps`. Points are viewport CSS pixels.
-    /// A [`DriveInput::Copy`] answers with its text: use
-    /// [`Client::drive_copy`] for it. Popups open in the page; a client
-    /// that shows them itself uses [`Client::drive_popups`].
-    pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input,
-            popups: false,
-        };
-        self.done(op).await
-    }
-
-    /// The owner or the session's app grant reads the dialog open in a
-    /// watched tab, even before takeover.
-    /// A service without support for this operation answers
-    /// [`ErrorCode::Unsupported`] and closes the connection.
-    pub async fn watched_dialog(&mut self, session: &str, tab: &Tab) -> Result<WatchedDialogState> {
-        self.request_watched_dialog(session, tab, None).await
-    }
-
-    /// Answers the identified dialog from the connection driving the tab
-    /// and returns the dialog now open, if any. An answer to a closed or
-    /// replaced dialog fails with [`ErrorCode::NoDialog`].
-    pub async fn answer_watched_dialog(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        dialog_id: u64,
-        accept: bool,
-        text: Option<String>,
-    ) -> Result<WatchedDialogState> {
-        self.request_watched_dialog(
-            session,
-            tab,
-            Some(clast_browser_protocol::WatchedDialogAnswer {
-                id: dialog_id,
-                accept,
-                text,
-            }),
-        )
-        .await
-    }
-
-    async fn request_watched_dialog(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        answer: Option<clast_browser_protocol::WatchedDialogAnswer>,
-    ) -> Result<WatchedDialogState> {
-        let reply = self
-            .request(Op::WatchedDialog {
-                session: session.to_owned(),
-                tab: tab.0.clone(),
-                answer,
-            })
-            .await;
-        match reply {
-            Ok(Reply::WatchedDialog {
-                dialog,
-                driving,
-                right_click,
-                opening,
-                loading,
-            }) => Ok(WatchedDialogState {
-                dialog,
-                driving,
-                right_click,
-                opening,
-                loading: loading || opening,
-            }),
-            Ok(other) => Err(unexpected(other)),
-            Err(Error::Rejected(body))
-                if body.code == ErrorCode::BadRequest
-                    && body.message.contains("unknown variant `watched_dialog`") =>
-            {
-                Err(Error::Service(ErrorBody {
-                    code: ErrorCode::Unsupported,
-                    message: "Update the browser service to show dialogs in the watched tab."
-                        .into(),
-                }))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Owner only: [`Client::drive`] for a client that shows the page's
-    /// popups itself (#15). A press or release on a `<select>` or a color
-    /// input answers with the [`Popup`] the page would have opened, which
-    /// stays closed: show it, then send [`DriveInput::Choose`] or
-    /// [`DriveInput::Color`] naming it. A date or time field keeps its
-    /// picker closed and takes typed digits. A service older than this
-    /// answers as [`Client::drive`] does.
-    pub async fn drive_popups(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        input: DriveInput,
-    ) -> Result<Option<Popup>> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input,
-            popups: true,
-        };
-        match self.request(op).await? {
-            Reply::Done => Ok(None),
-            Reply::Popup { popup } => Ok(Some(popup)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: [`Client::drive`] with [`DriveInput::Copy`] (#14): the
-    /// page's selected text, for the person's clipboard, empty when nothing
-    /// is selected. With `cut`, a selection in an editable field is
-    /// deleted too.
-    pub async fn drive_copy(&mut self, session: &str, tab: &Tab, cut: bool) -> Result<String> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input: DriveInput::Copy { cut },
-            popups: false,
-        };
-        match self.request(op).await? {
-            Reply::Copied { text } => Ok(text),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: a hover ([`DriveInput::Move`] without `pressed`) of a tab
-    /// the person drives (#15): the CSS cursor keyword under the pointer.
-    pub async fn drive_hover(&mut self, session: &str, tab: &Tab, at: [f64; 2]) -> Result<String> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input: DriveInput::Move {
-                x: at[0],
-                y: at[1],
-                pressed: false,
-            },
-            popups: false,
-        };
-        match self.request(op).await? {
-            Reply::Cursor { cursor } => Ok(cursor),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The owner or the session's app grant hands back a tab [`Client::drive`] took; refs issued
-    /// before are stale. A tab nobody holds is a no-op.
-    pub async fn drive_end(&mut self, session: &str, tab: &Tab) -> Result<()> {
-        let op = Op::DriveEnd {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-        };
-        self.done(op).await
     }
 
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
@@ -1845,51 +1376,6 @@ impl Client {
         .await
     }
 
-    /// Pick once on a dedicated connection for the owner or the session's
-    /// app grant. Dropping the connection cancels a pending pick. Input
-    /// continues over the watch's driver.
-    pub async fn pick_clip(&mut self, session: &str, tab: &Tab) -> Result<(String, u64)> {
-        match self
-            .request(Op::WatchClip {
-                session: session.into(),
-                tab: tab.0.clone(),
-                reference: None,
-            })
-            .await?
-        {
-            Reply::ClipTarget {
-                reference,
-                revision,
-            } => Ok((reference, revision)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// One page-only frame in a watched session, for the owner or its app grant.
-    pub async fn clip_frame(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        reference: &str,
-    ) -> Result<Screenshot> {
-        match self
-            .request(Op::WatchClip {
-                session: session.into(),
-                tab: tab.0.clone(),
-                reference: Some(reference.into()),
-            })
-            .await?
-        {
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture),
-            other => Err(unexpected(other)),
-        }
-    }
-
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await
@@ -1917,102 +1403,6 @@ impl Client {
         }
     }
 
-    /// Runs `steps` on the tab in one request, stopping at the first that
-    /// fails and is not optional. A failed step, also one naming an unknown
-    /// tab, is part of the report; an error means no step ran (malformed
-    /// steps, a tab from an earlier browser) or the connection failed.
-    pub async fn workflow(
-        &mut self,
-        tab: &Tab,
-        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
-    ) -> Result<WorkflowReport> {
-        self.workflow_with_secrets(tab, steps, BTreeMap::new())
-            .await
-    }
-
-    /// [`Client::workflow`] with `secrets` that its type, fill and paste
-    /// steps name with [`Text::Secret`]. The report, its evidence, and the
-    /// workspace's events while it runs show each value as `[secret]`, and
-    /// it captures no screenshot.
-    pub async fn workflow_with_secrets(
-        &mut self,
-        tab: &Tab,
-        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
-        secrets: BTreeMap<String, SecretValue>,
-    ) -> Result<WorkflowReport> {
-        match self
-            .request(Op::Workflow {
-                tab: tab.0.clone(),
-                steps: steps.into_iter().map(Into::into).collect(),
-                secrets,
-            })
-            .await?
-        {
-            Reply::Workflow(report) => Ok(*report),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: runs the workflow saved as `name` in workspace `session`
-    /// on the tab (a new one when `None`, named by the report's `tab`),
-    /// without an agent: its report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
-    /// text, `secrets` each `secret_N` its value (shown as `[secret]`
-    /// everywhere, as a workflow's are). A variable left out stops the run at
-    /// the step that needs it, as a failed step.
-    pub async fn run_saved(
-        &mut self,
-        session: &str,
-        tab: Option<&Tab>,
-        name: &str,
-        vars: BTreeMap<String, String>,
-        secrets: BTreeMap<String, SecretValue>,
-    ) -> Result<WorkflowReport> {
-        match self
-            .request(Op::RunSaved {
-                session: session.to_owned(),
-                tab: tab.map(|t| t.0.clone()),
-                name: name.to_owned(),
-                vars,
-                secrets,
-            })
-            .await?
-        {
-            Reply::Workflow(report) => Ok(*report),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Evidence a workflow of this workspace captured, by its handle.
-    pub async fn evidence(&mut self, handle: &str) -> Result<Evidence> {
-        self.evidence_in(None, handle).await
-    }
-
-    /// Owner only: evidence of a replay ([`Client::run_saved`]) in workspace
-    /// `session`, by its handle.
-    pub async fn session_evidence(&mut self, session: &str, handle: &str) -> Result<Evidence> {
-        self.evidence_in(Some(session), handle).await
-    }
-
-    async fn evidence_in(&mut self, session: Option<&str>, handle: &str) -> Result<Evidence> {
-        match self
-            .request(Op::Evidence {
-                handle: handle.to_owned(),
-                session: session.map(str::to_owned),
-            })
-            .await?
-        {
-            Reply::Snapshot(s) => Ok(Evidence::Snapshot(s)),
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture)
-                .map(Evidence::Screenshot),
-            other => Err(unexpected(other)),
-        }
-    }
-
     /// Open the workspace's event stream for tabs, navigations, titles, load
     /// states and notices. A subscriber that falls behind gets [`Event::Lagged`]
     /// and should read the state again. On v4, [MultiplexClient::subscribe]
@@ -2023,262 +1413,6 @@ impl Client {
         }
         self.done(Op::Subscribe).await?;
         Ok(Subscription(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// The owner or the session's app grant opens a live view of `tab` in the
-    /// headless session `session` (#9). [`Watch::next`] returns the tab's
-    /// viewport each time the page changes, at most `view.watch_fps` times
-    /// a second (`view.drive_fps` while [`Client::drive`] drives it); a
-    /// frame not read in time is replaced by a newer one. The
-    /// agent keeps working in the tab, and the session does not settle
-    /// while watched. Dropping the [`Watch`] unwatches. A hosted session
-    /// answers [`ErrorCode::Unsupported`].
-    pub async fn watch(mut self, session: &str, tab: &Tab) -> Result<Watch> {
-        if let Some(client) = self.stream_client()? {
-            return client.watch(session, tab).await;
-        }
-        let op = Op::Watch {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-        };
-        self.done(op).await?;
-        Ok(Watch(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// Owner only: registers this connection as the profile host, the app
-    /// whose windows share the person's persistent browser profile. The
-    /// registration lasts until the returned [`ProfileHost`] is dropped or
-    /// the service goes away, with or without windows. One profile host at
-    /// a time: while another is registered this answers
-    /// [`ErrorCode::HostTaken`].
-    pub async fn attach_profile(mut self) -> Result<ProfileHost> {
-        if let Some(client) = self.stream_client()? {
-            return client.attach_profile().await;
-        }
-        match self.request(Op::AttachProfile).await? {
-            Reply::Profile { store } => Ok(ProfileHost {
-                store,
-                transport: StreamTransport::V3(self.into_sequential()),
-                events: Default::default(),
-            }),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Pins a draft note on the element behind `r`, a ref from the tab's
-    /// snapshot or picker at `revision`. With `screenshot`, the service
-    /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
-    /// note only after [`Client::send_notes`].
-    pub async fn create_note(
-        &mut self,
-        tab: &Tab,
-        r: &str,
-        revision: u64,
-        text: &str,
-        screenshot: bool,
-    ) -> Result<Note> {
-        self.note(Op::NoteCreate {
-            tab: tab.0.clone(),
-            r#ref: r.to_owned(),
-            revision,
-            text: text.to_owned(),
-            screenshot,
-        })
-        .await
-    }
-
-    /// Sends every draft note to the workspace's agents; returns them.
-    pub async fn send_notes(&mut self) -> Result<Vec<Note>> {
-        self.notes(Op::NoteSend { tab: None }).await
-    }
-
-    /// Sends only the drafts pinned on `tab`; returns them.
-    pub async fn send_tab_notes(&mut self, tab: &Tab) -> Result<Vec<Note>> {
-        self.notes(Op::NoteSend {
-            tab: Some(tab.0.clone()),
-        })
-        .await
-    }
-
-    /// The workspace's notes, oldest first. Only the host can include
-    /// drafts created by the host, even when `drafts` is true.
-    pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
-        self.notes(Op::NoteList {
-            drafts,
-            revisions: true,
-        })
-        .await
-    }
-
-    /// Save exactly the draft or waiting request the person read.
-    pub async fn edit_note(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteEdit {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Preserve unsent edits as a separate draft on the original target.
-    pub async fn follow_up_note(&mut self, note: &str, text: &str) -> Result<Note> {
-        self.note(Op::NoteFollowUp {
-            note: note.into(),
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Pick up this revision before acting. Refresh the list on a conflict.
-    pub async fn acknowledge_note_at(&mut self, note: &str, request_revision: u64) -> Result<Note> {
-        self.note(Op::NoteAckAt {
-            note: note.into(),
-            request_revision,
-        })
-        .await
-    }
-
-    /// Answer only the revision picked up by the agent.
-    pub async fn answer_note_at(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteAnswerAt {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Shows this set of notes on the tab. Pass an empty slice to clear it.
-    pub async fn set_note_markers(
-        &mut self,
-        tab: &Tab,
-        note_ids: &[String],
-    ) -> Result<NoteMarkers> {
-        self.set_note_markers_outlined(tab, note_ids, None).await
-    }
-
-    /// Like [`Client::set_note_markers`], and also outlines one element: a
-    /// note's, or the one a pick returned while its note is written.
-    pub async fn set_note_markers_outlined(
-        &mut self,
-        tab: &Tab,
-        note_ids: &[String],
-        outline: Option<MarkerOutline>,
-    ) -> Result<NoteMarkers> {
-        match self
-            .request(Op::SetNoteMarkers {
-                tab: tab.0.clone(),
-                note_ids: note_ids.to_vec(),
-                outline,
-            })
-            .await?
-        {
-            Reply::NoteMarkers(markers) => Ok(markers),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Opens one agent's note claims stream under `holder`,
-    /// the name the person sees. Needs the `events` capability.
-    pub async fn note_claims(mut self, holder: &str) -> Result<NoteClaims> {
-        if let Some(client) = self.stream_client()? {
-            return client.note_claims(holder).await;
-        }
-        let holder = holder.to_owned();
-        self.done(Op::NoteClaims { holder }).await?;
-        Ok(NoteClaims::new(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// Compatibility path for older daemons or a legacy-locked request.
-    pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteAck { note }).await
-    }
-
-    /// Answers with a capture of the note's element at the tab's current
-    /// revision; [`NoteAnswer::element_missing`] when it is gone.
-    pub async fn answer_note(&mut self, note: &str, text: &str) -> Result<Note> {
-        let (note, text) = (note.to_owned(), text.to_owned());
-        self.note(Op::NoteAnswer { note, text }).await
-    }
-
-    pub async fn resolve_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteResolve { note }).await
-    }
-
-    /// Opens the note again; it keeps its last answer.
-    pub async fn reopen_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteReopen { note }).await
-    }
-
-    /// Publish a reply only if the answered request is still current.
-    pub async fn reply_note(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteReply {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Fetch an archived answer by its one-based round number.
-    pub async fn note_round_image(&mut self, note: &str, round: u64) -> Result<Screenshot> {
-        self.note_capture(Op::NoteRoundImage {
-            note: note.into(),
-            round,
-        })
-        .await
-    }
-
-    pub async fn note_image(&mut self, note: &str, image: NoteImage) -> Result<Screenshot> {
-        self.note_capture(Op::NoteImage {
-            note: note.into(),
-            image,
-        })
-        .await
-    }
-
-    async fn note_capture(&mut self, op: Op) -> Result<Screenshot> {
-        match self.request(op).await? {
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    async fn note(&mut self, op: Op) -> Result<Note> {
-        match self.request(op).await? {
-            Reply::Note(note) => Ok(*note),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    async fn notes(&mut self, op: Op) -> Result<Vec<Note>> {
-        match self.request(op).await? {
-            Reply::Notes { notes } => Ok(notes),
-            other => Err(unexpected(other)),
-        }
     }
 
     async fn done(&mut self, op: Op) -> Result<()> {
@@ -2409,8 +1543,8 @@ impl Subscription {
     }
 }
 
-/// The registered profile host, from [`Client::attach_profile`]. Dropping
-/// it unregisters.
+/// The registered profile host, from `ProfileHost::attach` (feature
+/// `browser`). Dropping it unregisters.
 pub struct ProfileHost {
     store: String,
     transport: StreamTransport,
@@ -2419,6 +1553,7 @@ pub struct ProfileHost {
 }
 
 impl ProfileHost {
+    #[cfg(feature = "browser")]
     fn multiplexed(store: String, stream: MuxStream) -> Self {
         Self {
             store,
@@ -2550,7 +1685,8 @@ impl ProfileHost {
     }
 }
 
-/// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
+/// A live view of one tab, from `Watch::open` (feature `browser`). Dropping it
+/// unwatches.
 pub struct Watch(StreamTransport);
 
 /// One frame of a [`Watch`]: the tab's viewport.
@@ -2570,6 +1706,7 @@ pub struct WatchFrame {
 }
 
 impl Watch {
+    #[cfg(feature = "browser")]
     fn multiplexed(stream: MuxStream) -> Self {
         Self(StreamTransport::V4(stream))
     }
@@ -2618,7 +1755,8 @@ impl Watch {
     }
 }
 
-/// One agent's note claims, from [`Client::note_claims`]: claim and release
+/// One agent's note claims, from `NoteClaims::open` (feature
+/// `unstable-notes`) or [`MultiplexClient::note_claims`]: claim and release
 /// tabs, and read what happens to them in order with the replies. The
 /// claims end when this is dropped.
 pub struct NoteClaims {
@@ -2634,6 +1772,7 @@ pub struct NoteClaims {
 }
 
 impl NoteClaims {
+    #[cfg(feature = "unstable-notes")]
     fn new(transport: StreamTransport) -> Self {
         Self {
             transport,
@@ -2644,6 +1783,7 @@ impl NoteClaims {
         }
     }
 
+    #[cfg(feature = "unstable-notes")]
     fn multiplexed(stream: MuxStream) -> Self {
         Self::new(StreamTransport::V4(stream))
     }
@@ -3305,6 +2445,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "unstable-notes")]
     #[tokio::test]
     async fn an_older_daemon_does_not_imply_a_request_revision() {
         let dir = tempfile::tempdir().unwrap();
@@ -3341,7 +2482,7 @@ mod tests {
             write.write_all(send(&response).as_bytes()).await.unwrap();
         });
         let mut client = Client::connect(&socket, "t").await.unwrap();
-        let notes = client.list_notes(false).await.unwrap();
+        let notes = client.notes().list_notes(false).await.unwrap();
         server.await.unwrap();
         assert_eq!(notes[0].revision, 7);
         assert_eq!(notes[0].request_revision, None);
@@ -3350,6 +2491,7 @@ mod tests {
 
     /// A service from before #907 closes the connection on `report_context`
     /// (codex review on e9cf2740): the client connects again and works.
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn a_service_that_cannot_read_the_report_still_serves() {
         let dir = tempfile::tempdir().unwrap();
@@ -3394,9 +2536,10 @@ mod tests {
         let mut client = Client::connect_reporting(&socket, "t", agent_context("test"))
             .await
             .unwrap();
-        assert!(client.list_sessions().await.unwrap().is_empty());
+        assert!(client.browser().list_sessions().await.unwrap().is_empty());
     }
 
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn watched_dialog_requires_a_service_that_knows_the_operation() {
         let dir = tempfile::tempdir().unwrap();
@@ -3421,6 +2564,7 @@ mod tests {
         });
         let mut client = Client::connect(&socket, "owner").await.unwrap();
         let refused = client
+            .browser()
             .watched_dialog("session", &Tab("t1".into()))
             .await
             .unwrap_err();
@@ -3430,6 +2574,7 @@ mod tests {
 
     /// #21: a service from before own spaces ignores `own_space` and would
     /// let the agent into the person's window, so no request reaches it.
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn an_old_service_is_not_asked_for_an_own_space() {
         let dir = tempfile::tempdir().unwrap();
@@ -3474,7 +2619,10 @@ mod tests {
         let refused = client.request_own_space("w1", "agent", "/a").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // Nor does the person's window put an agent in one there.
-        let refused = client.allow_join_in(1, None, true, JoinRole::Agent).await;
+        let refused = client
+            .browser()
+            .allow_join_in(1, None, true, JoinRole::Agent)
+            .await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // #528: it would admit a feature as an agent, so none asks either.
         let refused = client.request_feature_join("w1", "reporter").await;

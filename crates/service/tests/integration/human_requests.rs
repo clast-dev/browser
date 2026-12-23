@@ -52,7 +52,7 @@ async fn start() -> Env {
 
 impl Env {
     async fn session(&mut self) -> SessionInfo {
-        let all = self.owner.list_sessions().await.unwrap();
+        let all = self.owner.browser().list_sessions().await.unwrap();
         all.into_iter()
             .find(|s| s.id == self.grant.workspace)
             .unwrap()
@@ -146,7 +146,7 @@ async fn a_takeover_or_the_tabs_close_ends_it() {
         .await
         .unwrap();
     env.human_event().await;
-    env.person.take_over(&tab).await.unwrap();
+    env.person.browser().take_over(&tab).await.unwrap();
     assert_eq!(
         env.human_event().await,
         Event::HumanRequestEnded {
@@ -163,7 +163,7 @@ async fn a_takeover_or_the_tabs_close_ends_it() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
-    env.person.hand_back(&tab).await.unwrap();
+    env.person.browser().hand_back(&tab).await.unwrap();
 
     env.agent
         .request_human(&tab, HumanReason::Captcha, None)
@@ -204,7 +204,7 @@ async fn an_open_request_keeps_the_session_from_settling() {
     // The service notices the agents hang up a moment later.
     let mut sessions = Vec::new();
     for _ in 0..200 {
-        sessions = owner.list_sessions().await.unwrap();
+        sessions = owner.browser().list_sessions().await.unwrap();
         if sessions.iter().all(|s| s.agents == 0) {
             break;
         }
@@ -215,7 +215,7 @@ async fn an_open_request_keeps_the_session_from_settling() {
         .settle_once(Duration::ZERO, Duration::from_secs(3600))
         .await;
     let state = |id: &str, all: &[SessionInfo]| all.iter().find(|s| s.id == id).unwrap().state;
-    let all = owner.list_sessions().await.unwrap();
+    let all = owner.browser().list_sessions().await.unwrap();
     assert_eq!(
         state(&asking.workspace, &all),
         SessionState::Active,

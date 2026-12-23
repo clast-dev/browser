@@ -29,15 +29,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ConsoleMessage, Context,
-    Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot,
-    Engine, EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located,
-    Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
-    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink,
-    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile,
-    Usage, Viewport, anchor_expression, describe_expression, from_page_json, inspect_expression,
-    parse_inspected,
+    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
+    DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
+    InspectTarget, Inspected, Located, Messages, NetworkRequest, PageScripts, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
+    Screenshot, ScriptQuery, SearchLink, SelectedOption, SiteData, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression,
+    describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -48,6 +48,21 @@ pub use download::{
     CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
     hold_chrome_at, hold_chrome_reporting, update_chrome,
 };
+
+enum LocateMatch<T> {
+    Found(T),
+    Ambiguous,
+    Missing,
+}
+
+impl LocateMatch<Located> {
+    fn located(self) -> Option<Located> {
+        match self {
+            Self::Found(located) => Some(located),
+            Self::Ambiguous | Self::Missing => None,
+        }
+    }
+}
 
 /// What [`Engine::name`] reports for Chromium, before one runs.
 pub const NAME: &str = "chromium";
@@ -82,6 +97,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Events,
     Capability::Pick,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Takeover,
     Capability::Describe,
     Capability::Inspect,
@@ -939,9 +955,9 @@ struct Tab {
     /// that work outliving its call (a chord's key events) keeps holding it.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
-    /// Console and network evidence, filled by `recorder`.
+    /// Console and network evidence, filled by the pipe reader for as long
+    /// as `revision` lives.
     log: Arc<std::sync::Mutex<evidence::Log>>,
-    recorder: tokio::task::AbortHandle,
     /// Sends the tab's events ([`events::watch`]).
     watcher: tokio::task::AbortHandle,
     /// False once closed; the watcher sends only under this lock while true.
@@ -1113,7 +1129,6 @@ impl Drop for InUse {
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        self.recorder.abort();
         self.watcher.abort();
         // A closed tab's recording is discarded with its unfinished file.
         if let Some(r) = self.recording.get_mut().take() {
@@ -2044,21 +2059,10 @@ impl Shared {
                 str_field(&attached, "sessionId")?
             }
         };
-        let passwords = log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .passwords
-            .clone();
-        let revision = self
-            .cdp
-            .track_revision(&session, target, initial_revision, passwords);
-        // Subscribed before the domains are enabled, so no early event is lost.
-        let recorder = tokio::spawn(evidence::record(
-            self.cdp.subscribe(),
-            session.clone(),
-            Arc::clone(&log),
-        ))
-        .abort_handle();
+        // Tracked before the domains are enabled, so no early event is lost.
+        let revision =
+            self.cdp
+                .track_revision(&session, target, initial_revision, Arc::clone(&log));
         let open = Arc::new(std::sync::Mutex::new(true));
         let watch = events::watch(
             self.cdp.subscribe(),
@@ -2099,7 +2103,6 @@ impl Shared {
             busy: Arc::default(),
             loading: navigation::Loading::default(),
             log,
-            recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
             frozen: Mutex::default(),
@@ -2957,7 +2960,8 @@ impl Shared {
     }
 
     /// The element `expression` evaluates to in the isolated world, as a
-    /// ref; `None` when it evaluates to no element. Once it found one, the
+    /// ref, or a status when it evaluates to no element. A string result
+    /// carries the anchor lookup status. Once it found an element, the
     /// boolean expression `more`, evaluated in the same world, says whether
     /// another element matches too. A thrown expression fails with
     /// `thrown()`.
@@ -2967,12 +2971,12 @@ impl Shared {
         expression: &str,
         more: Option<&str>,
         thrown: impl FnOnce() -> EngineError,
-    ) -> Result<Option<Located>> {
+    ) -> Result<LocateMatch<Located>> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let group = "clast-locate";
-        let node = async {
+        let found = async {
             let context = self.isolated_world(&tab).await?;
             let found = self
                 .call(
@@ -2993,7 +2997,14 @@ impl Shared {
                 return Err(thrown());
             }
             let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
-                return Ok(None);
+                return match found.pointer("/result/value").and_then(Value::as_str) {
+                    Some("ambiguous") => Ok(LocateMatch::Ambiguous),
+                    Some("invalid") => Err(EngineError::InvalidAnchor),
+                    Some("unreadable") => Err(EngineError::Engine(
+                        "could not read the anchor's matches".into(),
+                    )),
+                    _ => Ok(LocateMatch::Missing),
+                };
             };
             let node = self
                 .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
@@ -3003,7 +3014,7 @@ impl Shared {
                 .and_then(Value::as_i64)
                 .ok_or_else(|| EngineError::Engine("node without a backend id".into()))?;
             let Some(more) = more else {
-                return Ok(Some((node, false)));
+                return Ok(LocateMatch::Found((node, false)));
             };
             let counted = self
                 .call(
@@ -3013,7 +3024,7 @@ impl Shared {
                 )
                 .await?;
             let more = counted.pointer("/result/value").and_then(Value::as_bool);
-            more.map(|more| Some((node, more)))
+            more.map(|more| LocateMatch::Found((node, more)))
                 .ok_or_else(|| EngineError::Engine("could not count the matches".into()))
         }
         .await;
@@ -3027,17 +3038,20 @@ impl Shared {
         // As for a snapshot: a navigation meanwhile would pair the ref with
         // the wrong document, and a commit can destroy the isolated world or
         // the found object mid-call, failing it.
-        if tab.revision.get() != revision && !matches!(node, Err(EngineError::InvalidSelector(_))) {
+        if tab.revision.get() != revision && !matches!(found, Err(EngineError::InvalidSelector(_)))
+        {
             return Err(EngineError::StaleRevision(
                 "page navigated while locating; retry".into(),
             ));
         }
-        let Some((node, more)) = node? else {
-            return Ok(None);
+        let (node, more) = match found? {
+            LocateMatch::Found(node) => node,
+            LocateMatch::Ambiguous => return Ok(LocateMatch::Ambiguous),
+            LocateMatch::Missing => return Ok(LocateMatch::Missing),
         };
         let mut refs = tab.refs.lock().await;
         refs.enter(revision);
-        Ok(Some(Located {
+        Ok(LocateMatch::Found(Located {
             r#ref: refs.assign(node),
             more,
         }))
@@ -4944,7 +4958,7 @@ impl Context for ChromiumContext {
         });
         match found.await {
             Err(EngineError::StaleRevision(message)) => Err(EngineError::Engine(message)),
-            found => found,
+            found => found.map(LocateMatch::located),
         }
     }
 
@@ -4967,7 +4981,24 @@ impl Context for ChromiumContext {
         let found = self.locate_by(tab, &expression, None, || {
             EngineError::Engine("the anchor script failed".into())
         });
-        Ok(found.await?.map(|found| found.r#ref))
+        Ok(found.await?.located().map(|found| found.r#ref))
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        let expression = format!(
+            "(() => {{ const match = ({})('lookup', {}); \
+             return match.element ?? match.status; }})()",
+            anchor_expression(),
+            json!(anchor),
+        );
+        let found = self.locate_by(tab, &expression, None, || {
+            EngineError::Engine("the anchor script failed".into())
+        });
+        Ok(match found.await? {
+            LocateMatch::Found(found) => AnchorMatch::Found { r#ref: found.r#ref },
+            LocateMatch::Ambiguous => AnchorMatch::Ambiguous,
+            LocateMatch::Missing => AnchorMatch::Missing,
+        })
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -5823,7 +5854,7 @@ impl Context for ChromiumContext {
             runtime.spawn(discard_trace(cdp, session));
         });
         // Streamed through `IO.read` at the end instead of as events, which
-        // would flood the event channel every tab's recorder shares.
+        // would flood the pipe reader and the event channel all tabs share.
         let started = self
             .cdp
             .call_creating(
@@ -6112,35 +6143,41 @@ async fn stream_frames(
         }
         was_scaled = scaled;
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
+        // The frame's picture, decoded once for its size and for sending.
+        let mut decoded = None;
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
+            decoded = decode_frame(&frame);
+            let picture = decoded
+                .as_deref()
+                .and_then(movie::jpeg_size)
+                .map(|(w, h)| [f64::from(w), f64::from(h)]);
             // Such a frame can also give the CSS size while its picture is
             // still twice as wide (#314): a picture wider than its device
             // size was painted at a density above 1.
-            let denser = || {
-                let data = frame.get("data")?.as_str()?;
-                let jpeg = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .ok()?;
-                movie::jpeg_size(&jpeg).map(|(pixels, _)| f64::from(pixels) > width)
-            };
-            match unscaling {
-                Some((css, until))
-                    if tokio::time::Instant::now() < until
-                        && (css != [width, height] || denser() == Some(true)) =>
-                {
-                    if owed.is_none() {
-                        continue;
-                    }
-                    frame = Value::Null;
+            let denser = picture.is_some_and(|[w, _]| w > width);
+            // Or while its picture keeps the shape of the size before: after
+            // a reset the 393 by 852 phone came as 277 by 600 at 800 by 600
+            // (#574). It would replace the capture at the new size, and a
+            // page that does not change sends no other frame. A picture off
+            // by more than a pixel of rounding is such a leftover.
+            let misshapen =
+                picture.is_some_and(|[w, h]| (w * height - h * width).abs() > width.max(height));
+            let still_scaled = unscaling.is_some_and(|(css, until)| {
+                tokio::time::Instant::now() < until && (css != [width, height] || denser)
+            });
+            if misshapen || still_scaled {
+                if owed.is_none() {
+                    continue;
                 }
-                _ => {
-                    if owed.is_none() {
-                        unscaling = None;
-                    }
-                    known = Some([width, height]);
+                frame = Value::Null;
+                decoded = None;
+            } else {
+                if owed.is_none() {
+                    unscaling = None;
                 }
+                known = Some([width, height]);
             }
         } else if owed.is_some() {
             frame = Value::Null;
@@ -6227,10 +6264,7 @@ async fn stream_frames(
         if unchanged > 0 || (owed.is_some() && !resize_waits_for_release) {
             continue;
         }
-        let jpeg = shot.or_else(|| {
-            let data = frame.get("data")?.as_str()?;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
-        });
+        let jpeg = shot.or(decoded).or_else(|| decode_frame(&frame));
         // A frame of a density that has ended meanwhile is not sent (#314):
         // the change's own wakeup takes the next. Held while sending, so a
         // change returns either before this check or after the frame went.
@@ -6356,6 +6390,12 @@ async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Opt
         .await
         .ok()?;
     let data = shot.get("data")?.as_str()?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
+/// The JPEG a screencast frame carries.
+fn decode_frame(frame: &Value) -> Option<Vec<u8>> {
+    let data = frame.get("data")?.as_str()?;
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
@@ -6536,6 +6576,121 @@ mod file_url;
 mod tests {
     use super::*;
     use clast_browser_engine::Script;
+
+    #[tokio::test]
+    async fn an_anchor_lookup_requires_a_unique_match_in_the_same_context() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<section aria-label='Choices'><button>Keep</button>\
+                 <button>Swap</button><button>Repeat</button><button>Repeat</button></section>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let anchor_at = async |index: usize| {
+            let expression = format!(
+                "({})('describe', document.querySelectorAll('button')[{index}])",
+                anchor_expression()
+            );
+            eval(&expression).await.as_str().unwrap().to_owned()
+        };
+        let lookup = async |anchor: &str| context.lookup_anchor(&tab, anchor).await.unwrap();
+        let keep = anchor_at(0).await;
+        let repeated = anchor_at(2).await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Ambiguous);
+
+        eval("const buttons = document.querySelectorAll('button'); buttons[0].before(buttons[1])")
+            .await;
+        let found = lookup(&keep).await;
+        let AnchorMatch::Found { r#ref } = found else {
+            panic!("expected the moved button, got {found:?}");
+        };
+        let named = context.describe(&tab, &r#ref).await.unwrap();
+        assert_eq!(named.text.as_deref(), Some("Keep"));
+
+        eval("buttons[2].remove()").await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Ambiguous);
+        eval("buttons[3].remove()").await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Missing);
+
+        eval("buttons[0].after(buttons[0].cloneNode(true))").await;
+        assert_eq!(lookup(&keep).await, AnchorMatch::Ambiguous);
+        eval("buttons[0].nextElementSibling.remove(); buttons[0].parentElement.setAttribute('aria-label', 'Other choices')")
+            .await;
+        assert_eq!(lookup(&keep).await, AnchorMatch::Missing);
+    }
+
+    #[tokio::test]
+    async fn an_anchor_lookup_checks_identity_scope_and_read_limits() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<form aria-label='Sign in'><input type='email' name='email'></form>\
+                 <div id='source'><button>Go</button></div><footer></footer><img>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let anchor_for = async |selector: &str| {
+            let expression = format!(
+                "({})('describe', document.querySelector({}))",
+                anchor_expression(),
+                json!(selector)
+            );
+            eval(&expression).await.as_str().unwrap().to_owned()
+        };
+        let lookup = async |anchor: &str| context.lookup_anchor(&tab, anchor).await;
+        let email = anchor_for("input").await;
+        let go = anchor_for("button").await;
+        let image = anchor_for("img").await;
+        assert_eq!(lookup(&image).await.unwrap(), AnchorMatch::Ambiguous);
+
+        eval("document.querySelector('input').outerHTML = '<input type=password name=password>'")
+            .await;
+        assert_eq!(lookup(&email).await.unwrap(), AnchorMatch::Missing);
+        assert!(context.find_anchor(&tab, &email).await.unwrap().is_some());
+
+        eval("document.querySelector('footer').append(document.querySelector('button'))").await;
+        assert_eq!(lookup(&go).await.unwrap(), AnchorMatch::Missing);
+        assert!(context.find_anchor(&tab, &go).await.unwrap().is_some());
+
+        eval("document.body.insertAdjacentHTML('beforeend', '<button></button>'.repeat(5000))")
+            .await;
+        assert!(
+            matches!(lookup(&go).await, Err(EngineError::Engine(message)) if message.contains("could not read"))
+        );
+        for invalid in ["{", "{}"] {
+            assert!(matches!(
+                lookup(invalid).await,
+                Err(EngineError::InvalidAnchor)
+            ));
+        }
+    }
 
     /// #660: an installed engine far past its update window, with every
     /// network fetch failing, still starts: the start path hands back a

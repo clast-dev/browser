@@ -64,7 +64,7 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
     };
     let _requests = connect(&grant.host_token).await.subscribe().await.unwrap();
     let mut host = connect(&grant.host_token).await;
-    host.set_joinable(Some("window")).await.unwrap();
+    host.browser().set_joinable(Some("window")).await.unwrap();
     let mut own = connect(&grant.token).await;
     own.open_tab(Some("https://fixture.test/")).await.unwrap();
     let mut joined = Vec::new();
@@ -76,10 +76,17 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
         agent.open_tab(Some("https://fixture.test/")).await.unwrap();
         joined.push(join);
     }
-    host.revoke_grant(&joined[0].grant).await.unwrap();
+    host.browser()
+        .revoke_grant(None, &joined[0].grant)
+        .await
+        .unwrap();
 
     service.service.flush_journal().await;
-    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let shown = service
+        .owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await;
     let (events, _) = shown.unwrap();
     let agents: Vec<_> = events.iter().map(|e| e.agent.clone()).collect();
     let named = |i: usize| {
@@ -111,7 +118,11 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
         })
         .collect();
     fs::write(&file, old).unwrap();
-    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let shown = service
+        .owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await;
     let (events, _) = shown.unwrap();
     assert_eq!(events.len(), 3);
     assert!(events.iter().all(|e| e.agent.is_none()));
@@ -128,7 +139,7 @@ async fn a_secret_in_an_agents_name_is_not_stored() {
     let _requests = host.unwrap().subscribe().await.unwrap();
     let host = Client::connect(&service.socket, &grant.host_token).await;
     let mut host = host.unwrap();
-    host.set_joinable(Some("window")).await.unwrap();
+    host.browser().set_joinable(Some("window")).await.unwrap();
     let tab = host.open_tab(Some("https://fixture.test/")).await.unwrap();
     let mut pairing = Client::pair(&service.socket).await.unwrap();
     let join = pairing.request_join(&grant.workspace, SECRET).await;
@@ -138,11 +149,18 @@ async fn a_secret_in_an_agents_name_is_not_stored() {
         serde_json::from_value(json!([{"step":"paste", "secret":"pw"}])).unwrap();
     let secrets = [("pw".into(), clast_browser_sdk::SecretValue(SECRET.into()))].into();
     let mut agent = agent.unwrap();
-    let report = agent.workflow_with_secrets(&tab, steps, secrets).await;
+    let report = agent
+        .automation()
+        .workflow_with_secrets(&tab, steps, secrets)
+        .await;
     assert!(report.unwrap().failed.is_none());
 
     service.service.flush_journal().await;
-    let shown = service.owner.journal_show(&grant.workspace, None).await;
+    let shown = service
+        .owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await;
     let (events, _) = shown.unwrap();
     let agent = events[0].agent.as_ref().unwrap();
     assert_eq!(agent.grant, join.grant);
@@ -175,6 +193,7 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
             .is_err()
     );
     let failed = agent
+        .automation()
         .workflow(
             &tab,
             [clast_browser_sdk::Step::Click {
@@ -212,12 +231,13 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
         .unwrap();
 
     service.service.flush_journal().await;
-    let days = service.owner.journal_list().await.unwrap();
+    let days = service.owner.automation().journal_list().await.unwrap();
     assert_eq!(days.len(), 1);
     assert_eq!(days[0].session, grant.workspace);
     assert_eq!(days[0].events, 4);
     let (events, next) = service
         .owner
+        .automation()
         .journal_show(&grant.workspace, None)
         .await
         .unwrap();
@@ -236,11 +256,12 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
     assert_eq!(upload.text.as_deref(), Some("Fake button"));
     assert_eq!(events[3].url.as_deref(), Some("https://fixture.test:8443"));
     assert_eq!(
-        agent.journal_list().await.unwrap_err().code(),
+        agent.automation().journal_list().await.unwrap_err().code(),
         Some(ErrorCode::Forbidden)
     );
     assert_eq!(
-        host.journal_show(&grant.workspace, None)
+        host.automation()
+            .journal_show(&grant.workspace, None)
             .await
             .unwrap_err()
             .code(),
@@ -249,6 +270,7 @@ async fn only_done_agent_changes_are_recorded_and_only_the_owner_reads_them() {
     assert_eq!(
         service
             .owner
+            .automation()
             .journal_show("../w1", None)
             .await
             .unwrap_err()
@@ -304,6 +326,7 @@ async fn full_urls_and_workflows_do_not_store_input_or_secret_parameters() {
     .unwrap();
     let secrets = [("pw".into(), clast_browser_sdk::SecretValue(SECRET.into()))].into();
     let report = agent
+        .automation()
         .workflow_with_secrets(&tab, steps, secrets)
         .await
         .unwrap();
@@ -321,6 +344,7 @@ async fn full_urls_and_workflows_do_not_store_input_or_secret_parameters() {
     service.service.flush_journal().await;
     let (events, _) = service
         .owner
+        .automation()
         .journal_show(&grant.workspace, None)
         .await
         .unwrap();
@@ -397,7 +421,7 @@ async fn startup_expires_old_files_and_growing_past_the_cap_evicts_the_oldest() 
         .unwrap();
     agent.open_tab(None).await.unwrap();
     service.service.flush_journal().await;
-    let days = service.owner.journal_list().await.unwrap();
+    let days = service.owner.automation().journal_list().await.unwrap();
     assert_eq!(days.len(), 1);
     assert_eq!(days[0].session, grant.workspace);
     assert!(!over_cap.exists());
@@ -420,6 +444,7 @@ async fn the_size_cap_keeps_the_latest_events_in_the_only_day_file() {
         service.service.flush_journal().await;
         let (events, _) = service
             .owner
+            .automation()
             .journal_show(&grant.workspace, None)
             .await
             .unwrap();
@@ -450,7 +475,15 @@ async fn record_off_never_creates_a_journal_directory() {
         .await
         .unwrap();
     agent.open_tab(None).await.unwrap();
-    assert!(service.owner.journal_list().await.unwrap().is_empty());
+    assert!(
+        service
+            .owner
+            .automation()
+            .journal_list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(!state.path().join("journal").exists());
 }
 
@@ -466,7 +499,13 @@ async fn an_unwritable_journal_does_not_fail_the_agent_action() {
     let tab = agent.open_tab(None).await.unwrap();
     agent.navigate(&tab, "https://fixture.test/").await.unwrap();
     assert_eq!(
-        service.owner.journal_list().await.unwrap_err().code(),
+        service
+            .owner
+            .automation()
+            .journal_list()
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::Engine)
     );
 }
@@ -518,7 +557,7 @@ async fn replay_fields_record_keys_options_gestures_and_conditions_without_input
         {"step":"assert", "visible":{"ref":"e1"}}
     ]))
     .unwrap();
-    let report = agent.workflow(&tab, steps).await.unwrap();
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
     assert!(report.failed.is_none(), "{report:?}");
     agent
         .navigate(&tab, &format!("https://fixture.test/path?q={SECRET}"))
@@ -528,6 +567,7 @@ async fn replay_fields_record_keys_options_gestures_and_conditions_without_input
         serde_json::from_value(json!([{"step":"assert", "url":SECRET}])).unwrap();
     let secrets = [("pw".into(), clast_browser_sdk::SecretValue(SECRET.into()))].into();
     let report = agent
+        .automation()
         .workflow_with_secrets(&tab, steps, secrets)
         .await
         .unwrap();
@@ -535,6 +575,7 @@ async fn replay_fields_record_keys_options_gestures_and_conditions_without_input
     service.service.flush_journal().await;
     let (events, _) = service
         .owner
+        .automation()
         .journal_show(&grant.workspace, None)
         .await
         .unwrap();

@@ -89,7 +89,7 @@ impl Sweep {
                 }
                 // Drafts do not emit NoteChanged. Read the service's current
                 // notes before each attempt, including drafts.
-                let Ok(notes) = client.list_notes(true).await else {
+                let Ok(notes) = client.notes().list_notes(true).await else {
                     break;
                 };
                 if !has_open_note(&notes, &tab) {

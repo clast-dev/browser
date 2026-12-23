@@ -929,7 +929,7 @@ impl Claimed {
                 Some(tx) => tx.clone(),
                 None => {
                     let stream = match Client::connect(&endpoint.socket, token).await {
-                        Ok(client) => client.note_claims(&holder()).await,
+                        Ok(client) => NoteClaims::open(client, &holder()).await,
                         Err(e) => Err(e),
                     };
                     let stream = match stream {
@@ -1328,7 +1328,7 @@ impl Session {
             })
         })?;
         // The project is where the harness started this server.
-        let project = Client::working_project();
+        let project = clast_browser_sdk::working_project();
         let window = &workspace.workspace;
         let joined = if self.workspace_choice == WorkspaceChoice::OwnSpace {
             let project = project.unwrap_or_default();
@@ -1771,7 +1771,10 @@ impl Session {
                     .expect("parse_call checked the steps");
                 let secrets = secrets_arg(args);
                 let total = steps.len();
-                let report = c.workflow_with_secrets(&tab, steps, secrets).await;
+                let report = c
+                    .automation()
+                    .workflow_with_secrets(&tab, steps, secrets)
+                    .await;
                 main.capture(c);
                 vec![text_item(workflow_text(&tab, total, &report?))]
             }
@@ -1811,6 +1814,7 @@ impl Session {
                 };
                 let runner = owner.as_mut().unwrap_or(&mut *c);
                 let ran = runner
+                    .automation()
                     .run_saved(&session, tab.as_ref(), arg("name"), vars, secrets_arg(args))
                     .await;
                 // The replay's own notice and identity, before the evidence
@@ -1824,12 +1828,12 @@ impl Session {
                 vec![text_item(text)]
             }
             "receipt" => {
-                let receipt = c.receipt(arg("action")).await;
+                let receipt = c.automation().receipt(arg("action")).await;
                 main.capture(c);
                 vec![text_item(describe_receipt(&receipt?))]
             }
             "evidence" => {
-                let evidence = c.evidence(arg("handle")).await;
+                let evidence = c.automation().evidence(arg("handle")).await;
                 main.capture(c);
                 match evidence? {
                     Evidence::Snapshot(snap) => vec![text_item(format!(
@@ -1845,7 +1849,7 @@ impl Session {
                 }
             }
             "notes" => {
-                let notes = c.list_notes(false).await;
+                let notes = c.notes().list_notes(false).await;
                 main.capture(c);
                 let notes = notes?;
                 let text = if notes.is_empty() {
@@ -1863,10 +1867,14 @@ impl Session {
                 let id = arg("note");
                 let revision = args.get("request_revision").and_then(Value::as_u64);
                 let note = match (name, revision) {
-                    ("note_ack", Some(revision)) => c.acknowledge_note_at(id, revision).await,
-                    ("note_ack", None) => c.acknowledge_note(id).await,
-                    (_, Some(revision)) => c.answer_note_at(id, revision, arg("text")).await,
-                    (_, None) => c.answer_note(id, arg("text")).await,
+                    ("note_ack", Some(revision)) => {
+                        c.notes().acknowledge_note_at(id, revision).await
+                    }
+                    ("note_ack", None) => c.notes().acknowledge_note(id).await,
+                    (_, Some(revision)) => {
+                        c.notes().answer_note_at(id, revision, arg("text")).await
+                    }
+                    (_, None) => c.notes().answer_note(id, arg("text")).await,
                 };
                 main.capture(c);
                 vec![text_item(note_text(&note?))]
@@ -1875,9 +1883,9 @@ impl Session {
                 let id = arg("note");
                 let round = args.get("round").and_then(Value::as_u64);
                 let shot = match (arg("image"), round) {
-                    ("pinned", _) => c.note_image(id, NoteImage::Pinned).await,
-                    (_, Some(round)) => c.note_round_image(id, round).await,
-                    (_, None) => c.note_image(id, NoteImage::Answer).await,
+                    ("pinned", _) => c.notes().note_image(id, NoteImage::Pinned).await,
+                    (_, Some(round)) => c.notes().note_round_image(id, round).await,
+                    (_, None) => c.notes().note_image(id, NoteImage::Answer).await,
                 };
                 main.capture(c);
                 vec![json!({
@@ -1943,7 +1951,7 @@ impl Session {
                 let site = arg("site");
                 // The project is where the harness started this server, as
                 // for a join.
-                let project = Client::working_project();
+                let project = clast_browser_sdk::working_project();
                 let done = c
                     .signin()
                     .request_site_signin(site, project.as_deref())
@@ -2134,7 +2142,10 @@ async fn replay_text(runner: &mut Client, session: &str, report: &WorkflowReport
         .find(|e| e.kind == EvidenceKind::Snapshot);
     if report.failed.is_some()
         && let Some(handle) = snapshot
-        && let Ok(Evidence::Snapshot(snap)) = runner.session_evidence(session, &handle.handle).await
+        && let Ok(Evidence::Snapshot(snap)) = runner
+            .automation()
+            .session_evidence(session, &handle.handle)
+            .await
     {
         out.push_str(&format!(
             "\nsnapshot at {}:\n{}",

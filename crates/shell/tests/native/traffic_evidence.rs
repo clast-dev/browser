@@ -63,6 +63,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
     let action = new_action_id();
     agent.set_action(&action);
     agent
+        .automation()
         .workflow_with_secrets(
             tab,
             [
@@ -120,6 +121,7 @@ pub(super) async fn check(agent: &mut Client, tab: &Tab) {
         .unwrap();
     assert!(log.navigated);
     agent
+        .automation()
         .workflow(
             tab,
             [Step::Click {

@@ -100,7 +100,10 @@ async fn save(
     to: &str,
     name: &str,
 ) -> clast_browser_sdk::Result<clast_browser_sdk::SavedWorkflow> {
-    owner.journal_save(session, from, to, name, false).await
+    owner
+        .automation()
+        .journal_save(session, from, to, name, false)
+        .await
 }
 
 fn code(error: Error) -> ErrorCode {
@@ -141,12 +144,18 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
         .await
         .unwrap();
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let ids: Vec<_> = events.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(events.len(), 4, "{ids:?}");
 
     let saved = service
         .owner
+        .automation()
         .journal_save(&session, ids[0], ids[3], "checkout", false)
         .await
         .unwrap();
@@ -198,12 +207,14 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
     // The same name is kept unless forced.
     let again = service
         .owner
+        .automation()
         .journal_save(&session, ids[0], ids[3], "checkout", false)
         .await
         .unwrap_err();
     assert_eq!(code(again), ErrorCode::BadRequest);
     service
         .owner
+        .automation()
         .journal_save(&session, ids[0], ids[3], "checkout", true)
         .await
         .unwrap();
@@ -213,6 +224,7 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
     let second = tab(&mut agent, "about:blank").await;
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&second),
@@ -232,7 +244,12 @@ async fn saves_a_run_with_candidates_variables_and_post_conditions_then_replays_
 
     // The replay is journaled as one event, under the saved name.
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let last = events.last().unwrap();
     assert_eq!(
         (last.op.as_str(), last.name.as_deref()),
@@ -261,7 +278,12 @@ async fn save_refuses_what_it_cannot_replay_and_names_the_event() {
     agent.press(&first, None, "a").await.unwrap();
     agent.press(&first, None, "Tab").await.unwrap();
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let id = |op: &str, n: usize| {
         events
             .iter()
@@ -331,7 +353,12 @@ async fn a_navigate_recorded_as_an_origin_is_saved_as_a_url_variable() {
         .await
         .unwrap();
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let (first, last) = (&events[0].id, &events.last().unwrap().id);
     let saved = save(&mut service.owner, &session, first, last, "origin")
         .await
@@ -348,6 +375,7 @@ async fn a_navigate_recorded_as_an_origin_is_saved_as_a_url_variable() {
     let page = agent.open_tab(None).await.unwrap();
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -362,6 +390,7 @@ async fn a_navigate_recorded_as_an_origin_is_saved_as_a_url_variable() {
     assert!(failed.error.message.contains("url_1"), "{failed:?}");
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -387,15 +416,22 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
         serde_json::from_value(json!([{"step": "paste", "secret": "pw"}])).unwrap();
     let secrets = [("pw".to_owned(), SecretValue("hunter2".into()))].into();
     let report = agent
+        .automation()
         .workflow_with_secrets(&first, steps, secrets)
         .await
         .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let last = &events.last().unwrap().id;
     let saved = service
         .owner
+        .automation()
         .journal_save(&session, last, last, "login", false)
         .await
         .unwrap();
@@ -409,6 +445,7 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
     service.log.lock().unwrap().clear();
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&first),
@@ -427,6 +464,7 @@ async fn secrets_are_references_and_replayed_values_stay_redacted() {
     let secrets = [("secret_1".to_owned(), SecretValue("s3cret-new".into()))].into();
     let report = service
         .owner
+        .automation()
         .run_saved(&session, Some(&first), "login", BTreeMap::new(), secrets)
         .await
         .unwrap();
@@ -492,6 +530,7 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
         service.write(name, click(candidates), &[], &[]);
         let report = service
             .owner
+            .automation()
             .run_saved(
                 &session,
                 Some(&page),
@@ -529,6 +568,7 @@ async fn candidates_that_disagree_or_match_wrongly_stop_the_step_before_any_inpu
     );
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -559,6 +599,7 @@ async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
     );
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -579,6 +620,7 @@ async fn a_missing_variable_stops_at_its_step_after_the_earlier_ones_ran() {
     // A name the file does not list is refused before anything runs.
     let error = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -647,6 +689,7 @@ async fn files_are_decoded_strictly() {
     ] {
         let error = service
             .owner
+            .automation()
             .run_saved(
                 &session,
                 Some(&page),
@@ -668,6 +711,7 @@ async fn only_the_owner_replays_a_saved_workflow() {
     let page = tab(&mut agent, "https://fixture.test/start").await;
     service.write("quiet", json!([{"step": "sleep", "ms": 1}]), &[], &[]);
     let refused = agent
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -679,11 +723,15 @@ async fn only_the_owner_replays_a_saved_workflow() {
         .unwrap_err();
     assert_eq!(code(refused), ErrorCode::Forbidden);
     // The refusal is save's too.
-    let save = agent.journal_save(&session, "a", "b", "x", false).await;
+    let save = agent
+        .automation()
+        .journal_save(&session, "a", "b", "x", false)
+        .await;
     assert_eq!(code(save.unwrap_err()), ErrorCode::Forbidden);
     // The owner runs it in the session, on a new tab when none is named.
     let report = service
         .owner
+        .automation()
         .run_saved(&session, None, "quiet", BTreeMap::new(), BTreeMap::new())
         .await
         .unwrap();
@@ -691,6 +739,7 @@ async fn only_the_owner_replays_a_saved_workflow() {
     assert_eq!(report.tab.as_deref(), Some("t2"));
     let error = service
         .owner
+        .automation()
         .run_saved("w99", None, "quiet", BTreeMap::new(), BTreeMap::new())
         .await
         .unwrap_err();
@@ -710,6 +759,7 @@ async fn the_replay_event_scrubs_its_name_like_any_typed_value() {
     );
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -753,6 +803,7 @@ async fn a_repeated_key_in_a_saved_file_is_refused() {
         std::fs::write(service.workflows().join(format!("{name}.json")), file).unwrap();
         let error = service
             .owner
+            .automation()
             .run_saved(
                 &session,
                 Some(&page),
@@ -784,6 +835,7 @@ async fn a_workflows_directory_that_is_a_symlink_is_neither_read_nor_written() {
     std::os::windows::fs::symlink_dir(&elsewhere, service.workflows()).unwrap();
     let error = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -795,7 +847,12 @@ async fn a_workflows_directory_that_is_a_symlink_is_neither_read_nor_written() {
         .unwrap_err();
     assert_eq!(code(error), ErrorCode::BadRequest);
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let id = &events[0].id;
     assert!(
         save(&mut service.owner, &session, id, id, "fresh")
@@ -822,7 +879,12 @@ async fn the_last_saved_step_waits_for_where_the_next_retained_event_acts() {
         .unwrap();
     agent.select_option(&page, "e1", "Large").await.unwrap();
     service.service.flush_journal().await;
-    let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+    let (events, _) = service
+        .owner
+        .automation()
+        .journal_show(&session, None)
+        .await
+        .unwrap();
     let ids: Vec<_> = events.iter().map(|e| e.id.clone()).collect();
     let saved = save(&mut service.owner, &session, &ids[0], &ids[1], "head")
         .await
@@ -848,6 +910,7 @@ async fn the_owner_reads_a_failed_replays_snapshot_with_its_session() {
     );
     let report = service
         .owner
+        .automation()
         .run_saved(
             &session,
             Some(&page),
@@ -866,6 +929,7 @@ async fn the_owner_reads_a_failed_replays_snapshot_with_its_session() {
         .handle;
     let Evidence::Snapshot(snapshot) = service
         .owner
+        .automation()
         .session_evidence(&session, handle)
         .await
         .unwrap()
@@ -875,11 +939,15 @@ async fn the_owner_reads_a_failed_replays_snapshot_with_its_session() {
     assert!(snapshot.content.text.contains("Fake button"));
     // Without a session the owner has no workspace to read from, and a
     // workspace token may not name one.
-    assert!(service.owner.evidence(handle).await.is_err());
-    let refused = agent.session_evidence(&session, handle).await.unwrap_err();
+    assert!(service.owner.automation().evidence(handle).await.is_err());
+    let refused = agent
+        .automation()
+        .session_evidence(&session, handle)
+        .await
+        .unwrap_err();
     assert_eq!(code(refused), ErrorCode::Forbidden);
     // Its own evidence stays readable by the workspace.
-    assert!(agent.evidence(handle).await.is_ok());
+    assert!(agent.automation().evidence(handle).await.is_ok());
 }
 
 #[tokio::test]
@@ -890,9 +958,14 @@ async fn a_read_includes_the_action_that_just_finished() {
     for n in 1..=25 {
         agent.select_option(&page, "e1", "x").await.unwrap();
         // No flush of the writer in between: the read does it.
-        let (events, _) = service.owner.journal_show(&session, None).await.unwrap();
+        let (events, _) = service
+            .owner
+            .automation()
+            .journal_show(&session, None)
+            .await
+            .unwrap();
         assert_eq!(events.len(), n + 1, "after action {n}");
     }
-    let days = service.owner.journal_list().await.unwrap();
+    let days = service.owner.automation().journal_list().await.unwrap();
     assert_eq!(days[0].events, 26);
 }

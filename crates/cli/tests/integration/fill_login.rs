@@ -3,7 +3,7 @@
 //! who and where, never the password; any other token is told why not.
 
 use clast_browser_engine::fake::{FakeLogins, LoginEngine};
-use clast_browser_sdk::{Client, Event, JoinScope, SigninScope};
+use clast_browser_sdk::{Client, Event, JoinScope, ProfileHost, SigninScope};
 use clast_browser_service::Service;
 
 const PASSWORD: &str = "cli-password-7d41";
@@ -49,11 +49,11 @@ async fn fill_login_prints_who_it_filled_and_never_the_password() {
         .await
         .unwrap();
     let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
-    host.set_profile_joinable("Clast Browser").await.unwrap();
-    let mut profile = Client::connect(&socket, &owner)
+    host.browser()
+        .set_profile_joinable("Clast Browser")
         .await
-        .unwrap()
-        .attach_profile()
+        .unwrap();
+    let mut profile = ProfileHost::attach(Client::connect(&socket, &owner).await.unwrap())
         .await
         .unwrap();
     let joining = {
@@ -68,7 +68,10 @@ async fn fill_login_prints_who_it_filled_and_never_the_password() {
             break request;
         }
     };
-    host.allow_join(request, JoinScope::ThisTime).await.unwrap();
+    host.browser()
+        .allow_join(request, JoinScope::ThisTime)
+        .await
+        .unwrap();
     let joined = joining.await.unwrap();
 
     let mut agent = Client::connect(&socket, &joined.token).await.unwrap();

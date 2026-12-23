@@ -66,7 +66,9 @@ impl Env {
     }
 
     async fn watch(&self, tab: &Tab) -> Watch {
-        self.owner().await.watch(&self.session, tab).await.unwrap()
+        Watch::open(self.owner().await, &self.session, tab)
+            .await
+            .unwrap()
     }
 
     fn log(&self) -> Vec<String> {
@@ -101,12 +103,18 @@ async fn watching_and_answering_a_dialog_preserves_density_until_hand_back() {
         Some(ErrorCode::DialogOpen)
     );
     let mut driver = env.owner().await;
-    driver.drive(session, tab, click(1.0, 2.0)).await.unwrap();
     driver
+        .browser()
+        .drive(session, tab, click(1.0, 2.0))
+        .await
+        .unwrap();
+    driver
+        .browser()
         .drive(session, tab, DriveInput::Scale { scale: 2.0 })
         .await
         .unwrap();
     let open = driver
+        .browser()
         .watched_dialog(session, tab)
         .await
         .unwrap()
@@ -114,11 +122,12 @@ async fn watching_and_answering_a_dialog_preserves_density_until_hand_back() {
         .unwrap();
     assert_eq!(env.lines("drive_scale"), ["drive_scale t1 2"]);
     driver
+        .browser()
         .answer_watched_dialog(session, tab, open.id, true, None)
         .await
         .unwrap();
     assert_eq!(env.lines("drive_scale"), ["drive_scale t1 2"]);
-    driver.drive_end(session, tab).await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
     assert_eq!(
         env.lines("drive_scale"),
         ["drive_scale t1 2", "drive_scale t1 1"]
@@ -140,16 +149,17 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
         code(agent.press(tab, None, "Enter").await),
         Some(ErrorCode::DialogOpen)
     );
-    let before = driver.watched_dialog(session, tab).await.unwrap();
+    let before = driver.browser().watched_dialog(session, tab).await.unwrap();
     assert!(!before.driving);
     let first = before.dialog.unwrap();
     assert_eq!(
-        code(agent.watched_dialog(session, tab).await),
+        code(agent.browser().watched_dialog(session, tab).await),
         Some(ErrorCode::Forbidden)
     );
     assert_eq!(
         code(
             driver
+                .browser()
                 .answer_watched_dialog(session, tab, first.id, true, None)
                 .await
         ),
@@ -159,8 +169,15 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
         text: String::new(),
         selection: None,
     };
-    driver.drive(session, tab, take()).await.unwrap();
-    assert!(driver.watched_dialog(session, tab).await.unwrap().driving);
+    driver.browser().drive(session, tab, take()).await.unwrap();
+    assert!(
+        driver
+            .browser()
+            .watched_dialog(session, tab)
+            .await
+            .unwrap()
+            .driving
+    );
     assert_eq!(
         code(agent.answer_dialog(tab, true, None).await),
         Some(ErrorCode::UnderHumanControl)
@@ -168,6 +185,7 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
     assert_eq!(
         code(
             other_owner
+                .browser()
                 .answer_watched_dialog(session, tab, first.id, true, None)
                 .await
         ),
@@ -175,29 +193,32 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
     );
     assert!(
         driver
+            .browser()
             .answer_watched_dialog(session, tab, first.id, true, None)
             .await
             .unwrap()
             .dialog
             .is_none()
     );
-    driver.drive_end(session, tab).await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
 
     assert_eq!(
         code(agent.press(tab, None, "Enter").await),
         Some(ErrorCode::DialogOpen)
     );
     let second = driver
+        .browser()
         .watched_dialog(session, tab)
         .await
         .unwrap()
         .dialog
         .unwrap();
     assert_ne!(first.id, second.id);
-    driver.drive(session, tab, take()).await.unwrap();
+    driver.browser().drive(session, tab, take()).await.unwrap();
     assert_eq!(
         code(
             driver
+                .browser()
                 .answer_watched_dialog(session, tab, first.id, true, None)
                 .await
         ),
@@ -205,6 +226,7 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
     );
     assert_eq!(
         driver
+            .browser()
             .watched_dialog(session, tab)
             .await
             .unwrap()
@@ -213,9 +235,9 @@ async fn watched_dialog_answers_belong_to_the_active_driver_and_the_observed_dia
             .id,
         second.id
     );
-    driver.drive_end(session, tab).await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
     agent.answer_dialog(tab, true, None).await.unwrap();
-    let after = driver.watched_dialog(session, tab).await.unwrap();
+    let after = driver.browser().watched_dialog(session, tab).await.unwrap();
     assert!(!after.driving);
     assert!(after.dialog.is_none());
     agent.navigate(tab, "http://fixture.test/a").await.unwrap();
@@ -260,6 +282,7 @@ async fn an_agent_is_refused_while_the_person_drives_and_works_after_hand_back()
         (env.agent().await, env.events().await, env.owner().await);
 
     driver
+        .browser()
         .drive(&env.session, &env.tab, click(10.0, 20.0))
         .await
         .unwrap();
@@ -274,14 +297,22 @@ async fn an_agent_is_refused_while_the_person_drives_and_works_after_hand_back()
         Some(ErrorCode::UnderHumanControl)
     );
 
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     let back = Event::HandedBack {
         tab: env.tab.0.clone(),
         disconnected: false,
     };
     assert_eq!(lease_event(&mut events).await, back);
     // Nobody holds it now: a no-op.
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     agent
         .navigate(&env.tab, "http://fixture.test/b")
         .await
@@ -305,6 +336,7 @@ async fn the_first_click_lands_once_after_the_agents_call_in_flight() {
     let mut driver = env.owner().await;
     let driving = tokio::spawn(async move {
         driver
+            .browser()
             .drive(&session, &tab, click(400.5, 300.25))
             .await
             .map(|_| driver)
@@ -358,6 +390,7 @@ async fn a_second_drive_ends_the_first_and_only_one_stream_runs() {
 
     let mut first = env.owner().await;
     first
+        .browser()
         .drive(&env.session, &env.tab, click(1.0, 2.0))
         .await
         .unwrap();
@@ -372,6 +405,7 @@ async fn a_second_drive_ends_the_first_and_only_one_stream_runs() {
     // Another connection drives another tab: the first goes back first.
     let mut second = env.owner().await;
     second
+        .browser()
         .drive(&env.session, &other, DriveInput::Text { text: "hi".into() })
         .await
         .unwrap();
@@ -424,16 +458,21 @@ async fn another_connection_driving_the_same_tab_is_refused_and_the_first_keeps_
     let mut events = env.events().await;
     let (mut first, mut second) = (env.owner().await, env.owner().await);
     first
+        .browser()
         .drive(&env.session, &env.tab, click(1.0, 2.0))
         .await
         .unwrap();
     lease_event(&mut events).await;
 
-    let refused = second.drive(&env.session, &env.tab, click(3.0, 4.0)).await;
+    let refused = second
+        .browser()
+        .drive(&env.session, &env.tab, click(3.0, 4.0))
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
-    let refused = second.drive_end(&env.session, &env.tab).await;
+    let refused = second.browser().drive_end(&env.session, &env.tab).await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
     first
+        .browser()
         .drive(&env.session, &env.tab, click(5.0, 6.0))
         .await
         .unwrap();
@@ -464,6 +503,7 @@ async fn disconnecting_the_driver_releases_control() {
     frame(&mut watch).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(
             &env.session,
             &env.tab,
@@ -530,14 +570,18 @@ async fn bad_input_and_agents_are_refused_before_any_takeover() {
             text: String::new(),
         },
     ] {
-        let refused = driver.drive(&env.session, &env.tab, input).await;
+        let refused = driver.browser().drive(&env.session, &env.tab, input).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     }
-    let refused = driver.drive("w999", &env.tab, click(1.0, 1.0)).await;
+    let refused = driver
+        .browser()
+        .drive("w999", &env.tab, click(1.0, 1.0))
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::UnknownSession));
     let refused = env
         .agent()
         .await
+        .browser()
         .drive(&env.session, &env.tab, click(1.0, 1.0))
         .await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
@@ -557,7 +601,7 @@ async fn a_history_button_takes_the_tab_only_when_there_is_history_that_way() {
     let env = start().await;
     let (mut agent, mut driver) = (env.agent().await, env.owner().await);
     for button in [DriveInput::Back, DriveInput::Forward] {
-        let refused = driver.drive(&env.session, &env.tab, button).await;
+        let refused = driver.browser().drive(&env.session, &env.tab, button).await;
         assert_eq!(code(refused), Some(ErrorCode::NavigationFailed));
     }
     // The agent still has the tab, and now there is a page to go back to.
@@ -568,6 +612,7 @@ async fn a_history_button_takes_the_tab_only_when_there_is_history_that_way() {
     assert!(env.lines("drive_").is_empty());
 
     driver
+        .browser()
         .drive(&env.session, &env.tab, DriveInput::Back)
         .await
         .unwrap();
@@ -583,11 +628,15 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
     let (mut agent, mut driver) = (env.agent().await, env.owner().await);
     let open = |url: &str| DriveInput::Navigate { url: url.into() };
     let refused = driver
+        .browser()
         .drive(&env.session, &env.tab, open("file:///etc/passwd"))
         .await;
     assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     // Nor does a stop take a tab.
-    let refused = driver.drive(&env.session, &env.tab, DriveInput::Stop).await;
+    let refused = driver
+        .browser()
+        .drive(&env.session, &env.tab, DriveInput::Stop)
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     agent
         .navigate(&env.tab, "http://fixture.test/b")
@@ -600,7 +649,11 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
         DriveInput::Stop,
         DriveInput::Reload,
     ] {
-        driver.drive(&env.session, &env.tab, input).await.unwrap();
+        driver
+            .browser()
+            .drive(&env.session, &env.tab, input)
+            .await
+            .unwrap();
     }
     let tab = &env.tab.0;
     assert_eq!(
@@ -619,16 +672,29 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
         (open("http://fixture.test/never"), true),
         (DriveInput::Stop, false),
     ] {
-        driver.drive(&env.session, &env.tab, input).await.unwrap();
-        let state = driver.watched_dialog(&env.session, &env.tab).await.unwrap();
+        driver
+            .browser()
+            .drive(&env.session, &env.tab, input)
+            .await
+            .unwrap();
+        let state = driver
+            .browser()
+            .watched_dialog(&env.session, &env.tab)
+            .await
+            .unwrap();
         assert_eq!(state.opening, opening);
         // The page loads while another is on its way.
         assert_eq!(state.loading, opening);
     }
 
     // A reload takes the tab as well.
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
     driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
+    driver
+        .browser()
         .drive(&env.session, &env.tab, DriveInput::Reload)
         .await
         .unwrap();
@@ -663,9 +729,16 @@ async fn compositions_shortcuts_and_the_clipboard_reach_the_engine() {
             text: "pasted".into(),
         },
     ] {
-        driver.drive(&env.session, &env.tab, input).await.unwrap();
+        driver
+            .browser()
+            .drive(&env.session, &env.tab, input)
+            .await
+            .unwrap();
     }
-    let copied = driver.drive_copy(&env.session, &env.tab, true).await;
+    let copied = driver
+        .browser()
+        .drive_copy(&env.session, &env.tab, true)
+        .await;
     assert_eq!(copied.unwrap(), "fake selection");
     assert_eq!(
         env.lines("drive_"),
@@ -693,9 +766,17 @@ async fn handing_back_cancels_a_composition_the_person_left_open() {
             selection: None,
         },
     ] {
-        driver.drive(&env.session, &env.tab, input).await.unwrap();
+        driver
+            .browser()
+            .drive(&env.session, &env.tab, input)
+            .await
+            .unwrap();
     }
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     // A committed composition needs no cancel; a disconnect cancels an
     // open one as Hand back does.
     for input in [
@@ -710,7 +791,11 @@ async fn handing_back_cancels_a_composition_the_person_left_open() {
             selection: None,
         },
     ] {
-        driver.drive(&env.session, &env.tab, input).await.unwrap();
+        driver
+            .browser()
+            .drive(&env.session, &env.tab, input)
+            .await
+            .unwrap();
     }
     drop(driver);
     let cancels = |log: &[String]| log.iter().filter(|l| *l == "drive_compose t1 ").count();
@@ -736,12 +821,13 @@ async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
     let mut driver = env.owner().await;
     for key in ["Mod+V", "Mod+C", "A", "Ctrl+A"] {
         let input = DriveInput::Key { key: key.into() };
-        let refused = driver.drive(&env.session, &env.tab, input).await;
+        let refused = driver.browser().drive(&env.session, &env.tab, input).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest), "{key}");
     }
     let refused = env
         .agent()
         .await
+        .browser()
         .drive_copy(&env.session, &env.tab, false)
         .await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden), "owner only");
@@ -771,25 +857,34 @@ async fn right_click_reaches_only_the_driver_and_leaves_no_button_to_release() {
         (env.owner().await, env.owner().await, env.agent().await);
     let click = DriveInput::RightClick { x: 30.0, y: 40.0 };
     assert_eq!(
-        code(agent.drive(session, tab, click.clone()).await),
+        code(agent.browser().drive(session, tab, click.clone()).await),
         Some(ErrorCode::Forbidden)
     );
-    driver.drive(session, tab, down(10.0, 20.0)).await.unwrap();
+    driver
+        .browser()
+        .drive(session, tab, down(10.0, 20.0))
+        .await
+        .unwrap();
     assert_eq!(
-        code(other.drive(session, tab, click.clone()).await),
+        code(other.browser().drive(session, tab, click.clone()).await),
         Some(ErrorCode::UnderHumanControl)
     );
-    driver.drive(session, tab, click.clone()).await.unwrap();
     driver
+        .browser()
+        .drive(session, tab, click.clone())
+        .await
+        .unwrap();
+    driver
+        .browser()
         .drive(session, tab, pressed_move(20.0, 30.0))
         .await
         .unwrap();
     assert!(env.lines("drive_right_click").is_empty());
-    driver.drive_end(session, tab).await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
     assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
 
-    driver.drive(session, tab, click).await.unwrap();
-    driver.drive_end(session, tab).await.unwrap();
+    driver.browser().drive(session, tab, click).await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
     assert_eq!(
         env.lines("drive_right_click"),
         ["drive_right_click t1 30,40"]
@@ -811,17 +906,26 @@ async fn a_press_in_a_tab_that_closed_itself_does_not_block_the_next_tabs_right_
         .unwrap();
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &closing, down(10.0, 20.0))
         .await
         .unwrap();
-    let gone = driver.watched_dialog(&env.session, &closing).await;
+    let gone = driver
+        .browser()
+        .watched_dialog(&env.session, &closing)
+        .await;
     assert_eq!(code(gone), Some(ErrorCode::UnknownTab));
-    driver.drive_end(&env.session, &closing).await.ok();
+    driver
+        .browser()
+        .drive_end(&env.session, &closing)
+        .await
+        .ok();
     drop(driver);
 
     let click = DriveInput::RightClick { x: 30.0, y: 40.0 };
     env.owner()
         .await
+        .browser()
         .drive(&env.session, &env.tab, click)
         .await
         .unwrap();
@@ -834,6 +938,7 @@ async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers
     let (mut driver, mut events) = (env.owner().await, env.events().await);
     // The press takes the tab, as a click does, and lands once.
     driver
+        .browser()
         .drive(&env.session, &env.tab, down(10.0, 20.0))
         .await
         .unwrap();
@@ -842,6 +947,7 @@ async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers
     };
     assert_eq!(lease_event(&mut events).await, taken);
     driver
+        .browser()
         .drive(&env.session, &env.tab, pressed_move(30.0, 40.0))
         .await
         .unwrap();
@@ -850,8 +956,13 @@ async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers
         y: 60.0,
         count: 1,
     };
-    driver.drive(&env.session, &env.tab, up).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &env.tab, up)
+        .await
+        .unwrap();
     let cursor = driver
+        .browser()
         .drive_hover(&env.session, &env.tab, [5.0, 6.0])
         .await
         .unwrap();
@@ -870,7 +981,7 @@ async fn a_press_moves_and_release_reach_the_engine_in_order_and_a_hover_answers
         y: 1.0,
         count: 3,
     };
-    let refused = driver.drive(&env.session, &env.tab, bad).await;
+    let refused = driver.browser().drive(&env.session, &env.tab, bad).await;
     assert_eq!(code(refused), Some(ErrorCode::BadRequest));
 }
 
@@ -879,14 +990,20 @@ async fn handing_back_or_disconnecting_releases_a_button_the_person_left_down() 
     let env = start().await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &env.tab, down(10.0, 20.0))
         .await
         .unwrap();
     driver
+        .browser()
         .drive(&env.session, &env.tab, pressed_move(30.0, 40.0))
         .await
         .unwrap();
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     // Moved out of the viewport, then released: the page sees neither a
     // click on what was pressed nor a drop where the pointer last was.
     assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
@@ -903,15 +1020,25 @@ async fn handing_back_or_disconnecting_releases_a_button_the_person_left_down() 
         count: 1,
     };
     driver
+        .browser()
         .drive(&env.session, &env.tab, down(1.0, 2.0))
         .await
         .unwrap();
-    driver.drive(&env.session, &env.tab, up).await.unwrap();
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &env.tab, up)
+        .await
+        .unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     assert_eq!(env.lines("drive_up").len(), 2, "{:?}", env.log());
 
     // The connection closing mid-drag releases it too.
     driver
+        .browser()
         .drive(&env.session, &env.tab, down(7.0, 8.0))
         .await
         .unwrap();
@@ -929,21 +1056,34 @@ async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own(
     // A density continues a drive: it never takes the tab, so it is the
     // press that comes first, and the density after it.
     let scale = DriveInput::Scale { scale: 2.0 };
-    let early = driver.drive(&env.session, &env.tab, scale.clone()).await;
+    let early = driver
+        .browser()
+        .drive(&env.session, &env.tab, scale.clone())
+        .await;
     assert_eq!(code(early), Some(ErrorCode::BadRequest));
     assert!(env.lines("drive_").is_empty(), "{:?}", env.log());
     driver
+        .browser()
         .drive(&env.session, &env.tab, down(1.0, 2.0))
         .await
         .unwrap();
-    driver.drive(&env.session, &env.tab, scale).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &env.tab, scale)
+        .await
+        .unwrap();
     for bad in [0.5, 5.0] {
         let refused = driver
+            .browser()
             .drive(&env.session, &env.tab, DriveInput::Scale { scale: bad })
             .await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest), "{bad}");
     }
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     assert_eq!(
         env.lines("drive_"),
         [
@@ -956,21 +1096,35 @@ async fn a_display_scale_reaches_the_engine_and_hand_back_restores_the_tabs_own(
     );
     // At 1 there is nothing to restore.
     driver
+        .browser()
         .drive(&env.session, &env.tab, click(1.0, 2.0))
         .await
         .unwrap();
     let one = DriveInput::Scale { scale: 1.0 };
-    driver.drive(&env.session, &env.tab, one).await.unwrap();
-    driver.drive_end(&env.session, &env.tab).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &env.tab, one)
+        .await
+        .unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &env.tab)
+        .await
+        .unwrap();
     assert_eq!(env.lines("drive_scale").len(), 3, "{:?}", env.log());
 
     // The connection closing restores it too.
     driver
+        .browser()
         .drive(&env.session, &env.tab, click(1.0, 2.0))
         .await
         .unwrap();
     let scale = DriveInput::Scale { scale: 2.0 };
-    driver.drive(&env.session, &env.tab, scale).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &env.tab, scale)
+        .await
+        .unwrap();
     drop(driver);
     until(&env, |log| {
         log.iter().filter(|l| *l == "drive_scale t1 1").count() == 3
@@ -993,11 +1147,13 @@ async fn a_driver_that_lost_the_tab_cannot_take_it_back_with_a_late_input() {
     let other = second_tab(&env).await;
     let (mut first, mut second) = (env.owner().await, env.owner().await);
     first
+        .browser()
         .drive(&env.session, &env.tab, down(1.0, 2.0))
         .await
         .unwrap();
     // The second driver takes the machine's drive: the first is handed back.
     second
+        .browser()
         .drive(&env.session, &other, click(3.0, 4.0))
         .await
         .unwrap();
@@ -1025,7 +1181,7 @@ async fn a_driver_that_lost_the_tab_cannot_take_it_back_with_a_late_input() {
         DriveInput::Scale { scale: 2.0 },
     ];
     for input in late {
-        let refused = first.drive(&env.session, &env.tab, input).await;
+        let refused = first.browser().drive(&env.session, &env.tab, input).await;
         assert!(refused.is_err(), "a late input was accepted");
     }
     assert_eq!(env.lines("drive_").len(), before, "{:?}", env.log());
@@ -1038,6 +1194,7 @@ async fn a_driver_that_lost_the_tab_cannot_take_it_back_with_a_late_input() {
         .await
         .unwrap();
     second
+        .browser()
         .drive(&env.session, &other, click(3.0, 4.0))
         .await
         .unwrap();
@@ -1059,16 +1216,22 @@ async fn a_cleanup_the_page_refuses_is_done_before_the_agent_gets_its_next_input
     let tab = refusing_tab(&env).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(1.0, 2.0))
         .await
         .unwrap();
     driver
+        .browser()
         .drive(&env.session, &tab, DriveInput::Scale { scale: 2.0 })
         .await
         .unwrap();
     // The hand back ends the lease, but the button and the density are
     // still the person's: nothing reached the engine yet.
-    driver.drive_end(&env.session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
     let id = &tab.0;
     assert_eq!(env.lines("drive_up"), Vec::<String>::new());
     assert_eq!(env.lines("drive_scale"), [format!("drive_scale {id} 2")]);
@@ -1094,6 +1257,7 @@ async fn a_disconnect_does_not_drop_a_cleanup_the_page_refused() {
     let tab = refusing_tab(&env).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(1.0, 2.0))
         .await
         .unwrap();
@@ -1132,10 +1296,15 @@ async fn owing_tab(env: &Env) -> Tab {
         .unwrap();
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(1.0, 2.0))
         .await
         .unwrap();
-    driver.drive_end(&env.session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
     tab
 }
 
@@ -1146,15 +1315,20 @@ async fn a_press_is_refused_while_an_earlier_release_is_still_owed() {
     let env = start().await;
     let tab = owing_tab(&env).await;
     let mut driver = env.owner().await;
-    let refused = driver.drive(&env.session, &tab, down(3.0, 4.0)).await;
+    let refused = driver
+        .browser()
+        .drive(&env.session, &tab, down(3.0, 4.0))
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::Engine), "{:?}", env.log());
 
     // The page takes the owed release now, so the next drag stays whole.
     driver
+        .browser()
         .drive(&env.session, &tab, down(5.0, 6.0))
         .await
         .unwrap();
     driver
+        .browser()
         .drive(&env.session, &tab, pressed_move(7.0, 8.0))
         .await
         .unwrap();
@@ -1195,10 +1369,15 @@ async fn input_from_two_connections_waits_for_the_whole_cleanup_of_a_stranded_ta
     let tab = refusing_tab(&env).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(1.0, 2.0))
         .await
         .unwrap();
-    driver.drive_end(&env.session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
 
     // Two agents act at once; the cleanup (a move out, a slow release)
     // is owed first, and neither gets between its parts.
@@ -1229,17 +1408,27 @@ async fn a_workflow_waits_for_the_cleanup_a_hand_back_could_not_finish() {
     let tab = refusing_tab(&env).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(1.0, 2.0))
         .await
         .unwrap();
-    driver.drive_end(&env.session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
     assert!(env.lines("drive_up").is_empty(), "{:?}", env.log());
 
     // The agent's workflow is the first thing to reach the page again.
     let steps = [Step::Navigate {
         url: "http://fixture.test/refuse-once/next".into(),
     }];
-    env.agent().await.workflow(&tab, steps).await.unwrap();
+    env.agent()
+        .await
+        .automation()
+        .workflow(&tab, steps)
+        .await
+        .unwrap();
     assert_eq!(
         env.lines("drive_up"),
         [format!("drive_up {} -1,-1 0", tab.0)],
@@ -1263,6 +1452,7 @@ async fn select_tab(env: &Env) -> Tab {
 /// The menu a press with popups answers on a [`select_tab`].
 async fn menu(env: &Env, driver: &mut Client, tab: &Tab) -> (u64, Popup) {
     let popup = driver
+        .browser()
         .drive_popups(&env.session, tab, down(15.0, 25.0))
         .await;
     let popup = popup
@@ -1294,13 +1484,19 @@ async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
     assert_eq!(options[1].group.as_deref(), Some("More"));
 
     let choose = |popup, index| DriveInput::Choose { popup, index };
-    let chose = driver.drive_popups(&env.session, &tab, choose(popup, 1));
+    let chose = driver
+        .browser()
+        .drive_popups(&env.session, &tab, choose(popup, 1));
     assert_eq!(chose.await.unwrap(), None);
     let color = DriveInput::Color {
         popup,
         value: "#ABCDEF".into(),
     };
-    driver.drive(&env.session, &tab, color).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &tab, color)
+        .await
+        .unwrap();
     let id = &tab.0;
     assert_eq!(
         env.lines("drive_"),
@@ -1311,7 +1507,10 @@ async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
         ]
     );
     // An option the page cannot choose leaves the person driving.
-    let refused = driver.drive(&env.session, &tab, choose(popup, 7)).await;
+    let refused = driver
+        .browser()
+        .drive(&env.session, &tab, choose(popup, 7))
+        .await;
     assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
     let refused = env
         .agent()
@@ -1323,14 +1522,18 @@ async fn a_press_on_a_select_answers_its_menu_and_the_driver_chooses_from_it() {
         popup,
         value: "blue".into(),
     };
-    let refused = driver.drive(&env.session, &tab, bad).await;
+    let refused = driver.browser().drive(&env.session, &tab, bad).await;
     assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     // A pick for a menu a later press replaced reaches nothing.
     let (later, _) = menu(&env, &mut driver, &tab).await;
     assert_ne!(later, popup);
-    let late = driver.drive(&env.session, &tab, choose(popup, 0)).await;
+    let late = driver
+        .browser()
+        .drive(&env.session, &tab, choose(popup, 0))
+        .await;
     assert_eq!(code(late), Some(ErrorCode::NotInteractable));
     driver
+        .browser()
         .drive(&env.session, &tab, choose(later, 0))
         .await
         .unwrap();
@@ -1351,16 +1554,21 @@ async fn a_press_answers_a_popup_only_to_a_client_that_shows_them() {
     let tab = select_tab(&env).await;
     let mut driver = env.owner().await;
     driver
+        .browser()
         .drive(&env.session, &tab, down(15.0, 25.0))
         .await
         .unwrap();
     // Nothing is open to pick from.
     let pick = DriveInput::Choose { popup: 1, index: 0 };
-    let refused = driver.drive(&env.session, &tab, pick).await;
+    let refused = driver.browser().drive(&env.session, &tab, pick).await;
     assert_eq!(code(refused), Some(ErrorCode::NotInteractable));
     let (popup, _) = menu(&env, &mut driver, &tab).await;
     let pick = DriveInput::Choose { popup, index: 0 };
-    driver.drive(&env.session, &tab, pick).await.unwrap();
+    driver
+        .browser()
+        .drive(&env.session, &tab, pick)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1379,25 +1587,30 @@ async fn only_the_driver_chooses_and_a_choice_never_takes_the_tab() {
     };
     // Nobody drives: a pick takes nothing.
     for pick in picks(1) {
-        let refused = other.drive(&env.session, &tab, pick).await;
+        let refused = other.browser().drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     }
     let (popup, _) = menu(&env, &mut driver, &tab).await;
     // Another owner connection, or an agent, cannot pick for the person.
     for pick in picks(popup) {
-        let refused = other.drive(&env.session, &tab, pick).await;
+        let refused = other.browser().drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
     }
     let refused = env
         .agent()
         .await
+        .browser()
         .drive(&env.session, &tab, picks(popup)[0].clone())
         .await;
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
     // After the hand back, a late pick does not take the tab again.
-    driver.drive_end(&env.session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
     for pick in picks(popup) {
-        let refused = driver.drive(&env.session, &tab, pick).await;
+        let refused = driver.browser().drive(&env.session, &tab, pick).await;
         assert_eq!(code(refused), Some(ErrorCode::BadRequest));
     }
     env.agent()
@@ -1422,11 +1635,19 @@ async fn a_later_driver_picks_from_no_popup_an_earlier_one_left() {
         let tab = env.agent().await.open_tab(Some(url)).await.unwrap();
         let mut earlier = env.owner().await;
         let (popup, _) = menu(&env, &mut earlier, &tab).await;
-        earlier.drive_end(&env.session, &tab).await.unwrap();
+        earlier
+            .browser()
+            .drive_end(&env.session, &tab)
+            .await
+            .unwrap();
         drop(earlier);
         let mut later = env.owner().await;
         let key = DriveInput::Key { key: "Tab".into() };
-        later.drive(&env.session, &tab, key).await.unwrap();
+        later
+            .browser()
+            .drive(&env.session, &tab, key)
+            .await
+            .unwrap();
         for pick in [
             DriveInput::Choose { popup, index: 0 },
             DriveInput::Color {
@@ -1434,7 +1655,7 @@ async fn a_later_driver_picks_from_no_popup_an_earlier_one_left() {
                 value: "#000000".into(),
             },
         ] {
-            let refused = later.drive(&env.session, &tab, pick).await;
+            let refused = later.browser().drive(&env.session, &tab, pick).await;
             assert_eq!(code(refused), Some(ErrorCode::NotInteractable), "{url}");
         }
         let picked = |l: &String| l.starts_with("drive_choose") || l.starts_with("drive_color");

@@ -106,7 +106,7 @@ async fn json_output_keeps_its_bytes() {
     });
     std::fs::write(state.path().join("owner-token"), "token").unwrap();
     let mut owner = Client::connect(&socket, "token").await.unwrap();
-    let (events, _) = owner.journal_show("w1", None).await.unwrap();
+    let (events, _) = owner.automation().journal_show("w1", None).await.unwrap();
 
     let (code, out, err) = run(state.path(), &["journal", "show", "w1", "--json"]).await;
     assert_eq!(code, 0, "{err}");

@@ -19,10 +19,14 @@ tokio.workspace = true
 
 [features]
 # Optional modules beside the core (#535), each off by default.
+anchors = []
+automation = []
 browser = []
 inspect = []
 recording = []
 signin = []
+# Unstable: changes without notice until notes leave the SDK.
+unstable-notes = []
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

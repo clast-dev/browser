@@ -50,7 +50,7 @@ impl Env {
     }
 
     async fn session(&mut self, id: &str) -> Option<SessionInfo> {
-        let all = self.owner.list_sessions().await.unwrap();
+        let all = self.owner.browser().list_sessions().await.unwrap();
         all.into_iter().find(|s| s.id == id)
     }
 
@@ -98,7 +98,7 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
         .await
         .unwrap();
 
-    let sessions = env.owner.list_sessions().await.unwrap();
+    let sessions = env.owner.browser().list_sessions().await.unwrap();
     let ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, [explicit.workspace.as_str(), auto.workspace.as_str()]);
     let (a, b) = (&sessions[0], &sessions[1]);
@@ -123,10 +123,10 @@ async fn sessions_list_every_workspace_and_only_the_owner_asks() {
         .await
         .unwrap();
     for refused in [
-        code(agent.list_sessions().await),
-        code(agent.end_session(&explicit.workspace).await),
-        code(agent.cancel_end(&explicit.workspace).await),
-        code(host.list_sessions().await),
+        code(agent.browser().list_sessions().await),
+        code(agent.browser().end_session(&explicit.workspace).await),
+        code(agent.browser().cancel_end(&explicit.workspace).await),
+        code(host.browser().list_sessions().await),
     ] {
         assert_eq!(refused, ErrorCode::Forbidden);
     }
@@ -158,7 +158,7 @@ async fn only_the_owner_lists_open_tabs_in_a_session() {
         .await
         .unwrap();
 
-    let tabs = env.owner.session_tabs(id).await.unwrap();
+    let tabs = env.owner.browser().session_tabs(id).await.unwrap();
     let listed: Vec<_> = tabs
         .iter()
         .map(|t| (&t.tab, t.url.as_str(), t.title.text.as_str()))
@@ -173,14 +173,20 @@ async fn only_the_owner_lists_open_tabs_in_a_session() {
     assert!(tabs[0].can_go_back);
     assert!(!tabs[1].can_go_back);
 
-    assert_eq!(code(agent.session_tabs(id).await), ErrorCode::Forbidden);
     assert_eq!(
-        code(other_agent.session_tabs(id).await),
+        code(agent.browser().session_tabs(id).await),
         ErrorCode::Forbidden
     );
-    assert_eq!(code(host.session_tabs(id).await), ErrorCode::Forbidden);
     assert_eq!(
-        code(env.owner.session_tabs("w99").await),
+        code(other_agent.browser().session_tabs(id).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(host.browser().session_tabs(id).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(env.owner.browser().session_tabs("w99").await),
         ErrorCode::UnknownSession
     );
 }
@@ -193,27 +199,33 @@ async fn ending_can_be_cancelled_within_the_grace_and_not_otherwise() {
     let mut agent = env.agent(&grant).await;
 
     assert_eq!(
-        code(env.owner.end_session("w99").await),
+        code(env.owner.browser().end_session("w99").await),
         ErrorCode::UnknownSession
     );
     assert_eq!(
-        code(env.owner.cancel_end("w99").await),
+        code(env.owner.browser().cancel_end("w99").await),
         ErrorCode::UnknownSession
     );
-    assert_eq!(code(env.owner.cancel_end(id).await), ErrorCode::BadRequest);
+    assert_eq!(
+        code(env.owner.browser().cancel_end(id).await),
+        ErrorCode::BadRequest
+    );
 
-    env.owner.end_session(id).await.unwrap();
+    env.owner.browser().end_session(id).await.unwrap();
     assert_eq!(env.session(id).await.unwrap().state, SessionState::Ending);
     // Ending twice is the same ending; calls work meanwhile.
-    env.owner.end_session(id).await.unwrap();
+    env.owner.browser().end_session(id).await.unwrap();
     agent.open_tab(None).await.unwrap();
-    env.owner.cancel_end(id).await.unwrap();
+    env.owner.browser().cancel_end(id).await.unwrap();
     assert_eq!(env.session(id).await.unwrap().state, SessionState::Active);
 
     tokio::time::sleep(GRACE * 2).await;
     agent.open_tab(None).await.unwrap();
     assert_eq!(env.session(id).await.unwrap().tabs, 2);
-    assert_eq!(code(env.owner.cancel_end(id).await), ErrorCode::BadRequest);
+    assert_eq!(
+        code(env.owner.browser().cancel_end(id).await),
+        ErrorCode::BadRequest
+    );
 }
 
 #[tokio::test]
@@ -231,7 +243,7 @@ async fn an_ended_session_refuses_its_token_and_closes_its_connections() {
         .unwrap();
     agent.open_tab(None).await.unwrap();
 
-    env.owner.end_session(id).await.unwrap();
+    env.owner.browser().end_session(id).await.unwrap();
     assert_eq!(env.state(id).await, SessionState::Ending);
     env.gone(id).await;
     assert_eq!(env.state(&other.workspace).await, SessionState::Active);
@@ -253,7 +265,7 @@ async fn an_ended_session_refuses_its_token_and_closes_its_connections() {
         assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
     }
     assert_eq!(
-        code(env.owner.end_session(id).await),
+        code(env.owner.browser().end_session(id).await),
         ErrorCode::UnknownSession
     );
 }
@@ -323,13 +335,16 @@ async fn a_settled_session_is_revived_by_the_owner_or_its_agent() {
     let id = grant.workspace.as_str();
     let mut agent = env.agent(&grant).await;
     let tab = agent.open_tab(None).await.unwrap();
-    assert_eq!(code(agent.revive_session(id).await), ErrorCode::Forbidden);
     assert_eq!(
-        code(env.owner.revive_session(id).await),
+        code(agent.browser().revive_session(id).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(env.owner.browser().revive_session(id).await),
         ErrorCode::BadRequest
     );
     assert_eq!(
-        code(env.owner.revive_session("w99").await),
+        code(env.owner.browser().revive_session("w99").await),
         ErrorCode::UnknownSession
     );
     drop(agent);
@@ -337,7 +352,7 @@ async fn a_settled_session_is_revived_by_the_owner_or_its_agent() {
 
     env.service.settle_once(Duration::ZERO, KEEP).await;
     assert_eq!(env.state(id).await, SessionState::Settled);
-    env.owner.revive_session(id).await.unwrap();
+    env.owner.browser().revive_session(id).await.unwrap();
     assert_eq!(env.state(id).await, SessionState::Active);
     // Its settle clock starts again at the revive.
     env.service.settle_once(Duration::from_secs(60), KEEP).await;
@@ -354,7 +369,7 @@ async fn a_settled_session_is_revived_by_the_owner_or_its_agent() {
     drop(agent);
     env.agents(id, 0).await;
     env.service.settle_once(Duration::ZERO, KEEP).await;
-    env.owner.end_session(id).await.unwrap();
+    env.owner.browser().end_session(id).await.unwrap();
     assert_eq!(env.state(id).await, SessionState::Ending);
     env.gone(id).await;
 }
@@ -374,7 +389,7 @@ async fn an_engine_without_unloading_sleeps_only_after_its_sessions_end() {
     assert_eq!(env.state(id).await, SessionState::Settled);
     assert!(!env.service.sleep_if_idle(Duration::ZERO).await, "settled");
 
-    env.owner.end_session(id).await.unwrap();
+    env.owner.browser().end_session(id).await.unwrap();
     env.gone(id).await;
     assert!(env.service.sleep_if_idle(Duration::ZERO).await);
 }
@@ -388,7 +403,9 @@ async fn claim_requests_count_as_agent_calls() {
     let id = grant.workspace.as_str();
     let mut agent = env.agent(&grant).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let mut claims = env.agent(&grant).await.note_claims("me").await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(env.agent(&grant).await, "me")
+        .await
+        .unwrap();
     let before = env.session(id).await.unwrap().last_call_ms.unwrap();
 
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -456,7 +473,7 @@ async fn a_session_key_resumes_only_its_own_live_session() {
     assert_eq!(woke.list_tabs().await.unwrap().len(), 1);
 
     // An ending session is not resumed; after it closes the key starts over.
-    env.owner.end_session(&id).await.unwrap();
+    env.owner.browser().end_session(&id).await.unwrap();
     assert!(env.owner.resume_session("key-a").await.unwrap().is_none());
     env.gone(&id).await;
     for token in [&made.token, &again.token] {
@@ -489,14 +506,22 @@ async fn a_cancelled_end_does_not_take_the_key_back() {
         .create_keyed_workspace("key-a", WorkspaceOptions::default())
         .await
         .unwrap();
-    env.owner.end_session(&old.workspace).await.unwrap();
+    env.owner
+        .browser()
+        .end_session(&old.workspace)
+        .await
+        .unwrap();
     let new = env
         .owner
         .create_keyed_workspace("key-a", WorkspaceOptions::default())
         .await
         .unwrap();
     assert_ne!(new.workspace, old.workspace);
-    env.owner.cancel_end(&old.workspace).await.unwrap();
+    env.owner
+        .browser()
+        .cancel_end(&old.workspace)
+        .await
+        .unwrap();
     for _ in 0..3 {
         let resumed = env.owner.resume_session("key-a").await.unwrap().unwrap();
         assert_eq!(resumed.workspace, new.workspace);

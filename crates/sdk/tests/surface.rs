@@ -12,6 +12,8 @@ const CORE: &[&str] = &[
     "connect",
     "connect_negotiated",
     "connect_reporting",
+    "pair",
+    "peer_pid",
     "multiplex",
     "role",
     "take_notice",
@@ -26,8 +28,16 @@ const CORE: &[&str] = &[
     "claim_tab",
     "request_join_from",
     "request_feature_join",
+    "report_context",
+    "request_own_space",
+    "list_joinable",
+    "open_browser",
     "workspace_capabilities",
     "session_capabilities",
+    "usage",
+    // Asking the person to come to the tab.
+    "request_human",
+    "resolve_human",
     // Tabs and navigation.
     "open_tab",
     "close_tab",
@@ -62,85 +72,20 @@ const CORE: &[&str] = &[
     "subscribe",
     "pick_start",
     "pick_cancel",
+    // The action id of the next change: receipts (`automation`) and the
+    // network cursor (`inspect`) both name a change by it.
+    "set_action",
 ];
 
 /// Handles of the optional modules, one per Cargo feature.
-const MODULES: &[&str] = &["browser", "inspect", "recording", "signin"];
-
-/// Still flat on `Client`. Each later slice of #535 moves its methods into a
-/// module and deletes them here; nothing new is added.
-const NOT_YET_MOVED: &[&str] = &[
-    "acknowledge_note",
-    "acknowledge_note_at",
-    "allow_join",
-    "allow_join_in",
-    "answer_join",
-    "answer_note",
-    "answer_note_at",
-    "answer_watched_dialog",
-    "attach_profile",
-    "cancel_end",
-    "clip_frame",
-    "create_note",
-    "delete_space",
-    "drive",
-    "drive_copy",
-    "drive_end",
-    "drive_hover",
-    "drive_popups",
-    "edit_note",
-    "end_session",
-    "evidence",
-    "focused",
-    "follow_up_note",
-    "hand_back",
-    "history",
-    "history_clear",
-    "history_delete",
-    "journal_list",
-    "journal_save",
-    "journal_show",
-    "list_dev_servers",
-    "list_grants",
-    "list_joinable",
-    "list_notes",
-    "list_sessions",
-    "note_claims",
-    "note_image",
-    "note_round_image",
-    "open_browser",
-    "pair",
-    "peer_pid",
-    "pick_clip",
-    "receipt",
-    "reopen_note",
-    "reply_note",
-    "report_context",
-    "request_human",
-    "request_own_space",
-    "resolve_human",
-    "resolve_note",
-    "revive_session",
-    "revoke_grant",
-    "run_saved",
-    "send_notes",
-    "send_tab_notes",
-    "session_evidence",
-    "session_tabs",
-    "set_action",
-    "set_joinable",
-    "set_note_markers",
-    "set_note_markers_outlined",
-    "set_profile_joinable",
-    "settings",
-    "stats",
-    "take_over",
-    "usage",
-    "watch",
-    "watched_dialog",
-    "workflow",
-    "workflow_with_secrets",
-    "working_project",
+const MODULES: &[&str] = &[
+    "anchors",
+    "automation",
+    "browser",
+    "inspect",
+    "notes",
+    "recording",
+    "signin",
 ];
 
 /// Public method names in every top-level `impl Client` block under `dir`,
@@ -181,7 +126,7 @@ fn client_methods(dir: &Path) -> BTreeSet<String> {
 fn every_public_client_method_is_core_or_a_module() {
     let found = client_methods(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let mut listed = BTreeSet::new();
-    for name in CORE.iter().chain(MODULES).chain(NOT_YET_MOVED) {
+    for name in CORE.iter().chain(MODULES) {
         assert!(listed.insert(name.to_string()), "{name} is listed twice");
     }
     let unlisted: Vec<_> = found.difference(&listed).collect();

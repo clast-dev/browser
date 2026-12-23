@@ -451,6 +451,7 @@ async fn check(
             .spawn(async move {
                 let mut owner = endpoint.journal().await.unwrap();
                 owner
+                    .browser()
                     .history(Some("atlas"), None)
                     .await
                     .unwrap()

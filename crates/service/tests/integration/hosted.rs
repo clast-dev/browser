@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
-use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
+use clast_browser_engine::{AnchorMatch, Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
     HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
-    Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error, ErrorBody,
-    ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope,
-    Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
+    ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ProfileHost,
+    ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -140,8 +141,8 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     agent.open_tab(None).await.unwrap();
 
     let mut owner = env.client(&env.owner).await;
-    let id = owner.list_sessions().await.unwrap()[0].id.clone();
-    owner.end_session(&id).await.unwrap();
+    let id = owner.browser().list_sessions().await.unwrap()[0].id.clone();
+    owner.browser().end_session(&id).await.unwrap();
     within("the host closes the tab", async {
         while !host.calls().contains(&HostOp::CloseTab) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -149,7 +150,7 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     })
     .await;
     within("the session closes", async {
-        while !owner.list_sessions().await.unwrap().is_empty() {
+        while !owner.browser().list_sessions().await.unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -323,6 +324,7 @@ impl FakeHost {
             "screenshot",
             "markers",
             "anchor",
+            "anchor_lookup",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "webkit", &caps).await?;
         let host = FakeHost {
@@ -578,6 +580,18 @@ async fn run(
                 })
                 .map_err(failed)
         }
+        HostOp::LookupAnchor { anchor } => {
+            assert_eq!(anchor, FAKE_ANCHOR);
+            ctx.locate(&tab, "button")
+                .await
+                .map(|found| HostResult::AnchorMatch {
+                    outcome: match found {
+                        Some(found) if !removed => AnchorMatch::Found { r#ref: found.r#ref },
+                        _ => AnchorMatch::Missing,
+                    },
+                })
+                .map_err(failed)
+        }
         HostOp::Wake => ctx
             .reload(&tab)
             .await
@@ -711,6 +725,95 @@ fn ref_of(content: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let url = Some("https://fixture.test/a");
+    let tab = client.open_tab(url).await.unwrap();
+    let other = client.open_tab(url).await.unwrap();
+    client.pick_start(&tab).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
+    else {
+        unreachable!()
+    };
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut scoped = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    let anchor = scoped.anchors().picked(&tab, &r#ref).await.unwrap();
+    assert_eq!(
+        scoped.anchors().lookup(&tab, &anchor).await.unwrap(),
+        AnchorLookup::Found {
+            r#ref: r#ref.clone(),
+            revision
+        }
+    );
+    assert_eq!(
+        scoped
+            .anchors()
+            .lookup(&other, &anchor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        scoped
+            .anchors()
+            .picked(&other, &r#ref)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn an_old_host_cannot_receive_an_anchor_lookup() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (_calls, sender) = Host::connect(
+        &env.socket,
+        &env.host_token(&token),
+        "webkit",
+        &["open", "anchor"],
+    )
+    .await
+    .unwrap();
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = Tab("old-host-tab".into());
+    sender
+        .event(&tab.0, HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    next_event(&mut events, |e| matches!(e, Event::TabOpened { .. })).await;
+    let anchor = clast_browser_sdk::ElementAnchor::from_pick(
+        "about:blank".into(),
+        clast_browser_sdk::Untrusted {
+            origin: "unknown".into(),
+            nonce: "fixture".into(),
+            text: FAKE_ANCHOR.into(),
+        },
+    );
+    assert_eq!(
+        client
+            .anchors()
+            .lookup(&tab, &anchor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert!(client.tab_info(&tab).await.is_ok());
+}
+
+#[tokio::test]
 async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     let env = start().await;
     let token = env.hosted_workspace().await;
@@ -746,6 +849,7 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         ("e999999", ErrorCode::UnknownRef),
     ] {
         let err = client
+            .notes()
             .create_note(&tab, invalid, revision, "unknown", false)
             .await
             .unwrap_err();
@@ -753,6 +857,7 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     }
 
     let note = client
+        .notes()
         .create_note(&tab, &r#ref, revision, "Check this", false)
         .await
         .unwrap();
@@ -763,20 +868,21 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         r#"div "Project settings" under heading "Projects""#
     );
     let ids = [note.note.clone()];
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
     assert!(markers.missing.is_empty());
 
     // The fake host drops the original anchor without navigating.
     host.ctx.forget_refs(&host.fake_tab(&tab.0)).await.unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.missing, ids);
     assert_eq!(client.tab_info(&tab).await.unwrap().revision, revision);
 
-    let request = client.send_notes().await.unwrap()[0]
+    let request = client.notes().send_notes().await.unwrap()[0]
         .request_revision
         .unwrap();
     client
+        .notes()
         .acknowledge_note_at(&note.note, request)
         .await
         .unwrap();
@@ -785,9 +891,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
     let answer = client
+        .notes()
         .answer_note_at(&note.note, request, "Still here")
         .await
         .unwrap();
@@ -796,10 +903,11 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     // elsewhere and cannot be answered there.
     for page in ["http://fixture.test/b", "http://other.test/a"] {
         client.navigate(&tab, page).await.unwrap();
-        let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+        let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
         assert_eq!(markers.elsewhere, ids, "{page}");
         assert!(markers.missing.is_empty(), "{page}");
         let err = client
+            .notes()
             .answer_note_at(&note.note, request, "Here?")
             .await
             .unwrap_err();
@@ -812,9 +920,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.missing, ids);
     let answer = client
+        .notes()
         .answer_note_at(&note.note, request, "Removed it")
         .await
         .unwrap();
@@ -832,6 +941,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     let other_tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -844,6 +954,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .note;
     let other_snap = client.snapshot(&other_tab).await.unwrap();
     let other = client
+        .notes()
         .create_note(
             &other_tab,
             &ref_of(&other_snap.content.text),
@@ -856,6 +967,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .note;
 
     let reply = client
+        .notes()
         .set_note_markers(
             &tab,
             &[note.clone(), other.clone(), "absent".into(), note.clone()],
@@ -876,6 +988,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
 
     host.hide_anchor.store(true, Ordering::SeqCst);
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -889,6 +1002,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     let page = client.tab_info(&tab).await.unwrap().url;
     client.navigate(&tab, &page).await.unwrap();
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -900,7 +1014,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         HostOp::SetMarkers { markers: vec![] }
     );
 
-    client.set_note_markers(&tab, &[]).await.unwrap();
+    client.notes().set_note_markers(&tab, &[]).await.unwrap();
     assert_eq!(
         host.calls().pop().unwrap(),
         HostOp::SetMarkers { markers: vec![] }
@@ -918,6 +1032,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
     let tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -935,6 +1050,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
 
     // Opening a note outlines it even when the caller left it out.
     let reply = client
+        .notes()
         .set_note_markers_outlined(
             &tab,
             &[],
@@ -959,6 +1075,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
         unreachable!()
     };
     client
+        .notes()
         .set_note_markers_outlined(
             &tab,
             std::slice::from_ref(&note),
@@ -978,6 +1095,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
     // A ref the picker never issued, or one from an older page, outlines nothing.
     for (r#ref, revision) in [("e999999".to_owned(), revision), (r#ref, revision + 1)] {
         client
+            .notes()
             .set_note_markers_outlined(
                 &tab,
                 std::slice::from_ref(&note),
@@ -999,6 +1117,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     let tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -1012,6 +1131,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     let before = host.revision(&tab.0).await;
     *host.race_markers.lock().unwrap() = 1;
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -1035,6 +1155,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
 
     *host.race_markers.lock().unwrap() = 2;
     let error = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap_err();
@@ -1240,7 +1361,11 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
             .unwrap();
 
         env.service.flush_journal().await;
-        let (events, _) = owner.journal_show(&grant.workspace, None).await.unwrap();
+        let (events, _) = owner
+            .automation()
+            .journal_show(&grant.workspace, None)
+            .await
+            .unwrap();
         let click = events.iter().find(|event| event.op == "click").unwrap();
         let name = click
             .target
@@ -1284,11 +1409,13 @@ async fn a_hosted_screenshot_the_host_cannot_take_stays_unsupported() {
     let r#ref = ref_of(&snap.content.text);
 
     let err = client
+        .notes()
         .create_note(&tab, &r#ref, snap.revision, "Too big", true)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let note = client
+        .notes()
         .create_note(&tab, &r#ref, snap.revision, "Too big", false)
         .await
         .unwrap();
@@ -1357,6 +1484,7 @@ async fn note_markers_are_unsupported_without_the_host_capability() {
         .unwrap();
     let mut client = env.client(&token).await;
     let error = client
+        .notes()
         .set_note_markers(&Tab("t1".into()), &[])
         .await
         .unwrap_err();
@@ -1469,7 +1597,13 @@ async fn a_drag_whose_host_quits_after_the_press_is_unknown() {
         "the press reached the page"
     );
     assert_eq!(err.code(), Some(ErrorCode::OutcomeUnknown), "{err}");
-    let receipt = env.client(&token).await.receipt(&action).await.unwrap();
+    let receipt = env
+        .client(&token)
+        .await
+        .automation()
+        .receipt(&action)
+        .await
+        .unwrap();
     assert_eq!(receipt.state, ReceiptState::Unknown, "{receipt:?}");
     assert!(!receipt.before_dispatch);
 }
@@ -2267,7 +2401,7 @@ async fn a_call_the_host_refused_for_a_newer_dialog_did_not_run() {
     assert!(matches!(refused, Error::Service(_)), "{refused:?}");
     assert_eq!(refused.code(), Some(ErrorCode::DialogOpen), "{refused}");
     assert!(refused.to_string().contains("From a timer"), "{refused}");
-    let receipt = agent.receipt(&action).await.unwrap();
+    let receipt = agent.automation().receipt(&action).await.unwrap();
     assert_eq!(
         receipt.state,
         clast_browser_sdk::ReceiptState::Failed,
@@ -2453,7 +2587,7 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
         { "step": "wait", "visible": { "selector": "#done" }, "timeout_ms": 5000 },
     ]))
     .unwrap();
-    let report = agent.workflow(&tab, steps).await.unwrap();
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     assert_eq!(report.passed, 2);
     let calls: Vec<_> = log
@@ -2486,12 +2620,20 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
         ]))
         .unwrap()
     };
-    let report = agent.workflow(&tab, run("#missing")).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&tab, run("#missing"))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
-    let report = agent.workflow(&tab, run("p[")).await.unwrap();
+    let report = agent.automation().workflow(&tab, run("p[")).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
     // A selector more than one element matches clicks nothing.
-    let report = agent.workflow(&tab, run("button")).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&tab, run("button"))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::AmbiguousMatch);
     let clicked = log
         .lock()
@@ -2559,7 +2701,7 @@ async fn fill_on_a_moving_page(
     let snapshot = agent.snapshot(&tab).await.unwrap();
     let given = ref_of(&snapshot.content.text);
     let steps: Vec<Step> = serde_json::from_value(serde_json::json!([step(&given)])).unwrap();
-    let report = agent.workflow(&tab, steps).await.unwrap();
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
     serve.abort();
     let fills = log
         .lock()
@@ -2980,7 +3122,7 @@ async fn a_hosted_session_lists_its_tabs_in_stats() {
     let _host = env.host(&token).await;
     let (_agent, tab) = with_tab(&env, &token).await;
     let mut owner = env.client(&env.owner).await;
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     let tabs = stats.sessions[0].tabs.as_ref().expect("the host's tabs");
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0].tab, tab.0);
@@ -3225,6 +3367,7 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
         (&other, &other_page, "Keep this open"),
     ] {
         agent
+            .notes()
             .create_note(
                 target,
                 &ref_of(&page.content.text),
@@ -3235,8 +3378,8 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
             .await
             .unwrap();
     }
-    let sent = agent.send_notes().await.unwrap();
-    let resolved = agent.resolve_note(&sent[0].note).await.unwrap();
+    let sent = agent.notes().send_notes().await.unwrap();
+    let resolved = agent.notes().resolve_note(&sent[0].note).await.unwrap();
     let expected = [resolved, sent[1].clone()];
 
     host.sender
@@ -3252,11 +3395,11 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
         "the tab to sleep",
         agent.usage().await.unwrap().unloaded_tabs == 1
     );
-    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), expected);
     assert!(!host.calls().contains(&HostOp::Wake));
     assert!(agent.snapshot(&tab).await.unwrap().revision > before.revision);
     assert!(host.calls().contains(&HostOp::Wake));
-    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), expected);
     host.quit().await;
 }
 
@@ -3642,11 +3785,11 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
     // The person's lease on any tab, or a picker armed in one, keeps the
     // window as it is; nothing reaches the host.
     let mut shell = env.client(&env.host_token(&token)).await;
-    shell.take_over(&shown).await.unwrap();
+    shell.browser().take_over(&shown).await.unwrap();
     let before = seen.lock().unwrap().len();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
-    shell.hand_back(&shown).await.unwrap();
+    shell.browser().hand_back(&shown).await.unwrap();
     shell.pick_start(&shown).await.unwrap();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::PickerActive), "{err}");
@@ -3659,7 +3802,7 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
 
     // A lease on a tab the person closed meanwhile no longer counts.
     let gone = agent.open_tab(Some("http://fixture.test/c")).await.unwrap();
-    shell.take_over(&gone).await.unwrap();
+    shell.browser().take_over(&gone).await.unwrap();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
     sender.event(&gone.0, HostEvent::Closed).await.unwrap();
@@ -3713,7 +3856,7 @@ async fn a_takeover_waits_for_a_selection_in_flight() {
     let takeover = tokio::spawn({
         let a = a.clone();
         async move {
-            let result = shell.take_over(&a).await;
+            let result = shell.browser().take_over(&a).await;
             (shell, result)
         }
     });
@@ -3813,8 +3956,13 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
     });
     let mut requests = env.client(&host_token).await.subscribe().await.unwrap();
     let mut host = env.client(&host_token).await;
-    host.set_profile_joinable("Clast Browser").await.unwrap();
-    let profile = env.client(&env.owner).await.attach_profile().await.unwrap();
+    host.browser()
+        .set_profile_joinable("Clast Browser")
+        .await
+        .unwrap();
+    let profile = ProfileHost::attach(env.client(&env.owner).await)
+        .await
+        .unwrap();
     let socket = env.socket.clone();
     let joining = tokio::spawn(async move {
         let mut pairing = Client::pair(&socket).await.unwrap();
@@ -3828,7 +3976,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
             Event::JoinRequested { request, .. } => request,
             _ => unreachable!(),
         };
-    host.answer_join(request, true).await.unwrap();
+    host.browser().answer_join(request, true).await.unwrap();
     let joined = joining.await.unwrap();
     let mut agent = env.client(&joined.token).await;
     let tab = agent
@@ -3980,11 +4128,12 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     // One capture a second while watched, many more once driven.
     fps(1, 60);
     let watcher = env.client(&env.owner).await;
-    let mut watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
     let first = watch.next().await.unwrap().unwrap();
     assert_eq!(first.css_size, Some([800.0, 600.0]));
     let before = count();
     owner
+        .browser()
         .drive(&grant.workspace, &tab, click.clone())
         .await
         .unwrap();
@@ -3995,7 +4144,11 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     })
     .await
     .expect("ten captures in less than the ten seconds a watch takes");
-    owner.drive_end(&grant.workspace, &tab).await.unwrap();
+    owner
+        .browser()
+        .drive_end(&grant.workspace, &tab)
+        .await
+        .unwrap();
     drop(watch);
 
     // A still tab at one frame a second is captured after 1, 2, 4 and 7
@@ -4003,14 +4156,19 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     moving.store(false, Ordering::SeqCst);
     fps(1, 1);
     let watcher = env.client(&env.owner).await;
-    let _watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    let _watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
     owner
+        .browser()
         .drive(&grant.workspace, &tab, click.clone())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(4700)).await;
     let before = count();
-    owner.drive(&grant.workspace, &tab, click).await.unwrap();
+    owner
+        .browser()
+        .drive(&grant.workspace, &tab, click)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_millis(900), async {
         while count() == before {
             tokio::time::sleep(Duration::from_millis(5)).await;

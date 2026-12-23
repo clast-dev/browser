@@ -266,7 +266,12 @@ pub(super) fn run() {
             { "step": "click", "selector": "#keep" },
         ]);
         let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
-        let report = clients.agent.workflow(&tab, steps).await.unwrap();
+        let report = clients
+            .agent
+            .automation()
+            .workflow(&tab, steps)
+            .await
+            .unwrap();
         assert_eq!(report.failed, None, "{report:?}");
     });
     // Sleep keeps what the tab logged, and waking the page adds to it. What
@@ -518,7 +523,7 @@ fn sleep_captures_the_page_after_a_held_tab_navigates(
 ) {
     let tab = drive(runtime, async {
         let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
-        clients.app.take_over(&tab).await.unwrap();
+        clients.app.browser().take_over(&tab).await.unwrap();
         tab
     });
     host.mount(&tab, parent, FRAME).unwrap();
@@ -603,7 +608,7 @@ fn app_navigations_are_the_persons_in_history(
             .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let entries = loop {
-            let entries = owner.history(None, None).await.unwrap();
+            let entries = owner.browser().history(None, None).await.unwrap();
             if entries.iter().any(|e| e.url == last) {
                 break entries;
             }
@@ -769,7 +774,15 @@ async fn sdk_inspect_reads_the_hosted_view(clients: &mut Clients, tab: &Tab) {
     let click = Step::Click {
         target: Target::Selector(selector.clone()),
     };
-    assert_eq!(agent.workflow(tab, [click]).await.unwrap().failed, None);
+    assert_eq!(
+        agent
+            .automation()
+            .workflow(tab, [click])
+            .await
+            .unwrap()
+            .failed,
+        None
+    );
 
     let page = Target::Selector("html".into());
     let page = agent
@@ -979,7 +992,7 @@ async fn a_dialog_before_the_input_refuses_the_click(clients: &mut Clients, tab:
         let action = clast_browser_sdk::new_action_id();
         agent.set_action(action.clone());
         let clicked = agent.click(tab, &button("Count")).await;
-        let receipt = agent.receipt(&action).await.unwrap();
+        let receipt = agent.automation().receipt(&action).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while let Err(e) = agent.answer_dialog(tab, true, None).await {
             assert_eq!(e.code(), Some(ErrorCode::NoDialog), "{e}");
@@ -1056,7 +1069,12 @@ async fn sdk_selector_workflow_runs_on_the_hosted_view(clients: &mut Clients, ta
         { "step": "assert", "text": "Count: 0" },
     ]))
     .unwrap();
-    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    let report = clients
+        .agent
+        .automation()
+        .workflow(tab, steps)
+        .await
+        .unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     assert_eq!(report.passed, 7);
     assert_eq!(report.url, Some(fixture_page("counter.html")));
@@ -1065,13 +1083,23 @@ async fn sdk_selector_workflow_runs_on_the_hosted_view(clients: &mut Clients, ta
         { "step": "click", "selector": "#missing" },
     ]))
     .unwrap();
-    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    let report = clients
+        .agent
+        .automation()
+        .workflow(tab, steps)
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::NoMatch);
     let steps: Vec<Step> = serde_json::from_value(serde_json::json!([
         { "step": "assert", "visible": { "selector": "p[" } },
     ]))
     .unwrap();
-    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    let report = clients
+        .agent
+        .automation()
+        .workflow(tab, steps)
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
     clients.app.close_tab(tab).await.unwrap();
 }
@@ -1333,7 +1361,12 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
 
     let over_b = [315.0, 115.0];
     let steps = drag(vec![[95.0, 115.0], over_b]);
-    let report = clients.agent.workflow(tab, steps).await.unwrap();
+    let report = clients
+        .agent
+        .automation()
+        .workflow(tab, steps)
+        .await
+        .unwrap();
     assert_eq!(report.failed, None, "{report:?}");
     let page = clients.agent.snapshot(tab).await.unwrap().content.text;
     assert!(page.contains("drop:b=card dragend:a=move"), "{page}");
@@ -1348,14 +1381,14 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
     let mut path = vec![[95.0, 115.0], over_b];
     path.extend([[285.0, 115.0], over_b].repeat(120));
     let (agent, app) = (&mut clients.agent, &mut clients.app);
-    let (report, taken) = tokio::join!(agent.workflow(tab, drag(path)), async {
+    let (report, taken) = tokio::join!(agent.automation().workflow(tab, drag(path)), async {
         let over: Vec<Step> = serde_json::from_value(serde_json::json!([
             { "step": "wait", "text": "dragenter:b" },
         ]))
         .unwrap();
-        let reached = app.workflow(tab, over).await.unwrap();
+        let reached = app.automation().workflow(tab, over).await.unwrap();
         assert_eq!(reached.failed, None, "{reached:?}");
-        app.take_over(tab).await
+        app.browser().take_over(tab).await
     });
     taken.unwrap();
     let failed = report.unwrap().failed.expect("the takeover stops the drag");
@@ -1364,7 +1397,7 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
     assert!(page.contains("dragenter:b"), "{page}");
     assert!(page.contains("dragleave:b dragend:a=none"), "{page}");
     assert!(!page.contains("drop:"), "{page}");
-    clients.app.hand_back(tab).await.unwrap();
+    clients.app.browser().hand_back(tab).await.unwrap();
     clients.app.close_tab(tab).await.unwrap();
 }
 
@@ -1442,7 +1475,7 @@ async fn sdk_pointer_holds_release(
 
     pointer_at(&mut clients.agent, tab, &board, down.clone()).await;
     pointer_at(&mut clients.agent, tab, &board, moved.clone()).await;
-    clients.app.take_over(tab).await.unwrap();
+    clients.app.browser().take_over(tab).await.unwrap();
     wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 90.0, 140.0]).await;
     let error = clients
         .agent
@@ -1450,7 +1483,7 @@ async fn sdk_pointer_holds_release(
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::UnderHumanControl), "{error}");
-    clients.app.hand_back(tab).await.unwrap();
+    clients.app.browser().hand_back(tab).await.unwrap();
 
     // Handing the tab back invalidates its old element refs.
     let board = pointer_board(&mut clients.agent, tab).await;

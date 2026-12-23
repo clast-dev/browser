@@ -38,7 +38,7 @@ async fn start() -> Env {
 
 impl Env {
     async fn sessions(&mut self) -> Vec<SessionInfo> {
-        self.owner.list_sessions().await.unwrap()
+        self.owner.browser().list_sessions().await.unwrap()
     }
 
     async fn session(&mut self, id: &str) -> Option<SessionInfo> {
@@ -192,7 +192,11 @@ async fn an_ended_session_frees_its_color_and_its_key_gets_it_back() {
     assert_eq!(again.workspace, first.workspace);
     assert_eq!(env.identity(&first.workspace).await, kept);
 
-    env.owner.end_session(&first.workspace).await.unwrap();
+    env.owner
+        .browser()
+        .end_session(&first.workspace)
+        .await
+        .unwrap();
     env.gone(&first.workspace).await;
     // Free now, but held for its key while others are free.
     let stranger = env.owner.create_workspace().await.unwrap();

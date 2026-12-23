@@ -54,7 +54,7 @@ impl PairingCommand {
     ) -> Result<Option<PairingUpdate>> {
         match self {
             Self::Focused => {
-                client.focused().await?;
+                client.browser().focused().await?;
                 return Ok(None);
             }
             Self::Answer {
@@ -65,9 +65,12 @@ impl PairingCommand {
                 role,
             } => {
                 let answered = if allow {
-                    client.allow_join_in(request, scope, own_space, role).await
+                    client
+                        .browser()
+                        .allow_join_in(request, scope, own_space, role)
+                        .await
                 } else {
-                    client.answer_join(request, false).await
+                    client.browser().answer_join(request, false).await
                 };
                 match answered {
                     Err(error) if error.code() == Some(ErrorCode::UnknownJoin) => {
@@ -86,7 +89,7 @@ impl PairingCommand {
                 }
             }
             Self::ListGrants => {}
-            Self::Revoke(grant) => client.revoke_grant(&grant).await?,
+            Self::Revoke(grant) => client.browser().revoke_grant(None, &grant).await?,
             Self::AnswerSignin {
                 request,
                 scope,
@@ -100,7 +103,9 @@ impl PairingCommand {
                 return Ok(Some(site_signins(endpoint, Some(&approval)).await));
             }
         }
-        Ok(Some(PairingUpdate::Grants(client.list_grants().await?)))
+        Ok(Some(PairingUpdate::Grants(
+            client.browser().grants(None).await?,
+        )))
     }
 }
 

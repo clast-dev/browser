@@ -774,7 +774,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["request-site-signin", site] => {
                 // The project is the working directory, as for a join.
-                let project = Client::working_project();
+                let project = clast_browser_sdk::working_project();
                 let signin = c
                     .signin()
                     .request_site_signin(site, project.as_deref())
@@ -791,7 +791,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 println!("{}", describe_login_fill(&filled));
             }
             ["select", t] => c.select_tab(&tab(t)).await?,
-            ["receipt", id] => println!("{}", describe_receipt(&c.receipt(id).await?)),
+            ["receipt", id] => println!("{}", describe_receipt(&c.automation().receipt(id).await?)),
             _ => unreachable!("checked by valid()"),
         }
         Ok(())
@@ -848,6 +848,7 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     };
     let tab = o.tab.map(Tab);
     let ran = owner
+        .automation()
         .run_saved(&session, tab.as_ref(), name, o.vars, o.secrets)
         .await;
     let printed = match &ran {
@@ -855,7 +856,7 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         Err(_) => Ok(()),
     };
     if throwaway {
-        owner.end_session(&session).await?;
+        owner.browser().end_session(&session).await?;
     }
     ran?;
     printed
@@ -900,8 +901,10 @@ async fn receipt(
         .evidence
         .iter()
         .find(|e| e.kind == EvidenceKind::Snapshot)
-        && let Ok(Evidence::Snapshot(snapshot)) =
-            owner.session_evidence(session, &handle.handle).await
+        && let Ok(Evidence::Snapshot(snapshot)) = owner
+            .automation()
+            .session_evidence(session, &handle.handle)
+            .await
     {
         println!(
             "snapshot at {}:\n{}",
@@ -952,7 +955,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
         ["sessions", "grants", id] => {
             let mut owner = endpoint.for_person().await?;
-            for g in owner.browser().grants(id).await? {
+            for g in owner.browser().grants(Some(id)).await? {
                 let role = match g.role {
                     JoinRole::Agent => "agent",
                     JoinRole::Feature => "feature",
@@ -965,7 +968,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
         ["sessions", "revoke", id, grant] => {
             let mut owner = endpoint.for_person().await?;
-            owner.browser().revoke_grant(id, grant).await?;
+            owner.browser().revoke_grant(Some(id), grant).await?;
         }
         _ => {
             let time = |ms: Option<u64>| ms.map_or("-".to_owned(), |ms| ms.to_string());
@@ -1119,6 +1122,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     if let ["journal", "save", session, options @ ..] = args {
         let o = save_options(options).expect("checked by valid()");
         let saved = owner
+            .automation()
             .journal_save(session, o.from, o.to, o.name, o.force)
             .await?;
         println!("{}", saved.path);
@@ -1136,7 +1140,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     }
     let json = args.last() == Some(&"--json");
     if args[1] == "list" {
-        let days = owner.journal_list().await?;
+        let days = owner.automation().journal_list().await?;
         if json {
             std::println!(
                 "{}",
@@ -1153,7 +1157,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     let mut cursor = None;
     let mut first = true;
     loop {
-        let (events, next) = owner.journal_show(args[2], cursor).await?;
+        let (events, next) = owner.automation().journal_show(args[2], cursor).await?;
         if json && first {
             print!("[");
         }

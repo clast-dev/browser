@@ -364,7 +364,7 @@ mod tests {
             .unwrap();
         let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
         assert_eq!(
-            agent.list_dev_servers().await.unwrap_err().code(),
+            agent.browser().list_dev_servers().await.unwrap_err().code(),
             Some(ErrorCode::Forbidden)
         );
         let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
@@ -376,11 +376,11 @@ mod tests {
         };
         let url = format!("http://{addr}");
         let excluded = format!("http://127.0.0.1:{hidden}");
-        let before = list(host.list_dev_servers().await.unwrap());
+        let before = list(host.browser().list_dev_servers().await.unwrap());
         assert!(before.iter().any(|server| server.url == url && server.up));
         assert!(before.iter().all(|server| server.url != excluded));
         drop(listener);
-        let after = list(host.list_dev_servers().await.unwrap());
+        let after = list(host.browser().list_dev_servers().await.unwrap());
         assert!(
             after
                 .iter()

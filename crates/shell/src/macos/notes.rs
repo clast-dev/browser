@@ -1287,7 +1287,9 @@ mod tests {
             let events = person.subscribe().await.unwrap();
             let mut frame = Frame::default();
             frame.replace_tabs(agent.list_tabs().await.unwrap());
-            let claims = agent.note_claims("Example agent").await.unwrap();
+            let claims = clast_browser_sdk::NoteClaims::open(agent, "Example agent")
+                .await
+                .unwrap();
             (frame, events, claims, first, second)
         });
         let window = cx.add_window(|window, cx| {

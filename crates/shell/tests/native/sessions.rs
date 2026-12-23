@@ -499,7 +499,7 @@ async fn show_a_backstage_tab(
     }
     let workspace = grant.workspace.clone();
     env.runtime
-        .spawn(async move { owner.end_session(&workspace).await.unwrap() })
+        .spawn(async move { owner.browser().end_session(&workspace).await.unwrap() })
         .await
         .unwrap();
 }
@@ -2193,7 +2193,9 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         let claimed = tab.clone();
         let claims = env.runtime.spawn(async move {
             let agent = Client::connect(&socket, &token).await.unwrap();
-            let mut claims = agent.note_claims("Claude Code").await.unwrap();
+            let mut claims = clast_browser_sdk::NoteClaims::open(agent, "Claude Code")
+                .await
+                .unwrap();
             claims.claim(&claimed).await.unwrap();
             claims
         });

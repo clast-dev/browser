@@ -47,7 +47,7 @@ async fn saved_agent_engine_applies_only_to_new_workspaces() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error}");
-    assert_eq!(owner.list_sessions().await.unwrap().len(), 3);
+    assert_eq!(owner.browser().list_sessions().await.unwrap().len(), 3);
 
     std::fs::write(&file, "[sessions]\nengine = 'automatic'\n").unwrap();
     owner

@@ -95,7 +95,7 @@ every current client, agents included, are unchanged.
 it immediately before acting and answers `stale_ref` or `stale_revision`
 instead of acting on a newer page.
 
-`Client::set_note_markers(tab, note_ids)` replaces one tab's marker set.
+`Client::notes().set_note_markers(tab, note_ids)` replaces one tab's marker set.
 The service resolves the notes against the current snapshot and sends the
 host a revision with a non-empty set of anchors. It retries after a stale
 revision with a fresh snapshot. A second race returns `stale_revision`.

@@ -10,7 +10,7 @@ use clast_browser_engine::fake::{DrivingEngine, FakeEngine, KeyLog};
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription,
-    Tab, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Tab, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -76,7 +76,7 @@ impl<E: Engine> Env<E> {
             .await
             .unwrap();
         let mut host = self.client(&grant.host_token).await;
-        host.set_joinable(Some(title)).await.unwrap();
+        host.browser().set_joinable(Some(title)).await.unwrap();
         Shown {
             grant,
             host,
@@ -159,7 +159,12 @@ async fn an_approved_agent_joins_with_its_own_grant() {
 
     let asking = ask(&env, &shown.grant.workspace, "Claude Code");
     let request = requested(&mut shown.requests, "Claude Code").await;
-    shown.host.answer_join(request, true).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     // The grant exists once the answer returns, before the requester has
     // its reply.
     let ended = Event::JoinEnded {
@@ -167,7 +172,7 @@ async fn an_approved_agent_joins_with_its_own_grant() {
         reason: JoinEnd::Allowed,
     };
     assert_eq!(next(&mut shown.requests).await, ended);
-    let listed = shown.host.list_grants().await.unwrap();
+    let listed = shown.host.browser().grants(None).await.unwrap();
     assert_eq!(listed.len(), 1);
     let joined = asking.await.unwrap().unwrap();
     assert_eq!(joined.workspace, shown.grant.workspace);
@@ -182,7 +187,7 @@ async fn an_approved_agent_joins_with_its_own_grant() {
         assert_eq!(agent.role(), &role);
         agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
     }
-    let grants = shown.host.list_grants().await.unwrap();
+    let grants = shown.host.browser().grants(None).await.unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].grant, joined.grant);
     assert_eq!(grants[0].name, "Claude Code");
@@ -200,7 +205,12 @@ async fn only_host_subscribers_see_which_approved_grant_opened_a_tab() {
         .unwrap();
     let asking = ask(&env, &shown.grant.workspace, "agent");
     let request = requested(&mut shown.requests, "agent").await;
-    shown.host.answer_join(request, true).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let joined = asking.await.unwrap().unwrap();
     let mut agent = env.client(&joined.token).await;
     assert!(matches!(
@@ -273,7 +283,7 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
         let grant = pairing.request_join(&workspace, "Claude Code").await;
         joined.push(grant.unwrap());
     }
-    let grants = shown.host.list_grants().await.unwrap();
+    let grants = shown.host.browser().grants(None).await.unwrap();
     let mark = |i: usize| {
         let entry = grants.iter().find(|g| g.grant == joined[i].grant);
         entry.unwrap().mark.clone().unwrap()
@@ -312,17 +322,24 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
     let unknown = second.reload(&Tab("t999".into())).await;
     assert_eq!(code(unknown), ErrorCode::UnknownTab);
     // Nor does a call that is refused: the next mark is the reload's.
-    let refused = second.workflow(&a, Vec::<Step>::new()).await;
+    let refused = second.automation().workflow(&a, Vec::<Step>::new()).await;
     assert_eq!(code(refused), ErrorCode::BadRequest);
-    let read = second.workflow(&a, [Step::Sleep { ms: 1 }]).await;
+    let read = second
+        .automation()
+        .workflow(&a, [Step::Sleep { ms: 1 }])
+        .await;
     assert!(read.unwrap().failed.is_none());
     // A workflow refused at its first step answers with a report.
-    shown.host.take_over(&a).await.unwrap();
+    shown.host.browser().take_over(&a).await.unwrap();
     let url = "http://fixture.test/b".into();
-    let report = second.workflow(&a, [Step::Navigate { url }]).await.unwrap();
+    let report = second
+        .automation()
+        .workflow(&a, [Step::Navigate { url }])
+        .await
+        .unwrap();
     let refused = report.failed.unwrap().error.code;
     assert_eq!(refused, ErrorCode::UnderHumanControl);
-    shown.host.hand_back(&a).await.unwrap();
+    shown.host.browser().hand_back(&a).await.unwrap();
     let tabs = shown.host.list_tabs().await.unwrap();
     let still = tabs.iter().find(|t| t.tab == a).unwrap().agent.clone();
     assert_eq!(still.unwrap().grant, joined[0].grant);
@@ -334,7 +351,12 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
         (yours.0.clone(), grant(0))
     );
 
-    shown.host.revoke_grant(&joined[1].grant).await.unwrap();
+    shown
+        .host
+        .browser()
+        .revoke_grant(None, &joined[1].grant)
+        .await
+        .unwrap();
     let mut ended = [
         marked(&mut shown.requests).await,
         marked(&mut shown.requests).await,
@@ -356,7 +378,12 @@ async fn agent_tokens_and_grants_never_act_for_the_person() {
     let mut shown = env.shown("Clast Browser").await;
     let asking = ask(&env, &shown.grant.workspace, "agent");
     let request = requested(&mut shown.requests, "agent").await;
-    shown.host.answer_join(request, true).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let joined = asking.await.unwrap().unwrap();
     let tab = shown
         .host
@@ -366,18 +393,24 @@ async fn agent_tokens_and_grants_never_act_for_the_person() {
 
     for token in [&shown.grant.token, &joined.token] {
         let mut agent = env.client(token).await;
-        assert_eq!(code(agent.take_over(&tab).await), ErrorCode::Forbidden);
         assert_eq!(
-            code(agent.set_joinable(Some("mine")).await),
+            code(agent.browser().take_over(&tab).await),
             ErrorCode::Forbidden
         );
-        assert_eq!(code(agent.focused().await), ErrorCode::Forbidden);
         assert_eq!(
-            code(agent.answer_join(request, true).await),
+            code(agent.browser().set_joinable(Some("mine")).await),
             ErrorCode::Forbidden
         );
-        assert_eq!(code(agent.list_grants().await), ErrorCode::Forbidden);
-        let revoke = agent.revoke_grant(&joined.grant).await;
+        assert_eq!(code(agent.browser().focused().await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(agent.browser().answer_join(request, true).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(agent.browser().grants(None).await),
+            ErrorCode::Forbidden
+        );
+        let revoke = agent.browser().revoke_grant(None, &joined.grant).await;
         assert_eq!(code(revoke), ErrorCode::Forbidden);
         assert_eq!(code(agent.list_joinable().await), ErrorCode::Forbidden);
     }
@@ -413,7 +446,12 @@ async fn denial_timeout_a_dropped_requester_and_host_loss_each_end_a_request() {
     // Denied.
     let asking = ask(&env, &workspace, "denied");
     let request = requested(&mut shown.requests, "denied").await;
-    shown.host.answer_join(request, false).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(asking.await.unwrap()), ErrorCode::JoinDenied);
     let ended = Event::JoinEnded {
         request,
@@ -421,7 +459,7 @@ async fn denial_timeout_a_dropped_requester_and_host_loss_each_end_a_request() {
     };
     assert_eq!(next(&mut shown.requests).await, ended);
     // An answered request cannot be answered again.
-    let again = shown.host.answer_join(request, true).await;
+    let again = shown.host.browser().answer_join(request, true).await;
     assert_eq!(code(again), ErrorCode::UnknownJoin);
 
     // Timed out.
@@ -506,9 +544,9 @@ async fn the_most_recently_focused_workspace_lists_first() {
     let env = start().await;
     let mut first = env.shown("First").await;
     let mut second = env.shown("Second").await;
-    second.host.focused().await.unwrap();
+    second.host.browser().focused().await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    first.host.focused().await.unwrap();
+    first.host.browser().focused().await.unwrap();
 
     let mut pairing = env.pair().await;
     let titles: Vec<String> = pairing
@@ -522,7 +560,7 @@ async fn the_most_recently_focused_workspace_lists_first() {
     assert_eq!(titles, ["First", "Second"]);
 
     // Withdrawing joinability takes a workspace off the list.
-    first.host.set_joinable(None).await.unwrap();
+    first.host.browser().set_joinable(None).await.unwrap();
     let left = pairing.list_joinable().await.unwrap().workspaces;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].title, "Second");
@@ -534,13 +572,23 @@ async fn revoking_a_grant_closes_its_connections_and_its_token() {
     let mut shown = env.shown("Clast Browser").await;
     let asking = ask(&env, &shown.grant.workspace, "agent");
     let request = requested(&mut shown.requests, "agent").await;
-    shown.host.answer_join(request, true).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let joined = asking.await.unwrap().unwrap();
     let mut agent = env.client(&joined.token).await;
     let mut events = env.client(&joined.token).await.subscribe().await.unwrap();
     agent.list_tabs().await.unwrap();
 
-    shown.host.revoke_grant(&joined.grant).await.unwrap();
+    shown
+        .host
+        .browser()
+        .revoke_grant(None, &joined.grant)
+        .await
+        .unwrap();
     assert!(agent.list_tabs().await.is_err(), "its connection closed");
     let closed = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
     assert!(
@@ -549,8 +597,8 @@ async fn revoking_a_grant_closes_its_connections_and_its_token() {
     );
     let refused = Client::connect(&env.socket, &joined.token).await;
     assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
-    assert!(shown.host.list_grants().await.unwrap().is_empty());
-    let twice = shown.host.revoke_grant(&joined.grant).await;
+    assert!(shown.host.browser().grants(None).await.unwrap().is_empty());
+    let twice = shown.host.browser().revoke_grant(None, &joined.grant).await;
     assert_eq!(code(twice), ErrorCode::UnknownJoin);
     // The workspace's own agent token is untouched.
     env.client(&shown.grant.token)
@@ -587,14 +635,19 @@ async fn by_default_a_join_is_granted_at_once_and_the_host_hears_who_joined() {
         own_space: false,
     };
     assert_eq!(next(&mut shown.requests).await, notice);
-    let grants = shown.host.list_grants().await.unwrap();
+    let grants = shown.host.browser().grants(None).await.unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].name, "Claude Code");
     let mut agent = env.client(&joined.token).await;
     agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
 
     // Revoking works as for an approved join.
-    shown.host.revoke_grant(&joined.grant).await.unwrap();
+    shown
+        .host
+        .browser()
+        .revoke_grant(None, &joined.grant)
+        .await
+        .unwrap();
     let refused = Client::connect(&env.socket, &joined.token).await;
     assert_eq!(code(refused.map(|_| ())), ErrorCode::Unauthorized);
 }
@@ -612,7 +665,12 @@ async fn join_requests_reach_host_subscribers_only() {
 
     let asking = ask(&env, &shown.grant.workspace, "agent");
     let request = requested(&mut shown.requests, "agent").await;
-    shown.host.answer_join(request, false).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(asking.await.unwrap()), ErrorCode::JoinDenied);
 
     // The agents' stream skips the request and its end.
@@ -641,7 +699,10 @@ impl Env {
     async fn profile(&self) -> Shown {
         let shown = self.shown("Clast Browser").await;
         let mut host = shown.host;
-        host.set_profile_joinable("Clast Browser").await.unwrap();
+        host.browser()
+            .set_profile_joinable("Clast Browser")
+            .await
+            .unwrap();
         Shown { host, ..shown }
     }
 }
@@ -683,7 +744,12 @@ async fn requested_from(events: &mut Subscription, project: Option<&str>) -> u64
 async fn approved(env: &Env, shown: &mut Shown) -> clast_browser_sdk::JoinGrant {
     let asking = ask(env, &shown.grant.workspace, "agent");
     let request = requested(&mut shown.requests, "agent").await;
-    shown.host.answer_join(request, true).await.unwrap();
+    shown
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     asking.await.unwrap().unwrap()
 }
 
@@ -700,7 +766,7 @@ async fn a_profile_window_asks_even_with_auto_allow_on() {
     let env = start_default().await;
     let mut profile = env.profile().await;
     let joined = approved(&env, &mut profile).await;
-    let grants = profile.host.list_grants().await.unwrap();
+    let grants = profile.host.browser().grants(None).await.unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].grant, joined.grant);
     // Approved with no scope, a profile window's join lasts this time.
@@ -719,7 +785,7 @@ async fn a_profile_window_asks_even_with_auto_allow_on() {
         next(&mut other.requests).await,
         Event::Joined { .. }
     ));
-    let grants = other.host.list_grants().await.unwrap();
+    let grants = other.host.browser().grants(None).await.unwrap();
     assert_eq!(grants[0].grant, joined.grant);
     assert_eq!(grants[0].scope, None);
 }
@@ -742,10 +808,13 @@ async fn grants_from_before_a_window_turns_profile_end() {
     agent.list_tabs().await.unwrap();
 
     let mut host = shown.host;
-    host.set_profile_joinable("Clast Browser").await.unwrap();
+    host.browser()
+        .set_profile_joinable("Clast Browser")
+        .await
+        .unwrap();
     assert!(agent.list_tabs().await.is_err(), "its connection closed");
     assert!(refused(&env, &joined.token).await);
-    assert!(host.list_grants().await.unwrap().is_empty());
+    assert!(host.browser().grants(None).await.unwrap().is_empty());
     // A workspace token handed out by the person keeps working.
     env.client(&shown.grant.token)
         .await
@@ -757,6 +826,7 @@ async fn grants_from_before_a_window_turns_profile_end() {
     let kept = approved(&env, &mut profile).await;
     profile
         .host
+        .browser()
         .set_profile_joinable("Clast Browser")
         .await
         .unwrap();
@@ -783,7 +853,15 @@ async fn this_time_ends_once_no_connection_held_it_for_the_idle_limit() {
 
     tokio::time::sleep(idle * 3).await;
     assert!(refused(&env, &joined.token).await);
-    assert!(profile.host.list_grants().await.unwrap().is_empty());
+    assert!(
+        profile
+            .host
+            .browser()
+            .grants(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -800,7 +878,15 @@ async fn this_time_ends_at_its_cap_even_while_held() {
     tokio::time::sleep(max * 3).await;
     assert!(agent.list_tabs().await.is_err(), "its connection closed");
     assert!(refused(&env, &joined.token).await);
-    assert!(profile.host.list_grants().await.unwrap().is_empty());
+    assert!(
+        profile
+            .host
+            .browser()
+            .grants(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -813,10 +899,15 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
     // answerable.
     let asking = ask_from(&env, &workspace, "agent", None);
     let request = requested_from(&mut profile.requests, None).await;
-    let refused_scope = profile.host.allow_join(request, JoinScope::Project).await;
+    let refused_scope = profile
+        .host
+        .browser()
+        .allow_join(request, JoinScope::Project)
+        .await;
     assert_eq!(code(refused_scope), ErrorCode::BadRequest);
     profile
         .host
+        .browser()
         .allow_join(request, JoinScope::ThisTime)
         .await
         .unwrap();
@@ -830,6 +921,7 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
     let request = requested_from(&mut profile.requests, Some("/work/app")).await;
     profile
         .host
+        .browser()
         .allow_join(request, JoinScope::Project)
         .await
         .unwrap();
@@ -855,7 +947,7 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
         own_space: false,
     };
     assert_eq!(next(&mut profile.requests).await, notice);
-    let listed = profile.host.list_grants().await.unwrap();
+    let listed = profile.host.browser().grants(None).await.unwrap();
     let project_grants: Vec<_> = listed
         .iter()
         .filter(|g| g.scope == Some(JoinScope::Project))
@@ -881,7 +973,8 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
     assert!(refused(&env, &second.token).await);
     let mut kept: Vec<String> = profile
         .host
-        .list_grants()
+        .browser()
+        .grants(None)
         .await
         .unwrap()
         .into_iter()
@@ -896,7 +989,12 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
     // Another project still asks.
     let other = ask_from(&env, &workspace, "other", Some("/work/other"));
     let request = requested_from(&mut profile.requests, Some("/work/other")).await;
-    profile.host.answer_join(request, false).await.unwrap();
+    profile
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(other.await.unwrap()), ErrorCode::JoinDenied);
     assert!(matches!(
         next(&mut profile.requests).await,
@@ -905,12 +1003,22 @@ async fn always_for_this_project_admits_the_same_project_without_asking() {
 
     // Revoking one of the project's grants ends its approval: both go, and
     // the project asks again.
-    profile.host.revoke_grant(&first.grant).await.unwrap();
+    profile
+        .host
+        .browser()
+        .revoke_grant(None, &first.grant)
+        .await
+        .unwrap();
     assert!(refused(&env, &first.token).await);
     assert!(refused(&env, &third.token).await);
     let again = ask_from(&env, &workspace, "fourth", Some("/work/app"));
     let request = requested_from(&mut profile.requests, Some("/work/app")).await;
-    profile.host.answer_join(request, false).await.unwrap();
+    profile
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(again.await.unwrap()), ErrorCode::JoinDenied);
 }
 
@@ -961,15 +1069,16 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
         }
     };
     // A host that shows every request as an agent's cannot let it in.
-    let unnamed = shown.host.answer_join(request, true).await;
+    let unnamed = shown.host.browser().answer_join(request, true).await;
     assert_eq!(code(unnamed), ErrorCode::BadRequest);
     shown
         .host
+        .browser()
         .allow_join_in(request, None, false, JoinRole::Feature)
         .await
         .unwrap();
     let joined = asking.await.unwrap().unwrap();
-    let listed = shown.host.list_grants().await.unwrap();
+    let listed = shown.host.browser().grants(None).await.unwrap();
     let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
     assert_eq!(entry.role, JoinRole::Feature);
 
@@ -1024,16 +1133,24 @@ async fn a_feature_joins_by_approval_and_shares_the_agents_tabs() {
         code(feature.report_context(context).await),
         ErrorCode::Forbidden
     );
-    assert_eq!(code(feature.list_grants().await), ErrorCode::Forbidden);
     assert_eq!(
-        code(feature.set_joinable(Some("x")).await),
+        code(feature.browser().grants(None).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(feature.browser().set_joinable(Some("x")).await),
         ErrorCode::Forbidden
     );
     let refused = Host::connect(&env.socket, &joined.token, "fake", &["open"]).await;
     assert!(refused.is_err(), "a feature never attaches as the host");
 
     let mut events = env.client(&joined.token).await.subscribe().await.unwrap();
-    shown.host.revoke_grant(&joined.grant).await.unwrap();
+    shown
+        .host
+        .browser()
+        .revoke_grant(None, &joined.grant)
+        .await
+        .unwrap();
     assert!(feature.list_tabs().await.is_err(), "its connection closed");
     let closed = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
     assert!(
@@ -1067,7 +1184,7 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             .issue_grant(session, "Viewer", app_role)
             .await
             .unwrap();
-        let listed = owner.browser().grants(session).await.unwrap();
+        let listed = owner.browser().grants(Some(session)).await.unwrap();
         assert_eq!((&listed[0].grant, listed[0].role), (&grant.grant, app_role));
 
         let client = |token: String| {
@@ -1094,10 +1211,8 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             code(app.signin().request_site_signin("fixture.test", None).await),
             ErrorCode::Forbidden
         );
-        app.clip_frame(session, &tab, "e1").await.unwrap();
-        let mut watch = client(grant.token.clone())
-            .await
-            .watch(session, &tab)
+        app.browser().clip_frame(session, &tab, "e1").await.unwrap();
+        let mut watch = Watch::open(client(grant.token.clone()).await, session, &tab)
             .await
             .unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
@@ -1120,23 +1235,28 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
         ] {
             let mut denied = client(token.clone()).await;
             assert_eq!(
-                code(denied.drive(target, target_tab, click.clone()).await),
+                code(
+                    denied
+                        .browser()
+                        .drive(target, target_tab, click.clone())
+                        .await
+                ),
                 ErrorCode::Forbidden
             );
             assert_eq!(
-                code(denied.drive_end(target, target_tab).await),
+                code(denied.browser().drive_end(target, target_tab).await),
                 ErrorCode::Forbidden
             );
             assert_eq!(
-                code(denied.watched_dialog(target, target_tab).await),
+                code(denied.browser().watched_dialog(target, target_tab).await),
                 ErrorCode::Forbidden
             );
             assert_eq!(
-                code(denied.clip_frame(target, target_tab, "e1").await),
+                code(denied.browser().clip_frame(target, target_tab, "e1").await),
                 ErrorCode::Forbidden
             );
             assert_eq!(
-                code(denied.watch(target, target_tab).await.map(drop)),
+                code(Watch::open(denied, target, target_tab).await.map(drop)),
                 ErrorCode::Forbidden
             );
         }
@@ -1147,30 +1267,47 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             count: 1,
         };
         owner
+            .browser()
             .drive(&other.workspace, &other_tab, owner_click)
             .await
             .unwrap();
         assert_eq!(
-            code(app.drive(session, &tab, click.clone()).await),
+            code(app.browser().drive(session, &tab, click.clone()).await),
             ErrorCode::Busy
         );
-        owner.drive_end(&other.workspace, &other_tab).await.unwrap();
-        app.drive(session, &tab, click.clone()).await.unwrap();
-        assert!(app.watched_dialog(session, &tab).await.unwrap().driving);
+        owner
+            .browser()
+            .drive_end(&other.workspace, &other_tab)
+            .await
+            .unwrap();
+        app.browser()
+            .drive(session, &tab, click.clone())
+            .await
+            .unwrap();
+        assert!(
+            app.browser()
+                .watched_dialog(session, &tab)
+                .await
+                .unwrap()
+                .driving
+        );
         assert!(
             log.lock()
                 .unwrap()
                 .iter()
                 .any(|entry| entry == "drive_click t1 1,2 1")
         );
-        app.drive_end(session, &tab).await.unwrap();
+        app.browser().drive_end(session, &tab).await.unwrap();
         agent.navigate(&tab, "http://fixture.test/c").await.unwrap();
-        app.drive(session, &tab, click.clone()).await.unwrap();
+        app.browser()
+            .drive(session, &tab, click.clone())
+            .await
+            .unwrap();
 
         let mut events = agent.subscribe().await.unwrap();
         owner
             .browser()
-            .revoke_grant(session, &grant.grant)
+            .revoke_grant(Some(session), &grant.grant)
             .await
             .unwrap();
         let closed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1198,7 +1335,11 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             .await
             .unwrap();
         env.service.flush_journal().await;
-        let (journal, _) = owner.journal_show(session, None).await.unwrap();
+        let (journal, _) = owner
+            .automation()
+            .journal_show(session, None)
+            .await
+            .unwrap();
         let drivers: Vec<_> = journal
             .iter()
             .filter(|event| event.op == "drive")
@@ -1215,7 +1356,11 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             .await
             .unwrap();
         let mut next_app = client(next_grant.token).await;
-        next_app.drive(session, &tab, click).await.unwrap();
+        next_app
+            .browser()
+            .drive(session, &tab, click)
+            .await
+            .unwrap();
         drop(next_app);
         loop {
             if matches!(next(&mut events).await, Event::HandedBack { tab: id, disconnected: true } if id == tab.0)
@@ -1239,6 +1384,7 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
     let request = requested_from(&mut profile.requests, Some(project)).await;
     profile
         .host
+        .browser()
         .allow_join(request, JoinScope::Project)
         .await
         .unwrap();
@@ -1289,12 +1435,12 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
     assert!(
         owner
             .browser()
-            .grants(&headless.workspace)
+            .grants(Some(&headless.workspace))
             .await
             .unwrap()
             .is_empty()
     );
-    assert_eq!(profile.host.list_grants().await.unwrap().len(), 1);
+    assert_eq!(profile.host.browser().grants(None).await.unwrap().len(), 1);
 }
 
 /// #528: where no window would answer a request, such as on a server, the
@@ -1326,7 +1472,7 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
         .await
         .unwrap();
     assert_eq!(joined.workspace, session);
-    let listed = owner.browser().grants(&session).await.unwrap();
+    let listed = owner.browser().grants(Some(&session)).await.unwrap();
     let entry = listed.iter().find(|g| g.grant == joined.grant).unwrap();
     assert_eq!(
         (entry.name.as_str(), entry.role),
@@ -1351,20 +1497,20 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
         assert_eq!(code(issued.await), ErrorCode::Forbidden);
         let mut client = env.client(token).await;
         assert_eq!(
-            code(client.browser().grants(&session).await),
+            code(client.browser().grants(Some(&session)).await),
             ErrorCode::Forbidden
         );
     }
     // The owner names the session; a host's call without one is refused.
     assert_eq!(
-        code(owner.revoke_grant(&joined.grant).await),
+        code(owner.browser().revoke_grant(None, &joined.grant).await),
         ErrorCode::BadRequest
     );
 
     let mut events = env.client(&joined.token).await.subscribe().await.unwrap();
     owner
         .browser()
-        .revoke_grant(&session, &joined.grant)
+        .revoke_grant(Some(&session), &joined.grant)
         .await
         .unwrap();
     assert!(feature.list_tabs().await.is_err(), "its connection closed");
@@ -1375,7 +1521,14 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
     );
     let reconnect = Client::connect(&env.socket, &joined.token).await;
     assert_eq!(code(reconnect.map(|_| ())), ErrorCode::Unauthorized);
-    assert!(owner.browser().grants(&session).await.unwrap().is_empty());
+    assert!(
+        owner
+            .browser()
+            .grants(Some(&session))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     agent.list_tabs().await.unwrap();
 }
 
@@ -1407,12 +1560,14 @@ async fn a_closed_driven_tab_does_not_keep_other_apps_busy() {
     };
     let (first, first_session, first_tab) = &mut apps[0];
     first
+        .browser()
         .drive(first_session, first_tab, click.clone())
         .await
         .unwrap();
     first.close_tab(first_tab).await.unwrap();
     let (second, second_session, second_tab) = &mut apps[1];
     second
+        .browser()
         .drive(second_session, second_tab, click)
         .await
         .unwrap();
@@ -1633,17 +1788,24 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
             ErrorCode::Forbidden
         );
         assert_eq!(code(agent.open_tab(None).await), ErrorCode::Forbidden);
-        assert_eq!(code(agent.list_grants().await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(agent.browser().grants(None).await),
+            ErrorCode::Forbidden
+        );
         assert_eq!(
             code(agent.signin().fill_login(&tab, "fixture-ref").await),
             ErrorCode::Forbidden
         );
         assert_eq!(
-            code(agent.receipt("fixture-action").await),
+            code(agent.automation().receipt("fixture-action").await),
             ErrorCode::Forbidden
         );
         assert_eq!(
-            code(connect().await.note_claims("Fixture").await.map(drop)),
+            code(
+                clast_browser_sdk::NoteClaims::open(connect().await, "Fixture")
+                    .await
+                    .map(drop)
+            ),
             ErrorCode::Forbidden
         );
         agent.set_action("fixture-action");
@@ -1734,19 +1896,19 @@ async fn takeover_and_stop_sharing_apply_to_a_running_tab_agent() {
     let token = claim_token(&env, &shared.code).await;
     let mut agent = env.client(&token).await;
     let mut events = env.client(&token).await.subscribe().await.unwrap();
-    let entries = host.list_grants().await.unwrap();
+    let entries = host.browser().grants(None).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].role, JoinRole::Tab);
     assert_eq!(entries[0].tab.as_deref(), Some(tab.0.as_str()));
     let grant_id = &entries[0].grant;
 
-    host.take_over(&tab).await.unwrap();
+    host.browser().take_over(&tab).await.unwrap();
     assert!(matches!(next(&mut events).await, Event::TakenOver { .. }));
     assert_eq!(
         code(agent.navigate(&tab, "http://fixture.test/paused").await),
         ErrorCode::UnderHumanControl
     );
-    host.hand_back(&tab).await.unwrap();
+    host.browser().hand_back(&tab).await.unwrap();
     assert!(matches!(next(&mut events).await, Event::HandedBack { .. }));
 
     let go = |mut agent: Client, tab: Tab| {
@@ -1768,6 +1930,7 @@ async fn takeover_and_stop_sharing_apply_to_a_running_tab_agent() {
     let (journal, _) = env
         .client(&env.owner)
         .await
+        .automation()
         .journal_show(&grant.workspace, None)
         .await
         .unwrap();
@@ -1807,7 +1970,7 @@ async fn takeover_and_stop_sharing_apply_to_a_running_tab_agent() {
         code(Client::connect(&env.socket, &token).await.map(drop)),
         ErrorCode::Unauthorized
     );
-    assert!(host.list_grants().await.unwrap().is_empty());
+    assert!(host.browser().grants(None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1835,7 +1998,7 @@ async fn webkit_host_disconnect_ends_claimed_and_unclaimed_shares() {
         code(Client::connect(&env.socket, &token).await.map(drop)),
         ErrorCode::Unauthorized
     );
-    assert!(host.list_grants().await.unwrap().is_empty());
+    assert!(host.browser().grants(None).await.unwrap().is_empty());
 }
 
 #[tokio::test]

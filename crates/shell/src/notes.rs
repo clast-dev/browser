@@ -805,11 +805,13 @@ impl Session {
                 // an error that also fails that attempt surfaces.
                 if self
                     .requests
+                    .notes()
                     .create_note(&tab, reference, *revision, &text, true)
                     .await
                     .is_err()
                 {
                     self.requests
+                        .notes()
                         .create_note(&tab, reference, *revision, &text, false)
                         .await?;
                 }
@@ -825,7 +827,7 @@ impl Session {
                 }
             }
             NotesAction::Send(tab) => {
-                self.requests.send_tab_notes(&tab).await?;
+                self.requests.notes().send_tab_notes(&tab).await?;
             }
             NotesAction::Edit {
                 note,
@@ -834,6 +836,7 @@ impl Session {
             } => {
                 let result = self
                     .requests
+                    .notes()
                     .edit_note(&note, request_revision, &text)
                     .await;
                 return self.finish_note_edit(result).await;
@@ -845,12 +848,13 @@ impl Session {
             } => {
                 let result = self
                     .requests
+                    .notes()
                     .reply_note(&note, request_revision, &text)
                     .await;
                 return self.finish_note_edit(result).await;
             }
             NotesAction::FollowUp { note, text } => {
-                let result = self.requests.follow_up_note(&note, &text).await;
+                let result = self.requests.notes().follow_up_note(&note, &text).await;
                 return self.finish_note_edit(result).await;
             }
             NotesAction::LoadRoundCapture { note, round } => {
@@ -858,10 +862,10 @@ impl Session {
                 return Ok(());
             }
             NotesAction::Resolve(id) => {
-                self.requests.resolve_note(&id).await?;
+                self.requests.notes().resolve_note(&id).await?;
             }
             NotesAction::Reopen(id) => {
-                self.requests.reopen_note(&id).await?;
+                self.requests.notes().reopen_note(&id).await?;
             }
         }
         self.refresh_notes().await;
@@ -909,7 +913,7 @@ impl Session {
     async fn read_notes(&mut self) -> Result<()> {
         let notes = &mut self.frame.notes;
         // The SDK flag includes the person's drafts in the workspace list.
-        notes.notes = self.requests.list_notes(true).await?;
+        notes.notes = self.requests.notes().list_notes(true).await?;
         notes.captures.retain(|id, capture| {
             notes
                 .notes
@@ -986,7 +990,7 @@ impl Session {
                 }
             };
             for id in originals {
-                match client.note_image(&id, NoteImage::Pinned).await {
+                match client.notes().note_image(&id, NoteImage::Pinned).await {
                     Ok(shot) => update.pinned.push((id, shot.into())),
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
@@ -996,7 +1000,7 @@ impl Session {
                 }
             }
             for (id, answer, epoch) in wanted {
-                match client.note_image(&id, NoteImage::Answer).await {
+                match client.notes().note_image(&id, NoteImage::Answer).await {
                     Ok(shot) => update.captures.push((
                         id,
                         epoch,
@@ -1015,7 +1019,7 @@ impl Session {
                 }
             }
             for (note, round) in rounds {
-                match client.note_round_image(&note, round).await {
+                match client.notes().note_round_image(&note, round).await {
                     Ok(shot) => update.rounds.push((note, round, shot.into())),
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(_) => break,
@@ -1140,7 +1144,10 @@ impl Session {
                     }
                 },
             };
-            let reply = client.set_note_markers_outlined(&tab, &ids, outline).await;
+            let reply = client
+                .notes()
+                .set_note_markers_outlined(&tab, &ids, outline)
+                .await;
             // A service error leaves the connection usable.
             let client = match &reply {
                 Ok(_) | Err(clast_browser_sdk::Error::Service(_)) => Some(client),

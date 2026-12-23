@@ -1,7 +1,7 @@
 //! The watched tab's address bar: its address, the history buttons and
 //! reload, for the person while they control the tab.
 
-use clast_browser_sdk::{DriveInput, Error};
+use clast_browser_sdk::DriveInput;
 use gpui::{
     ClipboardItem, Context, CursorStyle, Keystroke, Pixels, Window, div, prelude::*, px, rgb,
 };
@@ -83,39 +83,6 @@ pub(super) fn shortcut(stroke: &Keystroke) -> Option<Shortcut> {
         ("right", false, true) => Some(Shortcut::Go(DriveInput::Forward)),
         _ => None,
     }
-}
-
-/// Why `input` did not leave the page, for the person.
-pub(super) fn failure(input: &DriveInput, error: &Error) -> String {
-    let url = match input {
-        DriveInput::Back => return "There is no earlier page.".into(),
-        DriveInput::Forward => return "There is no later page.".into(),
-        DriveInput::Navigate { url } => url,
-        _ => return error.to_string(),
-    };
-    let host = host(url);
-    let reason = match error {
-        Error::Service(body) => body.message.rsplit(": ").next().unwrap_or_default(),
-        _ => "",
-    };
-    match reason {
-        "net::ERR_NAME_NOT_RESOLVED" => format!("Could not find {host}."),
-        "net::ERR_CONNECTION_REFUSED" => format!("{host} refused the connection."),
-        "net::ERR_INTERNET_DISCONNECTED" => "There is no internet connection.".into(),
-        // A download, or an answer without a page.
-        "net::ERR_ABORTED" => format!("{host} did not answer with a page."),
-        reason => format!("Could not open {host}: {reason}"),
-    }
-}
-
-fn host(url: &str) -> String {
-    let parsed = url::Url::parse(url).ok();
-    parsed
-        .as_ref()
-        .map(|url| &url[url::Position::BeforeHost..url::Position::AfterPort])
-        .filter(|host| !host.is_empty())
-        .unwrap_or("the page")
-        .to_owned()
 }
 
 /// `url` as the bar shows it.
@@ -337,7 +304,6 @@ impl WatchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clast_browser_sdk::{ErrorBody, ErrorCode};
 
     fn stroke(keys: &'static str) -> Keystroke {
         Keystroke::parse(keys).unwrap()
@@ -363,29 +329,6 @@ mod tests {
         ] {
             assert_eq!(shortcut(&stroke(page)), None, "{page}");
         }
-    }
-
-    #[test]
-    fn a_failed_load_names_the_host_and_the_reason() {
-        let failed = |url: &str, error: &str| {
-            let error = Error::Service(ErrorBody {
-                code: ErrorCode::NavigationFailed,
-                message: format!("navigation failed: {url}: {error}"),
-            });
-            failure(&DriveInput::Navigate { url: url.into() }, &error)
-        };
-        assert_eq!(
-            failed("http://nowhere.test/a?b", "net::ERR_NAME_NOT_RESOLVED"),
-            "Could not find nowhere.test."
-        );
-        assert_eq!(
-            failed("http://localhost:3000/", "net::ERR_CONNECTION_REFUSED"),
-            "localhost:3000 refused the connection."
-        );
-        assert_eq!(
-            failed("https://old.test/", "net::ERR_SSL_PROTOCOL_ERROR"),
-            "Could not open old.test: net::ERR_SSL_PROTOCOL_ERROR"
-        );
     }
 
     #[test]
