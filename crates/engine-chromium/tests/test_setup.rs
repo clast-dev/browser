@@ -93,6 +93,13 @@ async fn serve() -> (u16, Cookies) {
     (port, cookies)
 }
 
+/// Waits until the server was asked for `path`.
+async fn asked(requests: &Cookies, path: &str) {
+    while !requests.lock().unwrap().iter().any(|(p, _)| p == path) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 async fn launch() -> (Chromium, ChromiumContext) {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
         .await
@@ -477,7 +484,7 @@ async fn clearing_an_unloaded_tab_loads_nothing() {
 
 #[tokio::test]
 async fn a_restore_given_up_does_not_repeat_what_its_page_took() {
-    let (port, _) = serve().await;
+    let (port, requests) = serve().await;
     let (_chromium, context) = launch().await;
     let here = format!("http://127.0.0.1:{port}");
     context.set_max_loaded_tabs(Some(1)).unwrap();
@@ -494,9 +501,10 @@ async fn a_restore_given_up_does_not_repeat_what_its_page_took() {
     let other = context.open_tab(None).await.unwrap();
     context.close_tab(&other).await.unwrap();
     // The page takes both items, changes one and never finishes loading.
-    let restore = context.snapshot(&tab);
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), restore).await;
-    assert!(waited.is_err(), "the page still loads");
+    tokio::select! {
+        _ = context.snapshot(&tab) => panic!("the page still loads"),
+        () = asked(&requests, "/never") => {}
+    }
     let left = change(&context, &tab, SetupChange::List).await;
     let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
     assert_eq!(ids, ["s2"], "sessionStorage went with that page");
@@ -644,12 +652,13 @@ async fn adding_to_an_unloaded_tab_loads_nothing() {
 /// happens in a page nobody waits for, and counts all the same.
 #[tokio::test]
 async fn a_restore_given_up_in_its_first_script_is_followed_to_its_end() {
-    let (port, _) = serve().await;
+    let (port, requests) = serve().await;
     let (_chromium, context) = launch().await;
     let here = format!("http://127.0.0.1:{port}");
     context.set_max_loaded_tabs(Some(1)).unwrap();
     let tab = context.open_tab(Some(&here)).await.unwrap();
-    let slow = "const end = Date.now() + 1500; while (Date.now() < end) {}";
+    let slow = "const x = new XMLHttpRequest(); x.open('GET', '/started', false); x.send();\
+        const end = Date.now() + 1000; while (Date.now() < end) {}";
     add(&context, &tab, script(slow)).await.unwrap();
     let slow = change(&context, &tab, SetupChange::List).await.items[0]
         .id
@@ -663,9 +672,10 @@ async fn a_restore_given_up_in_its_first_script_is_followed_to_its_end() {
     add(&context, &tab, script(count)).await.unwrap();
     let other = context.open_tab(None).await.unwrap();
     context.close_tab(&other).await.unwrap();
-    let restore = context.snapshot(&tab);
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), restore).await;
-    assert!(waited.is_err(), "the script still runs");
+    tokio::select! {
+        _ = context.snapshot(&tab) => panic!("the script still runs"),
+        () = asked(&requests, "/started") => {}
+    }
     let left = change(&context, &tab, SetupChange::Remove(Some(slow))).await;
     let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
     assert_eq!(ids, ["s3"], "written, though nobody waited");
