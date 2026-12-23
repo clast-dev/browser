@@ -133,14 +133,10 @@ jobs:
   # The service, CLI and MCP server. The shell and the memory benchmark have no
   # Windows build.
   windows:
-    name: windows ${{ matrix.copy }}
+    name: windows
     if: github.event_name != 'schedule'
     runs-on: windows-2025
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -175,14 +171,6 @@ jobs:
 
       - name: Build and test
         run: cargo test --workspace --exclude clast-browser-bench --locked --no-fail-fast
-
-      - name: "Proof for #592: the busy-budget test 20 times in a row"
-        if: success() || failure()
-        run: |
-          for ($i = 1; $i -le 20; $i++) {
-            cargo test --locked -p clast-browser-service --test acceptance a_tab_past_the_budget_is_refused
-            if ($LASTEXITCODE -ne 0) { throw "run $i failed" }
-          }
 
       - name: Drive a page, and keep another account out
         if: success() || failure()
