@@ -1,7 +1,10 @@
-//! Per-tab console and network log, filled from CDP events by one task per
-//! tab. Both lists are bounded: the oldest entries go first, and every
+//! Per-tab console and network log, filled from CDP events by the pipe
+//! reader ([`crate::cdp`]) before any later event or reply is delivered, so
+//! a call that waited for an event finds what came before it in the log.
+//! Both lists are bounded: the oldest entries go first, and every
 //! page-controlled string is copied at most [`MAX_TEXT`] bytes long.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -12,9 +15,6 @@ use clast_browser_engine::{
     passwords::Passwords,
 };
 use serde_json::Value;
-use tokio::sync::broadcast::{self, error::RecvError};
-
-use crate::cdp::Event;
 
 /// Entries kept per list and tab.
 const MAX_ENTRIES: usize = 1000;
@@ -53,9 +53,6 @@ pub struct Log {
     exchanges: VecDeque<Exchange>,
     /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
     pub passwords: Arc<Mutex<Passwords>>,
-    /// The recorder fell behind the browser's event stream at least once,
-    /// so some entries may be missing or never see their outcome.
-    missed: bool,
 }
 
 /// Random, so that no point of an earlier record, also of an earlier run of
@@ -106,7 +103,7 @@ impl Log {
     pub fn console(&self) -> Recorded<ConsoleMessage> {
         Recorded {
             entries: self.console.iter().cloned().collect(),
-            missed_events: self.missed,
+            missed_events: false,
         }
     }
 
@@ -139,7 +136,7 @@ impl Log {
         Traffic {
             recorded: Recorded {
                 entries,
-                missed_events: self.missed,
+                missed_events: false,
             },
             now: Some(self.now()),
             // A connection from before `since` can be gone as well.
@@ -185,7 +182,7 @@ impl Log {
             credential_headers,
             now: self.now(),
             dropped: self.started.saturating_sub(self.requests.len() as u64),
-            missed_events: self.missed,
+            missed_events: false,
         }
     }
 
@@ -206,7 +203,7 @@ impl Log {
             },
             open: stream.open,
             now: self.now(),
-            missed_events: self.missed,
+            missed_events: false,
         })
     }
 
@@ -290,13 +287,13 @@ impl Log {
 
     /// No request the tab made is missing from the list.
     pub fn has_all_requests(&self) -> bool {
-        self.requests.len() < MAX_ENTRIES && !self.missed
+        self.requests.len() < MAX_ENTRIES
     }
 
     /// Everything kept about the request with this id.
     pub fn details(&self, id: &str) -> Option<RequestDetails> {
         let exchange = self.exchanges.iter().rev().find(|e| e.id == id)?;
-        exchange.details(self.missed)
+        exchange.details()
     }
 
     /// Adds an event to its request's details.
@@ -358,11 +355,21 @@ impl Log {
             }
             "Runtime.consoleAPICalled" => {
                 let kind = str_at(p, "/type").unwrap_or("log");
-                let text = p
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|args| args.iter().map(arg_text).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default();
+                // Copies no more than `bounded` keeps: this runs on the pipe
+                // reader, which every tab's replies wait for. The few bytes
+                // past the limit, a whole character's worth, mark the cut.
+                let mut text = String::new();
+                let args = p.get("args").and_then(Value::as_array);
+                for arg in args.into_iter().flatten() {
+                    let room = (MAX_TEXT + 4).saturating_sub(text.len());
+                    if room == 0 {
+                        break;
+                    }
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(cut(&arg_text(arg), room));
+                }
                 let url = str_at(p, "/stackTrace/callFrames/0/url");
                 self.push_console(level(kind), &text, url);
             }
@@ -706,7 +713,7 @@ impl Exchange {
         }
     }
 
-    fn details(&self, missed_events: bool) -> Option<RequestDetails> {
+    fn details(&self) -> Option<RequestDetails> {
         if self.steps.is_empty() {
             return None;
         }
@@ -744,7 +751,7 @@ impl Exchange {
                 (responded, _) => responded,
             }),
             finished_ms: since(self.finished),
-            missed_events,
+            missed_events: false,
         })
     }
 }
@@ -778,19 +785,25 @@ fn sent_body(request: &Value) -> Option<SentBody> {
         let data = str_at(e, "/bytes")?;
         base64::engine::general_purpose::STANDARD.decode(data).ok()
     };
-    let Some(parts) = entries.iter().map(part).collect::<Option<Vec<_>>>() else {
-        return Some(SentBody {
-            bytes: None,
-            size: None,
-            truncated: false,
-        });
-    };
-    let whole = parts.concat();
-    let kept = &whole[..whole.len().min(KEPT_SENT_BODY)];
+    // Keeps only the start, without joining the parts: this runs on the
+    // pipe reader.
+    let (mut kept, mut size) = (Vec::new(), 0);
+    for entry in entries {
+        let Some(part) = part(entry) else {
+            return Some(SentBody {
+                bytes: None,
+                size: None,
+                truncated: false,
+            });
+        };
+        size += part.len();
+        let room = KEPT_SENT_BODY - kept.len();
+        kept.extend_from_slice(&part[..part.len().min(room)]);
+    }
     Some(SentBody {
-        bytes: Some(kept.to_vec()),
-        size: Some(whole.len() as u64),
-        truncated: kept.len() < whole.len(),
+        truncated: kept.len() < size,
+        bytes: Some(kept),
+        size: Some(size as u64),
     })
 }
 
@@ -807,24 +820,6 @@ fn script(p: &Value) -> Option<ScriptPosition> {
         line: place("lineNumber")?,
         column: place("columnNumber")?,
     })
-}
-
-/// Records `session`'s events into `log` until the browser exits. The
-/// caller aborts it when the tab goes away.
-pub async fn record(mut events: broadcast::Receiver<Event>, session: String, log: Arc<Mutex<Log>>) {
-    loop {
-        match events.recv().await {
-            Ok(ev) if ev.session.as_deref() == Some(&session) => log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(&ev.method, &ev.params),
-            Ok(_) => {}
-            Err(RecvError::Lagged(_)) => {
-                log.lock().unwrap_or_else(|e| e.into_inner()).missed = true
-            }
-            Err(RecvError::Closed) => return,
-        }
-    }
 }
 
 /// A fresh copy of at most [`MAX_TEXT`] bytes, so a huge page string never
@@ -874,15 +869,16 @@ fn level(kind: &str) -> Level {
 
 /// A console argument as a person reads it in devtools: strings bare,
 /// other primitives as JSON, objects by their description.
-fn arg_text(arg: &Value) -> String {
+fn arg_text(arg: &Value) -> Cow<'_, str> {
     match arg.get("value") {
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => v.to_string(),
-        None => str_at(arg, "/description")
-            .or_else(|| str_at(arg, "/unserializableValue"))
-            .or_else(|| str_at(arg, "/type"))
-            .unwrap_or_default()
-            .to_owned(),
+        Some(Value::String(s)) => Cow::Borrowed(s),
+        Some(v) => Cow::Owned(v.to_string()),
+        None => Cow::Borrowed(
+            str_at(arg, "/description")
+                .or_else(|| str_at(arg, "/unserializableValue"))
+                .or_else(|| str_at(arg, "/type"))
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -1143,7 +1139,6 @@ mod tests {
             Some(last.text.as_str()),
             "URLs are cut too"
         );
-        assert!(!log.console().missed_events);
     }
 
     fn request(log: &mut Log, id: &str) {
@@ -1289,24 +1284,5 @@ mod tests {
             message(&mut log, "busy", "");
         }
         assert!(log.message_bytes <= MAX_MESSAGES);
-    }
-
-    #[tokio::test]
-    async fn a_recorder_that_falls_behind_says_so() {
-        let (tx, rx) = broadcast::channel(1);
-        for text in ["one", "two", "three"] {
-            tx.send(Event {
-                session: Some("s".into()),
-                method: "Runtime.consoleAPICalled".into(),
-                params: json!({"type": "log", "args": [{"type": "string", "value": text}]}),
-            })
-            .unwrap();
-        }
-        drop(tx);
-        let log = Arc::new(Mutex::new(Log::default()));
-        record(rx, "s".into(), Arc::clone(&log)).await;
-        let console = log.lock().unwrap().console();
-        assert!(console.missed_events);
-        assert_eq!(console.entries.len(), 1, "only the newest event survived");
     }
 }
