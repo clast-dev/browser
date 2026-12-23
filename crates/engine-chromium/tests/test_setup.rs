@@ -626,6 +626,10 @@ async fn only_a_script_itself_says_how_it_ended() {
             "EventTarget.prototype.dispatchEvent = () => true",
             "unknown, an earlier script replaced window events",
         ),
+        (
+            "window.CustomEvent = class extends Event {}",
+            "unknown, an earlier script replaced window events",
+        ),
     ] {
         add(&context, &tab, script(mock)).await.unwrap();
         add(&context, &tab, script("null.x")).await.unwrap();

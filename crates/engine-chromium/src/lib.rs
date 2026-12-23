@@ -829,8 +829,8 @@ impl Drop for Restoring<'_> {
             context.give_up(&page).await;
             let mut budget = context.budget();
             budget.leaving.retain(|lock| !Arc::ptr_eq(lock, &restoring));
+            budget.loading -= usize::from(counted);
             drop(budget);
-            drop(Admission(counted.then_some(&context.budget)));
             drop(held);
         });
     }

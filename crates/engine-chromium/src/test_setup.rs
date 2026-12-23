@@ -236,9 +236,9 @@ impl Active {
         let (event, id) = (json!(self.url(id)), json!(id));
         format!(
             "if ({only}) addEventListener({event}, (e) => {{
-                globalThis[{event}] = true;
                 const {{ error, line }} = JSON.parse(e.detail);
                 {BINDING}(JSON.stringify({{ id: {id}, error, line }}));
+                globalThis[{event}] = true;
             }}, {{ once: true }});"
         )
     }
