@@ -102,7 +102,7 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
   the user activation a person's click does, once the element is found. Every
   popup is a tab, one that asks for a size too, and opens behind its opener,
   which keeps the focus. Firefox refuses the others without telling the
-  service.
+  service, so it sends no `popup_refused` event.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start

@@ -1407,6 +1407,11 @@ pub enum Event {
         request: String,
         reason: HumanRequestEnd,
     },
+    /// The page in `tab` tried to open a tab that was refused and closed.
+    /// Older clients read this as [`Event::Unknown`].
+    PopupRefused {
+        tab: String,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -7251,6 +7256,10 @@ mod tests {
             serde_json::to_string(&Event::NoteAnchorLost { tab: "t1".into() }).unwrap(),
             r#"{"kind":"note_anchor_lost","tab":"t1"}"#
         );
+        let refused = Event::PopupRefused { tab: "t1".into() };
+        let line = serde_json::to_string(&refused).unwrap();
+        assert_eq!(line, r#"{"kind":"popup_refused","tab":"t1"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), refused);
         let newer: Event = serde_json::from_str(r#"{"kind":"tab_moved","tab":"t1"}"#).unwrap();
         assert_eq!(newer, Event::Unknown);
         assert_eq!(

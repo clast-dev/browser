@@ -3615,6 +3615,12 @@ impl Opens {
         decided
     }
 
+    /// The tab that made popup `target`, allowed or not.
+    fn opener(&self, target: &str) -> Option<TabId> {
+        let (.., opener, _, _) = (self.created.iter()).find(|(_, t, ..)| t == target)?;
+        Some(self.known.get(opener)?.0.clone())
+    }
+
     /// The opener `opener` of a popup heard as event `n`, if the open
     /// before it was allowed.
     fn pair(&mut self, n: u64, opener: &str) -> Option<TabId> {
@@ -3753,7 +3759,8 @@ impl ChromiumContext {
     /// window on the opener's session (`Page.windowOpen`) right before the
     /// popup exists, saying whether a click or key allowed it. Blink takes
     /// that allowance with the first popup, so one input opens at most one.
-    /// Every other popup is closed.
+    /// Every other popup is closed and reported on its opener
+    /// ([`TabEventKind::PopupRefused`]).
     async fn adopt_popups(&self) -> Result<()> {
         let mut discovery = self.discover_pages().await?;
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
@@ -3884,6 +3891,13 @@ impl ChromiumContext {
                     .await
                     .is_ok();
             if closed {
+                if !registered && let Some(opener) = opens.opener(&target) {
+                    // Under the lock: nothing follows the opener's `Closed`.
+                    let registry = self.tabs.lock().await;
+                    if matches!(registry.get(&opener.0), Some(Slot::Live(_))) {
+                        self.emit(&opener, TabEventKind::PopupRefused);
+                    }
+                }
                 opens.settle(&target);
                 seen.insert(target);
             } else {

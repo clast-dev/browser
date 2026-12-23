@@ -8504,15 +8504,18 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
 }
 
 /// #534: a page opens no tab without a click, and one click opens one.
+/// Each refused attempt is reported on the tab that made it.
 #[tokio::test]
 async fn a_page_opens_one_tab_per_click_and_none_on_load() {
     let (service, base) = (Service::start().await, fixtures().await);
-    let mut ws = service.workspace().await;
+    let (mut ws, mut events) = service.subscribed().await;
     let opener = ws
         .open_tab(Some(&format!("{base}/popup-on-load.html")))
         .await
         .unwrap();
     let page = ws.snapshot(&opener).await.unwrap();
+    let refused = |e: &Event| matches!(e, Event::PopupRefused { tab } if *tab == opener.0);
+    events_until(&mut events, refused).await;
     ws.click(&opener, &ref_of(&page.content.text, "Open two"))
         .await
         .unwrap();
@@ -8527,8 +8530,9 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         assert!(Instant::now() < deadline, "the click's tab opens");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The second open and the one on load would have come by now.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let seen = events_until(&mut events, refused).await;
+    let opened = |e: &&Event| matches!(e, Event::TabOpened { .. });
+    assert_eq!(seen.iter().filter(opened).count(), 1, "{seen:#?}");
     let urls: Vec<_> = ws
         .list_tabs()
         .await
