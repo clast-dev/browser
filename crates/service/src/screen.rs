@@ -21,7 +21,12 @@ const NO_SCREEN: Viewport = Viewport {
 /// So the service reads it once, and a changed main screen counts from the
 /// service's next start.
 pub(crate) fn headless_viewport() -> Viewport {
-    main_screen()
+    viewport_on(main_screen())
+}
+
+/// The viewport for this main screen, or for none.
+fn viewport_on(screen: Option<Viewport>) -> Viewport {
+    screen
         .and_then(|screen| Some((screen, widescreen(screen.size)?)))
         .map_or(NO_SCREEN, |(screen, size)| Viewport { size, ..screen })
 }
@@ -89,6 +94,35 @@ mod tests {
         ] {
             assert_eq!(widescreen(screen), area, "{screen:?}");
         }
+    }
+
+    /// #611: a detected screen gives its 16:9 area at its density; no
+    /// screen, or one too small for 16:9, gives 1280x720 at 1x, never
+    /// Chromium's 800x600.
+    #[test]
+    fn a_detected_or_absent_screen_gives_its_viewport() {
+        let retina = Viewport {
+            size: (1512, 982),
+            scale: 2.0,
+        };
+        let tiny = Viewport {
+            size: (15, 9),
+            scale: 2.0,
+        };
+        for (screen, viewport) in [
+            (
+                Some(retina),
+                Viewport {
+                    size: (1504, 846),
+                    scale: 2.0,
+                },
+            ),
+            (Some(tiny), NO_SCREEN),
+            (None, NO_SCREEN),
+        ] {
+            assert_eq!(viewport_on(screen), viewport, "{screen:?}");
+        }
+        assert_eq!(NO_SCREEN.size, (1280, 720));
     }
 
     #[test]
