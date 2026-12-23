@@ -715,15 +715,15 @@ that says what to change. Interactive startup stays as above.
 
 - It never joins a window, uses a kept CLI grant, resumes a session made
   without the option, works in a project's own space or claims a shared tab.
-  `CLAST_BROWSER_MODE` or `--mode` with it is an error, and so are the CLI's
-  `claim`, `notes` and `run` (a replay with the owner token), which act
-  outside the workspace.
+  `CLAST_BROWSER_MODE` or `--mode` with it is an error, and so are MCP's
+  `claim_shared_tab` and `run_saved` and the CLI's `claim`, `notes` and
+  `run` (a replay with the owner token), which act outside the workspace.
 - A private test workspace runs headless Chromium unless `--engine` or
   `CLAST_BROWSER_ENGINE` names `chromium`, `webkit` or `firefox` (`auto`
   still means Chromium). An engine this host cannot run fails at once.
 - With a harness session id it is that session's private workspace, so a
   restarted MCP server or the next CLI command reaches the same tabs.
-  `create_workspace{private_test: true}` keeps these keys apart, one for
+  `create_private_workspace{engine, session_key}` keeps these keys apart, one for
   each engine asked for: they never resume another session or one on
   another engine, and `resume_session` never reaches them.
 - Its agents can never ask for the person or for their sign-ins:
@@ -732,10 +732,13 @@ that says what to change. Interactive startup stays as above.
   page. Its host token cannot make it joinable, answer a join or share a
   tab (`forbidden`), and a `hosted` private test workspace is
   `bad_request`.
-- `CLAST_BROWSER_TOKEN` is used only when it names a private test
-  workspace, on the engine named if one is; any other token is `forbidden`.
-  A service from before this option cannot make one, and the client says to
-  restart it rather than work in an ordinary workspace.
+- It connects with `private_hello` instead of `hello`: the service admits
+  only an agent token of a private test workspace and refuses any other
+  (`forbidden`) before the connection counts, revives a session or holds a
+  sign-in. So `CLAST_BROWSER_TOKEN` is used only when it names a private
+  test workspace, on the engine named if one is. A service from before this
+  option refuses `private_hello` and `create_private_workspace`, and the
+  client says to restart it; it never falls back to an ordinary workspace.
 - `sessions list` in the protocol marks it `private_test`. It ends on its
   own once no agent has used it for `sessions.keep_settled`, like any
   workspace the MCP server made; `clast-browser sessions end ID` ends it now.

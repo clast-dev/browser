@@ -197,6 +197,15 @@ pub enum ClientMessage {
         protocol: u32,
         token: String,
     },
+    /// [`ClientMessage::Hello`] for an unattended client (#610): the service
+    /// welcomes it only with an agent token of a private test workspace
+    /// ([`Op::CreatePrivateWorkspace`]) and otherwise refuses it before the
+    /// connection counts, revives a session or holds a sign-in. A service
+    /// from before it refuses it too.
+    PrivateHello {
+        protocol: u32,
+        token: String,
+    },
     /// `action` is the caller's id for a change (#819): with it, the
     /// service keeps a [`Receipt`] of what became of the call, which
     /// [`Op::Receipt`] looks up from any connection of the workspace even
@@ -1586,13 +1595,22 @@ pub enum Op {
         /// Absent or false keeps them hidden. Use only with test accounts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_revealed_passwords: Option<bool>,
-        /// A private test workspace (#610) for an unattended client: never
-        /// a hosted one, and its agents can never ask for the person
-        /// ([`Op::RequestHuman`]), a site sign-in ([`Op::RequestSiteSignin`])
-        /// or a saved login ([`Op::FillLogin`]). Its `session_key` names only
-        /// private test workspaces, so it never resumes another session.
+    },
+    /// Owner only: a private test workspace for an unattended client
+    /// (#610), answered like [`Op::CreateWorkspace`] (`mcp_auto`, so it ends
+    /// once settled for a while). Never hosted; its agents can never ask for
+    /// the person ([`Op::RequestHuman`]), a site sign-in
+    /// ([`Op::RequestSiteSignin`]) or a saved login ([`Op::FillLogin`]),
+    /// and its host token cannot make it joinable or share a tab. Its
+    /// `session_key` names only private test workspaces on the same
+    /// `engine`, so it never resumes another session. A separate operation,
+    /// so a service from before it refuses it instead of making an
+    /// ordinary workspace.
+    CreatePrivateWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        private_test: Option<bool>,
+        engine: Option<WorkspaceEngine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<String>,
     },
     /// Owner only: the active or settled workspace made with `session_key`,
     /// with one more agent token; earlier ones keep working (#926). An unknown,
@@ -2898,8 +2916,7 @@ pub struct SessionInfo {
     /// removes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
-    /// Made as a private test workspace ([`Op::CreateWorkspace`]'s
-    /// `private_test`, #610).
+    /// Made by [`Op::CreatePrivateWorkspace`] (#610).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_test: bool,
 }
@@ -6209,7 +6226,6 @@ mod tests {
                 provenance: None,
                 session_key: None,
                 show_revealed_passwords: None,
-                private_test: None,
             }
         );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
@@ -6218,7 +6234,6 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&chromium).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"chromium"}"#);
@@ -6228,7 +6243,6 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: Some(true),
-            private_test: None,
         };
         let line = serde_json::to_string(&test_workspace).unwrap();
         assert_eq!(
@@ -6236,22 +6250,28 @@ mod tests {
             r#"{"op":"create_workspace","engine":"chromium","show_revealed_passwords":true}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), test_workspace);
-        let private = Op::CreateWorkspace {
-            engine: None,
-            provenance: None,
-            session_key: None,
-            show_revealed_passwords: None,
-            private_test: Some(true),
+        let private = Op::CreatePrivateWorkspace {
+            engine: Some(WorkspaceEngine::Chromium),
+            session_key: Some("k".into()),
         };
         let line = serde_json::to_string(&private).unwrap();
-        assert_eq!(line, r#"{"op":"create_workspace","private_test":true}"#);
+        assert_eq!(
+            line,
+            r#"{"op":"create_private_workspace","engine":"chromium","session_key":"k"}"#
+        );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), private);
+        let hello = ClientMessage::PrivateHello {
+            protocol: PROTOCOL_VERSION,
+            token: "t".into(),
+        };
+        let line = serde_json::to_string(&hello).unwrap();
+        assert_eq!(line, r#"{"type":"private_hello","protocol":3,"token":"t"}"#);
+        assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), hello);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
@@ -6261,7 +6281,6 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&firefox).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
@@ -6271,7 +6290,6 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&webkit).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"webkit"}"#);
@@ -6757,7 +6775,6 @@ mod tests {
             provenance: Some(Provenance::McpAuto),
             session_key: None,
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&auto).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","provenance":"mcp_auto"}"#);
@@ -6767,7 +6784,6 @@ mod tests {
             provenance: Some(Provenance::McpAuto),
             session_key: Some("k1".into()),
             show_revealed_passwords: None,
-            private_test: None,
         };
         let line = serde_json::to_string(&keyed).unwrap();
         assert_eq!(

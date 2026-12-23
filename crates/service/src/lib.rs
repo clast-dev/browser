@@ -2235,7 +2235,15 @@ impl<E: Engine> Service<E> {
         };
         let mut multiplex = false;
         let grant = match hello? {
-            Some(Ok(ClientMessage::Hello { protocol, token })) => {
+            Some(Ok(
+                hello @ (ClientMessage::Hello { .. } | ClientMessage::PrivateHello { .. }),
+            )) => {
+                let private = matches!(hello, ClientMessage::PrivateHello { .. });
+                let (ClientMessage::Hello { protocol, token }
+                | ClientMessage::PrivateHello { protocol, token }) = hello
+                else {
+                    unreachable!("matched above")
+                };
                 let Some(version) = clast_browser_protocol::v4::Version::negotiate(protocol) else {
                     return reject(
                         &mut write,
@@ -2248,12 +2256,22 @@ impl<E: Engine> Service<E> {
                     .await;
                 };
                 multiplex = version == clast_browser_protocol::v4::Version::V4;
-                match self.grants.read().await.get(&digest(&token)).cloned() {
+                let grant = match self.grants.read().await.get(&digest(&token)).cloned() {
                     Some(g) => g,
                     None => {
                         return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
                     }
+                };
+                // Refused before the connection counts or holds anything (#610).
+                let agent_of_private = matches!(
+                    &grant,
+                    Grant::Workspace(w, Access::Agent | Access::Resumed) if w.private_test
+                );
+                if private && !agent_of_private {
+                    let why = "this token is not an agent token of a private test workspace";
+                    return reject(&mut write, ErrorCode::Forbidden, why).await;
                 }
+                grant
             }
             Some(Ok(ClientMessage::Pair { protocol })) => {
                 if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
@@ -2628,6 +2646,7 @@ impl<E: Engine> Service<E> {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
+                    | ClientMessage::PrivateHello { .. }
                     | ClientMessage::HostHello { .. }
                     | ClientMessage::Pair { .. }
                     | ClientMessage::Status
@@ -3155,7 +3174,6 @@ impl<E: Engine> Service<E> {
                     provenance,
                     session_key,
                     show_revealed_passwords,
-                    private_test,
                 },
             ) => {
                 let created = self.create_keyed_workspace(
@@ -3163,7 +3181,23 @@ impl<E: Engine> Service<E> {
                     provenance,
                     session_key,
                     show_revealed_passwords.unwrap_or_default(),
-                    private_test.unwrap_or_default(),
+                    false,
+                );
+                return (created.await, None);
+            }
+            (
+                Grant::Owner,
+                Op::CreatePrivateWorkspace {
+                    engine,
+                    session_key,
+                },
+            ) => {
+                let created = self.create_keyed_workspace(
+                    engine,
+                    Some(Provenance::McpAuto),
+                    session_key,
+                    false,
+                    true,
                 );
                 return (created.await, None);
             }
@@ -3399,7 +3433,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the owner token names a session's grants");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
+            (
+                Grant::Workspace(..),
+                Op::CreateWorkspace { .. } | Op::CreatePrivateWorkspace { .. },
+            ) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
@@ -4188,6 +4225,7 @@ impl<E: Engine> Service<E> {
         };
         match op {
             Op::CreateWorkspace { .. }
+            | Op::CreatePrivateWorkspace { .. }
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
@@ -9585,6 +9623,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SelectTab { tab } => Some(tab),
         Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -9698,6 +9737,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteImage { .. }
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -9793,6 +9833,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Receipt { .. } => return None,
         Op::RequestSiteSignin { .. } => Capability::SiteCookies,
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions

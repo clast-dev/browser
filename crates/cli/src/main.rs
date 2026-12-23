@@ -671,6 +671,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     if let ["workspace", options @ ..] = args {
         let options = workspace_options(options).expect("checked by valid()");
+        let mode = std::env::var_os("CLAST_BROWSER_MODE").filter(|m| !m.is_empty());
+        if (unattended || options.unattended) && mode.is_some() {
+            return Err(Error::Protocol(
+                "an unattended run works in a private test workspace, so unset CLAST_BROWSER_MODE"
+                    .into(),
+            )
+            .into());
+        }
         if unattended && options.show {
             return Err(Error::Protocol(
                 "--show-revealed-passwords makes an ordinary workspace; unset CLAST_BROWSER_UNATTENDED to use it".into(),
@@ -767,7 +775,11 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     };
     // Says who this agent is (#907).
     let context = clast_browser_sdk::agent_context("clast-browser");
-    let mut c = Client::connect_reporting(&endpoint.socket, &token, context).await?;
+    let mut c = if unattended {
+        Client::connect_private(&endpoint.socket, &token, context).await?
+    } else {
+        Client::connect_reporting(&endpoint.socket, &token, context).await?
+    };
     if let Some(action) = action {
         c.set_action(action);
     }

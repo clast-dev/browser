@@ -375,13 +375,20 @@ impl WorkspaceOptions {
         self
     }
 
+    /// A private test workspace is always `mcp_auto`; it never shows
+    /// revealed passwords.
     fn into_op(self, session_key: Option<&str>) -> Op {
+        if self.private_test {
+            return Op::CreatePrivateWorkspace {
+                engine: self.engine,
+                session_key: session_key.map(str::to_owned),
+            };
+        }
         Op::CreateWorkspace {
             engine: self.engine,
             provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
             session_key: session_key.map(str::to_owned),
             show_revealed_passwords: self.show_revealed_passwords.then_some(true),
-            private_test: self.private_test.then_some(true),
         }
     }
 }
@@ -657,6 +664,37 @@ impl Client {
             Ok(()) => Ok(client),
             Err(_) => Self::connect(socket, token).await,
         }
+    }
+
+    /// [`Client::connect_reporting`] for an unattended client (#610): the
+    /// service welcomes it only with an agent token of a private test
+    /// workspace, and refuses any other before the connection counts.
+    pub async fn connect_private(
+        socket: impl AsRef<Path>,
+        token: &str,
+        context: AgentContext,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let mut client = Self::hello_private(socket, token).await?;
+        match client.report_context(context).await {
+            Ok(()) => Ok(client),
+            Err(_) => Self::hello_private(socket, token).await,
+        }
+    }
+
+    /// [`Client::connect_private`] without reporting who is connecting.
+    pub async fn hello_private(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
+        let hello = ClientMessage::PrivateHello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        Self::open(socket, hello).await.map_err(|e| match e.code() {
+            Some(ErrorCode::Forbidden) => Error::Rejected(ErrorBody {
+                code: ErrorCode::Forbidden,
+                message: "CLAST_BROWSER_TOKEN does not name a private test workspace, so an unattended client will not use it; unset it, or set it from `clast-browser workspace --unattended`".into(),
+            }),
+            _ => private_refusal(e),
+        })
     }
 
     /// A connection with no token that may only list joinable workspaces
@@ -1934,6 +1972,26 @@ fn unexpected(reply: Reply) -> Error {
     Error::Protocol(format!("unexpected reply {reply:?}"))
 }
 
+/// A service from before #610 does not know a private hello or a private
+/// workspace and answers `bad_request`: it cannot run unattended work.
+pub(crate) fn private_refusal(e: Error) -> Error {
+    let unknown = match &e {
+        Error::Rejected(b) | Error::Service(b) => {
+            b.code == ErrorCode::BadRequest
+                && (b.message.contains("private_hello")
+                    || b.message.contains("create_private_workspace"))
+        }
+        _ => false,
+    };
+    if unknown {
+        Error::Protocol(format!(
+            "the running service cannot make or admit private test workspaces ({e}); restart it with this build (clast-browser sessions list shows what keeps it running)"
+        ))
+    } else {
+        e
+    }
+}
+
 /// A notice as one line for an agent or a person: what happened and what
 /// state was lost. The MCP adapter and the CLI both print it.
 pub fn describe_notice(notice: &Notice) -> String {
@@ -2430,7 +2488,7 @@ mod tests {
                     .private_test()
                     .auto_cleanup(),
                 Some("key"),
-                r#"{"op":"create_workspace","engine":"chromium","provenance":"mcp_auto","session_key":"key","private_test":true}"#,
+                r#"{"op":"create_private_workspace","engine":"chromium","session_key":"key"}"#,
             ),
         ];
         for (options, session_key, expected) in cases {

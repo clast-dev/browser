@@ -1338,7 +1338,13 @@ impl Session {
             let token = self.workspace_token().await?;
             // Says who this agent is (#907).
             let context = clast_browser_sdk::agent_context("clast-browser-mcp");
-            match Client::connect_reporting(&self.endpoint.socket, &token, context).await {
+            let socket = &self.endpoint.socket;
+            let connected = if matches!(self.workspace_choice, WorkspaceChoice::Unattended(_)) {
+                Client::connect_private(socket, &token, context).await
+            } else {
+                Client::connect_reporting(socket, &token, context).await
+            };
+            match connected {
                 Ok(client) => self.client = Some(client),
                 // A token this process got itself (a grant the person since
                 // revoked) is forgotten, so the next call asks again.
@@ -1575,13 +1581,19 @@ impl Session {
     ) -> Result<Vec<Value>, Error> {
         let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
         // Before connecting: it must not join or create a workspace first.
+        // Unattended (#610): a shared tab and a replay with the owner token
+        // both act outside the private test workspace.
+        if matches!(self.workspace_choice, WorkspaceChoice::Unattended(_))
+            && matches!(name, "claim_shared_tab" | "run_saved")
+        {
+            return Err(Error::Service(ErrorBody {
+                code: ErrorCode::Forbidden,
+                message: format!(
+                    "an unattended server works only in its private test workspace, so {name} is not available"
+                ),
+            }));
+        }
         if name == "claim_shared_tab" {
-            if matches!(self.workspace_choice, WorkspaceChoice::Unattended(_)) {
-                return Err(Error::Service(ErrorBody {
-                    code: ErrorCode::Forbidden,
-                    message: "an unattended server works only in its private test workspace, never in a tab a person shared".into(),
-                }));
-            }
             return self.claim_shared_tab(arg("code")).await;
         }
         let tab = Tab(arg("tab").to_owned());
