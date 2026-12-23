@@ -1970,9 +1970,16 @@ impl Shared {
         self.call_any(tab, "Page.setWebLifecycleState", active)
             .await?;
         let shown = json!({ "enabled": true });
-        self.call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
-            .await?;
-        *frozen = false;
+        match self
+            .call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
+            .await
+        {
+            Ok(_) => *frozen = false,
+            // No page to show. The call that loads one must get through, and
+            // the one after it shows that page, which comes up hidden.
+            Err(EngineError::PageCrashed) => {}
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 

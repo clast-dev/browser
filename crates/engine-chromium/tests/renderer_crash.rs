@@ -21,7 +21,8 @@ async fn launch() -> Chromium {
     Chromium::launch(&exe, &opts).await.unwrap()
 }
 
-/// Serves a page that paints once, and `/slow` only after 300 ms.
+/// Serves a page that paints once, `/slow` only after 300 ms, and at `/shown`
+/// one that says whether it is visible.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -33,8 +34,11 @@ async fn serve() -> u16 {
                 if head[..n].starts_with(b"GET /slow") {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                let body =
-                    "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>";
+                let body = if head[..n].starts_with(b"GET /shown") {
+                    "<title>here</title><p id=p></p><script>(document.onvisibilitychange = () => p.textContent = document.visibilityState)()</script>"
+                } else {
+                    "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
+                };
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -166,7 +170,11 @@ async fn a_crashed_tab_and_its_popup_say_so_until_they_load_a_page() {
     let popup = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let tabs = context.list_tabs().await.unwrap();
-            if let Some((tab, _)) = tabs.into_iter().find(|(_, t)| t.opener.is_some()) {
+            let popup = tabs.into_iter().find(|(_, t)| t.opener.is_some());
+            if let Some((tab, info)) = popup
+                && info.title == "here"
+                && !context.loading(&tab).await.unwrap()
+            {
                 break tab;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -214,6 +222,42 @@ async fn a_crashed_tab_goes_back() {
     crash_reported().await;
     past_the_crash(async || context.back(&tab).await).await;
     assert_eq!(context.tab_info(&tab).await.unwrap().url, url);
+}
+
+/// A tab is woken before each call, also the one that loads a page again.
+#[tokio::test]
+async fn a_frozen_tab_that_crashed_loads_a_page() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/shown", serve().await);
+    for frozen_first in [false, true] {
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        let freeze = async || {
+            let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+            assert_eq!(frozen, std::slice::from_ref(&tab));
+        };
+        if frozen_first {
+            freeze().await;
+        }
+        kill_renderers(&chromium);
+        crash_reported().await;
+        if !frozen_first {
+            freeze().await;
+        }
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+        let shown = async {
+            while !context
+                .snapshot(&tab)
+                .await
+                .unwrap()
+                .text
+                .contains("visible")
+            {}
+        };
+        let shown = tokio::time::timeout(Duration::from_secs(5), shown).await;
+        shown.expect("the page stays hidden");
+        context.close_tab(&tab).await.unwrap();
+    }
 }
 
 /// The page paints once: a screencast that misses that picture gets no other.
