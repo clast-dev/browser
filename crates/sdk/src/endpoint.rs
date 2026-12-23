@@ -39,17 +39,18 @@ pub fn parse_workspace_engine(
     }
 }
 
-/// The engine of an unattended client's private test workspace (#610):
-/// `flag`, else `CLAST_BROWSER_ENGINE`, else headless Chromium, also for
-/// `auto`. Never the service's saved engine or a hosted one.
+/// The engine an unattended client names for its private test workspace
+/// (#610): `flag`, else `CLAST_BROWSER_ENGINE`. `None`, also for `auto`,
+/// means headless Chromium ([`Endpoint::unattended_token`]), never the
+/// service's saved engine or a hosted one.
 pub fn unattended_engine(
     flag: Option<&str>,
     env: Option<&str>,
-) -> std::result::Result<WorkspaceEngine, String> {
+) -> std::result::Result<Option<WorkspaceEngine>, String> {
     let named = flag
         .or(env.filter(|v| !v.is_empty()))
         .filter(|v| *v != "auto");
-    Ok(parse_workspace_engine(named)?.unwrap_or(WorkspaceEngine::Chromium))
+    parse_workspace_engine(named)
 }
 
 /// Whether `CLAST_BROWSER_UNATTENDED` asks for an unattended client
@@ -329,29 +330,66 @@ impl Endpoint {
     pub async fn unattended_token(
         &self,
         session_key: Option<&str>,
-        engine: WorkspaceEngine,
+        engine: Option<WorkspaceEngine>,
     ) -> Result<String> {
         if let Some(token) = &self.token {
             let client = Client::connect(&self.socket, token).await?;
             let crate::Role::Workspace { workspace } = client.role() else {
                 return Err(not_private());
             };
-            let sessions = self.list_sessions().await?;
-            return if sessions
-                .iter()
-                .any(|s| &s.id == workspace && s.private_test)
-            {
-                Ok(token.clone())
-            } else {
-                Err(not_private())
-            };
+            self.check_private(workspace, engine).await?;
+            return Ok(token.clone());
         }
-        let options = WorkspaceOptions::new(engine).private_test().auto_cleanup();
+        let options = WorkspaceOptions::new(engine.unwrap_or(WorkspaceEngine::Chromium))
+            .private_test()
+            .auto_cleanup();
         let mut owner = self.owner().await?;
-        Ok(match session_key {
-            Some(key) => owner.create_keyed_workspace(key, options).await?.token,
-            None => owner.create_workspace_on(options).await?.token,
-        })
+        let (workspace, token) = match session_key {
+            Some(key) => {
+                let grant = owner.create_keyed_workspace(key, options).await?;
+                (grant.workspace, grant.token)
+            }
+            None => {
+                let grant = owner.create_workspace_on(options).await?;
+                (grant.workspace, grant.token)
+            }
+        };
+        // A service from before #610 ignores `private_test` and makes an
+        // ordinary workspace (or resumes one for the key: so it is not ended
+        // here; a new one ends on its own); its sessions never say
+        // `private_test`.
+        if self.check_private(&workspace, None).await.is_err() {
+            return Err(Error::Protocol(
+                    "the running service cannot make private test workspaces; restart it with this build (clast-browser sessions list shows what keeps it running)".into(),
+            ));
+        }
+        Ok(token)
+    }
+
+    /// `workspace` is a private test workspace, on `engine` when one is
+    /// named and the service says which engine it runs.
+    #[cfg(feature = "browser")]
+    async fn check_private(&self, workspace: &str, engine: Option<WorkspaceEngine>) -> Result<()> {
+        let sessions = self.list_sessions().await?;
+        let Some(session) = sessions
+            .iter()
+            .find(|s| s.id == workspace && s.private_test)
+        else {
+            return Err(not_private());
+        };
+        let wanted = engine.map(|e| format!("{e:?}").to_ascii_lowercase());
+        let runs = session.engine.as_deref().map(str::to_ascii_lowercase);
+        if let (Some(wanted), Some(runs)) = (wanted, runs)
+            && wanted != runs
+        {
+            return Err(Error::Service(crate::ErrorBody {
+                code: crate::ErrorCode::BadRequest,
+                message: format!(
+                    "CLAST_BROWSER_TOKEN names a private test workspace on {runs}, not {wanted}; drop the engine choice or make a new one with `clast-browser workspace --unattended --engine {wanted}`"
+                ),
+            }));
+        }
+        Ok(())
     }
 
     /// The token an app acting for the person uses: the configured host

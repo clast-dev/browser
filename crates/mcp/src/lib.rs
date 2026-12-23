@@ -96,7 +96,7 @@ enum WorkspaceChoice {
     OwnSpace,
     /// A private test workspace on this engine, or a clear error: never a
     /// join, a resumed session or a wait for the person (#610).
-    Unattended(WorkspaceEngine),
+    Unattended(Option<WorkspaceEngine>),
 }
 
 enum VisibleJoin {
@@ -236,9 +236,12 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Line>(64);
     tokio::spawn(read_lines(tx));
     let mut stdout = tokio::io::stdout();
-    let token: Token = Arc::new(tokio::sync::Mutex::new(
-        endpoint.token.clone().map(Into::into),
-    ));
+    // Unattended, a configured token is kept only once checked (#610).
+    let configured = endpoint
+        .token
+        .clone()
+        .filter(|_| !matches!(choice, WorkspaceChoice::Unattended(_)));
+    let token: Token = Arc::new(tokio::sync::Mutex::new(configured.map(Into::into)));
     let minted = Minted::default();
     let (notify, mut notifications) = tokio::sync::mpsc::channel(MAX_NOTIFICATIONS);
     let claimed = Arc::new(Claimed {
@@ -2854,19 +2857,19 @@ fn unattended_takes_chromium_or_the_named_engine_and_no_mode() {
 
     assert_eq!(
         unattended_workspace(None, None, None, None),
-        Ok(Unattended(WorkspaceEngine::Chromium))
+        Ok(Unattended(None))
     );
     assert_eq!(
         unattended_workspace(Some("auto"), Some("webkit"), None, Some("")),
-        Ok(Unattended(WorkspaceEngine::Chromium))
+        Ok(Unattended(None))
     );
     assert_eq!(
         unattended_workspace(None, Some("firefox"), None, None),
-        Ok(Unattended(WorkspaceEngine::Firefox))
+        Ok(Unattended(Some(WorkspaceEngine::Firefox)))
     );
     assert_eq!(
         unattended_workspace(Some("webkit"), Some("firefox"), None, None),
-        Ok(Unattended(WorkspaceEngine::Webkit))
+        Ok(Unattended(Some(WorkspaceEngine::Webkit)))
     );
     assert!(unattended_workspace(None, None, Some("visible"), None).is_err());
     assert!(unattended_workspace(None, None, None, Some("own-space")).is_err());

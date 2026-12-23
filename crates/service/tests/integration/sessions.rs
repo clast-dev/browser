@@ -634,4 +634,43 @@ async fn a_private_test_workspace_stays_apart_and_never_asks_for_the_person() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted).private_test())
         .await;
     assert_eq!(code(hosted), ErrorCode::BadRequest);
+
+    // Its host token cannot open it to joins or share its tabs.
+    let unkeyed = env.owner.create_workspace_on(private()).await.unwrap();
+    let mut host = Client::connect(&env.socket, &unkeyed.host_token)
+        .await
+        .unwrap();
+    let opened = host.open_tab(None).await.unwrap();
+    let joinable = host.browser().set_joinable(Some("Test")).await;
+    assert_eq!(code(joinable), ErrorCode::Forbidden);
+    let shared = host.browser().share_tab(&opened).await;
+    assert_eq!(code(shared), ErrorCode::Forbidden);
+}
+
+/// #610: the same harness key names one private test workspace per engine,
+/// so a request for another engine never gets this one back.
+#[tokio::test]
+async fn a_private_key_resumes_only_on_the_engine_it_asked_for() {
+    let mut env = start().await;
+    let on = |engine| WorkspaceOptions::new(engine).private_test();
+    let chromium = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let webkit = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Webkit))
+        .await;
+    assert_eq!(
+        code(webkit),
+        ErrorCode::Unsupported,
+        "it asks for WebKit, which this service has not"
+    );
+    let again = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    assert_eq!(again.workspace, chromium.workspace);
 }

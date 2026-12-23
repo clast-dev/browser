@@ -631,6 +631,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         explain_stats(&stats);
         return Ok(());
     }
+    // Unattended (#610): these act outside a private test workspace (a
+    // replay with the owner token, a person's notes, a shared tab).
+    let unattended = clast_browser_sdk::unattended_from_env();
+    if unattended && matches!(args, ["run", ..] | ["notes", ..] | ["claim", ..]) {
+        return Err(Error::Protocol(format!(
+            "an unattended run works only in a private test workspace, so `{}` is not available; unset CLAST_BROWSER_UNATTENDED to use it",
+            args[0]
+        ))
+        .into());
+    }
     if args.first() == Some(&"run") {
         return replay(&endpoint, args).await;
     }
@@ -641,12 +651,6 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     // Copying the tab was the person's approval: no prompt (#565).
     // Without CODE it reads the code from stdin, out of the process list.
     if let ["claim", code @ ..] = args {
-        if clast_browser_sdk::unattended_from_env() {
-            return Err(Error::Protocol(
-                "an unattended run works only in a private test workspace, never in a tab a person shared".into(),
-            )
-            .into());
-        }
         let mut line = String::new();
         let code = match code {
             [code] => *code,
@@ -667,7 +671,13 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     if let ["workspace", options @ ..] = args {
         let options = workspace_options(options).expect("checked by valid()");
-        if options.unattended {
+        if unattended && options.show {
+            return Err(Error::Protocol(
+                "--show-revealed-passwords makes an ordinary workspace; unset CLAST_BROWSER_UNATTENDED to use it".into(),
+            )
+            .into());
+        }
+        if options.unattended || unattended {
             let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
             let engine = clast_browser_sdk::unattended_engine(options.engine, env.as_deref())
                 .map_err(Error::Protocol)?;

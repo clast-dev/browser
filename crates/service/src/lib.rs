@@ -3549,6 +3549,16 @@ impl<E: Engine> Service<E> {
             );
             return (Err(denied), None);
         }
+        // Nobody joins it and none of its tabs is shared (#610).
+        if ws.private_test
+            && matches!(
+                op,
+                Op::SetJoinable { .. } | Op::AnswerJoin { .. } | Op::ShareTab { .. }
+            )
+        {
+            let denied = forbidden("a private test workspace takes no joins and shares no tabs");
+            return (Err(denied), None);
+        }
         if matches!(op, Op::RequestSiteSignin { .. })
             && matches!(access, Access::Feature(_) | Access::App(_))
         {
@@ -6090,7 +6100,7 @@ impl<E: Engine> Service<E> {
         }
         let key = session_key
             .as_deref()
-            .map(|key| private_key(key, private_test));
+            .map(|key| private_key(key, private_test.then_some(engine)));
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session.
         let mut keyed = None;
@@ -10001,13 +10011,15 @@ fn digest(token: &str) -> [u8; 32] {
 }
 
 /// A session key's digest. A private test workspace's keys live apart
-/// (#610): its key never resumes a person's or another agent's session,
-/// and [`Op::ResumeSession`] never reaches it.
-fn private_key(key: &str, private_test: bool) -> [u8; 32] {
-    if private_test {
-        Sha256::digest(format!("private-test\0{key}").as_bytes()).into()
-    } else {
-        digest(key)
+/// (#610), one for each engine asked for: its key never resumes a person's
+/// or another agent's session, or one on another engine, and
+/// [`Op::ResumeSession`] never reaches it.
+fn private_key(key: &str, private: Option<Option<WorkspaceEngine>>) -> [u8; 32] {
+    match private {
+        Some(engine) => {
+            Sha256::digest(format!("private-test\0{engine:?}\0{key}").as_bytes()).into()
+        }
+        None => digest(key),
     }
 }
 
