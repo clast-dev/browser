@@ -8,11 +8,11 @@ use std::ops::Range;
 use std::ptr;
 
 use block2::RcBlock;
-use clast_browser_engine::geometry::{Frame, script};
+use clast_browser_engine::geometry::{script, Frame};
 use clast_browser_engine::{
-    ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
-    InspectTarget, Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink,
-    SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    describe_expression, inspect_expression, parse_inspected, AnchorMatch, Area, CaptureGeometry,
+    Described, EngineError, InspectOptions, InspectTarget, Inspected, Located, LoginField,
+    PageSnapshot, Result, SearchLink, SelectedOption, ALT, CONTROL, META, SHIFT,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -978,11 +978,16 @@ pub(crate) fn find_anchor(
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum AnchorResult {
-    Found { number: u64 },
+    Found {
+        number: u64,
+    },
     Ambiguous,
     Missing,
     Invalid,
     Unreadable,
+    /// The match is unique, but the page already holds the most refs it
+    /// may: `dom('pick')` could not name it.
+    Full,
 }
 
 pub(crate) fn lookup_anchor(
@@ -1005,7 +1010,7 @@ pub(crate) fn lookup_anchor(
         "((dom, anchor) => {{ const match = anchor('lookup', {anchor}); \
          if (match.status !== 'found') return JSON.stringify(match); \
          const ref = dom('pick', [{candidate}, match.element]); \
-         return JSON.stringify(ref === null ? {{ status: 'missing' }} : {{ status: 'found', number: ref }}); }})\
+         return JSON.stringify(ref === null ? {{ status: 'full' }} : {{ status: 'found', number: ref }}); }})\
          (({dom}), ({}))",
         clast_browser_engine::anchor_expression(),
     );
@@ -1031,6 +1036,7 @@ pub(crate) fn lookup_anchor(
                 AnchorResult::Missing => Ok(AnchorMatch::Missing),
                 AnchorResult::Invalid => Err(EngineError::InvalidAnchor),
                 AnchorResult::Unreadable => Err(engine("could not read the anchor's matches")),
+                AnchorResult::Full => Err(engine("too many element refs on this page")),
             }
         });
         let _ = reply.send(result);
