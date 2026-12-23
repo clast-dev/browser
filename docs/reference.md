@@ -2066,6 +2066,10 @@ The layer ends when the last connection closes or the grant is revoked.
 Navigation to a new document clears the drawing. To redraw after load,
 look up saved anchors and use their new refs and revision.
 
+[`examples/bug-reporter`](../examples/bug-reporter/src/main.rs) does this from
+outside the workspace. The person clicks an element, it keeps a badge there
+across reloads, and an agent reads the bug from the example's own MCP server.
+
 ## Record an element on Mac
 
 In WebKit, pick an element and choose **Record element**. When watching
