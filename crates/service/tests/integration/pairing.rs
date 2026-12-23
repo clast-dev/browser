@@ -12,7 +12,7 @@ use clast_browser_engine::fake::{
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, OverlayItem, Role, Step,
-    Subscription, Tab, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Subscription, Tab, Target, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -2107,6 +2107,16 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
         );
         assert_eq!(code(agent.tab_info(&other).await), ErrorCode::Forbidden);
         assert_eq!(code(agent.snapshot(&other).await), ErrorCode::Forbidden);
+        assert_eq!(code(agent.click(&other, "e1").await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(agent.fill(&other, "e1", "x").await),
+            ErrorCode::Forbidden
+        );
+        let element = Target::Ref("e1".into());
+        assert_eq!(
+            code(agent.inspect().element(&other, element, None, None).await),
+            ErrorCode::Forbidden
+        );
         assert_eq!(
             code(agent.navigate(&other, "http://fixture.test/private").await),
             ErrorCode::Forbidden

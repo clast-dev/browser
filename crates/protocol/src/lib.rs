@@ -3046,6 +3046,10 @@ pub struct JournalTarget {
     pub test_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub css: Option<String>,
+    /// The origin of the frame document the target is in; unset for one in
+    /// the page's own document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
     /// The ref the change acted through, in the event's `revision`: two
     /// targets with the same ref and revision are the same element.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]

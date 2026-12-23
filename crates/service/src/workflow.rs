@@ -124,7 +124,8 @@ pub(crate) struct SelectorUse {
     pub(crate) url: Option<String>,
 }
 
-/// What an extract step read, and the URL it read it at.
+/// What an extract step read, and the URL it read it at: for an element in
+/// a frame, the origin of that frame.
 pub(crate) struct Read {
     pub(crate) step: u32,
     pub(crate) url: String,
@@ -311,6 +312,10 @@ pub(crate) async fn run_planned<C: Context>(
                 if let Some((mut url, mut text)) = read {
                     if let Some(r) = &redactor {
                         r.str(&mut url);
+                        // A page can put a secret into a host, in lowercase.
+                        if let Some(host) = r.for_host() {
+                            host.str(&mut url);
+                        }
                         r.str(&mut text);
                     }
                     let truncated = text.len() > extract_budget;
@@ -413,8 +418,10 @@ impl<C: Context> Runner<'_, C> {
                     .snapshot_root(self.tab, &r)
                     .await
                     .map_err(|e| crate::fail(e.before_input()))?;
-                let text: Vec<String> = quoted(&snap.text).collect();
-                Ok(Some((snap.url, text.join("\n"))))
+                let (frame, own) = crate::scope::own_text(&snap.text);
+                let text: Vec<String> = quoted(&own).collect();
+                let url = frame.map_or(snap.url, str::to_owned);
+                Ok(Some((url, text.join("\n"))))
             }
             step => self.act(step).await.map(|()| None),
         }
@@ -697,9 +704,13 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Snapshot)?;
                 let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
                 (self.observe_snapshot)(&snap);
-                let mut named = crate::scope::refs(&snap.text).filter_map(|(r, n, found)| {
-                    (r == role && n.as_deref() == Some(name.as_str())).then(|| found.to_owned())
-                });
+                // The page's own elements only: a saved step names no frame, and
+                // another site's could have a control that looks the same.
+                let mut named = crate::scope::refs(&snap.text)
+                    .filter(|r| {
+                        r.frame.is_none() && r.role == role && r.name.as_ref() == Some(name)
+                    })
+                    .map(|r| r.reference.to_owned());
                 return Ok(named.next().map(|first| (first, named.next().is_some())));
             }
         };

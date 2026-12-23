@@ -11,6 +11,7 @@ use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result, fr
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::frames::Element;
 use crate::{Shared, Tab, Undo, engine, keys, lock_button, lock_held};
 
 fn refused(r: &str, refusal: Refusal, detail: String) -> EngineError {
@@ -127,8 +128,8 @@ impl Shared {
         pointer: &Pointer,
         frame: PointFrame,
     ) -> Result<()> {
-        let node = self
-            .element(tab, r)
+        let element = self
+            .page_element(tab, r)
             .await
             .map_err(EngineError::before_input)?;
         // First, before any scroll or mapping: points read off an image of
@@ -150,10 +151,10 @@ impl Shared {
                 ),
             )
         };
-        if observed.is_some() && stale(&self.frame(tab, r, node).await?) {
+        if observed.is_some() && stale(&self.frame(tab, r, &element).await?) {
             return Err(unobserved("no event was sent"));
         }
-        let target = json!({ "backendNodeId": node });
+        let target = json!({ "backendNodeId": element.node });
         let points: Vec<[f64; 2]> = match pointer {
             Pointer::Click(p)
             | Pointer::Hover(p)
@@ -167,14 +168,14 @@ impl Shared {
             }
             Pointer::ScrollIntoView => {
                 return self
-                    .on_element(tab, r, "DOM.scrollIntoViewIfNeeded", target)
+                    .on_element(tab, r, &tab.session, "DOM.scrollIntoViewIfNeeded", target)
                     .await
                     .map(drop);
             }
         };
         let geometry = |place: bool| json!([points, frame.border, frame.frac, place]);
         let offsets = self
-            .run(tab, r, node, GEOMETRY, geometry(false))
+            .run(tab, r, &element, GEOMETRY, geometry(false))
             .await?
             .points;
         // The smallest rectangle holding every point, in the border box.
@@ -187,14 +188,15 @@ impl Shared {
         self.on_element(
             tab,
             r,
+            &tab.session,
             "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": node, "rect": rect }),
+            json!({ "backendNodeId": element.node, "rect": rect }),
         )
         .await?;
         // Scrolling can change the layout (a scroll handler resizing the
         // element): map the points again, and place them, hit-test them and
         // read the frame they rest on in that same run.
-        let placed = self.run(tab, r, node, GEOMETRY, geometry(true)).await?;
+        let placed = self.run(tab, r, &element, GEOMETRY, geometry(true)).await?;
         // A navigation since the ref was resolved makes it stale here.
         self.element(tab, r)
             .await
@@ -285,7 +287,7 @@ impl Shared {
         let mut hovered = first;
         let mut settled = None;
         for _ in 0..SETTLE_TRIES {
-            let placed = match self.run(tab, r, node, GEOMETRY, geometry(true)).await {
+            let placed = match self.run(tab, r, &element, GEOMETRY, geometry(true)).await {
                 Err(EngineError::PointRefused(_, _, detail)) => {
                     return Err(changed(detail.trim_end_matches(" (input: cdp)").to_owned()));
                 }
@@ -430,7 +432,7 @@ impl Shared {
                     // element; after the press and each move, it must still
                     // hold before the next move. A change made by the last
                     // move does not undo a drag that ran in full.
-                    let now = self.frame(tab, r, node).await;
+                    let now = self.frame(tab, r, &element).await;
                     if tab.revision.get() != revision {
                         // Dropping the guard releases where the last event
                         // went, in the new document, once it can see it.
@@ -497,12 +499,12 @@ impl Shared {
         &self,
         tab: &Tab,
         r: &str,
-        node: i64,
+        element: &Element,
         function: &str,
         args: Value,
     ) -> Result<Answer> {
         let group = "clast-pointer";
-        let object = self.isolated_element(tab, r, node, group).await?;
+        let object = self.isolated_element(tab, r, element, group).await?;
         let args: Vec<Value> = args
             .as_array()
             .into_iter()
@@ -532,9 +534,9 @@ impl Shared {
     /// One reading of [`OBSERVE`] on the element behind `r`, for an element
     /// screenshot.
     pub(crate) async fn observe(&self, tab: &Tab, r: &str) -> Result<Observed> {
-        let node = self.element(tab, r).await?;
+        let element = &self.page_element(tab, r).await?;
         let group = "clast-pointer";
-        let object = self.isolated_element(tab, r, node, group).await?;
+        let object = self.isolated_element(tab, r, element, group).await?;
         let got = self
             .on_isolated(tab, &object, &script(OBSERVE), json!([]))
             .await;
@@ -551,9 +553,9 @@ impl Shared {
     }
 
     /// One reading of [`FRAME`], to tell whether the mapping still holds.
-    async fn frame(&self, tab: &Tab, r: &str, node: i64) -> Result<Frame> {
+    async fn frame(&self, tab: &Tab, r: &str, element: &Element) -> Result<Frame> {
         let group = "clast-pointer";
-        let object = self.isolated_element(tab, r, node, group).await?;
+        let object = self.isolated_element(tab, r, element, group).await?;
         let got = self
             .on_isolated(tab, &object, &script(FRAME), json!([]))
             .await;

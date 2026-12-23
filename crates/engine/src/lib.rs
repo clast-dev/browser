@@ -268,7 +268,7 @@ pub fn parse_inspected(json: &str, target: &InspectTarget) -> Result<Option<Insp
 /// other credentials are not, so only the service may read it.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Inspected {
-    /// The tab's URL.
+    /// The URL of the element's document.
     pub url: String,
     pub place: InspectedPlace,
     /// The element and its ancestors, outermost first, as short selectors.
@@ -2127,6 +2127,18 @@ pub trait Context: Send + Sync + 'static {
     fn describe(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<Described>> + Send {
         let _ = (tab, r);
         async { Err(EngineError::Unsupported(Capability::Describe)) }
+    }
+
+    /// The origin of the frame document that the element behind `r` is in,
+    /// or none for one in the page's own document. Engines whose refs name
+    /// no element in a frame answer none.
+    fn frame_of(
+        &self,
+        tab: &TabId,
+        r: &str,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        let _ = (tab, r);
+        async { Ok(None) }
     }
 
     /// The markup of `target` and the selectors that find it. `None` when a

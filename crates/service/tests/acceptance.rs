@@ -8,6 +8,8 @@
 
 #[path = "acceptance/clip.rs"]
 mod clip;
+#[path = "acceptance/frames.rs"]
+mod frames;
 #[path = "acceptance/page_script.rs"]
 mod page_script;
 #[path = "../../../tests/support/processes.rs"]

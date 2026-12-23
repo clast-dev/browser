@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
 use std::time::Duration;
 
 use clast_browser_engine::passwords::{self, Passwords};
@@ -100,6 +100,23 @@ struct Tracked {
     dialog: watch::Sender<Option<Shown>>,
     log: Arc<Mutex<Log>>,
     passwords: Arc<Mutex<Passwords>>,
+    /// The page's frames that have a renderer of their own, by frame id: the
+    /// session the browser attached to each.
+    frames: HashMap<String, String>,
+}
+
+/// The page that `session` belongs to: its own session, or that of one of
+/// its frames.
+fn page_of<'a>(
+    revisions: &'a mut HashMap<String, Tracked>,
+    session: &str,
+) -> Option<&'a mut Tracked> {
+    let owns = |t: &Tracked| t.frames.values().any(|frame| frame == session);
+    let page = match revisions.contains_key(session) {
+        true => session.to_owned(),
+        false => revisions.iter().find(|(_, t)| owns(t))?.0.clone(),
+    };
+    revisions.get_mut(&page)
 }
 
 /// A dialog a page has open. `id` tells it from the next one, even an
@@ -113,15 +130,33 @@ pub struct Shown {
     pub default_answer: Option<String>,
 }
 
-pub struct Cdp {
+/// The writing end of the pipe.
+struct Commands {
     next_id: AtomicU64,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Commands {
+    fn send_and_forget(&self, session: Option<&str>, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let mut bytes = serde_json::to_vec(&msg).expect("serializable");
+        bytes.push(0);
+        let _ = self.out.send(bytes);
+    }
+}
+
+pub struct Cdp {
+    commands: Arc<Commands>,
     /// Why the browser exited while it started; unset once it has started.
     launch_failure: Arc<OnceLock<String>>,
     /// Longest wait for one reply. A page stuck in script never answers
     /// session calls; without a deadline its client would wait forever.
     timeout: Duration,
     pending: Pending,
-    out: mpsc::UnboundedSender<Vec<u8>>,
     /// Only the reader holds the strong sender, so the channel closes when
     /// the browser's pipe does and every event waiter sees it.
     events: broadcast::WeakSender<Event>,
@@ -183,7 +218,7 @@ impl Cdp {
         on_late: Option<Late>,
         timeout: Duration,
     ) -> Reply {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
@@ -213,7 +248,7 @@ impl Cdp {
             on_late,
             settled: false,
         };
-        if self.out.send(bytes).is_err() {
+        if self.commands.out.send(bytes).is_err() {
             return Err(CdpError::exited("browser pipe closed"));
         }
         if let Ok(reply) = tokio::time::timeout(timeout, &mut waiting.rx).await {
@@ -237,14 +272,7 @@ impl Cdp {
     /// Sends a command whose reply nobody waits for (cleanup from a late
     /// handler, which cannot await).
     pub fn send_and_forget(&self, session: Option<&str>, method: &str, params: Value) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = json!(s);
-        }
-        let mut bytes = serde_json::to_vec(&msg).expect("serializable");
-        bytes.push(0);
-        let _ = self.out.send(bytes);
+        self.commands.send_and_forget(session, method, params);
     }
 
     /// The browser's pipe has closed: no call can succeed any more.
@@ -286,6 +314,7 @@ impl Cdp {
             dialog,
             log,
             passwords,
+            frames: HashMap::new(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -328,6 +357,13 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// The session of the page's frame `frame`, when that has a renderer of
+    /// its own.
+    pub fn frame_session(&self, frame: &str) -> Option<String> {
+        let revisions = lock(&self.revisions);
+        revisions.get(&self.session)?.frames.get(frame).cloned()
     }
 
     /// Whether the main frame is loading another document that has not
@@ -548,6 +584,9 @@ impl Browser {
         if let Some(scale) = opts.scale {
             cmd.arg(format!("--force-device-scale-factor={scale}"));
         }
+        if opts.isolate_sites {
+            cmd.arg("--site-per-process");
+        }
         cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -589,6 +628,12 @@ impl Browser {
         let reader_events = events;
         let reader_routes = routes.clone();
         let reader_revisions = revisions.clone();
+        let commands = Arc::new(Commands {
+            next_id: AtomicU64::new(1),
+            out,
+        });
+        // Weak: the writer ends with the last sender.
+        let reader_commands = Arc::downgrade(&commands);
         let failure = Arc::new(OnceLock::new());
         let reader_failure = failure.clone();
         std::thread::Builder::new()
@@ -606,17 +651,17 @@ impl Browser {
                     reader_events,
                     reader_routes,
                     reader_revisions,
+                    reader_commands,
                 )
             })?;
 
         Ok(Self {
             child: Mutex::new(child),
             cdp: Arc::new(Cdp {
-                next_id: AtomicU64::new(1),
+                commands,
                 launch_failure: failure,
                 timeout: opts.call_timeout,
                 pending,
-                out,
                 events: weak_events,
                 routes,
                 revisions,
@@ -719,6 +764,7 @@ fn read_loop(
     events: broadcast::Sender<Event>,
     routes: Routes,
     revisions: Revisions,
+    commands: Weak<Commands>,
 ) {
     let mut buf = Vec::new();
     let mut next_dialog = 0;
@@ -786,6 +832,16 @@ fn read_loop(
                 && let Some(gone) = params.get("sessionId").and_then(Value::as_str)
             {
                 fail_session(&pending, gone);
+            }
+            if let Some(page) = &session
+                && frame_event(&revisions, &commands, page, &method, &params)
+            {
+                if let ("Target.detachedFromTarget", Some(gone)) =
+                    (method.as_str(), params["sessionId"].as_str())
+                {
+                    fail_session(&pending, gone);
+                }
+                continue;
             }
             if method == "Page.frameNavigated"
                 && let Some(frame) = params.get("frame")
@@ -863,13 +919,6 @@ fn read_loop(
                     "Page.javascriptDialogClosed" => {
                         tracked.dialog.send_replace(None);
                     }
-                    // Taken off the stream here, so that no subscriber buffers
-                    // one and no lag loses it.
-                    "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
-                        let report = params["payload"].as_str().unwrap_or_default();
-                        lock(&tracked.passwords).record(report);
-                        continue;
-                    }
                     _ => {}
                 }
             }
@@ -887,6 +936,68 @@ fn read_loop(
         }
     }
     fail_pending(&pending, "browser exited");
+}
+
+/// Has the browser attach to every frame of a session's page that has a
+/// renderer of its own, now and later.
+pub(crate) fn follow_frames() -> (&'static str, Value) {
+    let params = json!({
+        "autoAttach": true,
+        // The page never waits for this process.
+        "waitForDebuggerOnStart": false,
+        "flatten": true,
+        "filter": [{ "type": "iframe" }],
+    });
+    ("Target.setAutoAttach", params)
+}
+
+/// Takes an event about a frame with a renderer of its own; true when nobody
+/// else wants it. Such a frame gets the scripts that tell password fields as
+/// soon as it is attached, as the page's session gives them to the others.
+fn frame_event(
+    revisions: &Revisions,
+    commands: &Weak<Commands>,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> bool {
+    let mut revisions = lock(revisions);
+    let own = revisions.contains_key(session);
+    let Some(page) = page_of(&mut revisions, session) else {
+        return false;
+    };
+    match method {
+        "Target.attachedToTarget" => {
+            let (Some(frame), Some(attached), Some(commands)) = (
+                params["targetInfo"]["targetId"].as_str(),
+                params["sessionId"].as_str(),
+                commands.upgrade(),
+            ) else {
+                return true;
+            };
+            page.frames.insert(frame.to_owned(), attached.to_owned());
+            // The scripts reach later documents only with `Page` enabled, and
+            // bindings report only with `Runtime`.
+            let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
+            let setup = crate::password_setup(true);
+            for (method, params) in enable.into_iter().chain(setup).chain([follow_frames()]) {
+                commands.send_and_forget(Some(attached), method, params);
+            }
+            true
+        }
+        "Target.detachedFromTarget" => {
+            let gone = params["sessionId"].as_str();
+            page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
+            true
+        }
+        "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
+            let report = params["payload"].as_str().unwrap_or_default();
+            lock(&page.passwords).record(report);
+            true
+        }
+        // Nobody listens to a frame's own session.
+        _ => !own,
+    }
 }
 
 /// Browser gone: fail every in-flight call instead of hanging it.
@@ -985,11 +1096,13 @@ mod tests {
         let (out, sent) = mpsc::unbounded_channel();
         let events = broadcast::channel(8).0;
         let cdp = Cdp {
-            next_id: AtomicU64::new(1),
+            commands: Arc::new(Commands {
+                next_id: AtomicU64::new(1),
+                out,
+            }),
             launch_failure: Arc::default(),
             timeout,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
-            out,
             events: events.downgrade(),
             routes: Arc::default(),
             revisions: Arc::default(),
@@ -1045,6 +1158,7 @@ mod tests {
             events,
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         assert!(matches!(
             waiting.recv().await,
@@ -1080,6 +1194,7 @@ mod tests {
             events.clone(),
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         assert_eq!(got_rx.try_recv().unwrap()["targetId"], "T1");
     }
@@ -1108,6 +1223,7 @@ mod tests {
                     events.clone(),
                     cdp.routes.clone(),
                     cdp.revisions.clone(),
+                    Weak::new(),
                 );
             };
             if reply_first {
@@ -1143,6 +1259,7 @@ mod tests {
             events,
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         let err = futures_poll(&mut call).unwrap().unwrap_err();
         assert!(
@@ -1183,6 +1300,7 @@ mod tests {
             events,
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         let err = closing.await.unwrap_err();
         assert!(err.detached && !err.timed_out && !err.exited, "{err:?}");
@@ -1228,6 +1346,7 @@ mod tests {
                 events.clone(),
                 cdp.routes.clone(),
                 cdp.revisions.clone(),
+                Weak::new(),
             );
             // `read_loop` ends by failing pending calls; reopen for the next.
             *lock(&cdp.pending) = Some(HashMap::new());
@@ -1283,6 +1402,7 @@ mod tests {
             events,
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         assert_eq!(tab.get(), 4);
         assert_eq!(other.get(), 1);
@@ -1302,6 +1422,7 @@ mod tests {
                 events.clone(),
                 cdp.routes.clone(),
                 cdp.revisions.clone(),
+                Weak::new(),
             );
             tab.opening()
         };
@@ -1396,6 +1517,7 @@ mod tests {
                     events,
                     routes,
                     revisions,
+                    Weak::new(),
                 )
             })
         };
@@ -1435,6 +1557,7 @@ mod tests {
                 events.clone(),
                 cdp.routes.clone(),
                 cdp.revisions.clone(),
+                Weak::new(),
             );
         };
         let prompt = json!({"type": "prompt", "message": "Name?", "defaultPrompt": "anon"});
@@ -1494,6 +1617,7 @@ mod tests {
             events.clone(),
             cdp.routes.clone(),
             cdp.revisions.clone(),
+            Weak::new(),
         );
         assert!(shown.borrow().is_none());
     }

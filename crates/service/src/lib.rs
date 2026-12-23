@@ -3027,6 +3027,9 @@ impl<E: Engine> Service<E> {
             if let Some(described) = lock(&dispatched.described).take() {
                 audit.describe(described);
             }
+            if let Some(origin) = lock(&dispatched.frame).take() {
+                audit.in_frame(origin);
+            }
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
             }
@@ -3898,6 +3901,9 @@ impl<E: Engine> Service<E> {
                 if let Ok(Ok(described)) = tokio::time::timeout(DESCRIBE_DEADLINE, read).await {
                     *lock(&dispatched.described) = Some(described);
                 }
+                // A change that fails to say so does not run either: both
+                // need the ref.
+                *lock(&dispatched.frame) = context.frame_of(&tab, target).await.ok().flatten();
             }
             let tracks_brief = caps.contains(&Capability::Traffic);
             let action = dispatched.action.as_deref().filter(|_| tracks_brief);
@@ -9677,6 +9683,8 @@ pub(crate) struct Dispatch {
     /// text and test id just before the change runs (#967).
     describe: bool,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
+    /// The origin of the frame document the target is in, if it is in one.
+    frame: std::sync::Mutex<Option<String>>,
 }
 
 /// How long a journaled change waits for its target's description; a
