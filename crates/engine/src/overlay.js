@@ -114,8 +114,13 @@
 		document.addEventListener('fullscreenchange', scheduleRaise, { signal: events.signal });
 		visualViewport?.addEventListener('resize', schedule, { signal: events.signal });
 		visualViewport?.addEventListener('scroll', schedule, { signal: events.signal });
+		// Some moves fire no event: a script animation (`element.animate`)
+		// started while the marks were settled, or a transform set from
+		// script. A slow sweep catches them.
+		const sweep = setInterval(schedule, 500);
 		function stop() {
 			events.abort();
+			clearInterval(sweep);
 			cancelAnimationFrame(frame);
 			sizes.disconnect();
 			changes.disconnect();

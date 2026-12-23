@@ -6863,6 +6863,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feature_overlays_follow_a_script_animation_started_after_they_settle() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<!doctype html><button style='margin:40px'>Confirm</button>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let item = OverlayItem {
+            r#ref: context.locate(&tab, "button").await.unwrap().unwrap().r#ref,
+            badge: None,
+            outline: true,
+        };
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let placement = context
+            .set_overlay(&tab, "reporter", revision, std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        assert_eq!(placement.drawn, [item.r#ref.as_str()]);
+        // Past the first frames, so only the idle sweep can notice the move:
+        // a script animation fires no event and changes no size.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let marker =
+            "globalThis.__clastOverlay.root.firstElementChild.getBoundingClientRect().left";
+        let before = context.in_world(&page, marker).await.unwrap();
+        let moved = context
+            .in_world(
+                &page,
+                r#"
+            const button = document.querySelector('button');
+            button.animate([{transform: 'translateX(0)'}, {transform: 'translateX(120px)'}],
+                {duration: 1, fill: 'forwards'}).finish();
+            button.getBoundingClientRect().left
+        "#,
+            )
+            .await
+            .unwrap();
+        assert_ne!(before, moved);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while context.in_world(&page, marker).await.unwrap() != moved {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the mark follows the finished script animation");
+    }
+
+    #[tokio::test]
     async fn feature_overlays_draw_separate_layers_and_end_on_navigation() {
         use clast_browser_engine::OverlayPlacement;
 
