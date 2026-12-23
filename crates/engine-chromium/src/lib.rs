@@ -97,6 +97,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Events,
     Capability::Pick,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Takeover,
     Capability::Describe,
     Capability::Inspect,
@@ -2972,8 +2973,8 @@ impl Shared {
     }
 
     /// The element `expression` evaluates to in the isolated world, as a
-    /// ref, or a status when it evaluates to no element. A boolean true
-    /// signals an ambiguous anchor. Once it found an element, the
+    /// ref, or a status when it evaluates to no element. A string result
+    /// carries the anchor lookup status. Once it found an element, the
     /// boolean expression `more`, evaluated in the same world, says whether
     /// another element matches too. A thrown expression fails with
     /// `thrown()`.
@@ -3009,13 +3010,14 @@ impl Shared {
                 return Err(thrown());
             }
             let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
-                return Ok(
-                    if found.pointer("/result/value").and_then(Value::as_bool) == Some(true) {
-                        LocateMatch::Ambiguous
-                    } else {
-                        LocateMatch::Missing
-                    },
-                );
+                return match found.pointer("/result/value").and_then(Value::as_str) {
+                    Some("ambiguous") => Ok(LocateMatch::Ambiguous),
+                    Some("invalid") => Err(EngineError::InvalidAnchor),
+                    Some("unreadable") => Err(EngineError::Engine(
+                        "could not read the anchor's matches".into(),
+                    )),
+                    _ => Ok(LocateMatch::Missing),
+                };
             };
             let node = self
                 .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
@@ -4998,7 +5000,7 @@ impl Context for ChromiumContext {
     async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
         let expression = format!(
             "(() => {{ const match = ({})('lookup', {}); \
-             return match.element ?? (match.status === 'ambiguous'); }})()",
+             return match.element ?? match.status; }})()",
             anchor_expression(),
             json!(anchor),
         );
@@ -6642,6 +6644,65 @@ mod tests {
         eval("buttons[0].nextElementSibling.remove(); buttons[0].parentElement.setAttribute('aria-label', 'Other choices')")
             .await;
         assert_eq!(lookup(&keep).await, AnchorMatch::Missing);
+    }
+
+    #[tokio::test]
+    async fn an_anchor_lookup_checks_identity_scope_and_read_limits() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<form aria-label='Sign in'><input type='email' name='email'></form>\
+                 <div id='source'><button>Go</button></div><footer></footer><img>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let anchor_for = async |selector: &str| {
+            let expression = format!(
+                "({})('describe', document.querySelector({}))",
+                anchor_expression(),
+                json!(selector)
+            );
+            eval(&expression).await.as_str().unwrap().to_owned()
+        };
+        let lookup = async |anchor: &str| context.lookup_anchor(&tab, anchor).await;
+        let email = anchor_for("input").await;
+        let go = anchor_for("button").await;
+        let image = anchor_for("img").await;
+        assert_eq!(lookup(&image).await.unwrap(), AnchorMatch::Ambiguous);
+
+        eval("document.querySelector('input').outerHTML = '<input type=password name=password>'")
+            .await;
+        assert_eq!(lookup(&email).await.unwrap(), AnchorMatch::Missing);
+        assert!(context.find_anchor(&tab, &email).await.unwrap().is_some());
+
+        eval("document.querySelector('footer').append(document.querySelector('button'))").await;
+        assert_eq!(lookup(&go).await.unwrap(), AnchorMatch::Missing);
+        assert!(context.find_anchor(&tab, &go).await.unwrap().is_some());
+
+        eval("document.body.insertAdjacentHTML('beforeend', '<button></button>'.repeat(5000))")
+            .await;
+        assert!(
+            matches!(lookup(&go).await, Err(EngineError::Engine(message)) if message.contains("could not read"))
+        );
+        for invalid in ["{", "{}"] {
+            assert!(matches!(
+                lookup(invalid).await,
+                Err(EngineError::InvalidAnchor)
+            ));
+        }
     }
 
     /// #660: an installed engine far past its update window, with every

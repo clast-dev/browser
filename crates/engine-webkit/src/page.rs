@@ -975,6 +975,16 @@ pub(crate) fn find_anchor(
     });
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum AnchorResult {
+    Found { number: u64 },
+    Ambiguous,
+    Missing,
+    Invalid,
+    Unreadable,
+}
+
 pub(crate) fn lookup_anchor(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
@@ -995,7 +1005,7 @@ pub(crate) fn lookup_anchor(
         "((dom, anchor) => {{ const match = anchor('lookup', {anchor}); \
          if (match.status !== 'found') return JSON.stringify(match); \
          const ref = dom('pick', [{candidate}, match.element]); \
-         return JSON.stringify({{ status: 'found', ref: ref === null ? null : 'e' + ref }}); }})\
+         return JSON.stringify(ref === null ? {{ status: 'missing' }} : {{ status: 'found', number: ref }}); }})\
          (({dom}), ({}))",
         clast_browser_engine::anchor_expression(),
     );
@@ -1007,13 +1017,21 @@ pub(crate) fn lookup_anchor(
                     "page changed while looking up the anchor".into(),
                 ));
             }
-            let outcome = parse::<AnchorMatch>(&json)?;
-            if matches!(&outcome, AnchorMatch::Found { r#ref } if *r#ref == format!("e{candidate}"))
-            {
-                let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
-                remember(&view, candidate..candidate + 1);
+            match parse::<AnchorResult>(&json)? {
+                AnchorResult::Found { number } => {
+                    if number == candidate {
+                        let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
+                        remember(&view, candidate..candidate + 1);
+                    }
+                    Ok(AnchorMatch::Found {
+                        r#ref: format!("e{number}"),
+                    })
+                }
+                AnchorResult::Ambiguous => Ok(AnchorMatch::Ambiguous),
+                AnchorResult::Missing => Ok(AnchorMatch::Missing),
+                AnchorResult::Invalid => Err(EngineError::InvalidAnchor),
+                AnchorResult::Unreadable => Err(engine("could not read the anchor's matches")),
             }
-            Ok(outcome)
         });
         let _ = reply.send(result);
     });

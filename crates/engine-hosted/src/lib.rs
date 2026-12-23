@@ -66,6 +66,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Locate,
     Capability::Describe,
     Capability::Inspect,
@@ -108,6 +109,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Locate,
     Capability::Describe,
     Capability::Inspect,
@@ -888,6 +890,7 @@ impl Shared {
         let declared = matches!(
             capability,
             Capability::Anchor
+                | Capability::AnchorLookup
                 | Capability::Describe
                 | Capability::Inspect
                 | Capability::Locate
@@ -1251,6 +1254,14 @@ impl HostedContext {
         }
     }
 
+    fn require_host_capability(&self, capability: Capability) -> Result<()> {
+        let state = self.shared.lock();
+        match &state.host {
+            Some(host) if host.capabilities.contains(&capability) => Ok(()),
+            _ => Err(EngineError::Unsupported(capability)),
+        }
+    }
+
     /// For input: a host that shows tabs (`select_tab`) needs the view on
     /// screen, and a sleeping view is not, so the call fails instead of
     /// waking it, and never takes the waking path: a view that falls asleep
@@ -1414,7 +1425,8 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
-        O::FindAnchor { .. } | O::LookupAnchor { .. } => Capability::Anchor,
+        O::FindAnchor { .. } => Capability::Anchor,
+        O::LookupAnchor { .. } => Capability::AnchorLookup,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
         O::Inspect { .. } => Capability::Inspect,
@@ -2676,15 +2688,7 @@ impl Context for HostedContext {
     }
 
     async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
-        let declared = self
-            .shared
-            .lock()
-            .host
-            .as_ref()
-            .map(|h| h.capabilities.clone());
-        if !declared.is_some_and(|c| c.contains(&Capability::Anchor)) {
-            return Err(EngineError::Unsupported(Capability::Anchor));
-        }
+        self.require_host_capability(Capability::Anchor)?;
         let op = wire::HostOp::FindAnchor {
             anchor: anchor.to_owned(),
         };
@@ -2698,11 +2702,14 @@ impl Context for HostedContext {
     }
 
     async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
-        self.lacks(Capability::Anchor)?;
+        self.require_host_capability(Capability::AnchorLookup)?;
         let op = wire::HostOp::LookupAnchor {
             anchor: anchor.to_owned(),
         };
-        let answer = self.page_call(tab, op).await?;
+        let answer = match self.page_call(tab, op).await {
+            Err(EngineError::InvalidSelector(_)) => return Err(EngineError::InvalidAnchor),
+            answer => answer?,
+        };
         match answer.result {
             wire::HostResult::AnchorMatch { mut outcome } => {
                 if let AnchorMatch::Found { r#ref } = &mut outcome {

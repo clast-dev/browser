@@ -4746,16 +4746,15 @@ impl<E: Engine> Service<E> {
                 let tab = TabId(tab);
                 let before = ws.tab_info(&tab).await.map_err(fail)?;
                 let (url, dom) = anchor.parts();
-                if url.split('#').next() != before.url.split('#').next() {
+                let page = anchor_page_url(url);
+                if page != anchor_page_url(&before.url) {
                     return Ok(Reply::AnchorLookup {
                         outcome: AnchorLookup::OtherPage { url: before.url },
                     });
                 }
                 let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
                 let after = ws.tab_info(&tab).await.map_err(fail)?;
-                if after.revision != before.revision
-                    || url.split('#').next() != after.url.split('#').next()
-                {
+                if after.revision != before.revision || page != anchor_page_url(&after.url) {
                     return Err(fail(EngineError::StaleRevision(
                         "page changed while looking up the anchor; retry".into(),
                     )));
@@ -8821,10 +8820,20 @@ fn taken(refused: ErrorBody) -> EngineError {
     EngineError::UnderHumanControl(refused.message)
 }
 
+fn anchor_page_url(url: &str) -> Cow<'_, str> {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_fragment(None);
+            Cow::Owned(parsed.into())
+        }
+        Err(_) => Cow::Borrowed(url.split_once('#').map_or(url, |(page, _)| page)),
+    }
+}
+
 pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
-        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
+        EngineError::InvalidSelector(_) | EngineError::InvalidAnchor => ErrorCode::BadRequest,
         EngineError::StaleRef(_) | EngineError::StaleBeforeInput(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
         EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
@@ -9667,7 +9676,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => Capability::Screenshot,
         Op::SetNoteMarkers { .. } => Capability::Markers,
-        Op::PickedAnchor { .. } | Op::LookupAnchor { .. } => Capability::Anchor,
+        Op::PickedAnchor { .. } | Op::LookupAnchor { .. } => Capability::AnchorLookup,
         Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs

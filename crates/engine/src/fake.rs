@@ -55,6 +55,7 @@ impl Engine for LoggingEngine {
             Capability::Events,
             Capability::Pick,
             Capability::Anchor,
+            Capability::AnchorLookup,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -122,6 +123,7 @@ impl Engine for DrivingEngine {
             Capability::Events,
             Capability::Pick,
             Capability::Anchor,
+            Capability::AnchorLookup,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -160,6 +162,7 @@ impl Engine for FakeEngine {
             Capability::Events,
             Capability::Pick,
             Capability::Anchor,
+            Capability::AnchorLookup,
             Capability::Takeover,
             Capability::KeyHold,
         ]

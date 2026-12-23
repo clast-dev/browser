@@ -1887,7 +1887,7 @@ bindings. WebKit sees the host of a closed shadow root when a click comes
 from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
 
-With the `anchor` capability, `picked_anchor {tab, ref}` (SDK
+With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `Client::picked_anchor`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
@@ -1897,15 +1897,18 @@ opaque when storing or passing it on.
 four statuses.
 
 - `found {ref, revision}` when exactly one element matches the saved tag,
-  text and context, and exactly one matched when picked. Use the ref at the
-  returned revision.
+  text, identity attributes, context and scope, and exactly one matched
+  when picked. Use the ref at the returned revision.
 - `ambiguous` when several elements match now, or when several matched at
-  pick time and one remains. DOM position cannot settle a tie.
+  pick time and one remains, or when the match has no text or identity
+  attributes. DOM position cannot settle a tie.
 - `missing` when the current document has no match.
 - `other_page {url}` with the tab's current URL if it differs from the saved
   URL after ignoring fragments.
 
-If the page changes during the lookup, retry on `stale_revision`.
+A replacement element with the same recorded identity can take over an
+anchor. An unreadable page answers `engine`, and an invalid anchor answers
+`bad_request`. If the page changes during lookup, retry on `stale_revision`.
 
 ## Record an element on Mac
 

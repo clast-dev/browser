@@ -859,7 +859,8 @@ fn missing(op: &HostOp) -> Capability {
         }
         HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,
-        HostOp::FindAnchor { .. } | HostOp::LookupAnchor { .. } => Capability::Anchor,
+        HostOp::FindAnchor { .. } => Capability::Anchor,
+        HostOp::LookupAnchor { .. } => Capability::AnchorLookup,
         HostOp::Locate { .. } | HostOp::IsVisible { .. } => Capability::Locate,
         HostOp::Describe { .. } => Capability::Describe,
         HostOp::Inspect { .. } => Capability::Inspect,

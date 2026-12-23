@@ -1234,6 +1234,8 @@ pub enum EngineError {
     UnknownRef(String),
     #[error("invalid selector {0}")]
     InvalidSelector(String),
+    #[error("invalid element anchor")]
+    InvalidAnchor,
     #[error("element {0} cannot be acted on: {1}")]
     NotInteractable(String, String),
     #[error("unknown request {0}, or its body is no longer kept")]
@@ -2005,7 +2007,7 @@ pub trait Context: Send + Sync + 'static {
         anchor: &str,
     ) -> impl Future<Output = Result<AnchorMatch>> + Send {
         let _ = (tab, anchor);
-        async { Err(EngineError::Unsupported(Capability::Anchor)) }
+        async { Err(EngineError::Unsupported(Capability::AnchorLookup)) }
     }
 
     /// Replaces the tab's markers and reports which live anchors got a badge.

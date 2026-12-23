@@ -957,7 +957,7 @@ async fn a_pick_ends_in_an_event_for_its_tab() {
 async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
     let running = start().await;
     let (mut ws, mut events) = subscribed(&running).await;
-    let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let tab = ws.open_tab(Some("http://FIXTURE.test:80")).await.unwrap();
     let snap = ws.snapshot(&tab).await.unwrap();
     assert_eq!(
         ws.picked_anchor(&tab, "e1").await.unwrap_err().code(),
@@ -972,7 +972,7 @@ async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
     };
     let anchor = ws.picked_anchor(&tab, &r#ref).await.unwrap();
 
-    let other = "http://fixture.test/a?utm_source=other";
+    let other = "http://fixture.test/?utm_source=other";
     ws.navigate(&tab, other).await.unwrap();
     assert_eq!(
         ws.lookup_anchor(&tab, &anchor).await.unwrap(),
@@ -983,7 +983,7 @@ async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
         Some(ErrorCode::UnknownRef)
     );
 
-    ws.navigate(&tab, "http://fixture.test/a#choices")
+    ws.navigate(&tab, "http://fixture.test/#choices")
         .await
         .unwrap();
     let found = ws.lookup_anchor(&tab, &anchor).await.unwrap();

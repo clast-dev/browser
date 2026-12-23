@@ -323,6 +323,7 @@ impl FakeHost {
             "screenshot",
             "markers",
             "anchor",
+            "anchor_lookup",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "webkit", &caps).await?;
         let host = FakeHost {
@@ -767,6 +768,45 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
             .code(),
         Some(ErrorCode::Forbidden)
     );
+}
+
+#[tokio::test]
+async fn an_old_host_cannot_receive_an_anchor_lookup() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (_calls, sender) = Host::connect(
+        &env.socket,
+        &env.host_token(&token),
+        "webkit",
+        &["open", "anchor"],
+    )
+    .await
+    .unwrap();
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = Tab("old-host-tab".into());
+    sender
+        .event(&tab.0, HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    next_event(&mut events, |e| matches!(e, Event::TabOpened { .. })).await;
+    let anchor = clast_browser_sdk::ElementAnchor::from_pick(
+        "about:blank".into(),
+        clast_browser_sdk::Untrusted {
+            origin: "unknown".into(),
+            nonce: "fixture".into(),
+            text: FAKE_ANCHOR.into(),
+        },
+    );
+    assert_eq!(
+        client
+            .lookup_anchor(&tab, &anchor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert!(client.tab_info(&tab).await.is_ok());
 }
 
 #[tokio::test]

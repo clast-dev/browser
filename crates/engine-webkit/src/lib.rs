@@ -106,6 +106,7 @@ impl WebKitEngine {
         Capability::Pick,
         Capability::Markers,
         Capability::Anchor,
+        Capability::AnchorLookup,
         Capability::Locate,
         Capability::Describe,
         Capability::Inspect,

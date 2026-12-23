@@ -1979,7 +1979,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
         EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
-        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
+        EngineError::InvalidSelector(_) | EngineError::InvalidAnchor => ErrorCode::BadRequest,
         _ => ErrorCode::Engine,
     };
     let message = match error {

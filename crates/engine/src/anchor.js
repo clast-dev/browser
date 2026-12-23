@@ -8,7 +8,8 @@
 //   current document, or null when nothing matches or several elements
 //   match and cannot be told apart.
 // - `lookup`, with an anchor JSON string: a status, with the element only
-//   when it had and still has exactly one match by tag, text and context.
+//   when it had and still has exactly one match by tag, text, context,
+//   identity attributes and scope.
 //
 // An anchor is the element's tag, a short slice of its text, the nearest
 // heading or labelled ancestor (its context, also a label a person can
@@ -23,7 +24,7 @@
 // Page text is untrusted, and page scripts can shadow DOM properties (a
 // form control named `id` hides the form's `id`), so every DOM read goes
 // through the prototypes' own getters and methods, all work is bounded, and
-// any exception answers null.
+// a failed read produces no legacy result or an unreadable lookup.
 /* eslint-disable-next-line @typescript-eslint/no-unused-expressions -- evaluated by the engine as an expression */
 (operation, argument) => {
 	const doc = document;
@@ -43,6 +44,7 @@
 	const MAX_DEPTH = 64;
 	const MAX_ELEMENTS = 5000;
 	const MAX_TEXT = 64;
+	const MAX_ANCHOR_BYTES = 4096; // engine::MAX_ANCHOR
 
 	const cut = (value) =>
 		(value ?? '')
@@ -109,6 +111,31 @@
 		return [...all].filter((el) => isLookalike(anchor, el));
 	};
 
+	const identityAttributes = ['aria-label', 'name', 'type', 'placeholder', 'alt', 'role'];
+	const identityOf = (el) => identityAttributes.map((name) => cut(attribute(el, name)));
+	const scopeOf = (el) => {
+		let landmark = null;
+		let depth = 0;
+		for (let node = parentOf(el); node; node = parentOf(node)) {
+			if (depth++ >= MAX_DEPTH) throw new Error('anchor scope is too deep');
+			const id = uniqueId(node);
+			if (id !== null) return ['id', id, ''];
+			if (landmark) continue;
+			const tag = tagOf(node);
+			const label = cut(attribute(node, 'aria-label') || attribute(node, 'aria-labelledby'));
+			if (
+				/^(header|nav|main|aside|footer|form|dialog)$/.test(tag) ||
+				(label && /^(section|article)$/.test(tag))
+			) {
+				landmark = ['landmark', tag, label];
+			}
+		}
+		return landmark ?? ['root', '', ''];
+	};
+	const sameParts = (a, b) => a.every((value, i) => value === b[i]);
+	const strictMatches = (alike, { identity, scope }) =>
+		alike.filter((el) => sameParts(identity, identityOf(el)) && sameParts(scope, scopeOf(el)));
+
 	// Index among same-tag siblings.
 	const nthOfType = (node) => {
 		let nth = 0;
@@ -131,7 +158,17 @@
 		const anchor = { root: id, path, tag: tagOf(el), text: textOf(el), context: contextOf(el) };
 		const alike = lookalikes(anchor);
 		if (!alike) return null;
-		return JSON.stringify({ ...anchor, lookalikes: alike.length });
+		const legacy = { ...anchor, lookalikes: alike.length };
+		try {
+			const identity = identityOf(el);
+			const scope = scopeOf(el);
+			const strict = { identity, scope, count: strictMatches(alike, { identity, scope }).length };
+			const saved = JSON.stringify({ ...legacy, strict });
+			if (new TextEncoder().encode(saved).length <= MAX_ANCHOR_BYTES) return saved;
+		} catch {
+			// A failed strict read still leaves a usable legacy note anchor.
+		}
+		return JSON.stringify(legacy);
 	};
 
 	const find = (json) => {
@@ -148,11 +185,48 @@
 	};
 
 	const lookup = (json) => {
-		const anchor = JSON.parse(json);
+		let anchor;
+		try {
+			anchor = JSON.parse(json);
+		} catch {
+			return { status: 'invalid' };
+		}
+		const parts = (values, size) =>
+			Array.isArray(values) && values.length === size && values.every((v) => typeof v === 'string');
+		if (
+			!anchor ||
+			typeof anchor.tag !== 'string' ||
+			!anchor.tag ||
+			anchor.tag === '*' ||
+			typeof anchor.text !== 'string' ||
+			!Array.isArray(anchor.path) ||
+			!Number.isInteger(anchor.lookalikes) ||
+			anchor.lookalikes < 1 ||
+			(anchor.context !== null &&
+				(typeof anchor.context?.kind !== 'string' || typeof anchor.context?.text !== 'string'))
+		) {
+			return { status: 'invalid' };
+		}
+		if (anchor.strict === undefined) return { status: 'unreadable' };
+		const { identity, scope, count } = anchor.strict ?? {};
+		if (
+			!parts(identity, identityAttributes.length) ||
+			!parts(scope, 3) ||
+			!['id', 'landmark', 'root'].includes(scope[0]) ||
+			!Number.isInteger(count) ||
+			count < 1 ||
+			count > MAX_ELEMENTS
+		) {
+			return { status: 'invalid' };
+		}
 		const alike = lookalikes(anchor);
-		if (!alike?.length) return { status: 'missing' };
-		if (alike.length !== 1 || anchor.lookalikes !== 1) return { status: 'ambiguous' };
-		return { status: 'found', element: alike[0] };
+		if (!alike) return { status: 'unreadable' };
+		const matches = strictMatches(alike, { identity, scope });
+		if (!matches.length) return { status: 'missing' };
+		if (matches.length !== 1 || count !== 1 || (!anchor.text && !identity.some(Boolean))) {
+			return { status: 'ambiguous' };
+		}
+		return { status: 'found', element: matches[0] };
 	};
 
 	try {
@@ -162,5 +236,5 @@
 	} catch {
 		// A page that broke a DOM read: no anchor, or nothing found.
 	}
-	return operation === 'lookup' ? { status: 'missing' } : null;
+	return operation === 'lookup' ? { status: 'unreadable' } : null;
 };

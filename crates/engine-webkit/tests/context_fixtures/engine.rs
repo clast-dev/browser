@@ -63,6 +63,7 @@ pub(super) async fn exercise_engine(engine: WebKitEngine) {
         Capability::Pick,
         Capability::Markers,
         Capability::Anchor,
+        Capability::AnchorLookup,
         Capability::Locate,
         Capability::Describe,
         Capability::Inspect,
