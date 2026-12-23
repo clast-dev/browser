@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast::error::RecvError, oneshot};
 
 use crate::{InUse, Shared, cdp, evidence::cut};
 
@@ -15,6 +15,7 @@ const NO_DETAIL: &str = "[exception detail unavailable]";
 const BAD_RESULT: &str = "result is not JSON-serializable";
 const PROBE_TIME: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(1);
+const CRASH_TIME: Duration = Duration::from_secs(5);
 pub(super) const SOURCE_URL: &str = "clast-internal://run-page-script";
 
 pub(super) async fn run(
@@ -33,10 +34,7 @@ pub(super) async fn run(
     let mut events = engine.cdp.subscribe();
     let committed = async {
         while tab.revision.get() == revision {
-            if matches!(
-                events.recv().await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed)
-            ) {
+            if matches!(events.recv().await, Err(RecvError::Closed)) {
                 std::future::pending::<()>().await;
             }
         }
@@ -346,10 +344,25 @@ async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool
     if !busy(CLEANUP_TIME).await {
         return false;
     }
-    // The answer is the crash itself, which ends the session's calls.
-    let _ = cdp
-        .call_within(session, "Page.crash", json!({}), CLEANUP_TIME)
-        .await;
+    // The crash has no reply. Chromium drops a load that starts before it is
+    // over, so wait for its event.
+    let mut events = cdp.subscribe();
+    cdp.send_and_forget(session, "Page.crash", json!({}));
+    let crashed = async {
+        loop {
+            match events.recv().await {
+                Ok(event)
+                    if event.method == "Inspector.targetCrashed"
+                        && event.session.as_deref() == session =>
+                {
+                    break;
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CRASH_TIME, crashed).await;
     true
 }
 
