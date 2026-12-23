@@ -1927,7 +1927,15 @@ impl<E: Engine> Service<E> {
                 // its screencast) keeps the watch rate.
                 let stream = match self.driven(&watching) && !needs_snapshot() {
                     true => match watched_tab(&watching).await {
-                        Some((ws, tab)) => ws.frames(&tab).await.ok(),
+                        // A start can wait for the page; a hand back does
+                        // not wait for the start.
+                        Some((ws, tab)) => tokio::select! {
+                            stream = ws.frames(&tab) => stream.ok(),
+                            _ = drive.changed() => {
+                                unchanged = 0;
+                                continue;
+                            }
+                        },
                         None => None,
                     },
                     false => None,
