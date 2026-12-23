@@ -1277,7 +1277,7 @@ pub enum EngineError {
     Crashed(String),
     /// The tab's page crashed, before the call or while it ran. The tab stays
     /// and shows no page until it loads one.
-    #[error("the page crashed; navigate or reload the tab to load a page")]
+    #[error("the page crashed; navigate the tab to load a page")]
     PageCrashed,
     /// A hosted context has no live host, or the call never reached it.
     /// The call did not run.

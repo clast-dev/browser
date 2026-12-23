@@ -1,6 +1,6 @@
 //! What a client hears of a tab whose page crashed (#660).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{ErrorCode, Step};
 
@@ -49,9 +49,11 @@ async fn a_crashed_tab_says_so_until_it_loads_a_page() {
     .expect("a call on a crashed tab waits");
 
     let steps: Vec<Step> =
-        serde_json::from_value(serde_json::json!([{ "step": "assert", "text": "x" }])).unwrap();
+        serde_json::from_value(serde_json::json!([{ "step": "wait", "url": "/never" }])).unwrap();
+    let started = Instant::now();
     let report = ws.automation().workflow(&tab, steps).await.unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::PageCrashed);
+    assert!(started.elapsed() < Duration::from_secs(1));
 
     ws.navigate(&tab, &url).await.unwrap();
     assert!(!ws.tab_info(&tab).await.unwrap().crashed);

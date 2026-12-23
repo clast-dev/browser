@@ -124,6 +124,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a screencast waits to start while a navigation swaps the page's
 /// renderer. A stalled machine takes seconds for that swap (#608).
 const SCREENCAST_WAIT: Duration = Duration::from_secs(5);
+/// How long a failed screenshot waits to hear that its page crashed.
+const CRASH_REPORT_WAIT: Duration = Duration::from_millis(500);
 /// How long the stop of a recording waits for its first picture.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(1);
 
@@ -6062,7 +6064,23 @@ impl Context for ChromiumContext {
                 _ => EngineError::Engine("page navigated during screenshot; retry".into()),
             });
         }
-        let shot = shot.expect("the page is still the one captured")?;
+        let shot = match shot.expect("the page is still the one captured") {
+            // A capture can fail just before Chromium reports the crash that
+            // ended it. A call the page must answer then waits for that report.
+            Err(e @ EngineError::Engine(_)) => {
+                let asked = json!({ "expression": "0" });
+                let session = Some(tab.session.as_str());
+                let alive = self
+                    .cdp
+                    .call_within(session, "Runtime.evaluate", asked, CRASH_REPORT_WAIT)
+                    .await;
+                return Err(match alive {
+                    Err(e) if e.crashed => EngineError::PageCrashed,
+                    _ => e,
+                });
+            }
+            shot => shot?,
+        };
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;

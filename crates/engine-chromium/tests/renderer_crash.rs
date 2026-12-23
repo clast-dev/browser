@@ -240,6 +240,22 @@ async fn a_crashed_tab_goes_back() {
     assert_eq!(context.tab_info(&tab).await.unwrap().url, url);
 }
 
+/// Chromium fails the capture before it reports the crash.
+#[tokio::test]
+async fn a_screenshot_sent_at_the_crash_names_it() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    for _ in 0..10 {
+        kill_renderers(&chromium);
+        let shot = context.screenshot(&tab, &Area::Viewport).await;
+        assert!(matches!(shot, Err(EngineError::PageCrashed)), "{shot:?}");
+        crash_reported().await;
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+    }
+}
+
 /// A tab is woken before each call, also the one that loads a page again.
 #[tokio::test]
 async fn a_frozen_tab_that_crashed_loads_a_page() {

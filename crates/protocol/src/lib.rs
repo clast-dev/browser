@@ -5766,7 +5766,7 @@ pub enum ErrorCode {
     /// browser.
     BrowserCrashed,
     /// The tab's page crashed, before the call or while it ran; a change may
-    /// have run in part. The tab stays: navigate or reload it to load a page.
+    /// have run in part. The tab stays: navigate it to load a page.
     PageCrashed,
     /// The service is downloading its browser, which it does on the first
     /// call that needs one. The message says how far it got; the call did

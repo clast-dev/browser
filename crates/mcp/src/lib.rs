@@ -2223,7 +2223,7 @@ impl Session {
 }
 
 /// Ends the state of a tab whose page crashed.
-const CRASHED: &str = "\nthe page crashed: navigate or reload the tab to load a page";
+const CRASHED: &str = "\nthe page crashed: navigate the tab to load a page";
 
 /// The state line after an action: tab, URL and title. The action already
 /// succeeded, so a failed lookup is reported in the text, not as an error
