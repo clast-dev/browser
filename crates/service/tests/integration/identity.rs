@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     AgentContext, Client, Event, PidCheck, SessionIdentity, SessionInfo, WorkspaceOptions,

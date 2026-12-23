@@ -3240,7 +3240,7 @@ fn start_test_service(
     Arc<clast_browser_service::Service>,
     Endpoint,
 ) {
-    start_test_service_with(dir, clast_browser_engine::fake::FakeEngine)
+    start_test_service_with(dir, clast_browser_engine_fake::FakeEngine)
 }
 
 #[cfg(test)]
@@ -4593,7 +4593,7 @@ mod tests {
     /// because the host's waiting requests are the process's.
     #[gpui::test]
     fn a_profile_hosts_prompt_waits_and_a_refusal_reaches_the_agent(cx: &mut gpui::TestAppContext) {
-        use clast_browser_engine::fake::{CookieEngine, FakeJars, FakeLogins, LoginEngine};
+        use clast_browser_engine_fake::{CookieEngine, FakeJars, FakeLogins, LoginEngine};
         use clast_browser_sdk::{Client, ErrorCode, Event, LoginField};
 
         cx.update(gpui_component::init);

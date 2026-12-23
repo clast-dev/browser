@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult};
 use clast_browser_sdk::settings::{self, Setting};
 use clast_browser_sdk::{

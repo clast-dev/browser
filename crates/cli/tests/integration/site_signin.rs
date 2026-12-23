@@ -2,7 +2,7 @@
 //! sign-in, reporting the working directory as the project, and prints the
 //! copied and refused counts; without a profile host it says how to get one.
 
-use clast_browser_engine::fake::{CookieEngine, FakeJars};
+use clast_browser_engine_fake::{CookieEngine, FakeJars};
 use clast_browser_sdk::{Client, Event, ProfileHost, SigninScope, SiteCookie};
 use clast_browser_service::Service;
 

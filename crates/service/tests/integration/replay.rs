@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clast_browser_engine::fake::{KeyLog, LoggingEngine};
+use clast_browser_engine_fake::{KeyLog, LoggingEngine};
 use clast_browser_sdk::settings::{self, Setting};
 use clast_browser_sdk::{
     Client, Error, ErrorCode, Evidence, EvidenceKind, Gesture, Origin, SecretValue, Tab, Unit,

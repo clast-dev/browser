@@ -10200,7 +10200,7 @@ mod tests {
         use super::{
             Access, Dispatch, ErrorCode, Grant, Op, Reply, Service, WorkspaceEngine, lock,
         };
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         use clast_browser_protocol::OverlayItem;
 
         let files = tempfile::tempdir().unwrap();
@@ -10352,7 +10352,8 @@ mod tests {
     /// its claim, and the claimant hears it.
     #[tokio::test]
     async fn a_close_lost_to_an_engine_lag_still_ends_its_claim() {
-        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        use clast_browser_engine::{Context as _, EVENT_BUFFER};
+        use clast_browser_engine_fake::FakeContext;
         let context = Arc::new(FakeContext::default());
         let from = context.events().unwrap();
         let stream = Stream::new();
@@ -10408,7 +10409,8 @@ mod tests {
     /// tab; a pick still running stays armed.
     #[tokio::test]
     async fn a_pick_end_lost_to_an_engine_lag_still_disarms_the_tab() {
-        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        use clast_browser_engine::{Context as _, EVENT_BUFFER};
+        use clast_browser_engine_fake::FakeContext;
         // Through the wrapper the service runs, so the query is forwarded.
         let context = Arc::new(super::Ctx::Local(FakeContext::default()));
         let from = context.events().unwrap();

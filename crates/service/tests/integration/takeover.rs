@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::DynEngine;
-use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FakeEngine};
+use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
 use clast_browser_service::Service;
 use serde_json::json;

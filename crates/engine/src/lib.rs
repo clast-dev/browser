@@ -14,8 +14,6 @@ use std::time::Duration;
 
 pub mod drive_script;
 mod dyn_engine;
-#[cfg(feature = "fake")]
-pub mod fake;
 pub mod geometry;
 mod keys;
 mod page_json;

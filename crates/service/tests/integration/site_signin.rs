@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::{CookieEngine, FakeJars};
+use clast_browser_engine_fake::{CookieEngine, FakeJars};
 use clast_browser_sdk::{
     Client, CookieSameSite, ErrorCode, Event, JoinEnd, ProfileHost, SigninScope, SiteCookie,
     SiteSignin, WorkspaceOptions,

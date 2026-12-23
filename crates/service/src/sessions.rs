@@ -297,7 +297,7 @@ mod tests {
     use std::time::Duration;
 
     use clast_browser_engine::Context as _;
-    use clast_browser_engine::fake::FakeEngine;
+    use clast_browser_engine_fake::FakeEngine;
     use clast_browser_protocol::{ErrorCode, Op, Reply, SessionState, WorkspaceEngine};
 
     use crate::{Access, Grant, Service};

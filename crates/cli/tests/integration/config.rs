@@ -3,7 +3,7 @@
 //! unchanged on a bad value.
 
 use clast_browser_engine::Engine as _;
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::Client;
 use clast_browser_sdk::settings::{Setting, Source};
 use clast_browser_service::{Config, Service};

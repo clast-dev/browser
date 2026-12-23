@@ -21,6 +21,14 @@ mod processes;
 mod service_state;
 use service_state::StateDir;
 
+#[test]
+fn finds_the_daemon_directory_in_both_cargo_layouts() {
+    for exe in ["debug/deps/test", "debug/build/package/hash/out/test"] {
+        assert_eq!(build::profile_dir(Path::new(exe)), Some(Path::new("debug")));
+    }
+    assert_eq!(build::profile_dir(Path::new("other/test")), None);
+}
+
 /// Exits on its own soon after the test stops using it.
 const SETTINGS: &str = "[service]\nexit_idle_after = \"2s\"\n";
 

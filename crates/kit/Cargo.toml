@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+doctest = false
+
 # `tests/dependencies.rs` keeps windowing and native UI crates out of here.
 [dependencies]
 clast-browser-import.workspace = true

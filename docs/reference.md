@@ -44,7 +44,8 @@ commands in this reference from the repository root.
 | Crate                    | Role                                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
-| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
+| `crates/engine`          | The portable engine trait over browser contexts and capability declarations.                              |
+| `crates/engine-fake`     | In-memory engine for tests.                                                                              |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
 | `crates/engine-firefox`  | Pinned Firefox on Linux: download and SHA-256 check, WebDriver BiDi ([docs](firefox.md)).             |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |

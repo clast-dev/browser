@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::Engine;
-use clast_browser_engine::fake::{
+use clast_browser_engine_fake::{
     DrivingEngine, FakeEngine, KeyLog, LoggingEngine, OverlayGate, SlowOverlayEngine,
 };
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};

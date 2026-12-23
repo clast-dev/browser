@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::DynEngine;
-use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
+use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     AnchorLookup, Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence,

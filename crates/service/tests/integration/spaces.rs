@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{Engine, fake::FakeEngine};
+use clast_browser_engine::Engine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
