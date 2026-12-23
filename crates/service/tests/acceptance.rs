@@ -2362,6 +2362,76 @@ async fn a_headless_tab_without_a_size_is_16_to_9() {
     assert_eq!(f64::from(pixels), width * scale);
 }
 
+/// The width and height of a tab's screenshot, in pixels.
+async fn pixels(ws: &mut Client, tab: &Tab) -> (u32, u32) {
+    let png = ws.screenshot(tab).await.unwrap().png;
+    let at = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
+    (at(16), at(20))
+}
+
+/// #611: Chromium's own 800x600 reaches no headless tab nobody sized,
+/// however the tab came: the first, a later one, one the page opened, one
+/// whose size an agent set and reset, and one in a browser started anew
+/// after the engine slept.
+#[tokio::test]
+async fn every_headless_tab_nobody_sized_has_the_default_viewport() {
+    let base = fixtures().await;
+    let service = Service::launch_sized(None, |cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let mut ws = service.workspace().await;
+    let first = ws
+        .open_tab(Some(&format!("{base}/popup-click.html")))
+        .await
+        .unwrap();
+    let default = pixels(&mut ws, &first).await;
+    assert_eq!(default.0 * 9, default.1 * 16, "{default:?}");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(default, (1280, 720));
+
+    let later = ws.open_tab(None).await.unwrap();
+    assert_eq!(pixels(&mut ws, &later).await, default, "a later tab");
+
+    let page = ws.snapshot(&first).await.unwrap().content.text;
+    ws.click(&first, &ref_of(&page, "Open two")).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let popup = loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        if let Some(t) = tabs.into_iter().find(|t| t.url.ends_with("?one")) {
+            break t.tab;
+        }
+        assert!(Instant::now() < deadline, "the click's tab opens");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        pixels(&mut ws, &popup).await,
+        default,
+        "a tab the page opened"
+    );
+
+    let phone = clast_browser_sdk::Viewport::new(393, 852, 3.0);
+    ws.set_viewport(&later, Some(phone)).await.unwrap();
+    assert_eq!(pixels(&mut ws, &later).await, (1179, 2556));
+    ws.set_viewport(&later, None).await.unwrap();
+    assert_eq!(pixels(&mut ws, &later).await, default, "a reset tab");
+
+    for tab in ws.list_tabs().await.unwrap() {
+        ws.close_tab(&tab.tab).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let anew = ws.open_tab(None).await.unwrap();
+    assert_eq!(
+        pixels(&mut ws, &anew).await,
+        default,
+        "after the engine slept"
+    );
+}
+
 // #615
 
 /// Width, height and RGB pixels (row-major) of a PNG.
