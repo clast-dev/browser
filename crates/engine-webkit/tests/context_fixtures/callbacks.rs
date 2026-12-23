@@ -4,8 +4,9 @@
 //! Delivered: script messages from a content world, timers, trusted input
 //! from a fill and a key press, and so the sign-in detection. Dialog,
 //! console, network and picker callbacks arrive too, as the fixtures here
-//! that wait for them show. Not delivered: focus events and animation
-//! frames, since the page counts as hidden.
+//! that wait for them show. Not delivered: animation frames, since the page
+//! counts as hidden. Focus events arrive on macOS 26 and not on macOS 27, so
+//! no fixture here may depend on them.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,8 +62,8 @@ pub(super) fn exercise_callbacks(mtm: MainThreadMarker, runtime: &Runtime, run_l
     eval(
         run_loop,
         &view,
-        "window.seen = []; addEventListener('focus', () => seen.push('focus'), true); \
-         requestAnimationFrame(() => seen.push('frame')); setTimeout(() => seen.push('timer'), 50); \
+        "window.seen = []; requestAnimationFrame(() => seen.push('frame')); \
+         setTimeout(() => seen.push('timer'), 50); \
          document.querySelector('[type=email]').focus(); 'ok'",
     );
     let quiet = Instant::now() + Duration::from_secs(1);

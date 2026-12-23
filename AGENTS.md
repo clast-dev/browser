@@ -52,7 +52,11 @@ and runs what this host can. A changed file with Linux-only code also lists
   Open the PR and name each such check as open. Green CI on the PR's final
   head satisfies a check whose line says CI runs it (`linux`, for one).
   `macos` and `window` need a run on a Mac at that head. The PR does not
-  merge before.
+  merge before. Without a Mac, start the macOS tests workflow for `macos`:
+  `gh workflow run macos-tests.yml --ref <branch>`. Its job must pass on that
+  head. GitHub cancels it when no hosted Mac is free; rerun it then. It does
+  not cover `window` or trying the change: try macOS behaviour on a Mac, even
+  when the `manual` line says Linux is fine.
 
 New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
 (`deny.toml`).
@@ -152,13 +156,18 @@ rules. Beyond those defaults:
   only a blocker closed as completed counts as done.
 - Use the check command to decide which hosts are needed. The native
   routing category includes the Linux and Windows watch window.
-  macOS work needs a Mac: Linux CI never compiles
-  `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
-  That is every change for which the check command (see Gates) lists `macos`
-  or `window` on Linux. Label such issues `area:macos`; only a session on a
-  Mac takes them. A Linux session skips `area:macos` issues, and if its diff
-  turns out to list either, it adds the label, releases its claim and takes
-  other work.
+  macOS work needs a session on a Mac: every change for which the check
+  command (see Gates) lists `window` on Linux or asks to try it on macOS, and
+  every change to macOS behaviour Linux never runs. That includes code behind a
+  macOS `cfg` or `cfg!`, code in a shared crate that only the Mac app calls
+  (`kit`'s `address_prefix`, `suggest`, `search_engines` and `logins`), and a
+  new version of a library the Mac app draws or hosts pages with (`objc2*`,
+  `gpui*`). Label such issues `area:macos`; only a session on a Mac takes
+  them. A Linux session skips `area:macos` issues, and if its diff turns out
+  to be such a change, it adds the label, releases its claim and takes other
+  work. It keeps any other change that lists `macos`, such as a new request
+  in `crates/protocol/src/lib.rs`, and runs the macOS tests workflow: CI never
+  compiles `#[cfg(target_os = "macos")]` code, so it stays green on a break.
 - Mirror progress with `status:in-progress` and `status:in-review`, and
   remove them when the issue closes; these labels are display state, not
   ownership locks. A closed issue needs no label.
