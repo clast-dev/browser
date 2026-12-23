@@ -85,10 +85,12 @@ impl Bug {
                 match self.client.anchors().picked(&self.tab, &r#ref).await {
                     Ok(anchor) => self.anchor = Some(anchor),
                     // The page went on under the click: pick again.
-                    Err(e) if changed(&e) => self.client.pick_start(&self.tab).await?,
+                    Err(e) if changed(&e) || e.code() == Some(ErrorCode::UnknownRef) => {
+                        self.client.pick_start(&self.tab).await?;
+                    }
                     Err(e) => return Err(e.into()),
                 }
-                self.mark().await?;
+                self.redraw().await?;
             }
             Event::PickCancelled { tab } if tab == self.tab.0 => {
                 return Err("the pick was cancelled".into());
@@ -98,11 +100,19 @@ impl Bug {
             Event::LoadState {
                 tab,
                 state: LoadState::Complete,
-            } if tab == self.tab.0 => drop(self.mark().await?),
-            Event::Lagged { .. } => drop(self.mark().await?),
+            } if tab == self.tab.0 => self.redraw().await?,
+            Event::Lagged { .. } => self.redraw().await?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// [`Bug::mark`], leaving a page that keeps changing to its next load.
+    async fn redraw(&mut self) -> Result<(), Error> {
+        match self.mark().await {
+            Err(e) if changed(&e) => Ok(()),
+            done => done.map(drop),
+        }
     }
 
     /// Finds the element and puts the badge on it. Without a sure match the
