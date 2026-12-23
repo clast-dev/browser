@@ -614,6 +614,8 @@ impl Drop for Counted<'_> {
 struct WorkspaceEntry<C> {
     id: String,
     show_revealed_passwords: bool,
+    /// A private test workspace (#610): nothing in it reaches the person.
+    private_test: bool,
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
@@ -2233,7 +2235,15 @@ impl<E: Engine> Service<E> {
         };
         let mut multiplex = false;
         let grant = match hello? {
-            Some(Ok(ClientMessage::Hello { protocol, token })) => {
+            Some(Ok(
+                hello @ (ClientMessage::Hello { .. } | ClientMessage::PrivateHello { .. }),
+            )) => {
+                let private = matches!(hello, ClientMessage::PrivateHello { .. });
+                let (ClientMessage::Hello { protocol, token }
+                | ClientMessage::PrivateHello { protocol, token }) = hello
+                else {
+                    unreachable!("matched above")
+                };
                 let Some(version) = clast_browser_protocol::v4::Version::negotiate(protocol) else {
                     return reject(
                         &mut write,
@@ -2246,12 +2256,22 @@ impl<E: Engine> Service<E> {
                     .await;
                 };
                 multiplex = version == clast_browser_protocol::v4::Version::V4;
-                match self.grants.read().await.get(&digest(&token)).cloned() {
+                let grant = match self.grants.read().await.get(&digest(&token)).cloned() {
                     Some(g) => g,
                     None => {
                         return reject(&mut write, ErrorCode::Unauthorized, "invalid token").await;
                     }
+                };
+                // Refused before the connection counts or holds anything (#610).
+                let agent_of_private = matches!(
+                    &grant,
+                    Grant::Workspace(w, Access::Agent | Access::Resumed) if w.private_test
+                );
+                if private && !agent_of_private {
+                    let why = "this token is not an agent token of a private test workspace";
+                    return reject(&mut write, ErrorCode::Forbidden, why).await;
                 }
+                grant
             }
             Some(Ok(ClientMessage::Pair { protocol })) => {
                 if !(PROTOCOL_MIN..=PROTOCOL_VERSION).contains(&protocol) {
@@ -2626,6 +2646,7 @@ impl<E: Engine> Service<E> {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
+                    | ClientMessage::PrivateHello { .. }
                     | ClientMessage::HostHello { .. }
                     | ClientMessage::Pair { .. }
                     | ClientMessage::Status
@@ -3160,11 +3181,32 @@ impl<E: Engine> Service<E> {
                     provenance,
                     session_key,
                     show_revealed_passwords.unwrap_or_default(),
+                    false,
+                );
+                return (created.await, None);
+            }
+            (
+                Grant::Owner,
+                Op::CreatePrivateWorkspace {
+                    engine,
+                    session_key,
+                },
+            ) => {
+                let created = self.create_keyed_workspace(
+                    engine,
+                    Some(Provenance::McpAuto),
+                    session_key,
+                    false,
+                    true,
                 );
                 return (created.await, None);
             }
             (Grant::Owner, Op::ResumeSession { session_key }) => {
-                let resumed = resume(&mut *self.grants.write().await, &digest(&session_key));
+                let resumed = resume(
+                    &mut *self.grants.write().await,
+                    &digest(&session_key),
+                    false,
+                );
                 let unknown = || err(ErrorCode::UnknownSession, "no session has that key");
                 let Some((reply, startup)) = resumed else {
                     return (Err(unknown()), None);
@@ -3391,7 +3433,10 @@ impl<E: Engine> Service<E> {
                 let denied = forbidden("only the owner token names a session's grants");
                 return (Err(denied), None);
             }
-            (Grant::Workspace(..), Op::CreateWorkspace { .. }) => {
+            (
+                Grant::Workspace(..),
+                Op::CreateWorkspace { .. } | Op::CreatePrivateWorkspace { .. },
+            ) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
             }
@@ -3528,6 +3573,27 @@ impl<E: Engine> Service<E> {
         }
         if host_only && *access != Access::Host {
             let denied = forbidden("only the workspace's host token may do this");
+            return (Err(denied), None);
+        }
+        if ws.private_test
+            && matches!(
+                op,
+                Op::RequestSiteSignin { .. } | Op::FillLogin { .. } | Op::RequestHuman { .. }
+            )
+        {
+            let denied = forbidden(
+                "a private test workspace never takes the person's sign-in or asks for the person; sign in with a test account in the page",
+            );
+            return (Err(denied), None);
+        }
+        // Nobody joins it and none of its tabs is shared (#610).
+        if ws.private_test
+            && matches!(
+                op,
+                Op::SetJoinable { .. } | Op::AnswerJoin { .. } | Op::ShareTab { .. }
+            )
+        {
+            let denied = forbidden("a private test workspace takes no joins and shares no tabs");
             return (Err(denied), None);
         }
         if matches!(op, Op::RequestSiteSignin { .. })
@@ -4159,6 +4225,7 @@ impl<E: Engine> Service<E> {
         };
         match op {
             Op::CreateWorkspace { .. }
+            | Op::CreatePrivateWorkspace { .. }
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
@@ -6052,7 +6119,7 @@ impl<E: Engine> Service<E> {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
-        self.create_keyed_workspace(engine, provenance, None, false)
+        self.create_keyed_workspace(engine, provenance, None, false, false)
             .await
     }
 
@@ -6062,9 +6129,16 @@ impl<E: Engine> Service<E> {
         provenance: Option<Provenance>,
         session_key: Option<String>,
         show_revealed_passwords: bool,
+        private_test: bool,
     ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
-        let key = session_key.as_deref().map(digest);
+        if private_test && engine == Some(WorkspaceEngine::Hosted) {
+            let refused = "a private test workspace is the service's own, never hosted by an app";
+            return Err(err(ErrorCode::BadRequest, refused));
+        }
+        let key = session_key
+            .as_deref()
+            .map(|key| private_key(key, private_test.then_some(engine)));
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session.
         let mut keyed = None;
@@ -6075,7 +6149,7 @@ impl<E: Engine> Service<E> {
                 return Err(err(ErrorCode::BadRequest, refused));
             }
             let mut grants = self.grants.write().await;
-            if let Some((reply, startup)) = resume(&mut grants, key) {
+            if let Some((reply, startup)) = resume(&mut grants, key, private_test) {
                 drop(grants);
                 started(startup).await?;
                 return Ok(reply);
@@ -6149,6 +6223,7 @@ impl<E: Engine> Service<E> {
         let entry = Arc::new(WorkspaceEntry {
             hosted,
             show_revealed_passwords,
+            private_test,
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             startup: tokio::sync::watch::channel(match engine {
@@ -6307,6 +6382,7 @@ impl<E: Engine> Service<E> {
         WorkspaceEntry {
             id,
             show_revealed_passwords: false,
+            private_test: false,
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
@@ -6588,6 +6664,7 @@ impl<E: Engine> Service<E> {
                     mode: Some(browser.mode),
                     open_tabs: tabs.open().to_vec(),
                     space: w.space.clone(),
+                    private_test: w.private_test,
                 }
             })
             .collect();
@@ -9546,6 +9623,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SelectTab { tab } => Some(tab),
         Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -9659,6 +9737,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteImage { .. }
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -9754,6 +9833,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Receipt { .. } => return None,
         Op::RequestSiteSignin { .. } => Capability::SiteCookies,
         Op::CreateWorkspace { .. }
+        | Op::CreatePrivateWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -9971,6 +10051,19 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// A session key's digest. A private test workspace's keys live apart
+/// (#610), one for each engine asked for: its key never resumes a person's
+/// or another agent's session, or one on another engine, and
+/// [`Op::ResumeSession`] never reaches it.
+fn private_key(key: &str, private: Option<Option<WorkspaceEngine>>) -> [u8; 32] {
+    match private {
+        Some(engine) => {
+            Sha256::digest(format!("private-test\0{engine:?}\0{key}").as_bytes()).into()
+        }
+        None => digest(key),
+    }
+}
+
 /// The active or settled workspace made for session key digest `key`, with
 /// one more agent token (#926); `None` when there is none. Earlier tokens
 /// keep working, so a process of the same harness session that is still
@@ -9978,11 +10071,15 @@ fn digest(token: &str) -> [u8; 32] {
 fn resume<W>(
     grants: &mut HashMap<[u8; 32], Grant<W>>,
     key: &[u8; 32],
+    private_test: bool,
 ) -> Option<(Reply, tokio::sync::watch::Receiver<Startup>)> {
-    // A workspace that failed to start is not resumable.
-    let entry = workspaces(grants)
-        .into_iter()
-        .find(|w| w.session.resumable(key) && !matches!(*w.startup.borrow(), Some(Err(_))))?;
+    // A workspace that failed to start is not resumable, and a private test
+    // workspace resumes only as one (#610).
+    let entry = workspaces(grants).into_iter().find(|w| {
+        w.session.resumable(key)
+            && w.private_test == private_test
+            && !matches!(*w.startup.borrow(), Some(Err(_)))
+    })?;
     let startup = entry.startup.subscribe();
     let token = random_hex();
     let workspace = entry.id.clone();

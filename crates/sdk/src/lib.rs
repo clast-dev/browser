@@ -76,7 +76,8 @@ pub use clast_browser_protocol::{
     SiteBrief,
 };
 pub use endpoint::{
-    Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
+    Endpoint, HostedTokens, parse_workspace_engine, session_key, unattended_engine,
+    unattended_from_env, workspace_engine_from_env,
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
@@ -342,6 +343,7 @@ pub struct WorkspaceOptions {
     engine: Option<WorkspaceEngine>,
     auto_cleanup: bool,
     show_revealed_passwords: bool,
+    private_test: bool,
 }
 
 impl WorkspaceOptions {
@@ -366,7 +368,22 @@ impl WorkspaceOptions {
         self
     }
 
+    /// A private test workspace (#610): its agents never reach the person,
+    /// and a session key resumes only another private test workspace.
+    pub fn private_test(mut self) -> Self {
+        self.private_test = true;
+        self
+    }
+
+    /// A private test workspace is always `mcp_auto`; it never shows
+    /// revealed passwords.
     fn into_op(self, session_key: Option<&str>) -> Op {
+        if self.private_test {
+            return Op::CreatePrivateWorkspace {
+                engine: self.engine,
+                session_key: session_key.map(str::to_owned),
+            };
+        }
         Op::CreateWorkspace {
             engine: self.engine,
             provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
@@ -647,6 +664,37 @@ impl Client {
             Ok(()) => Ok(client),
             Err(_) => Self::connect(socket, token).await,
         }
+    }
+
+    /// [`Client::connect_reporting`] for an unattended client (#610): the
+    /// service welcomes it only with an agent token of a private test
+    /// workspace, and refuses any other before the connection counts.
+    pub async fn connect_private(
+        socket: impl AsRef<Path>,
+        token: &str,
+        context: AgentContext,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let mut client = Self::hello_private(socket, token).await?;
+        match client.report_context(context).await {
+            Ok(()) => Ok(client),
+            Err(_) => Self::hello_private(socket, token).await,
+        }
+    }
+
+    /// [`Client::connect_private`] without reporting who is connecting.
+    pub async fn hello_private(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
+        let hello = ClientMessage::PrivateHello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        Self::open(socket, hello).await.map_err(|e| match e.code() {
+            Some(ErrorCode::Forbidden) => Error::Rejected(ErrorBody {
+                code: ErrorCode::Forbidden,
+                message: "CLAST_BROWSER_TOKEN does not name a private test workspace, so an unattended client will not use it; unset it, or set it from `clast-browser workspace --unattended`".into(),
+            }),
+            _ => private_refusal(e),
+        })
     }
 
     /// A connection with no token that may only list joinable workspaces
@@ -1924,6 +1972,29 @@ fn unexpected(reply: Reply) -> Error {
     Error::Protocol(format!("unexpected reply {reply:?}"))
 }
 
+/// A service from before #610 does not know a private hello or a private
+/// workspace and answers `bad_request`: it cannot run unattended work.
+pub(crate) fn private_refusal(e: Error) -> Error {
+    let unknown = match &e {
+        Error::Rejected(b) | Error::Service(b) => {
+            // A request an older service cannot parse it answers with
+            // exactly "unknown or malformed operation".
+            b.code == ErrorCode::BadRequest
+                && (b.message.contains("private_hello")
+                    || b.message.contains("create_private_workspace")
+                    || b.message == "unknown or malformed operation")
+        }
+        _ => false,
+    };
+    if unknown {
+        Error::Protocol(format!(
+            "the running service cannot make or admit private test workspaces ({e}); restart it with this build (clast-browser sessions list shows what keeps it running)"
+        ))
+    } else {
+        e
+    }
+}
+
 /// A notice as one line for an agent or a person: what happened and what
 /// state was lost. The MCP adapter and the CLI both print it.
 pub fn describe_notice(notice: &Notice) -> String {
@@ -2359,6 +2430,41 @@ pub fn site_signin_error(e: Error) -> Error {
 mod tests {
     use super::*;
 
+    /// #610: what a service from before private workspaces answers becomes
+    /// a restart hint; a current service's own refusals pass through.
+    #[test]
+    fn an_older_services_refusal_of_private_work_says_to_restart_it() {
+        let body = |code, message: &str| ErrorBody {
+            code,
+            message: message.into(),
+        };
+        let legacy = [
+            Error::Service(body(
+                ErrorCode::BadRequest,
+                "unknown or malformed operation",
+            )),
+            Error::Rejected(body(
+                ErrorCode::BadRequest,
+                "unknown variant `private_hello`, expected one of `hello`, `pair`",
+            )),
+        ];
+        for e in legacy {
+            let mapped = private_refusal(e).to_string();
+            assert!(mapped.contains("restart it with this build"), "{mapped}");
+        }
+        let current = [
+            body(
+                ErrorCode::BadRequest,
+                "a private test workspace is the service's own, never hosted by an app",
+            ),
+            body(ErrorCode::Unsupported, "WebKit workspaces require macOS"),
+        ];
+        for b in current {
+            let mapped = private_refusal(Error::Service(b.clone()));
+            assert_eq!(mapped.code(), Some(b.code));
+        }
+    }
+
     #[test]
     fn workspace_options_preserve_create_workspace_requests() {
         let default = WorkspaceOptions::default();
@@ -2414,6 +2520,13 @@ mod tests {
                 firefox,
                 Some("key"),
                 r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Chromium)
+                    .private_test()
+                    .auto_cleanup(),
+                Some("key"),
+                r#"{"op":"create_private_workspace","engine":"chromium","session_key":"key"}"#,
             ),
         ];
         for (options, session_key, expected) in cases {

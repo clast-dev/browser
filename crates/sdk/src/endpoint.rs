@@ -39,6 +39,48 @@ pub fn parse_workspace_engine(
     }
 }
 
+/// The engine an unattended client names for its private test workspace
+/// (#610): `flag`, else `CLAST_BROWSER_ENGINE`. `None`, also for `auto`,
+/// means headless Chromium ([`Endpoint::unattended_token`]), never the
+/// service's saved engine or a hosted one.
+pub fn unattended_engine(
+    flag: Option<&str>,
+    env: Option<&str>,
+) -> std::result::Result<Option<WorkspaceEngine>, String> {
+    let named = flag
+        .or(env.filter(|v| !v.is_empty()))
+        .filter(|v| *v != "auto");
+    parse_workspace_engine(named)
+}
+
+/// Whether `CLAST_BROWSER_UNATTENDED` asks for an unattended client
+/// (#610): set, and neither empty nor `0`.
+pub fn unattended_from_env() -> bool {
+    std::env::var_os("CLAST_BROWSER_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The private test workspace `client` reaches runs `engine`, when its
+/// replies say which engine it runs. Its own token is enough: a tab list
+/// answers without starting a browser.
+#[cfg(feature = "browser")]
+async fn check_engine(client: &mut Client, engine: WorkspaceEngine) -> Result<()> {
+    client.list_tabs().await?;
+    let wanted = format!("{engine:?}").to_ascii_lowercase();
+    let runs = client
+        .last_identity()
+        .and_then(|i| i.engine.as_deref())
+        .map(str::to_ascii_lowercase);
+    match runs {
+        Some(runs) if runs != wanted => Err(Error::Service(crate::ErrorBody {
+            code: crate::ErrorCode::BadRequest,
+            message: format!(
+                "CLAST_BROWSER_TOKEN names a private test workspace on {runs}, not {wanted}; drop the engine choice or make a new one with `clast-browser workspace --unattended --engine {wanted}`"
+            ),
+        })),
+        _ => Ok(()),
+    }
+}
+
 /// Resolves an engine flag and the calling process's environment. With
 /// neither set, the service looks up the saved default at workspace creation.
 pub fn workspace_engine_from_env(
@@ -290,7 +332,44 @@ impl Endpoint {
         Ok(grant.map(|g| g.token))
     }
 
-    /// The token an app acting for the person uses: the configured host
+    /// The token of a private test workspace for an unattended client
+    /// (#610). It never joins a window, resumes a session made without
+    /// `private_test` or waits for anyone: a configured token must name a
+    /// private test workspace, else the call fails at once. Without one it
+    /// makes (or, with `session_key`, resumes) a private test workspace on
+    /// `engine`, which ends on its own once no agent has used it for
+    /// `sessions.keep_settled`.
+    #[cfg(feature = "browser")]
+    pub async fn unattended_token(
+        &self,
+        session_key: Option<&str>,
+        engine: Option<WorkspaceEngine>,
+    ) -> Result<String> {
+        if let Some(token) = &self.token {
+            // Refused by the service unless it is an agent token of a
+            // private test workspace, before the connection counts.
+            let mut client = Client::hello_private(&self.socket, token).await?;
+            if let Some(engine) = engine {
+                check_engine(&mut client, engine).await?;
+            }
+            return Ok(token.clone());
+        }
+        let options = WorkspaceOptions::new(engine.unwrap_or(WorkspaceEngine::Chromium))
+            .private_test()
+            .auto_cleanup();
+        let mut owner = self.owner().await?;
+        // A service from before #610 refuses the operation outright.
+        let made = match session_key {
+            Some(key) => owner
+                .create_keyed_workspace(key, options)
+                .await
+                .map(|g| g.token),
+            None => owner.create_workspace_on(options).await.map(|g| g.token),
+        };
+        made.map_err(crate::private_refusal)
+    }
+
+    /// The private test workspace `workspace` runs `eng configured host
     /// token, else the configured workspace token, else a new Chromium
     /// workspace's host token (which alone may take tabs over).
     pub async fn person_token(&self) -> Result<String> {

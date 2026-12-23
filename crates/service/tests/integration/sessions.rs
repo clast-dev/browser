@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{
-    BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
-    WorkspaceOptions,
+    BrowserMode, Client, ErrorCode, HumanReason, Provenance, SessionInfo, SessionState,
+    WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -571,4 +571,143 @@ async fn a_settled_mcp_auto_session_reports_when_it_ends() {
     let explicit = env.session(&explicit.workspace).await.unwrap();
     assert_eq!(explicit.state, SessionState::Settled);
     assert_eq!(explicit.ends_ms, None);
+}
+
+/// #610: a private test workspace's key never reaches another session, its
+/// agents never reach the person, and it is never hosted.
+#[tokio::test]
+async fn a_private_test_workspace_stays_apart_and_never_asks_for_the_person() {
+    let mut env = start().await;
+    let private = || WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test();
+    let personal = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
+    let made = env
+        .owner
+        .create_keyed_workspace("key-a", private())
+        .await
+        .unwrap();
+    assert_ne!(
+        made.workspace, personal.workspace,
+        "a matching key of a session made without private_test is not resumed"
+    );
+    let again = env
+        .owner
+        .create_keyed_workspace("key-a", private())
+        .await
+        .unwrap();
+    assert_eq!(
+        again.workspace, made.workspace,
+        "it resumes as a private one"
+    );
+    let resumed = env.owner.resume_session("key-a").await.unwrap().unwrap();
+    assert_eq!(
+        resumed.workspace, personal.workspace,
+        "the plain key keeps its own session"
+    );
+    assert!(env.session(&made.workspace).await.unwrap().private_test);
+    assert!(!env.session(&personal.workspace).await.unwrap().private_test);
+
+    let mut agent = Client::connect(&env.socket, &made.token).await.unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    let human = agent.request_human(&tab, HumanReason::Login, None).await;
+    assert_eq!(code(human), ErrorCode::Forbidden);
+    let signin = agent
+        .signin()
+        .request_site_signin("example.com", None)
+        .await;
+    assert_eq!(code(signin), ErrorCode::Forbidden);
+    let fill = agent.signin().fill_login(&tab, "e1").await;
+    assert_eq!(code(fill), ErrorCode::Forbidden);
+    assert!(
+        env.session(&made.workspace)
+            .await
+            .unwrap()
+            .human_requests
+            .is_empty()
+    );
+
+    let hosted = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted).private_test())
+        .await;
+    assert_eq!(code(hosted), ErrorCode::BadRequest);
+
+    // Its host token cannot open it to joins or share its tabs.
+    let unkeyed = env.owner.create_workspace_on(private()).await.unwrap();
+    let mut host = Client::connect(&env.socket, &unkeyed.host_token)
+        .await
+        .unwrap();
+    let opened = host.open_tab(None).await.unwrap();
+    let joinable = host.browser().set_joinable(Some("Test")).await;
+    assert_eq!(code(joinable), ErrorCode::Forbidden);
+    let shared = host.browser().share_tab(&opened).await;
+    assert_eq!(code(shared), ErrorCode::Forbidden);
+}
+
+/// #610: a private hello admits only an agent token of a private test
+/// workspace, and refuses any other before it counts or revives a session.
+#[tokio::test]
+async fn a_private_hello_admits_only_a_private_agent_and_revives_nothing() {
+    let mut env = start().await;
+    let personal = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::default())
+        .await
+        .unwrap();
+    drop(env.agent(&personal).await);
+    env.agents(&personal.workspace, 0).await;
+    env.service
+        .settle_once(Duration::ZERO, Duration::from_secs(3600))
+        .await;
+    let settled = env.session(&personal.workspace).await.unwrap();
+    assert_eq!(settled.state, SessionState::Settled);
+    let refused = Client::hello_private(&env.socket, &personal.token).await;
+    assert_eq!(code(refused.map(|_| ())), ErrorCode::Forbidden);
+    let after = env.session(&personal.workspace).await.unwrap();
+    assert_eq!(after.state, SessionState::Settled, "nothing revived it");
+    assert_eq!(after.agents, 0);
+    assert_eq!(after.last_call_ms, settled.last_call_ms);
+
+    let private = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test())
+        .await
+        .unwrap();
+    let host = Client::hello_private(&env.socket, &private.host_token).await;
+    assert_eq!(code(host.map(|_| ())), ErrorCode::Forbidden);
+    let mut agent = Client::hello_private(&env.socket, &private.token)
+        .await
+        .unwrap();
+    assert!(agent.list_tabs().await.unwrap().is_empty());
+}
+
+/// #610: the same harness key names one private test workspace per engine,
+/// so a request for another engine never gets this one back.
+#[tokio::test]
+async fn a_private_key_resumes_only_on_the_engine_it_asked_for() {
+    let mut env = start().await;
+    let on = |engine| WorkspaceOptions::new(engine).private_test();
+    let chromium = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let webkit = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Webkit))
+        .await;
+    assert_eq!(
+        code(webkit),
+        ErrorCode::Unsupported,
+        "it asks for WebKit, which this service has not"
+    );
+    let again = env
+        .owner
+        .create_keyed_workspace("key-a", on(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    assert_eq!(again.workspace, chromium.workspace);
 }

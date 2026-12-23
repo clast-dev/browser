@@ -12,6 +12,8 @@ const CORE: &[&str] = &[
     "connect",
     "connect_negotiated",
     "connect_reporting",
+    "connect_private",
+    "hello_private",
     "pair",
     "peer_pid",
     "multiplex",

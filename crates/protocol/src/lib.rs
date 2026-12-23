@@ -197,6 +197,15 @@ pub enum ClientMessage {
         protocol: u32,
         token: String,
     },
+    /// [`ClientMessage::Hello`] for an unattended client (#610): the service
+    /// welcomes it only with an agent token of a private test workspace
+    /// ([`Op::CreatePrivateWorkspace`]) and otherwise refuses it before the
+    /// connection counts, revives a session or holds a sign-in. A service
+    /// from before it refuses it too.
+    PrivateHello {
+        protocol: u32,
+        token: String,
+    },
     /// `action` is the caller's id for a change (#819): with it, the
     /// service keeps a [`Receipt`] of what became of the call, which
     /// [`Op::Receipt`] looks up from any connection of the workspace even
@@ -1587,6 +1596,22 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_revealed_passwords: Option<bool>,
     },
+    /// Owner only: a private test workspace for an unattended client
+    /// (#610), answered like [`Op::CreateWorkspace`] (`mcp_auto`, so it ends
+    /// once settled for a while). Never hosted; its agents can never ask for
+    /// the person ([`Op::RequestHuman`]), a site sign-in
+    /// ([`Op::RequestSiteSignin`]) or a saved login ([`Op::FillLogin`]),
+    /// and its host token cannot make it joinable or share a tab. Its
+    /// `session_key` names only private test workspaces on the same
+    /// `engine`, so it never resumes another session. A separate operation,
+    /// so a service from before it refuses it instead of making an
+    /// ordinary workspace.
+    CreatePrivateWorkspace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<WorkspaceEngine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<String>,
+    },
     /// Owner only: the active or settled workspace made with `session_key`,
     /// with one more agent token; earlier ones keep working (#926). An unknown,
     /// ending or closed one is `unknown_session`.
@@ -2891,6 +2916,9 @@ pub struct SessionInfo {
     /// removes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Made by [`Op::CreatePrivateWorkspace`] (#610).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_test: bool,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -6222,6 +6250,23 @@ mod tests {
             r#"{"op":"create_workspace","engine":"chromium","show_revealed_passwords":true}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), test_workspace);
+        let private = Op::CreatePrivateWorkspace {
+            engine: Some(WorkspaceEngine::Chromium),
+            session_key: Some("k".into()),
+        };
+        let line = serde_json::to_string(&private).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"create_private_workspace","engine":"chromium","session_key":"k"}"#
+        );
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), private);
+        let hello = ClientMessage::PrivateHello {
+            protocol: PROTOCOL_VERSION,
+            token: "t".into(),
+        };
+        let line = serde_json::to_string(&hello).unwrap();
+        assert_eq!(line, r#"{"type":"private_hello","protocol":3,"token":"t"}"#);
+        assert_eq!(serde_json::from_str::<ClientMessage>(&line).unwrap(), hello);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
@@ -6791,6 +6836,7 @@ mod tests {
             mode: None,
             open_tabs: Vec::new(),
             space: None,
+            private_test: false,
         };
         let reply = Reply::Sessions {
             sessions: vec![info.clone()],
@@ -6810,6 +6856,14 @@ mod tests {
             serde_json::json!(["t1", "t3"])
         );
         assert_eq!(serde_json::to_value(&headless).unwrap()["mode"], "headless");
+        let private = SessionInfo {
+            private_test: true,
+            ..headless
+        };
+        assert_eq!(
+            serde_json::to_value(&private).unwrap()["private_test"],
+            true
+        );
     }
 
     /// `request_human` sends only what it sets; a resolve needs no reason.
