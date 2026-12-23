@@ -117,6 +117,9 @@ pub enum Capability {
     /// Copy a site's cookies into a context and delete them again
     /// (`Context::copy_cookies`, `Context::delete_cookies`).
     SiteCookies,
+    /// Answer, stop or change a tab's requests by rules
+    /// (`Context::change_request_rules`).
+    RequestRules,
     /// A capability this version of the protocol does not recognize.
     #[serde(other)]
     Unknown,
@@ -170,6 +173,7 @@ impl Capability {
             Capability::Stats => "stats",
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",
+            Capability::RequestRules => "request_rules",
             Capability::Unknown => "unknown",
         }
     }

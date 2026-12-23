@@ -7,7 +7,7 @@
 use clast_browser_engine::{self as engine, TrafficPoint};
 use clast_browser_protocol::{
     FormField, FormFile, NamedValue, NetworkLog, NetworkMessage, NetworkMessages, NetworkRequest,
-    Reply, RequestBody, RequestDetails, RequestStep, RequestTiming, ScriptPosition,
+    Reply, RequestBody, RequestDetails, RequestRule, RequestStep, RequestTiming, ScriptPosition,
 };
 
 use crate::{redact, secrets};
@@ -108,6 +108,18 @@ pub(crate) fn messages(
         cursor: cursor(m.now),
         missed_events: m.missed_events,
     }
+}
+
+/// The rule with its URL as the browser sends it, or why it is refused. A
+/// `*` in the host leaves nothing to look up.
+pub(crate) fn sent_form(rule: RequestRule) -> Result<RequestRule, String> {
+    let mut rule = rule.checked()?;
+    let host = rule.url.split('/').nth(2).unwrap_or_default();
+    if !rule.url.starts_with('*') && !host.contains('*') {
+        let url = url::Url::parse(&rule.url).map_err(|e| format!("url: {e}"))?;
+        rule.url = url.into();
+    }
+    Ok(rule)
 }
 
 fn position(s: engine::ScriptPosition) -> ScriptPosition {
@@ -384,6 +396,13 @@ fn finish(reply: &mut Reply, asked: &Asked) {
                 log.requests.retain(|r| r.url.contains(text));
             }
         }
+        // A rule's URL can name a credential in its query.
+        Reply::RequestRules(rules) => {
+            rules
+                .rules
+                .iter_mut()
+                .for_each(|r| redact::text(&mut r.url));
+        }
         Reply::NetworkMessages(m) => {
             each_message(m, &mut redact::text);
             m.origin = crate::origin(&m.url);
@@ -658,6 +677,32 @@ mod tests {
     fn fields(step: &RequestStep) -> Vec<(&str, &str)> {
         let fields = step.body.as_ref().unwrap().fields.as_ref().unwrap();
         fields.iter().map(|f| (&*f.name, &*f.value)).collect()
+    }
+
+    #[test]
+    fn a_rules_url_is_matched_as_the_browser_sends_it() {
+        let sent = |url: &str| {
+            let rule = serde_json::json!({ "url": url, "action": "block" });
+            sent_form(serde_json::from_value(rule).unwrap()).map(|r| r.url)
+        };
+        for (given, kept) in [
+            ("http://127.1:80", "http://127.0.0.1/"),
+            (
+                "https://Shop.Example:443/A?b=*",
+                "https://shop.example/A?b=*",
+            ),
+            ("http://a.3m/a/../b*", "http://a.3m/b*"),
+            ("http://[0:0::1]:3000/", "http://[::1]:3000/"),
+            ("http://a.example/{id}", "http://a.example/%7Bid%7D"),
+            ("http://a.example*", "http://a.example*"),
+            ("http://localhost:*/x", "http://localhost:*/x"),
+            ("*/a/../b", "*/a/../b"),
+        ] {
+            assert_eq!(sent(given).as_deref(), Ok(kept));
+        }
+        for bad in ["http://a:99999/", "http://a:x/", "http://1.2.3.999/"] {
+            assert!(sent(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

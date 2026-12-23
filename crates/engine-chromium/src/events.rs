@@ -8,6 +8,7 @@
 
 use clast_browser_engine::{LoadState, TabEvent, TabEventKind, TabId};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -53,7 +54,7 @@ pub async fn watch(
     mut events: broadcast::Receiver<Event>,
     session: String,
     target: String,
-    (tab, open): (TabId, Arc<Mutex<bool>>),
+    (tab, open, leaving): (TabId, Arc<Mutex<bool>>, Arc<AtomicBool>),
     out: broadcast::Sender<TabEvent>,
     gate: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
@@ -80,6 +81,9 @@ pub async fn watch(
         let open = open.lock().unwrap_or_else(|e| e.into_inner());
         if !*open {
             return false;
+        }
+        if leaving.load(Ordering::Relaxed) {
+            continue;
         }
         for kind in kinds {
             let _ = out.send(TabEvent {
