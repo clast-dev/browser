@@ -6,6 +6,7 @@ use clast_browser_engine_webkit::{HiddenThrottling, StoreId, WebKitEngine, hidde
 use super::{fixture_url, parity, ref_of};
 
 pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
+    viewport_is_scoped_to_one_tab(engine).await;
     a_tab_gets_every_throttling_switch(engine).await;
     back_forward_and_reload_move_through_the_tabs_history(engine).await;
     fragment_history_preserves_the_document(engine).await;
@@ -14,6 +15,40 @@ pub(super) async fn exercise_tabs(engine: &WebKitEngine) {
     a_blank_link_opens_a_listed_tab_that_names_its_opener(engine).await;
     a_page_opens_one_tab_per_click_and_none_on_load(engine).await;
     a_popup_that_loads_nothing_is_announced(engine).await;
+}
+
+async fn viewport_is_scoped_to_one_tab(engine: &WebKitEngine) {
+    use clast_browser_engine::{Area, Capability, TabId, Viewport};
+
+    async fn dimensions(context: &impl Context, tab: &TabId) -> (u32, u32) {
+        let shot = context.screenshot(tab, &Area::Viewport).await.unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(shot.png));
+        decoder.read_info().unwrap().info().size()
+    }
+
+    let context = engine.create_context().await.unwrap();
+    let page = Some("data:text/html,<h1>Viewport</h1>");
+    let tab = context.open_tab(page).await.unwrap();
+    let other = context.open_tab(page).await.unwrap();
+    let automatic = dimensions(&context, &tab).await;
+    let size = Viewport::new(393, 852, 3.0);
+    context.set_viewport(&tab, Some(size)).await.unwrap();
+    assert!(engine.capabilities().contains(&Capability::SetViewport));
+    assert_eq!(dimensions(&context, &tab).await, (1179, 2556));
+    let report = "data:text/html,<script>document.write(\
+                  [innerWidth,innerHeight,devicePixelRatio].join('x'))</script>";
+    context.navigate(&tab, report).await.unwrap();
+    let snapshot = context.snapshot(&tab).await.unwrap();
+    assert!(snapshot.text.contains("393x852x3"), "{}", snapshot.text);
+    assert_eq!(dimensions(&context, &other).await, automatic);
+    context
+        .set_viewport(&tab, Some(Viewport::new(640, 480, 1.0)))
+        .await
+        .unwrap();
+    assert_eq!(dimensions(&context, &tab).await, (640, 480));
+    context.set_viewport(&tab, None).await.unwrap();
+    assert_eq!(dimensions(&context, &tab).await, automatic);
+    println!("viewport_is_scoped_to_one_tab passed");
 }
 
 /// #534: a popup whose `javascript:` URL loads no document still sends one

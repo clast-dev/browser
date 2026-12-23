@@ -15,7 +15,7 @@ use clast_browser_engine::{
     BodyContent, Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey,
     InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
     NetworkRequest as Request, Refusal, RequestDetails, SameSite, TabEvent, TabEventKind, TabId,
-    TabInfo, TrafficPoint,
+    TabInfo, TrafficPoint, Viewport,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -133,6 +133,8 @@ struct Delivery {
 #[derive(Clone)]
 struct HostedTab {
     page: Option<TabId>,
+    /// An explicit size belongs to the service tab across native view sleep.
+    viewport: Option<Viewport>,
     still: Option<Arc<[u8]>>,
     /// What the tab logged in views that went to sleep.
     logged: Arc<[ConsoleMessage]>,
@@ -824,6 +826,11 @@ impl HostedViews {
                         revision = self.tab(&call.tab).unwrap().info.revision;
                         let _ = self.events.send(ViewEvent::Ready(Tab(call.tab.clone())));
                     }
+                    if let HostOp::SetViewport { viewport } = call.call
+                        && let Some(tab) = self.tabs.lock().unwrap().get_mut(&call.tab)
+                    {
+                        tab.viewport = viewport;
+                    }
                 } else {
                     self.tabs.lock().unwrap().remove(&call.tab);
                     self.dialogs.lock().unwrap().remove(&call.tab);
@@ -977,6 +984,7 @@ impl HostedViews {
             } = update;
             let tab = HostedTab {
                 page: Some(page.clone()),
+                viewport: None,
                 still: None,
                 logged: Arc::default(),
                 passwords: Arc::default(),
@@ -1057,6 +1065,13 @@ impl HostedViews {
             awake.logged = tab.logged.clone();
             awake.passwords = tab.passwords.clone();
             if let Some(page) = &awake.page {
+                if let Some(viewport) = tab.viewport {
+                    if let Err(error) = ctx.set_viewport(page, Some(viewport)).await {
+                        let _ = ctx.close_tab(page).await;
+                        return Err(error);
+                    }
+                    awake.viewport = Some(viewport);
+                }
                 let earlier = Passwords::clone(&tab.passwords);
                 ctx.restore_passwords(page, earlier).await?;
             }
@@ -1450,8 +1465,9 @@ impl HostedViews {
             HostOp::Drive { .. } | HostOp::Viewport => {
                 return Err(EngineError::Unsupported(Capability::Drive));
             }
-            HostOp::SetViewport { .. } => {
-                return Err(EngineError::Unsupported(Capability::SetViewport));
+            HostOp::SetViewport { viewport } => {
+                ctx.set_viewport(page, *viewport).await?;
+                HostResult::Done
             }
             HostOp::OpenTab { .. }
             | HostOp::CloseTab
@@ -1536,6 +1552,7 @@ impl HostedViews {
         info.revision += base;
         Ok(HostedTab {
             page: Some(page),
+            viewport: None,
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),
@@ -2124,6 +2141,7 @@ mod tests {
     fn hosted(page: Option<&str>, id: u64, phase: LoadPhase) -> HostedTab {
         HostedTab {
             page: page.map(|page| TabId(page.into())),
+            viewport: None,
             still: None,
             logged: Arc::default(),
             passwords: Arc::default(),

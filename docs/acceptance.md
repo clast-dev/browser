@@ -16,6 +16,12 @@ Use the native window size and a resized window. Check a long title, slow
 image loading and missing captures. Review visible changes on a Mac before
 merging, including changes from dependency updates.
 
+## Tab viewport
+
+| Journey | Start | Success signal | Test | Native check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Size one WebKit tab | Open two tabs in one workspace | At 393 × 852 and scale 3, the first tab captures 1179 × 2556 pixels. The other tab keeps its size. Reset restores automatic sizing. | `context_fixtures`, `embedded_view`, `only_a_host_declaring_set_viewport_receives_sizes_and_resets` | Check `workspace_capabilities`, set the first viewport through the SDK, resize the window, then reset. Check both PNG sizes and the page's `devicePixelRatio`. A host omitting `set_viewport` returns `unsupported`. | `crates/engine-webkit/`, `crates/engine-hosted/`, `crates/view/`, `crates/service/`, `crates/protocol/` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |

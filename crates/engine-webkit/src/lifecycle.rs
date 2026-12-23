@@ -9,11 +9,14 @@ use block2::RcBlock;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
     Capability, Dialog, EVENT_BUFFER, EngineError, Result, StartCheck, TabEvent, TabId, TabInfo,
+    Viewport,
 };
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{NSDragOperation, NSEvent, NSImage, NSPasteboard, NSView, NSWindow};
 use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{
@@ -78,9 +81,21 @@ define_class!(
     #[unsafe(super(WKWebView))]
     #[name = "ClastPageView"]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Option<NSRect>>]
     struct PageView;
 
     impl PageView {
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn resize_with_parent(&self, old: NSSize) {
+            // The shell resizes the parent before supplying new bounds.
+            // Don't let its width and height autoresizing mask stretch an
+            // explicit viewport in between.
+            if self.ivars().get().is_none() {
+                // SAFETY: forward AppKit's resize to WebKit as usual.
+                unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old] }
+            }
+        }
+
         #[unsafe(method(viewWillMoveToSuperview:))]
         fn will_move_to_superview(&self, parent: Option<&NSView>) {
             release_held(self);
@@ -181,6 +196,84 @@ define_class!(
     }
 );
 
+/// Remember the host's latest layout during an override. The page's top
+/// left stays aligned with its slot even when the viewport is taller.
+pub fn set_automatic_frame(view: &WKWebView, frame: NSRect) {
+    if let Some(page) = view.downcast_ref::<PageView>()
+        && page.ivars().get().is_some()
+    {
+        page.place(frame, view.frame().size);
+    } else {
+        view.setFrame(frame);
+    }
+}
+
+impl PageView {
+    fn place(&self, automatic: NSRect, size: NSSize) {
+        self.ivars().set(Some(automatic));
+        let mut origin = automatic.origin;
+        // SAFETY: AppKit owns the parent on the main thread.
+        if unsafe { self.superview() }.is_some_and(|parent| !parent.isFlipped()) {
+            origin.y += automatic.size.height - size.height;
+        }
+        self.setFrame(NSRect::new(origin, size));
+    }
+
+    fn apply_viewport(&self, viewport: Option<Viewport>) {
+        let scale = viewport.map_or(0.0, |v| v.scale);
+        // SAFETY: set_viewport checked WKWebView's CGFloat setter. Zero
+        // clears its override so the display supplies the scale again.
+        unsafe {
+            let _: () = msg_send![self, _setOverrideDeviceScaleFactor: scale];
+        }
+        if let Some(v) = viewport {
+            let automatic = self.ivars().get().unwrap_or_else(|| self.frame());
+            self.place(automatic, NSSize::new(v.width.into(), v.height.into()));
+        } else if let Some(automatic) = self.ivars().take() {
+            self.setFrame(automatic);
+        }
+    }
+}
+
+pub(super) fn supports_viewport() -> bool {
+    WKWebView::class().responds_to(sel!(_setOverrideDeviceScaleFactor:))
+}
+
+pub(super) async fn set_viewport(id: u64, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
+    if !supports_viewport() {
+        return Err(EngineError::Unsupported(Capability::SetViewport));
+    }
+    if viewport.is_some_and(|size| !size.is_valid()) {
+        return Err(EngineError::Engine("invalid viewport".into()));
+    }
+    let check = StartCheck::current();
+    let (rendered, frame) = oneshot::channel();
+    with_tab(id, tab, "set viewport", move |view, _, reply| {
+        let _ = reply.send(check.run().map(|()| {
+            let page = view
+                .downcast_ref::<PageView>()
+                .expect("a tab owns a PageView");
+            page.apply_viewport(viewport);
+            // WebKit can capture at the new size before the page receives
+            // its resize event. Give windowed pages a rendering turn first.
+            if view.window().is_some_and(|window| window.isVisible()) {
+                crate::page::evaluate_async_script(
+                    view,
+                    "return new Promise(resolve => requestAnimationFrame(() => resolve('')))",
+                    move |_| {
+                        let _ = rendered.send(());
+                    },
+                );
+            }
+        }));
+    })
+    .await?;
+    // The native change already took effect. A dialog, navigation or
+    // throttled page must not hold up the reply or turn it into a failure.
+    let _ = tokio::time::timeout(Duration::from_millis(150), frame).await;
+    Ok(())
+}
+
 impl Tab {
     /// A tab in `context`, numbered `context_id`. A popup's view must be
     /// made from the configuration WebKit gave for it (`popup`), which
@@ -223,8 +316,9 @@ impl Tab {
             let passwords = PasswordHandler::install(&config);
             let metadata = Metadata::new(id.clone(), opener, context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
+            let this = PageView::alloc(mtm).set_ivars(Cell::new(None));
             let view: Retained<PageView> =
-                msg_send![PageView::alloc(mtm), initWithFrame: frame, configuration: &*config];
+                msg_send![super(this), initWithFrame: frame, configuration: &*config];
             let view = Retained::into_super(view);
             crate::unthrottle::finish(&view, missing);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));

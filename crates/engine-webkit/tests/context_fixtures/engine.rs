@@ -49,6 +49,7 @@ pub(super) async fn exercise_engine(engine: WebKitEngine) {
     let expected = [
         Open,
         Navigate,
+        Capability::SetViewport,
         History,
         Snapshot,
         Capability::SnapshotRoot,

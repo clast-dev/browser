@@ -44,6 +44,7 @@ pub use cookies::{key_of_wire, wire_key};
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
+    Capability::SetViewport,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -88,6 +89,7 @@ pub fn declared_capability(name: &str) -> Option<Capability> {
 const DECLARABLE: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
+    Capability::SetViewport,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -518,7 +520,6 @@ struct State {
     next_ref_epoch: u64,
     engine: Option<String>,
     host: Option<Host>,
-    firefox_viewport: bool,
     pending: HashMap<u64, Pending>,
     /// Cookies to delete from the workspace's store that no host confirmed
     /// gone yet.
@@ -644,11 +645,6 @@ impl HostedContext {
         }
     }
 
-    /// Enables the private viewport transport before the service starts Firefox.
-    pub fn enable_firefox_viewport(&self) {
-        self.shared.lock().firefox_viewport = true;
-    }
-
     /// Lists `tabs` (URL and title) as a context an earlier process had
     /// them, before any host attaches: the first one opens each by its URL.
     /// From then on a tab a new host cannot load (its site is down, the Mac
@@ -701,12 +697,7 @@ impl HostedContext {
         let (calls, queue) = mpsc::unbounded_channel();
         let mut capabilities: Vec<Capability> = declared
             .iter()
-            .filter_map(|name| {
-                if st.firefox_viewport && name == Capability::SetViewport.name() {
-                    return Some(Capability::SetViewport);
-                }
-                declared_capability(name)
-            })
+            .filter_map(|name| declared_capability(name))
             .collect();
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
@@ -911,6 +902,7 @@ impl Shared {
                 | Capability::Upload
                 | Capability::Dialogs
                 | Capability::SelectTab
+                | Capability::SetViewport
                 | Capability::SnapshotRoot
                 | Capability::RequestDetails
                 | Capability::ResponseBody
@@ -1997,9 +1989,6 @@ impl Context for HostedContext {
     }
 
     async fn set_viewport(&self, tab: &TabId, viewport: Option<wire::Viewport>) -> Result<()> {
-        if !self.shared.lock().firefox_viewport {
-            return Err(EngineError::Unsupported(Capability::SetViewport));
-        }
         self.lacks(Capability::SetViewport)?;
         clast_browser_engine::may_start()?;
         self.page_call(tab, wire::HostOp::SetViewport { viewport })
@@ -2990,6 +2979,42 @@ mod tests {
         session.reply(call.id, 1, done());
         let tab = opening.await.unwrap().unwrap();
         (ctx, session, tab)
+    }
+
+    #[tokio::test]
+    async fn only_a_host_declaring_set_viewport_receives_sizes_and_resets() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        let supports = || {
+            ctx.capabilities()
+                .unwrap()
+                .contains(&Capability::SetViewport)
+        };
+        assert!(!supports());
+        let size = wire::Viewport::new(393, 852, 3.0);
+        assert!(matches!(
+            ctx.set_viewport(&tab, Some(size)).await,
+            Err(EngineError::Unsupported(Capability::SetViewport))
+        ));
+
+        drop(first);
+        let mut host = ctx
+            .attach("webkit", &["open".into(), "set_viewport".into()])
+            .unwrap();
+        assert!(supports());
+        let reopen = host.next_call().await.unwrap();
+        host.reply(reopen.id, 1, done());
+        for viewport in [Some(size), None] {
+            let change = ctx.set_viewport(&tab, viewport);
+            tokio::pin!(change);
+            let call = tokio::select! {
+                result = &mut change => panic!("viewport answered before reaching the host: {result:?}"),
+                call = host.next_call() => call.unwrap(),
+            };
+            assert_eq!(call.tab, tab.0);
+            assert_eq!(call.call, wire::HostOp::SetViewport { viewport });
+            host.reply(call.id, 1, done());
+            change.await.unwrap();
+        }
     }
 
     #[tokio::test]

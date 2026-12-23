@@ -804,6 +804,20 @@ Use `clast-browser workspace --engine chromium` to select Chromium explicitly.
 A replay that creates its own workspace accepts the same option as
 `clast-browser run NAME --engine chromium`.
 
+## Tab viewport
+
+On Chromium, Firefox and macOS WebKit, `Client::set_viewport(&tab,
+Some(Viewport::new(393, 852, 3.0)))` gives that tab a 393 × 852 CSS pixel
+viewport. The page sees `devicePixelRatio` 3 and a viewport screenshot is
+1179 × 2556 pixels. Other tabs keep their own sizes. Pass `None` to restore
+automatic sizing and scale. On a mounted WebKit tab this uses the latest
+window bounds, including any resizes during the override.
+
+Check `workspace_capabilities` for `set_viewport`. A hosted workspace supports
+it only when the app declares it. The Mac app uses WebKit's private device
+scale override and omits the capability if that API is unavailable. WebKit
+can round fractional pixel dimensions down.
+
 ## Snapshots and refs
 
 A snapshot is the page's accessibility tree as indented lines. Elements an

@@ -78,6 +78,7 @@ pub(super) fn run() {
         "parking left the mounted view"
     );
     resize_focus_inspect_and_detach(&host, &clients.tab, &window, &parent, &daemon);
+    viewport_follows_the_tab(&runtime, &mut clients, &host, &parent);
 
     let revision = drive(
         &runtime,
@@ -114,6 +115,16 @@ pub(super) fn run() {
     assert_eq!(events.try_recv(), Ok(ViewEvent::Ready(clients.tab.clone())));
     host.mount(&clients.tab, &parent, FRAME).unwrap();
     assert_eq!(parent.subviews().count(), 1);
+    assert_eq!(
+        parent.subviews().firstObject().unwrap().frame().size,
+        NSSize::new(393.0, 852.0),
+        "the tab keeps its viewport through navigation and sleep"
+    );
+    drive(&runtime, clients.agent.set_viewport(&clients.tab, None)).unwrap();
+    assert_eq!(
+        parent.subviews().firstObject().unwrap().frame().size,
+        NSSize::new(FRAME.width, FRAME.height)
+    );
     println!("agent_wake_notifies_app_to_remount passed");
     let mut pick_events = drive(&runtime, async {
         let events = Client::connect(daemon.socket(), &token)
@@ -2219,6 +2230,76 @@ async fn eventually(work: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(4), work)
         .await
         .unwrap();
+}
+
+fn viewport_follows_the_tab(
+    runtime: &tokio::runtime::Runtime,
+    clients: &mut Clients,
+    host: &AppKitHost,
+    parent: &NSView,
+) {
+    use clast_browser_sdk::{Capability, Viewport};
+    use objc2_app_kit::NSAutoresizingMaskOptions as Mask;
+
+    let view = parent
+        .subviews()
+        .firstObject()
+        .unwrap()
+        .downcast::<WKWebView>()
+        .unwrap();
+    let tab = &clients.tab;
+    let agent = &mut clients.agent;
+    let caps = drive(runtime, agent.workspace_capabilities()).unwrap();
+    assert!(caps.capabilities.contains(&Capability::SetViewport));
+    let phone = Some(Viewport::new(393, 852, 3.0));
+    host.park(tab).unwrap();
+    evaluate(
+        &view,
+        "const report = document.body.appendChild(document.createElement('p'));
+         addEventListener('resize', () => {
+             report.textContent = [innerWidth, innerHeight, devicePixelRatio].join('x')
+         })",
+    );
+    drive(runtime, agent.set_viewport(tab, phone)).unwrap();
+    let snapshot = drive(runtime, agent.snapshot(tab)).unwrap();
+    assert!(
+        snapshot.content.text.contains("393x852x3"),
+        "{}",
+        snapshot.content.text
+    );
+    host.mount(tab, parent, FRAME).unwrap();
+    // The shell sizes the parent first. AppKit resizes its subviews before
+    // the shell mounts the page again with fresh bounds.
+    let mask = view.autoresizingMask();
+    let original = parent.frame().size;
+    view.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    parent.setFrameSize(NSSize::new(original.width + 70.0, original.height + 40.0));
+    assert_eq!(view.frame().size, NSSize::new(393.0, 852.0));
+    parent.setFrameSize(original);
+    view.setAutoresizingMask(mask);
+    let resized = Bounds {
+        width: 543.0,
+        height: 321.0,
+        ..FRAME
+    };
+    host.set_bounds(tab, resized).unwrap();
+    assert_eq!(view.frame().size, NSSize::new(393.0, 852.0));
+    assert_eq!(view.frame().origin.y + 852.0, resized.y + resized.height);
+    let screenshot = drive(runtime, agent.screenshot(tab)).unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(screenshot.png));
+    assert_eq!(decoder.read_info().unwrap().info().size(), (1179, 2556));
+    drive(runtime, agent.set_viewport(tab, None)).unwrap();
+    assert_eq!(
+        view.frame(),
+        NSRect::new(
+            NSPoint::new(resized.x, resized.y),
+            NSSize::new(resized.width, resized.height)
+        )
+    );
+    host.set_bounds(tab, FRAME).unwrap();
+    assert_eq!(view.frame().size, NSSize::new(FRAME.width, FRAME.height));
+    drive(runtime, agent.set_viewport(tab, phone)).unwrap();
+    println!("viewport_follows_the_tab passed");
 }
 
 fn resize_focus_inspect_and_detach(

@@ -1506,14 +1506,10 @@ async fn a_hosted_root_is_unsupported_without_the_host_capability() {
         client.workspace_capabilities().await.unwrap_err().code(),
         Some(ErrorCode::HostUnavailable)
     );
-    let (_calls, _host) = Host::connect(
-        &env.socket,
-        &host_token,
-        "old host",
-        &["open", "snapshot", "set_viewport"],
-    )
-    .await
-    .unwrap();
+    let (_calls, _host) =
+        Host::connect(&env.socket, &host_token, "old host", &["open", "snapshot"])
+            .await
+            .unwrap();
     assert_eq!(
         client.workspace_capabilities().await.unwrap().capabilities,
         [
