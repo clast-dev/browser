@@ -211,6 +211,7 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
         outbox: Arc::new(Outbox {
             notify,
             missed: std::sync::Mutex::default(),
+            epoch: std::sync::atomic::AtomicU64::default(),
         }),
         task: tokio::sync::Mutex::default(),
     });
@@ -288,9 +289,13 @@ async fn serve_workspace(choice: WorkspaceChoice) -> std::process::ExitCode {
                 idle = Some(session);
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
             }
-            Some(messages) = notifications.recv() => {
+            Some((epoch, messages)) = notifications.recv() => {
                 // Its slot is free: a `notes_missed` owed can take it.
                 claimed.outbox.flush();
+                // From the workspace before a claim_shared_tab: dropped.
+                if !claimed.outbox.current(epoch) {
+                    continue;
+                }
                 let mut out = String::new();
                 for message in messages {
                     out.push_str(&message.to_string());
@@ -824,9 +829,13 @@ fn notes_missed(tabs: &std::collections::BTreeSet<String>, claims_lost: bool) ->
 /// Notifications for the main loop to write, bounded: a change that does
 /// not fit is owed as a `notes_missed` until one fits.
 struct Outbox {
-    /// Each item is one change's messages, written together.
-    notify: tokio::sync::mpsc::Sender<Vec<Value>>,
+    /// Each item is one change's messages, written together, with the
+    /// epoch it was queued in.
+    notify: tokio::sync::mpsc::Sender<(u64, Vec<Value>)>,
     missed: std::sync::Mutex<Option<Missed>>,
+    /// Advanced when the workspace changes, so changes still queued from
+    /// the old one are not written.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -840,6 +849,26 @@ impl Outbox {
         self.missed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn send(
+        &self,
+        messages: Vec<Value>,
+    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<(u64, Vec<Value>)>> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.notify.try_send((epoch, messages))
+    }
+
+    fn current(&self, epoch: u64) -> bool {
+        epoch == self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Forgets the old workspace's changes: queued ones and any owed
+    /// `notes_missed`.
+    fn advance(&self) {
+        let mut owed = self.missed();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        owed.take();
+    }
+
     /// Queues the `notes_missed` owed, if any and if there is room. False
     /// once the main loop is gone.
     fn flush_into(&self, owed: &mut Option<Missed>) -> bool {
@@ -847,10 +876,7 @@ impl Outbox {
         let Some(missed) = owed.take() else {
             return true;
         };
-        match self
-            .notify
-            .try_send(notes_missed(&missed.tabs, missed.claims_lost))
-        {
+        match self.send(notes_missed(&missed.tabs, missed.claims_lost)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 *owed = Some(missed);
@@ -884,7 +910,7 @@ impl Outbox {
             return false;
         }
         if owed.is_none() {
-            match self.notify.try_send(messages) {
+            match self.send(messages) {
                 Ok(()) => return true,
                 Err(TrySendError::Closed(_)) => return false,
                 Err(TrySendError::Full(_)) => {}
@@ -912,7 +938,12 @@ struct Claimed {
     outbox: Arc<Outbox>,
     /// The running claims task; it ends when its connection does, and the
     /// next claim starts another.
-    task: tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<Command>>>,
+    task: tokio::sync::Mutex<Option<ClaimsTask>>,
+}
+
+struct ClaimsTask {
+    commands: tokio::sync::mpsc::Sender<Command>,
+    worker: tokio::task::JoinHandle<()>,
 }
 
 impl Claimed {
@@ -930,9 +961,9 @@ impl Claimed {
         let command = command(reply);
         {
             let mut task = self.task.lock().await;
-            let live = task.as_ref().filter(|t| !t.is_closed());
+            let live = task.as_ref().filter(|t| !t.commands.is_closed());
             let tx = match live {
-                Some(tx) => tx.clone(),
+                Some(t) => t.commands.clone(),
                 None => {
                     let stream = match Client::connect(&endpoint.socket, token).await {
                         Ok(client) => NoteClaims::open(client, &holder()).await,
@@ -943,8 +974,11 @@ impl Claimed {
                         Err(e) => return (Err(e), MainReply::default()),
                     };
                     let (tx, rx) = tokio::sync::mpsc::channel(8);
-                    tokio::spawn(run_claims(stream, rx, Arc::clone(&self.outbox)));
-                    *task = Some(tx.clone());
+                    let worker = tokio::spawn(run_claims(stream, rx, Arc::clone(&self.outbox)));
+                    *task = Some(ClaimsTask {
+                        commands: tx.clone(),
+                        worker,
+                    });
                     tx
                 }
             };
@@ -955,6 +989,17 @@ impl Claimed {
         answer
             .await
             .unwrap_or_else(|_| (Err(ended()), MainReply::default()))
+    }
+
+    /// Ends the claims task of the workspace being left and waits until it
+    /// has stopped, then drops what it queued (#565).
+    async fn retire(&self) {
+        let mut task = self.task.lock().await;
+        if let Some(old) = task.take() {
+            old.worker.abort();
+            let _ = old.worker.await;
+        }
+        self.outbox.advance();
     }
 
     async fn claim(&self, endpoint: &Endpoint, token: &str, tab: String) -> ClaimReply {
@@ -1369,10 +1414,12 @@ impl Session {
             Arc::clone(&self.minted),
             Arc::clone(&self.claimed),
         );
+        // Cancelled before redeeming, the call changes nothing.
+        let slot = slot.lock_owned().await;
+        endpoint.ensure_service().await?;
+        let mut pairing = Client::pair(&endpoint.socket).await?;
         let token = tokio::spawn(async move {
-            let mut slot = slot.lock_owned().await;
-            endpoint.ensure_service().await?;
-            let mut pairing = Client::pair(&endpoint.socket).await?;
+            let mut slot = slot;
             let grant = pairing.claim_tab_grant(&code).await?;
             *slot = Some(WorkspaceToken {
                 value: grant.token.clone(),
@@ -1382,7 +1429,7 @@ impl Session {
             // Not this process's own workspace, so owner-token tools stay
             // off; and the old workspace's note claims end with it.
             minted.store(false, Ordering::Relaxed);
-            claimed.task.lock().await.take();
+            claimed.retire().await;
             Ok::<_, Error>(grant.token)
         })
         .await
@@ -2392,6 +2439,7 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     let outbox = Outbox {
         notify,
         missed: std::sync::Mutex::default(),
+        epoch: std::sync::atomic::AtomicU64::default(),
     };
     let change = |n: u32| note_changed(&format!("n{n}"), "t1", NoteStatus::Acknowledged, None);
     let missed = |tabs: &[&str], lost: bool| {
@@ -2403,20 +2451,46 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     // with no later change to carry it.
     assert!(push(1));
     assert!(push(2), "dropped, not closed");
-    assert_eq!(queue.try_recv().unwrap(), change(1));
+    assert_eq!(queue.try_recv().unwrap().1, change(1));
     outbox.flush();
-    assert_eq!(queue.try_recv().unwrap(), missed(&["t1"], false));
+    assert_eq!(queue.try_recv().unwrap().1, missed(&["t1"], false));
 
     // A loss that finds the queue full is kept, merged, and still a loss.
     assert!(push(3));
     assert!(outbox.miss(vec!["t2".into()], true));
     assert!(push(4));
-    assert_eq!(queue.try_recv().unwrap(), change(3));
+    assert_eq!(queue.try_recv().unwrap().1, change(3));
     outbox.flush();
-    assert_eq!(queue.try_recv().unwrap(), missed(&["t1", "t2"], true));
+    assert_eq!(queue.try_recv().unwrap().1, missed(&["t1", "t2"], true));
 
     drop(queue);
     assert!(!push(5), "the main loop is gone");
+}
+
+/// #565: changes queued before a switch to a shared tab are not written.
+#[test]
+fn a_change_queued_before_a_workspace_switch_is_dropped() {
+    let (notify, mut queue) = tokio::sync::mpsc::channel(4);
+    let outbox = Outbox {
+        notify,
+        missed: std::sync::Mutex::default(),
+        epoch: std::sync::atomic::AtomicU64::default(),
+    };
+    let change = note_changed("n1", "t1", NoteStatus::Acknowledged, None);
+    assert!(outbox.push("t1", change.clone()));
+    assert!(outbox.miss(vec!["t2".into()], true));
+    outbox.advance();
+    for _ in 0..2 {
+        let (epoch, _) = queue.try_recv().unwrap();
+        assert!(!outbox.current(epoch));
+    }
+    assert!(
+        outbox.missed().is_none(),
+        "no notes_missed owed for the old one"
+    );
+    assert!(outbox.push("t1", change));
+    let (epoch, _) = queue.try_recv().unwrap();
+    assert!(outbox.current(epoch));
 }
 
 #[test]

@@ -646,6 +646,10 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
     let tabs = mcp.ok("tabs", json!({})).await;
     assert!(tabs.contains("fixture-shared"), "{tabs}");
     assert!(!tabs.contains("fixture-private"), "{tabs}");
+    // A tab grant holds no notes, on this tab or another.
+    for tab in ["fixture-shared", "fixture-private"] {
+        mcp.err("claim", json!({ "tab": tab })).await;
+    }
     let reused = mcp.err("claim_shared_tab", json!({ "code": code })).await;
     assert!(reused.contains("invalid_code"), "{reused}");
 
