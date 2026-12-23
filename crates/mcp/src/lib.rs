@@ -1241,11 +1241,20 @@ impl Session {
                 content.push(text_item(dialog_text(&dialog)));
                 json!({ "content": content })
             }
-            Err(e) => {
+            Err(mut e) => {
                 // A transport or protocol failure (including a cancelled call)
                 // retires the connection; the next call connects again.
                 if e.code().is_none() {
                     self.client = None;
+                    // Stop Sharing ends a tab grant by closing its connection
+                    // (#600): reconnect now so this call already says so.
+                    let shared = self.token.lock().await.as_ref().is_some_and(|t| t.shared);
+                    if shared
+                        && let Err(ended) = self.client().await
+                        && ended.code() == Some(ErrorCode::Unauthorized)
+                    {
+                        e = ended;
+                    }
                 }
                 let mut detail = describe(&e);
                 if let Some(reason) = main.close_reason {

@@ -659,8 +659,11 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
         .stop_sharing(&shared)
         .await
         .unwrap();
+    // #600: the first call already says why, not a socket error.
+    let first = mcp.err("tabs", json!({})).await;
+    assert!(first.contains("stopped sharing"), "{first}");
     // It stays cut off: no join prompt and no workspace in its place.
-    for _ in 0..3 {
+    for _ in 0..2 {
         mcp.err("tabs", json!({})).await;
     }
     let ended = mcp.err("open", json!({})).await;
