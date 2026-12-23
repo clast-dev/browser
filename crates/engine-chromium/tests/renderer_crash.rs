@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use clast_browser_engine::{Area, Context, Engine, EngineError, TabId};
+use clast_browser_engine::{Area, Context, DriveInput, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -254,6 +254,25 @@ async fn a_screenshot_sent_at_the_crash_names_it() {
         crash_reported().await;
         past_the_crash(async || context.navigate(&tab, &url).await).await;
     }
+}
+
+/// The button a person held went with the page, so the next one can be
+/// captured.
+#[tokio::test]
+async fn a_drag_cut_off_by_a_crash_holds_no_button() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let at = [5.0, 5.0];
+    let down = DriveInput::Down { at, count: 1 };
+    context.drive(&tab, &down).await.unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    let up = context.drive(&tab, &DriveInput::Up { at, count: 1 }).await;
+    assert!(matches!(up, Err(EngineError::PageCrashed)), "{up:?}");
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    context.screenshot(&tab, &Area::Viewport).await.unwrap();
 }
 
 /// A tab is woken before each call, also the one that loads a page again.

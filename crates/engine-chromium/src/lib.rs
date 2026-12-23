@@ -3403,6 +3403,11 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
+        // A frame that crashed alone is left out; without the page's own
+        // renderer what was read is gone as well.
+        if self.cdp.crashed(&tab.session) {
+            return Err(EngineError::PageCrashed);
+        }
         if !show_revealed_passwords {
             snapshot::redact_copied_password_values(&mut documents);
         }
@@ -4532,7 +4537,11 @@ impl ChromiumContext {
                 // Under a dialog the release is sent once it closes, never
                 // dropped: the button would stay down in the page.
                 let released = self.release_input(&tab, mouse, release).await;
-                if matches!(released, Ok(()) | Err(EngineError::DialogOpened(_))) {
+                // Nor does a page that crashed hold it.
+                if matches!(
+                    released,
+                    Ok(()) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed)
+                ) {
                     tab.pressed.store(false, Ordering::Relaxed);
                     tab.restyled.notify_one();
                 }
