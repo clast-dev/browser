@@ -1,0 +1,195 @@
+//! A tab whose renderer process died (#641).
+#![cfg(unix)]
+
+use std::process::Command;
+use std::time::Duration;
+
+use clast_browser_engine::{Context, Engine, EngineError, TabId};
+use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn launch() -> Chromium {
+    let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        ..LaunchOptions::default()
+    };
+    Chromium::launch(&exe, &opts).await.unwrap()
+}
+
+/// Serves a page that paints once, and `/slow` only after 300 ms.
+async fn serve() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0; 4096];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                if head[..n].starts_with(b"GET /slow") {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let body = "<title>here</title><h1>still</h1>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Kills every renderer of `chromium`.
+fn kill_renderers(chromium: &Chromium) {
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,args="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let rows: Vec<(&str, &str, bool)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (pid, parent) = (words.next()?, words.next()?);
+            Some((pid, parent, line.contains("--type=renderer")))
+        })
+        .collect();
+    let browser = chromium.pid().to_string();
+    let mut below = vec![browser.as_str()];
+    let mut next = 0;
+    while let Some(&parent) = below.get(next) {
+        below.extend(rows.iter().filter(|r| r.1 == parent).map(|r| r.0));
+        next += 1;
+    }
+    let renderers = rows
+        .iter()
+        .filter(|(pid, _, renderer)| *renderer && below.contains(pid))
+        .map(|(pid, ..)| pid);
+    let killed = Command::new("kill").arg("-KILL").args(renderers).status();
+    assert!(killed.unwrap().success());
+}
+
+/// Mostly long enough for Chromium to report a crash.
+async fn crash_reported() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+async fn within_two_seconds(
+    load: impl Future<Output = Result<(), EngineError>>,
+) -> Result<(), EngineError> {
+    tokio::time::timeout(Duration::from_secs(2), load)
+        .await
+        .expect("the load still waits after 2 s")
+}
+
+/// Runs `load` on a crashed tab, again if the first ends with the crash: a
+/// busy machine can take longer than [`crash_reported`] to report it.
+async fn past_the_crash(load: impl AsyncFn() -> Result<(), EngineError>) {
+    let first = within_two_seconds(load()).await;
+    if let Err(EngineError::NavigationFailed(_)) = first {
+        within_two_seconds(load()).await.unwrap();
+    } else {
+        first.unwrap();
+    }
+}
+
+/// Chromium hands the page to the dying renderer and then drops the load.
+#[tokio::test]
+async fn a_load_right_after_a_crash_ends_at_once() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    for reload in [false, true] {
+        for _ in 0..20 {
+            let tab = context.open_tab(Some(&url)).await.unwrap();
+            kill_renderers(&chromium);
+            let load = async {
+                match reload {
+                    true => context.reload(&tab).await,
+                    false => context.navigate(&tab, &url).await,
+                }
+            };
+            match within_two_seconds(load).await {
+                Ok(()) => assert_eq!(context.tab_info(&tab).await.unwrap().title, "here"),
+                Err(EngineError::NavigationFailed(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+            within_two_seconds(context.navigate(&tab, &url))
+                .await
+                .unwrap();
+            assert_eq!(context.tab_info(&tab).await.unwrap().title, "here");
+            context.close_tab(&tab).await.unwrap();
+        }
+    }
+}
+
+/// The new site has its own renderer: the crash of the page the tab leaves
+/// must not fail the load.
+#[tokio::test]
+async fn a_load_of_another_site_outlives_the_crash_of_the_page_before() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let port = serve().await;
+    let (url, other) = (
+        format!("http://127.0.0.1:{port}/"),
+        format!("http://localhost:{port}/slow"),
+    );
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    kill_renderers(&chromium);
+    within_two_seconds(context.navigate(&tab, &other))
+        .await
+        .unwrap();
+    assert_eq!(context.tab_info(&tab).await.unwrap().url, other);
+}
+
+#[tokio::test]
+async fn a_crashed_tab_goes_back() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    context.navigate(&tab, &format!("{url}two")).await.unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    past_the_crash(async || context.back(&tab).await).await;
+    assert_eq!(context.tab_info(&tab).await.unwrap().url, url);
+}
+
+/// The page paints once: a screencast that misses that picture gets no other.
+#[tokio::test]
+async fn a_crashed_tab_is_recorded_and_watched_once_it_loads_again() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = async || -> TabId {
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        kill_renderers(&chromium);
+        crash_reported().await;
+        tab
+    };
+    for i in 0..10 {
+        let tab = crashed().await;
+        let out = dir.path().join(format!("{i}.webm"));
+        context.record_start(&tab, &out).await.unwrap();
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+        // At once: the picture may still be on its way.
+        let recording = context.record_stop(&tab).await.unwrap();
+        assert!(recording.frames > 0);
+        context.close_tab(&tab).await.unwrap();
+
+        let tab = crashed().await;
+        let mut frames = context.frames(&tab).await.unwrap();
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+        tokio::time::timeout(Duration::from_secs(2), frames.changed())
+            .await
+            .expect("no picture of the page")
+            .unwrap();
+        context.close_tab(&tab).await.unwrap();
+    }
+}
