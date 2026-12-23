@@ -690,9 +690,11 @@ impl Pending {
         target.test_id = test_id;
     }
 
-    /// Says that the change's target is in a frame document of `origin`.
+    /// Says that the change's target is in a frame document of `origin`. What
+    /// a snapshot showed stays: it can hide a password only the page knows.
     pub(crate) fn in_frame(&mut self, origin: String) {
-        self.event.target.get_or_insert_default().frame = Some(origin);
+        let target = self.event.target.get_or_insert_default();
+        target.frame.get_or_insert(origin);
     }
 
     pub(crate) fn finish(
@@ -1793,6 +1795,28 @@ mod tests {
             assert_eq!(target.test_id.as_deref(), Some("go"));
             assert_eq!(target.frame.as_deref(), Some(shown));
         }
+
+        // The snapshot hid a password that no call typed: the engine's
+        // answer does not bring it back.
+        session.snapshot(
+            "t1",
+            &PageSnapshot {
+                revision: 1,
+                url: "https://shop.test".into(),
+                text: "- document \"Shop\"\n  \
+                       - Iframe \"Pay\" [frame=https://[secret].test]\n    \
+                       - button \"Copy [secret]\" [ref=e2]\n"
+                    .into(),
+            },
+            false,
+        );
+        let mut pending =
+            Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+        pending.in_frame("https://hunter22.test".into());
+        let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+        let target = event.target.unwrap();
+        assert_eq!(target.name.as_deref(), Some("Copy [secret]"));
+        assert_eq!(target.frame.as_deref(), Some("https://[secret].test"));
     }
 
     #[test]
