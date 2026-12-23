@@ -25,6 +25,7 @@ mod save_offer;
 mod search_link;
 mod sessions;
 mod settings;
+mod share;
 mod show;
 mod sidebar;
 mod sidebar_hint;
@@ -36,7 +37,7 @@ mod viewer;
 mod watch;
 mod window;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,8 +99,7 @@ use crate::sleep::IdleTabs;
 use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
-    PickerState, SHARE_COPIED, SHARE_WARNING, Session, SessionEvent, interface_size, share_text,
-    sidebar_collapsed, sidebar_width,
+    PickerState, Session, SessionEvent, interface_size, sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -240,58 +240,10 @@ enum Update {
     PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
     /// The description a personal Chromium tab's page links to.
     SearchLink(Tab, clast_browser_view::personal::SearchLink),
-    /// Show `tab`'s menu at `at`; `shared` while an agent holds its grant.
-    TabMenu {
-        tab: Tab,
-        at: gpui::Point<gpui::Pixels>,
-        shared: bool,
-    },
-    /// A Copy for Agent code to put on the clipboard (#565).
-    TabShared(String),
-    /// Why a share call failed.
-    ShareFailed(String),
-    /// Stop Sharing ended a share: its "paste it" notice no longer holds.
-    SharingStopped,
-}
-
-/// Copy for Agent (#565), run on the window's host connection.
-enum ShareCommand {
-    /// Read whether `tab` is shared, then show its menu at `at`.
-    Menu {
-        tab: Tab,
-        at: gpui::Point<gpui::Pixels>,
-    },
-    Copy(Tab),
-    Stop(Tab),
-}
-
-/// Runs `command` on a connection of its own, so Stop Sharing never waits
-/// behind the window's queued actions; `None` when nothing is to show.
-async fn share(socket: &Path, token: &str, command: ShareCommand) -> Option<Update> {
-    let run = async {
-        let mut host = Client::connect(socket, token).await?;
-        Ok::<_, Error>(match command {
-            ShareCommand::Menu { tab, at } => {
-                let shared = crate::shares_tab(&host.browser().grants(None).await?, &tab);
-                Some(Update::TabMenu { tab, at, shared })
-            }
-            ShareCommand::Copy(tab) => Some(Update::TabShared(
-                host.browser().share_tab(&tab).await?.code,
-            )),
-            ShareCommand::Stop(tab) => {
-                host.browser().stop_sharing(&tab).await?;
-                Some(Update::SharingStopped)
-            }
-        })
-    };
-    match run.await {
-        Ok(update) => update,
-        Err(Error::Service(error)) if error.code == ErrorCode::Busy => Some(Update::ShareFailed(
-            "An agent already has this tab. Choose Stop Sharing first.".into(),
-        )),
-        Err(Error::Service(error)) => Some(Update::ShareFailed(error.message)),
-        Err(error) => Some(Update::ShareFailed(error.to_string())),
-    }
+    /// The connection's Copy for Agent worker (#565).
+    ShareReady(share::Sharing),
+    /// A Copy for Agent reply, from the worker of connection `.0`.
+    Share(u64, share::ShareReply),
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -330,18 +282,11 @@ enum Command {
     Watch(WatchStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
-    Share(ShareCommand),
 }
 
 impl From<Action> for Command {
     fn from(action: Action) -> Self {
         Self::Browser(action)
-    }
-}
-
-impl From<ShareCommand> for Command {
-    fn from(command: ShareCommand) -> Self {
-        Self::Share(command)
     }
 }
 
@@ -479,6 +424,12 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
+        // Copy for Agent's worker, which ends with this connection too.
+        let (socket, share_token) = session.host_access();
+        let (sharing, _share_worker) = share::start(socket, share_token, updates.clone());
+        if updates.send(Update::ShareReady(sharing)).await.is_err() {
+            return Ok(None);
+        }
         // The requests the profile host holds for the person, shown now and
         // again whenever they change.
         let mut signins = site_signin::requests();
@@ -596,16 +547,6 @@ async fn drive(
                         }
                         Some(Command::Watch(start)) => {
                             _watch = Some(Stream::start(&endpoint, start, updates.clone()));
-                            continue;
-                        }
-                        Some(Command::Share(command)) => {
-                            let (socket, token) = session.host_access();
-                            let updates = updates.clone();
-                            tokio::spawn(async move {
-                                if let Some(update) = share(&socket, &token, command).await {
-                                    let _ = updates.send(update).await;
-                                }
-                            });
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
@@ -895,6 +836,10 @@ pub struct Shell {
     restarting: bool,
     error: Option<String>,
     notice: Option<String>,
+    /// Copy for Agent's worker on the current connection (#565).
+    sharing: Option<share::Sharing>,
+    /// The tab whose code the share notice tells the person to paste.
+    share_notice_tab: Option<Tab>,
     menus_show_inspectable: bool,
     retry_workspace: Option<oneshot::Sender<()>>,
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
@@ -1118,6 +1063,8 @@ impl Shell {
             restarting: false,
             error: None,
             notice: None,
+            sharing: None,
+            share_notice_tab: None,
             menus_show_inspectable: false,
             retry_workspace: None,
             sidebar_collapsed: preferences.as_deref().is_some_and(sidebar_collapsed),
@@ -1957,32 +1904,11 @@ impl Shell {
                 self.set_history(entries, cx);
                 return;
             }
-            Update::TabMenu { tab, at, shared } => {
-                self.show_tab_menu(tab, at, shared, window, cx);
+            Update::ShareReady(sharing) => {
+                self.sharing = Some(sharing);
                 return;
             }
-            Update::ShareFailed(message) => {
-                self.error = Some(message);
-                cx.notify();
-                return;
-            }
-            Update::SharingStopped => {
-                if self
-                    .notice
-                    .as_deref()
-                    .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice))
-                {
-                    self.notice = None;
-                    cx.notify();
-                }
-                return;
-            }
-            Update::TabShared(code) => {
-                copy_token(&NSPasteboard::generalPasteboard(), &share_text(&code));
-                self.notice = Some(self.share_notice().into());
-                cx.notify();
-                return;
-            }
+            Update::Share(conn, reply) => return self.share_reply(conn, reply, window, cx),
             Update::Settings(running) => {
                 self.show_running_settings(running, window, cx);
                 return;
@@ -2006,6 +1932,7 @@ impl Shell {
                 return;
             }
             Update::Disconnected(error) => {
+                self.sharing = None;
                 self.close_viewer(window, cx);
                 self.disconnect(Some(error), window, cx);
                 self.sync_joins(None, window, cx);

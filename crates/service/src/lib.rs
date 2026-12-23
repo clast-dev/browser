@@ -2480,7 +2480,12 @@ impl<E: Engine> Service<E> {
         };
         let _sharing = (engine == "webkit").then(|| {
             let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
-            self.forget_tab_tokens(ws.pairing.tab_share_host(id));
+            let ended = ws.pairing.tab_share_host(id);
+            if !ended.is_empty() {
+                // A replacement host ends the old host's shares and marks.
+                drop_ended_marks(&ws);
+            }
+            self.forget_tab_tokens(ended);
             ShareHost {
                 service: self,
                 pairing: ws.pairing.clone(),

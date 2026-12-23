@@ -15,12 +15,10 @@ use objc2_foundation::NSPoint;
 use tokio::sync::oneshot;
 
 use super::page_slot::chrome_view;
+use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
-use super::{ShareCommand, Shell, popup, sessions::agent_chip, theme};
-use crate::{
-    Action, FrameTab, SHARE_COPIED, SHARE_WARNING, save_share_warned, save_sidebar_collapsed,
-    save_sidebar_width, share_warned, usage_label,
-};
+use super::{Shell, popup, sessions::agent_chip, theme};
+use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
@@ -506,9 +504,9 @@ impl Shell {
             cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 let (tab, at) = (target.clone(), press.position);
-                if shell.can_act() {
+                if shell.share_conn().is_some() {
                     // The menu waits for whether an agent holds the tab (#565).
-                    shell.send(ShareCommand::Menu { tab, at }, cx);
+                    shell.send_share(ShareCommand::Menu { tab, at }, cx);
                 } else {
                     shell.show_tab_menu(tab, at, false, window, cx);
                 }
@@ -553,37 +551,29 @@ impl Shell {
         let row = self.frame.tabs().iter().find(|row| row.tab == tab);
         let (label, action) = control_action(row.is_some_and(|row| row.held_by_you));
         let enabled = row.is_some() && self.can_act();
+        let conn = self.share_conn();
         let share = if shared {
             "Stop Sharing"
         } else {
             "Copy for Agent"
         };
-        let items = vec![(label.to_owned(), enabled), (share.to_owned(), enabled)];
+        let items = vec![
+            (label.to_owned(), enabled),
+            (share.to_owned(), enabled && conn.is_some()),
+        ];
         self.show_menu(items, at, window, cx, move |shell, index, cx| {
-            // The tab may have closed while the menu was open.
+            // The tab may have closed, or the window reconnected to a
+            // workspace that reuses its id, while the menu was open.
             if !shell.frame.tabs().iter().any(|row| row.tab == tab) {
                 return;
             }
             match index {
-                0 => shell.send(action(tab), cx),
-                _ if shared => shell.send(ShareCommand::Stop(tab), cx),
-                _ => shell.send(ShareCommand::Copy(tab), cx),
-            };
+                0 => drop(shell.send(action(tab), cx)),
+                _ if shell.share_conn() != conn => {}
+                _ if shared => shell.send_share(ShareCommand::Stop(tab), cx),
+                _ => shell.send_share(ShareCommand::Copy(tab), cx),
+            }
         });
-    }
-
-    /// The warning the first Copy for Agent shows, and a short note after.
-    pub(super) fn share_notice(&self) -> &'static str {
-        let Some(dir) = self.preferences.as_deref() else {
-            return SHARE_WARNING;
-        };
-        if share_warned(dir) {
-            return SHARE_COPIED;
-        }
-        if let Err(error) = save_share_warned(dir) {
-            eprintln!("clast-browser-shell: cannot record the share warning: {error}");
-        }
-        SHARE_WARNING
     }
 
     fn usage_footer(&self) -> impl IntoElement {
