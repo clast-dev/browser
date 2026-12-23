@@ -632,10 +632,6 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     } else {
         None
     };
-    let endpoint = Endpoint::from_env()?;
-    if args.first() == Some(&"config") {
-        return config(&endpoint, args).await;
-    }
     // A fixed list: no service needed (#612).
     if args == ["viewport-presets"] {
         for p in clast_browser_sdk::VIEWPORT_PRESETS {
@@ -646,6 +642,14 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             );
         }
         return Ok(());
+    }
+    // Refused before anything starts the service or asks to join.
+    if let ["viewport", _, choice] = args {
+        clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
+    }
+    let endpoint = Endpoint::from_env()?;
+    if args.first() == Some(&"config") {
+        return config(&endpoint, args).await;
     }
     // The units start the service themselves (#933).
     if args == ["install-service"] {

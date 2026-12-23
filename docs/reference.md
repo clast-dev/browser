@@ -1529,7 +1529,8 @@ hold: typed values and select options stay `{value_N}` variables, and
 - Save converts `navigate`, `open_tab` with a URL, `click`, `type`, `fill`,
   `press` (only a recorded named key or Control, Alt or Meta chord),
   `paste`, `select_option`, `pointer` (not `down`, `move` or `up`), `back`,
-  `forward`, `reload`, and the steps of a `workflow` event. It fails naming
+  `forward`, `reload`, `set_viewport` (its recorded size or reset), and the
+  steps of a `workflow` event. It fails naming
   the event for anything else (`upload`, `answer_dialog`, `key_down`,
   `key_up`, picks), and for events from more than one tab. A navigation the
   journal recorded as an origin only (`journal.full_urls` is off by default)
