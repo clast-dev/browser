@@ -1951,6 +1951,11 @@ impl Shared {
         // Marked first: a freeze whose reply times out may still reach the
         // page, and waking a page that is awake does no harm.
         *frozen = true;
+        // The emulation of an earlier wake keeps the page shown, and
+        // Chromium freezes only a hidden page, without an error.
+        let hidden = json!({ "enabled": false });
+        self.call_any(tab, "Emulation.setFocusEmulationEnabled", hidden)
+            .await?;
         let state = json!({ "state": "frozen" });
         self.call_any(tab, "Page.setWebLifecycleState", state)
             .await?;
@@ -8202,6 +8207,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// #661: the focus emulation that shows a woken page kept it from
+    /// freezing again.
+    #[tokio::test]
+    async fn a_woken_tab_freezes_again() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let eval = async |expression: &str| {
+            let params = json!({
+                "expression": expression, "awaitPromise": true, "returnByValue": true,
+            });
+            let reply = context.cdp.call(Some(&session), "Runtime.evaluate", params);
+            reply.await.unwrap()["result"]["value"].clone()
+        };
+        eval(
+            "globalThis.seen = [];
+             for (const event of ['freeze', 'resume'])
+                 document.addEventListener(event, () => seen.push(event));",
+        )
+        .await;
+        for round in 1..=2 {
+            let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+            assert_eq!(frozen, std::slice::from_ref(&tab), "round {round}");
+            context.wake(&tab).await.unwrap();
+            let woken = eval(
+                "new Promise(done => requestAnimationFrame(
+                     () => done([document.visibilityState, ...seen.splice(0)])))",
+            )
+            .await;
+            assert_eq!(
+                woken,
+                json!(["visible", "freeze", "resume"]),
+                "round {round}"
+            );
+        }
     }
 
     /// #682: a page that closes itself sends one `Closed` and leaves the
