@@ -172,8 +172,9 @@ fn an_exclusive_lock_is_reported_within_seconds() {
         matches!(e, clast_browser_import::Error::Locked { .. }),
         "{e}"
     );
+    // 50 sleeps of 20 ms, which a hosted Mac stretches to over 5 s.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(15),
         "{:?}",
         started.elapsed()
     );

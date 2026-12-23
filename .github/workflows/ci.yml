@@ -204,6 +204,54 @@ jobs:
           path: target/windows-window
           retention-days: 14
 
+  # What `scripts/check` lists as `macos`. The window programs have their own
+  # workflow (window-tests.yml), whose daily run also builds `main` on a Mac.
+  # Not on a push: a release needs that run to pass, and GitHub cancels a job
+  # that gets no Mac in time.
+  macos:
+    name: macos
+    if: github.event_name == 'pull_request'
+    # The image window-tests.yml uses, for the same reason.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      # The daily window run on `main` saves this cache. Saving another here
+      # would push the other jobs' caches over the repository's limit.
+      - name: Restore Cargo registry, build outputs and Chromium
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: window-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
+          restore-keys: window-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Lint
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --locked --test '*' -- -D warnings
+
+      # A test that needs Chromium fails while the service still downloads it.
+      - name: Pinned Chromium
+        timeout-minutes: 20
+        run: cargo run -q --locked --bin clast-browser -- serve --install
+
+      - name: Build and test
+        run: cargo test --locked --no-fail-fast
+
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
   licenses:

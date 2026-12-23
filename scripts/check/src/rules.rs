@@ -287,7 +287,11 @@ pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
     ];
     // On a Mac, `lint` and `test` already cover the macOS code.
     if plan.mac && host.os != "macos" {
-        checks.push(check("macos", Some("a Mac"), &[CLIPPY, CLIPPY_TESTS, TEST]));
+        checks.push(check(
+            "macos",
+            Some("a Mac; CI runs it"),
+            &[CLIPPY, CLIPPY_TESTS, TEST],
+        ));
     }
     if plan.linux && host.os != "linux" {
         checks.push(check("linux", Some("Linux; CI runs it"), &[CLIPPY, TEST]));
@@ -559,6 +563,14 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
+        // CI's `macos` job runs it. No job runs a pull request's window tests.
+        let place = |plan: &Plan| {
+            checks(plan, host(LINUX.0, LINUX.1))
+                .into_iter()
+                .find_map(|c| c.elsewhere)
+        };
+        assert_eq!(place(&plan), Some("a Mac; CI runs it"));
+        assert_eq!(place(&plan_for(&["fixtures/drag.html"])), Some("a Mac"));
     }
 
     #[test]

@@ -49,10 +49,11 @@ and runs what this host can. A changed file with Linux-only code also lists
   otherwise. A passing test is not this evidence. Without it the change does
   not merge, even at exit 0.
 - Exit 3 means nothing failed but an `elsewhere` check is still required.
-  Open the PR and name each such check as open. Green CI on the PR's final
-  head satisfies a check whose line says CI runs it (`linux`, for one).
-  `macos` and `window` need a run on a Mac at that head. The PR does not
-  merge before.
+  Open the PR and name each such check as open. When a check's line says CI
+  runs it, its job must pass on the PR's final head: `test` for `linux`,
+  `macos` for `macos`. A `macos` job that GitHub cancelled because no Mac was
+  free tested nothing; rerun it. `window` needs a run on a Mac at that head.
+  The PR does not merge before.
 
 New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
 (`deny.toml`).
@@ -152,13 +153,17 @@ rules. Beyond those defaults:
   only a blocker closed as completed counts as done.
 - Use the check command to decide which hosts are needed. The native
   routing category includes the Linux and Windows watch window.
-  macOS work needs a Mac: Linux CI never compiles
-  `#[cfg(target_os = "macos")]` code, so it stays green on code nobody built.
-  That is every change for which the check command (see Gates) lists `macos`
-  or `window` on Linux. Label such issues `area:macos`; only a session on a
-  Mac takes them. A Linux session skips `area:macos` issues, and if its diff
-  turns out to list either, it adds the label, releases its claim and takes
-  other work.
+  macOS work needs a Mac: every change for which the check command (see
+  Gates) lists `window` on Linux or asks to try it on macOS, and every change
+  to behaviour Linux never runs. That includes code behind a macOS `cfg` or
+  `cfg!`, code in a shared crate that only the Mac app calls (`kit`'s
+  `address_prefix`, `suggest`, `search_engines` and `logins`), and a new
+  version of a library the Mac app draws or hosts pages with (`objc2*`,
+  `gpui*`). CI's `macos` job tests such a change, but nobody has tried it.
+  Label such issues `area:macos`; only a session on a Mac takes them. A Linux
+  session skips `area:macos` issues, and if its diff turns out to be such a
+  change, it adds the label, releases its claim and takes other work. Any
+  other change with a `macos` line needs only the `macos` job.
 - Mirror progress with `status:in-progress` and `status:in-review`, and
   remove them when the issue closes; these labels are display state, not
   ownership locks. A closed issue needs no label.
