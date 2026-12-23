@@ -655,7 +655,17 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
         .stop_sharing(&shared)
         .await
         .unwrap();
-    mcp.err("tabs", json!({})).await;
+    // It stays cut off: no join prompt and no workspace in its place.
+    for _ in 0..3 {
+        mcp.err("tabs", json!({})).await;
+    }
+    let ended = mcp.err("open", json!({})).await;
+    assert!(ended.contains("stopped sharing"), "{ended}");
+    let asked = tokio::time::timeout(Duration::from_millis(300), shown.events.next()).await;
+    assert!(
+        !matches!(asked, Ok(Ok(Some(Event::JoinRequested { .. })))),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test]

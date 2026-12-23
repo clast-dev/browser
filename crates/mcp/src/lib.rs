@@ -70,6 +70,10 @@ struct WorkspaceToken {
     /// Kept with the token so a cancelled first call cannot lose the notice
     /// while a headless mint finishes in the background.
     fallback: Option<&'static str>,
+    /// A tab grant from `claim_shared_tab` (#565). Once revoked it stays
+    /// refused: the server never falls back to joining or minting a
+    /// workspace behind the person's back.
+    shared: bool,
 }
 
 impl From<String> for WorkspaceToken {
@@ -77,6 +81,7 @@ impl From<String> for WorkspaceToken {
         Self {
             value,
             fallback: None,
+            shared: false,
         }
     }
 }
@@ -1238,7 +1243,14 @@ impl Session {
                     if self.endpoint.token.is_none()
                         && e.code() == Some(ErrorCode::Unauthorized) =>
                 {
-                    self.token.lock().await.take();
+                    let mut slot = self.token.lock().await;
+                    if slot.as_ref().is_some_and(|t| t.shared) {
+                        return Err(Error::Service(ErrorBody {
+                            code: ErrorCode::Unauthorized,
+                            message: "the person stopped sharing this tab or closed it; ask them to copy it for you again".into(),
+                        }));
+                    }
+                    slot.take();
                     self.minted.store(false, Ordering::Relaxed);
                     return Err(e);
                 }
@@ -1309,6 +1321,7 @@ impl Session {
             *slot = Some(WorkspaceToken {
                 value: minted.clone(),
                 fallback,
+                shared: false,
             });
             flag.store(true, Ordering::Relaxed);
             Ok(minted)
@@ -1348,21 +1361,41 @@ impl Session {
     /// approval, so nothing asks again. The tab grant then replaces this
     /// server's workspace for every later call.
     async fn claim_shared_tab(&mut self, code: &str) -> Result<Vec<Value>, Error> {
-        let mut slot = self.token.clone().lock_owned().await;
-        self.endpoint.ensure_service().await?;
-        let socket = &self.endpoint.socket;
-        let grant = Client::pair(socket).await?.claim_tab_grant(code).await?;
+        // The service spends the code before the token reaches us: finish
+        // keeping it even if the caller is cancelled, as a mint does.
+        let (endpoint, code) = (self.endpoint.clone(), code.to_owned());
+        let (slot, minted, claimed) = (
+            self.token.clone(),
+            Arc::clone(&self.minted),
+            Arc::clone(&self.claimed),
+        );
+        let token = tokio::spawn(async move {
+            let mut slot = slot.lock_owned().await;
+            endpoint.ensure_service().await?;
+            let mut pairing = Client::pair(&endpoint.socket).await?;
+            let grant = pairing.claim_tab_grant(&code).await?;
+            *slot = Some(WorkspaceToken {
+                value: grant.token.clone(),
+                fallback: None,
+                shared: true,
+            });
+            // Not this process's own workspace, so owner-token tools stay
+            // off; and the old workspace's note claims end with it.
+            minted.store(false, Ordering::Relaxed);
+            claimed.task.lock().await.take();
+            Ok::<_, Error>(grant.token)
+        })
+        .await
+        .map_err(|e| Error::Protocol(format!("claiming the tab stopped: {e}")))??;
+        self.client = None;
         let context = clast_browser_sdk::agent_context("clast-browser-mcp");
-        let client = Client::connect_reporting(socket, &grant.token, context).await?;
+        let client = Client::connect_reporting(&self.endpoint.socket, &token, context).await?;
         let Role::Tab { tab, .. } = client.role() else {
             return Err(Error::Protocol("expected a tab grant".into()));
         };
         let text = format!(
             "claimed tab {tab}: you can read and act in it and in tabs it opens, not in the person's other tabs. It keeps the person's sign-ins, so act there only as they asked. Access ends when they stop sharing or close the tab."
         );
-        *slot = Some(grant.token.into());
-        // Not this process's own workspace: a revoked grant is not resumed.
-        self.minted.store(false, Ordering::Relaxed);
         self.client = Some(client);
         Ok(vec![text_item(text)])
     }

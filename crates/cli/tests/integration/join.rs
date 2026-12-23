@@ -297,6 +297,23 @@ async fn claim_prints_a_token_for_the_shared_tab_only() {
     assert!(out.contains("fixture-shared"), "{out}");
     assert!(!out.contains("fixture-private"), "{out}");
 
+    // The code may also come on stdin, kept out of the process list.
+    let private = Tab("fixture-private".into());
+    let code_two = person.browser().share_tab(&private).await.unwrap().code;
+    let mut piped = command(state, &["claim"]);
+    piped.stdin(std::process::Stdio::piped());
+    let mut child = piped.spawn().unwrap();
+    use tokio::io::AsyncWriteExt as _;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{code_two}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let (status, out, err) = finished(child).await;
+    assert_eq!(status, 0, "{err}");
+    assert!(out.starts_with("export CLAST_BROWSER_TOKEN="), "{out}");
+
     let (status, _, err) = finished(run(state, &["claim", &code]).await).await;
     assert_eq!(status, 1);
     assert!(err.contains("InvalidCode"), "{err}");
