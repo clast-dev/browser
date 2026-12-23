@@ -307,6 +307,15 @@ pub fn redact_copied_password_values(documents: &mut [Document]) {
             }
         }
     }
+    // A page can copy one into the host of a frame, which is lowercase.
+    let hidden_values = (hidden_values.iter())
+        .map(|value| value.to_ascii_lowercase())
+        .collect();
+    for document in documents {
+        if let Some(redacted) = redact(&document.origin, &hidden_values) {
+            document.origin = redacted;
+        }
+    }
 }
 
 fn redact(text: &str, hidden_values: &HashSet<String>) -> Option<String> {
@@ -554,14 +563,22 @@ mod tests {
         );
 
         // The page shows what was typed into its frame.
-        documents[1].nodes[1]["value"] = json!({"value": "hunter22"});
+        documents[1].nodes[1]["value"] = json!({"value": "Hunter22"});
         documents[1].passwords.insert(2);
-        documents[0].nodes[1]["name"]["value"] = json!("Send hunter22");
+        documents[0].nodes[1]["name"]["value"] = json!("Send Hunter22");
+        // A host is lowercase, however the value was typed.
+        documents[1].origin = "https://hunter22.test".into();
         redact_copied_password_values(&mut documents);
         let text = super::render(&documents, None, assign).unwrap();
         assert!(
-            text.contains("\"Send [secret]\"") && !text.contains("hunter22"),
+            text.contains("\"Send [secret]\"")
+                && text.contains("[frame=https://[secret].test]")
+                && !text.to_ascii_lowercase().contains("hunter22"),
             "{text}"
+        );
+        assert_eq!(
+            super::render(&documents, Some((1, 2)), assign).unwrap(),
+            "- button \"Send\" [in frame=https://[secret].test] [ref=e12]: \"[secret]\"\n"
         );
     }
 
