@@ -16,8 +16,11 @@ use tokio::sync::oneshot;
 
 use super::page_slot::chrome_view;
 use super::sidebar_hint::{self, Place, hinted};
-use super::{Shell, popup, sessions::agent_chip, theme};
-use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
+use super::{ShareCommand, Shell, popup, sessions::agent_chip, theme};
+use crate::{
+    Action, FrameTab, SHARE_COPIED, SHARE_WARNING, save_share_warned, save_sidebar_collapsed,
+    save_sidebar_width, share_warned, usage_label,
+};
 use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
@@ -500,9 +503,17 @@ impl Shell {
         };
         row.on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
+            cx.listener(move |shell, press: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                shell.show_tab_menu(target.clone(), press.position, window, cx);
+                // The menu waits for whether an agent holds the tab (#565).
+                let at = press.position;
+                shell.send(
+                    ShareCommand::Menu {
+                        tab: target.clone(),
+                        at,
+                    },
+                    cx,
+                );
             }),
         )
     }
@@ -531,19 +542,46 @@ impl Shell {
         .detach();
     }
 
-    fn show_tab_menu(
+    /// Take control or Hand back, then Copy for Agent, or Stop Sharing while
+    /// an agent holds the tab (`shared`).
+    pub(super) fn show_tab_menu(
         &self,
         tab: Tab,
         at: Point<Pixels>,
+        shared: bool,
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
         let row = self.frame.tabs().iter().find(|row| row.tab == tab);
         let (label, action) = control_action(row.is_some_and(|row| row.held_by_you));
-        let items = vec![(label.to_owned(), row.is_some() && self.can_act())];
-        self.show_menu(items, at, window, cx, move |shell, _, cx| {
-            shell.send(action(tab), cx);
+        let enabled = row.is_some() && self.can_act();
+        let share = if shared {
+            "Stop Sharing"
+        } else {
+            "Copy for Agent"
+        };
+        let items = vec![(label.to_owned(), enabled), (share.to_owned(), enabled)];
+        self.show_menu(items, at, window, cx, move |shell, index, cx| {
+            match index {
+                0 => shell.send(action(tab), cx),
+                _ if shared => shell.send(ShareCommand::Stop(tab), cx),
+                _ => shell.send(ShareCommand::Copy(tab), cx),
+            };
         });
+    }
+
+    /// The warning the first Copy for Agent shows, and a short note after.
+    pub(super) fn share_notice(&self) -> &'static str {
+        let Some(dir) = self.preferences.as_deref() else {
+            return SHARE_WARNING;
+        };
+        if share_warned(dir) {
+            return SHARE_COPIED;
+        }
+        if let Err(error) = save_share_warned(dir) {
+            eprintln!("clast-browser-shell: cannot record the share warning: {error}");
+        }
+        SHARE_WARNING
     }
 
     fn usage_footer(&self) -> impl IntoElement {

@@ -461,6 +461,24 @@ impl Session {
         &self.frame
     }
 
+    /// Whether an agent holds a grant to `tab` from Copy for Agent (#565).
+    pub async fn is_shared(&mut self, tab: &Tab) -> Result<bool> {
+        let grants = self.requests.browser().grants(None).await?;
+        Ok(grants
+            .iter()
+            .any(|grant| grant.tab.as_deref() == Some(tab.0.as_str())))
+    }
+
+    /// A one-time code for an agent to claim `tab`, replacing an unused one.
+    pub async fn share_tab(&mut self, tab: &Tab) -> Result<String> {
+        Ok(self.requests.browser().share_tab(tab).await?.code)
+    }
+
+    /// Cancels `tab`'s code and cuts off the agent that claimed it.
+    pub async fn stop_sharing(&mut self, tab: &Tab) -> Result<()> {
+        self.requests.browser().stop_sharing(tab).await
+    }
+
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
         let active_may_change = matches!(
             action,
@@ -876,6 +894,32 @@ pub const AGENT_CURSOR_FILE: &str = "agent-cursor.json";
 /// The cursor presets the settings view keeps beside it.
 pub const AGENT_CURSOR_PRESETS_FILE: &str = "agent-cursor-presets.json";
 
+/// What Copy for Agent puts on the clipboard (#565): the slash command for
+/// agents that have it, and one sentence for those that do not.
+pub fn share_text(code: &str) -> String {
+    format!(
+        "/clast-browser claim {code}\nUse Clast Browser to claim the tab with this code: {code}\n"
+    )
+}
+
+/// Shown the first time someone uses Copy for Agent, and kept short after.
+pub const SHARE_WARNING: &str = "Copied for an agent. Paste it into the agent within 10 minutes. \
+    The agent can use this tab and the tabs it opens, with your sign-ins: it could open another \
+    site there and act as you. Right-click the tab and choose Stop Sharing to end it.";
+pub const SHARE_COPIED: &str = "Copied for an agent. Paste it into the agent within 10 minutes.";
+
+const SHARE_WARNED_FILE: &str = "shell-share-warned";
+
+/// Whether the person has seen [`SHARE_WARNING`], kept in the service's
+/// state directory.
+pub fn share_warned(state_dir: &Path) -> bool {
+    state_dir.join(SHARE_WARNED_FILE).is_file()
+}
+
+pub fn save_share_warned(state_dir: &Path) -> std::io::Result<()> {
+    std::fs::write(state_dir.join(SHARE_WARNED_FILE), "yes\n")
+}
+
 const SIDEBAR_FILE: &str = "shell-sidebar";
 
 /// Whether the window's tab sidebar was last collapsed. The choice is kept
@@ -937,8 +981,9 @@ pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()
 mod tests {
     use super::{
         Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, Tab, TabAgent, Usage,
-        finish_load, interface_size, navigation_url, save_interface_size, save_sidebar_collapsed,
-        save_sidebar_width, sidebar_collapsed, sidebar_width, usage_label,
+        finish_load, interface_size, navigation_url, save_interface_size, save_share_warned,
+        save_sidebar_collapsed, save_sidebar_width, share_text, share_warned, sidebar_collapsed,
+        sidebar_width, usage_label,
     };
 
     #[test]
@@ -1196,6 +1241,27 @@ mod tests {
         };
         assert_eq!(usage_label(&usage(1, 0)), "1 tab · 1 loaded");
         assert_eq!(usage_label(&usage(3, 2)), "5 tabs · 3 loaded");
+    }
+
+    #[test]
+    fn copy_for_agent_text_names_the_command_and_the_code_once_per_line() {
+        let text = share_text("c0de");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "/clast-browser claim c0de");
+        assert!(lines[1].starts_with("Use Clast Browser to claim the tab"));
+        assert!(
+            lines[1].ends_with("c0de"),
+            "agents without the command get the code too"
+        );
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn the_share_warning_is_shown_once() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!share_warned(dir.path()));
+        save_share_warned(dir.path()).unwrap();
+        assert!(share_warned(dir.path()));
     }
 
     #[test]

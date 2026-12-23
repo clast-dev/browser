@@ -98,7 +98,8 @@ use crate::sleep::IdleTabs;
 use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
-    PickerState, Session, SessionEvent, interface_size, sidebar_collapsed, sidebar_width,
+    PickerState, Session, SessionEvent, interface_size, share_text, sidebar_collapsed,
+    sidebar_width,
 };
 
 actions!(
@@ -239,6 +240,50 @@ enum Update {
     PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
     /// The description a personal Chromium tab's page links to.
     SearchLink(Tab, clast_browser_view::personal::SearchLink),
+    /// Show `tab`'s menu at `at`; `shared` while an agent holds its grant.
+    TabMenu {
+        tab: Tab,
+        at: gpui::Point<gpui::Pixels>,
+        shared: bool,
+    },
+    /// A Copy for Agent code to put on the clipboard (#565).
+    TabShared(String),
+}
+
+/// Copy for Agent (#565), run on the window's host connection.
+enum ShareCommand {
+    /// Read whether `tab` is shared, then show its menu at `at`.
+    Menu {
+        tab: Tab,
+        at: gpui::Point<gpui::Pixels>,
+    },
+    Copy(Tab),
+    Stop(Tab),
+}
+
+async fn share(session: &mut Session, command: ShareCommand) -> clast_browser_sdk::Result<Update> {
+    let done = match command {
+        ShareCommand::Menu { tab, at } => session
+            .is_shared(&tab)
+            .await
+            .map(|shared| Update::TabMenu { tab, at, shared }),
+        ShareCommand::Copy(tab) => session.share_tab(&tab).await.map(Update::TabShared),
+        ShareCommand::Stop(tab) => session
+            .stop_sharing(&tab)
+            .await
+            .map(|()| Update::Finished(session.frame().clone(), None)),
+    };
+    match done {
+        Err(Error::Service(error)) => {
+            let message = if error.code == ErrorCode::Busy {
+                "An agent already has this tab. Choose Stop Sharing first.".to_owned()
+            } else {
+                error.message
+            };
+            Ok(Update::Finished(session.frame().clone(), Some(message)))
+        }
+        done => done,
+    }
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -277,11 +322,18 @@ enum Command {
     Watch(WatchStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
+    Share(ShareCommand),
 }
 
 impl From<Action> for Command {
     fn from(action: Action) -> Self {
         Self::Browser(action)
+    }
+}
+
+impl From<ShareCommand> for Command {
+    fn from(command: ShareCommand) -> Self {
+        Self::Share(command)
     }
 }
 
@@ -536,6 +588,13 @@ async fn drive(
                         }
                         Some(Command::Watch(start)) => {
                             _watch = Some(Stream::start(&endpoint, start, updates.clone()));
+                            continue;
+                        }
+                        Some(Command::Share(command)) => {
+                            let update = share(&mut session, command).await?;
+                            if updates.send(update).await.is_err() {
+                                return Ok(None);
+                            }
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
@@ -1881,6 +1940,16 @@ impl Shell {
             }
             Update::History(entries) => {
                 self.set_history(entries, cx);
+                return;
+            }
+            Update::TabMenu { tab, at, shared } => {
+                self.show_tab_menu(tab, at, shared, window, cx);
+                return;
+            }
+            Update::TabShared(code) => {
+                copy_token(&NSPasteboard::generalPasteboard(), &share_text(&code));
+                self.notice = Some(self.share_notice().into());
+                cx.notify();
                 return;
             }
             Update::Settings(running) => {

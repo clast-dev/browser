@@ -1930,6 +1930,33 @@ async fn hosted_tab(env: &Env) -> (WorkspaceGrant, Client, HostCalls, HostSender
     (grant, host, calls, send, tab)
 }
 
+/// #565: the window marks a shared tab with its agent from the claim, and
+/// takes the mark off when the person stops sharing.
+#[tokio::test]
+async fn a_shared_tab_shows_its_agent_until_sharing_stops() {
+    let env = start().await;
+    let (grant, mut host, _calls, _send, tab) = hosted_tab(&env).await;
+    let mut window = env
+        .client(&grant.host_token)
+        .await
+        .subscribe()
+        .await
+        .unwrap();
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let _agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+    let grants = host.browser().grants(None).await.unwrap();
+    let claimed = grants
+        .iter()
+        .find(|entry| entry.tab.as_deref() == Some(tab.0.as_str()))
+        .expect("the tab grant is listed");
+    assert_eq!(
+        marked(&mut window).await,
+        (tab.0.clone(), Some(claimed.grant.clone()))
+    );
+    host.browser().stop_sharing(&tab).await.unwrap();
+    assert_eq!(marked(&mut window).await, (tab.0.clone(), None));
+}
+
 #[tokio::test]
 async fn an_expired_tab_share_code_is_invalid() {
     let env = start().await;

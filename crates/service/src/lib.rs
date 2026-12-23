@@ -7709,6 +7709,8 @@ impl<E: Engine> Service<E> {
             digest,
         } = approval;
         let workspace = w.id.clone();
+        // The window marks the shared tab with its agent from the claim on.
+        mark_tab(&w, &share.root, &grant, marks::Use::Opened);
         grants.insert(
             digest,
             Grant::Workspace(
@@ -7754,6 +7756,8 @@ impl<E: Engine> Service<E> {
             }
             Op::StopSharing { tab } => {
                 self.forget_tab_tokens(ws.pairing.stop_sharing(&canonical_tab(tab)));
+                // The window's row loses the agent's mark at once.
+                drop_ended_marks(ws);
                 Ok(Reply::Done)
             }
             Op::SetJoinable { title, profile } => {
