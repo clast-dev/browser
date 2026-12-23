@@ -12,6 +12,7 @@ use clast_browser_sdk::{
     Client, DriveInput, Endpoint, JoinRole, Tab, WorkspaceEngine, WorkspaceOptions,
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -27,12 +28,17 @@ const PAGE: &str = "data:text/html,<title>Cart</title><h1>Cart</h1>\
 
 #[tokio::test]
 async fn the_badge_survives_a_reload_and_goes_with_the_reporter() {
-    // Never the person's own service.
-    assert!(
-        std::env::var_os("CLAST_BROWSER_STATE_DIR").is_some(),
-        "set CLAST_BROWSER_STATE_DIR to an empty directory"
-    );
-    let endpoint = Endpoint::from_env().unwrap();
+    // Named here, never a default: the person's own service stays out of it.
+    let state_dir = std::env::var_os("CLAST_BROWSER_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .expect("set CLAST_BROWSER_STATE_DIR to an empty directory");
+    let endpoint = Endpoint {
+        socket: state_dir.join("browser.sock"),
+        state_dir: Some(state_dir),
+        token: None,
+        host_token: None,
+    };
     endpoint.ensure_service().await.unwrap();
     let mut owner = endpoint.for_person().await.unwrap();
     let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
@@ -80,17 +86,33 @@ async fn the_badge_survives_a_reload_and_goes_with_the_reporter() {
     assert_reports_pay(&reporter.bug().await);
 
     // A second button like it: the reporter does not guess.
-    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
-    let split = ref_of(&snapshot, "button \"Split\"");
-    agent.click(&tab, &split).await.unwrap();
+    let button = split_button(&mut agent, &tab).await;
+    agent.click(&tab, &button).await.unwrap();
     let unsure = reporter.bug().await;
     let words = unsure[0]["text"].as_str().unwrap();
     assert!(words.contains("Several elements match"), "{words}");
+    let split = agent.screenshot(&tab).await.unwrap().png;
 
     agent.reload(&tab).await.unwrap();
     screenshot_like(&mut agent, &tab, &marked).await;
     reporter.child.kill().await.unwrap();
     screenshot_like(&mut agent, &tab, &clean).await;
+
+    // The split page looked like this too: there was no badge on it.
+    let button = split_button(&mut agent, &tab).await;
+    agent.click(&tab, &button).await.unwrap();
+    screenshot_like(&mut agent, &tab, &split).await;
+
+    // A revoked grant ends the reporter, with its stdin still open.
+    let mut revoked = Reporter::start(&endpoint, &grant.token, &tab);
+    revoked.bug().await;
+    owner
+        .browser()
+        .revoke_grant(Some(&workspace.workspace), &grant.grant)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), revoked.child.wait());
+    assert!(!ended.await.expect("the reporter ends").unwrap().success());
     owner
         .browser()
         .end_session(&workspace.workspace)
@@ -130,8 +152,10 @@ async fn screenshot_until(client: &mut Client, tab: &Tab, done: impl Fn(&[u8]) -
     panic!("the page never looked as expected");
 }
 
-fn ref_of(snapshot: &str, needle: &str) -> String {
-    let line = snapshot.lines().find(|l| l.contains(needle)).unwrap();
+async fn split_button(client: &mut Client, tab: &Tab) -> String {
+    let snapshot = client.snapshot(tab).await.unwrap().content.text;
+    let line = snapshot.lines().find(|l| l.contains("button \"Split\""));
+    let line = line.unwrap();
     let (_, rest) = line.split_once("[ref=").unwrap();
     rest.split_once(']').unwrap().0.to_owned()
 }

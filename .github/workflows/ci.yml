@@ -131,8 +131,8 @@ jobs:
           cargo clippy --manifest-path "$manifest" --target-dir target --locked --all-targets -- -D warnings
           export CLAST_BROWSER_STATE_DIR="$RUNNER_TEMP/bug-reporter"
           export CLAST_BROWSERD="$PWD/target/debug/clast-browser"
+          trap 'pkill -f -- "$CLAST_BROWSER_STATE_DIR" || true' EXIT
           cargo test --manifest-path "$manifest" --target-dir target --locked
-          pkill -f -- "$CLAST_BROWSER_STATE_DIR" || true
 
       # `a_network_change_does_not_end_a_slow_load` changes the network of its
       # own namespace and skips itself where the kernel denies one.
