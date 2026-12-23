@@ -287,7 +287,11 @@ pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
     ];
     // On a Mac, `lint` and `test` already cover the macOS code.
     if plan.mac && host.os != "macos" {
-        checks.push(check("macos", Some("a Mac"), &[CLIPPY, CLIPPY_TESTS, TEST]));
+        checks.push(check(
+            "macos",
+            Some("a Mac, or with the macOS tests workflow"),
+            &[CLIPPY, CLIPPY_TESTS, TEST],
+        ));
     }
     if plan.linux && host.os != "linux" {
         checks.push(check("linux", Some("Linux; CI runs it"), &[CLIPPY, TEST]));
@@ -558,6 +562,22 @@ mod tests {
         assert_eq!(
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
+        );
+    }
+
+    #[test]
+    fn the_macos_tests_workflow_stands_in_for_macos_and_never_for_window() {
+        let plan = plan_for(&["crates/shell/src/macos/show.rs"]);
+        let away: Vec<_> = checks(&plan, host(LINUX.0, LINUX.1))
+            .into_iter()
+            .filter_map(|c| Some((c.id, c.elsewhere?)))
+            .collect();
+        assert_eq!(
+            away,
+            [
+                ("macos", "a Mac, or with the macOS tests workflow"),
+                ("window", "a Mac"),
+            ]
         );
     }
 

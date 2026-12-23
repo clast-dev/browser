@@ -297,7 +297,8 @@ async fn a_capped_frame_of_a_scrolled_page_shows_the_viewport_not_the_top() {
     let mut stream = context.frames(&tab).await.unwrap();
     context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A hosted Mac takes 2 to 5 s for these frames, and longer when busy.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let flat = capped_frame(&mut stream, viewport, |size| size < 60_000, deadline).await;
     // Scrolled 3000 px: the viewport shows stripes only. A frame from the
     // middle of the scroll shows fewer and is passed over.
