@@ -796,9 +796,9 @@ and lists the hosts without any of them. The SDK has
 - **Aborted while a frame loads:** Chromium drops the certificate checks it is
   waiting for whenever a page or a frame finishes loading, and aborts those
   requests. A page with frames that opens many connections at once can lose one
-  on its first load, most of all over HTTP/1.1. `network` then says that
-  Chromium dropped the check; load the page again. A connection that is open
-  needs no new check.
+  on its first load, most of all over HTTP/1.1. Where `network` lists the
+  request, it says that Chromium dropped the check. Load the page again: a
+  connection that is open needs no new check.
 - **After a removal,** a connection that is already open stays usable until it
   closes. The next one fails. Restart the server or start a new test session
   to be sure.

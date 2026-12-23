@@ -203,6 +203,10 @@ impl Certificates {
     }
 }
 
+fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Answers a session's certificate errors until it is dropped.
 pub(super) struct Answering {
     certificates: Arc<Certificates>,
@@ -228,6 +232,8 @@ impl Answering {
                 // other request.
                 let (cdp, log) = (cdp.clone(), log.clone());
                 let (hosts, to) = (hosts.clone(), to.clone());
+                let url = error["requestURL"].as_str().unwrap_or_default();
+                let asked = lock(&log).waiting_for(url);
                 tokio::spawn(async move {
                     let text = |key: &str| error[key].as_str().unwrap_or_default();
                     let (url, kind) = (text("requestURL"), text("errorType"));
@@ -235,8 +241,7 @@ impl Answering {
                     if !accepted {
                         // Before Chromium hears it, so the failure that
                         // follows finds its reason.
-                        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-                        log.refuse_certificate(url, kind);
+                        lock(&log).refuse_certificate(&asked, kind);
                     }
                     let action = if accepted { "continue" } else { "cancel" };
                     let answer = json!({ "eventId": error["eventId"], "action": action });
@@ -245,8 +250,7 @@ impl Answering {
                     // Chromium drops what it asked, and aborts the requests,
                     // whenever a page or a frame finishes a navigation.
                     if accepted && answered.is_err_and(|e| e.message.contains("Unknown event id")) {
-                        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-                        log.drop_certificate(url);
+                        lock(&log).drop_certificate(&asked);
                     }
                 });
             }
