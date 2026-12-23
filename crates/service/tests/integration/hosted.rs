@@ -18,8 +18,7 @@ use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
     ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline, NetworkFilter, Notice,
     OverlayItem, ProfileHost, ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch,
-    WorkspaceEngine,
-    WorkspaceOptions,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -867,7 +866,7 @@ async fn hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocat
         .unwrap();
     owner
         .browser()
-        .revoke_grant(&workspace, &feature.grant)
+        .revoke_grant(Some(&workspace), &feature.grant)
         .await
         .unwrap();
     assert_eq!(count_clears(), 4);

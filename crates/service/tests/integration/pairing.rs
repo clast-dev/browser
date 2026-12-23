@@ -1645,7 +1645,7 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
 
     owner
         .browser()
-        .revoke_grant(&workspace.workspace, &app.grant)
+        .revoke_grant(Some(&workspace.workspace), &app.grant)
         .await
         .unwrap();
     assert_eq!(clears(&app_layer), 1);
@@ -1658,7 +1658,10 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
         .subscribe()
         .await
         .unwrap();
-    host.set_joinable(Some("Fixture workspace")).await.unwrap();
+    host.browser()
+        .set_joinable(Some("Fixture workspace"))
+        .await
+        .unwrap();
     let joined = env
         .pair()
         .await
@@ -1779,7 +1782,7 @@ async fn overlay_revocation_clears_after_an_in_flight_set_without_blocking_anoth
     let revoke = tokio::spawn(async move {
         owner
             .browser()
-            .revoke_grant(&workspace.workspace, &first.grant)
+            .revoke_grant(Some(&workspace.workspace), &first.grant)
             .await
     });
     let closed = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
