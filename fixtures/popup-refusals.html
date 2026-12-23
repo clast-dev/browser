@@ -1,0 +1,19 @@
+<!doctype html>
+<title>Popup refusals</title>
+<p id="log"></p>
+<script>
+	// Writes whether each window.open was refused (null) or opened a tab.
+	const log = (name, opened) => {
+		document.getElementById('log').textContent += `${name}: ${opened ? 'opened' : 'refused'}. `;
+	};
+	if (location.search === '?poll') {
+		// Tries to open a tab every 100 ms; only user activation lets it.
+		setInterval(() => window.open('popup-target.html?late') && log('late', true), 100);
+		// Removes the buttons without input, so their refs go stale.
+		setTimeout(() => document.querySelectorAll('button').forEach((b) => b.remove()), 3000);
+	} else {
+		log('load', window.open('popup-target.html?load'));
+	}
+</script>
+<button onclick="log('one', window.open('popup-target.html?one')); log('two', window.open('popup-target.html?two'))">Open two</button>
+<button onclick="log('sized', window.open('popup-target.html?sized', '', 'width=320,height=240'))">Open sized</button>

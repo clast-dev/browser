@@ -372,8 +372,9 @@ fn sweep_profiles(dir: &Path) {
 ///
 /// The remote agent turns the popup blocker off; a user value masks that, so
 /// a page opens a tab only from a click or key press, one per input
-/// (`dom.block_multiple_popups`, on by default). That tab opens behind its
-/// opener, which keeps the focus, so the agent's next key press reaches it.
+/// (`dom.block_multiple_popups`, on by default). Every popup is a tab, one
+/// that asks for a size too, and opens behind its opener, which keeps the
+/// focus, so the agent's next key press reaches it.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -385,6 +386,7 @@ user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
 user_pref("dom.disable_open_during_load", true);
+user_pref("browser.link.open_newwindow.restriction", 0);
 user_pref("browser.tabs.loadDivertedInBackground", true);
 "#;
 
@@ -1155,8 +1157,13 @@ impl Context for FirefoxContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let context = self.context(tab)?;
-        self.unless_dialog(&context, self.input(&context, r, "click", json!([])))
-            .await
+        self.unless_dialog(&context, async {
+            // The click's user activation comes before its script runs, so
+            // check the element without one first.
+            self.input(&context, r, "reach", json!([])).await?;
+            self.input(&context, r, "click", json!([])).await
+        })
+        .await
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {

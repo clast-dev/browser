@@ -804,46 +804,88 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
     }
 }
 
-/// #534: a page opens no tab without a click or key press, and one input
-/// opens one, as in Chromium and WebKit.
+/// #534: a page opens no tab without a click or key press, and one per
+/// input. Each tab opens behind its opener, a sized popup too, so the next
+/// key press still reaches the opener.
 #[tokio::test]
 async fn a_page_opens_one_tab_per_input_and_none_on_load() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;
     let opener = ws
-        .open_tab(Some(&format!("{base}/popup-on-load.html")))
+        .open_tab(Some(&format!("{base}/popup-refusals.html")))
         .await
         .unwrap();
     let page = ws.snapshot(&opener).await.unwrap();
-    let button = ref_of(&page.content.text, "Open two");
-    ws.click(&opener, &button).await.unwrap();
-    wait_for_tab(&mut ws, "popup-target.html?one").await;
-    // The second open and the one on load would have come by now.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let after_click = page_names(&mut ws).await;
-    assert_eq!(after_click, ["popup-on-load.html", "popup-target.html?one"]);
+    assert!(page.content.text.contains("load: refused."), "{page:?}");
+    let two = ref_of(&page.content.text, "Open two");
+    let sized = ref_of(&page.content.text, "Open sized");
+    let one_round = "one: opened. two: refused. ";
+    let sized_round = "sized: opened. ";
 
-    ws.press(&opener, Some(&button), "Enter").await.unwrap();
+    ws.click(&opener, &two).await.unwrap();
+    wait_for_log(&mut ws, &opener, &format!("refused. {one_round}")).await;
+    ws.press(&opener, Some(&two), "Enter").await.unwrap();
+    wait_for_log(&mut ws, &opener, &format!("{one_round}{one_round}")).await;
+    ws.click(&opener, &sized).await.unwrap();
+    wait_for_log(&mut ws, &opener, &format!("{one_round}{sized_round}")).await;
+    ws.press(&opener, Some(&sized), "Enter").await.unwrap();
+    wait_for_log(&mut ws, &opener, &format!("{sized_round}{sized_round}")).await;
+
+    let expected = ["?one", "?one", "?sized", "?sized"];
     let deadline = Instant::now() + Duration::from_secs(15);
-    while ws.list_tabs().await.unwrap().len() < 3 {
-        assert!(Instant::now() < deadline, "the key press's tab opens");
+    loop {
+        let tabs = ws.list_tabs().await.unwrap();
+        let popups: Vec<_> = tabs.iter().filter(|t| t.tab != opener).collect();
+        let queries: Vec<_> = popups
+            .iter()
+            .map(|t| t.url.rsplit('/').next().unwrap())
+            .collect();
+        let done = queries.iter().zip(expected).all(|(q, e)| q.ends_with(e));
+        if (popups.len() == expected.len() && done) || Instant::now() >= deadline {
+            assert_eq!(tabs.len(), 5, "{tabs:?}");
+            assert!(done, "{tabs:?}");
+            for popup in popups {
+                assert_eq!(popup.opener.as_ref(), Some(&opener), "{popup:?}");
+            }
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let after_press = page_names(&mut ws).await;
-    let expected = [
-        "popup-on-load.html",
-        "popup-target.html?one",
-        "popup-target.html?one",
-    ];
-    assert_eq!(after_press, expected);
 }
 
-/// The last path segment of each listed tab's URL, in list order.
-async fn page_names(ws: &mut Client) -> Vec<String> {
+/// #534: a click that finds its element gone gives the page no user
+/// activation, so the page cannot open a tab on its strength.
+#[tokio::test]
+async fn a_stale_click_lets_the_page_open_no_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let url = format!("{base}/popup-refusals.html?poll");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let page = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&page.content.text, "Open two");
+    // The page removes its buttons 3 s after it loads. A new snapshot would
+    // refuse the old ref before the engine sees it, so wait instead.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let stale = ws.click(&tab, &button).await.unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::StaleRef), "{stale:?}");
+    // The page tries to open a tab every 100 ms.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let tabs = ws.list_tabs().await.unwrap();
-    let name = |t: &clast_browser_sdk::TabSummary| t.url.rsplit('/').next().unwrap().to_owned();
-    tabs.iter().map(name).collect()
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+}
+
+/// Waits up to 15 s until the text the page logs contains `wanted`.
+async fn wait_for_log(ws: &mut Client, tab: &clast_browser_sdk::Tab, wanted: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = ws.snapshot(tab).await.unwrap().content.text;
+        // A snapshot trims the text's trailing space.
+        if text.contains(wanted.trim_end()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{wanted:?} in {text}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// #534: a popup that opens a tab and closes itself in the same click is
