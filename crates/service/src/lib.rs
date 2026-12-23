@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
+    InspectTarget, LoginBinding, PageScriptValue, PointFrame, Pointer, Refusal, TabId, TabInfo,
+    TrafficPoint,
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
@@ -49,6 +50,10 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
+};
+use clast_browser_protocol::{
+    PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
+    PageScriptOutcome, PageScriptResult,
 };
 use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer, WorkspaceCapabilities};
 use sha2::{Digest, Sha256};
@@ -3664,16 +3669,32 @@ impl<E: Engine> Service<E> {
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
         }
-        if let Op::RunPageScript { source, .. } = &op
-            && (source.0.trim().is_empty() || source.0.len() > 32 << 10)
+        if let Op::RunPageScript {
+            source, timeout_ms, ..
+        } = &op
         {
-            return (
-                Err(err(
-                    ErrorCode::BadRequest,
-                    "page script source must be nonempty and at most 32 KiB",
-                )),
-                None,
-            );
+            if source.0.trim().is_empty() || source.0.len() > 32 << 10 {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        "page script source must be nonempty and at most 32 KiB",
+                    )),
+                    None,
+                );
+            }
+            if timeout_ms.is_some_and(|ms| {
+                !(PAGE_SCRIPT_MIN_TIMEOUT_MS..=PAGE_SCRIPT_MAX_TIMEOUT_MS).contains(&ms)
+            }) {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        &format!(
+                            "page script timeout_ms must be {PAGE_SCRIPT_MIN_TIMEOUT_MS} to {PAGE_SCRIPT_MAX_TIMEOUT_MS}"
+                        ),
+                    )),
+                    None,
+                );
+            }
         }
         // Staging needs no browser and no tab.
         match op {
@@ -4356,29 +4377,52 @@ impl<E: Engine> Service<E> {
                     .map_err(fail)?;
                 Ok(Reply::Done)
             }
-            Op::RunPageScript { tab, source } => {
+            Op::RunPageScript {
+                tab,
+                source,
+                timeout_ms,
+            } => {
                 let client = client_tab(tab.clone(), epoch);
                 let tab = TabId(tab);
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
                 entry.leases.check(conn, &client)?;
-                let call = ws.run_page_script(&tab, &source.0);
+                let timeout =
+                    Duration::from_millis(timeout_ms.unwrap_or(PAGE_SCRIPT_DEFAULT_TIMEOUT_MS));
+                let call = ws.run_page_script(&tab, &source.0, timeout);
                 let Some(done) = entry.holds.gestures.run(&client, call).await else {
                     // Finish any renderer interruption before the person can drive it.
                     let _ = ws.wait_page_script_idle(&tab).await;
                     return Err(lease::under_control(&client).into());
                 };
-                let (mut origin, mut json) = done.map_err(fail)?;
+                let (url, value) = done.map_err(fail)?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                origin = crate::origin(&origin);
-                if let Some(redactor) = entry.events.tab_secrets.known(&client, &passwords) {
+                let mut origin = crate::origin(&url);
+                let redactor = entry.events.tab_secrets.known(&client, &passwords);
+                if let Some(redactor) = &redactor {
                     redactor.str(&mut origin);
-                    redactor.json(&mut json);
                 }
                 redact::text(&mut origin);
-                let mut text = json.to_string();
+                let (outcome, mut text) = match value {
+                    PageScriptValue::Returned(mut json) => {
+                        if let Some(redactor) = &redactor {
+                            redactor.json(&mut json);
+                        }
+                        (PageScriptOutcome::Returned, json.to_string())
+                    }
+                    PageScriptValue::Undefined => (PageScriptOutcome::Undefined, String::new()),
+                    PageScriptValue::Threw(text) => (PageScriptOutcome::Threw, text),
+                    PageScriptValue::Rejected(text) => (PageScriptOutcome::Rejected, text),
+                };
+                if outcome.is_error()
+                    && let Some(redactor) = &redactor
+                {
+                    redactor.str(&mut text);
+                }
                 redact::text(&mut text);
-                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                if outcome == PageScriptOutcome::Returned
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err()
+                {
                     text = serde_json::Value::String(clast_browser_protocol::REDACTED.into())
                         .to_string();
                 }
@@ -4387,10 +4431,13 @@ impl<E: Engine> Service<E> {
                         "page script result is too large".into(),
                     )));
                 }
-                Ok(Reply::PageScript(Untrusted {
-                    origin,
-                    nonce: self.nonce.clone(),
-                    text,
+                Ok(Reply::PageScript(PageScriptResult {
+                    outcome,
+                    content: Untrusted {
+                        origin,
+                        nonce: self.nonce.clone(),
+                        text,
+                    },
                 }))
             }
             Op::Back { tab } => {

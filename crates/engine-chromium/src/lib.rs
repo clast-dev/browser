@@ -4983,14 +4983,19 @@ impl Context for ChromiumContext {
         .map_err(|error| EngineError::Engine(error.to_string()))?
     }
 
-    async fn run_page_script(&self, tab: &TabId, source: &str) -> Result<(String, Value)> {
+    async fn run_page_script(
+        &self,
+        tab: &TabId,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<(String, clast_browser_engine::PageScriptValue)> {
         clast_browser_engine::may_start()?;
         let tab = self.tab(tab).await?;
         let engine = self.0.clone();
         let source = source.to_owned();
         let check = clast_browser_engine::StartCheck::current();
         let (reply, result) = tokio::sync::oneshot::channel();
-        tokio::spawn(page_script::run(engine, tab, source, check, reply));
+        tokio::spawn(page_script::run(engine, tab, source, timeout, check, reply));
         result
             .await
             .map_err(|_| EngineError::Engine("page script did not finish".into()))?

@@ -3,21 +3,30 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 async fn raw_script(service: &Service, token: &str, tab: &Tab) -> Value {
+    raw_script_with(service, token, tab, "document.title = 'changed'", None).await
+}
+
+async fn raw_script_with(
+    service: &Service,
+    token: &str,
+    tab: &Tab,
+    source: &str,
+    timeout_ms: Option<Value>,
+) -> Value {
     let stream = clast_browser_os::local::Stream::connect(&service.socket)
         .await
         .unwrap();
     let mut wire = BufReader::new(stream);
+    let mut op = json!({"op": "run_page_script", "tab": tab.0, "source": source});
+    if let Some(timeout_ms) = timeout_ms {
+        op["timeout_ms"] = timeout_ms;
+    }
     for (message, kind) in [
         (
             json!({"type": "hello", "protocol": clast_browser_protocol::PROTOCOL_VERSION, "token": token}),
             "welcome",
         ),
-        (
-            json!({"type": "request", "id": 1, "op": {
-                "op": "run_page_script", "tab": tab.0, "source": "document.title = 'changed'"
-            }}),
-            "response",
-        ),
+        (json!({"type": "request", "id": 1, "op": op}), "response"),
     ] {
         wire.get_mut()
             .write_all(format!("{message}\n").as_bytes())
@@ -84,7 +93,78 @@ async fn page_script_raw_clients_need_the_private_agent_and_its_lease() {
     host.browser().hand_back(&tab).await.unwrap();
     let reply = raw_script(&service, &private.token, &tab).await;
     assert_eq!(reply["ok"]["kind"], "page_script", "{reply}");
+    assert_eq!(reply["ok"]["outcome"], "returned");
     assert_eq!(reply["ok"]["text"], "\"changed\"");
+}
+
+#[tokio::test]
+async fn page_script_timeout_applies_to_the_run_and_rejects_bad_values_before_eval() {
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test())
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    for timeout in [
+        json!(99),
+        json!(30001),
+        json!(-10),
+        json!(100.5),
+        json!("100"),
+        Value::Null,
+    ] {
+        let reply = raw_script_with(
+            &service,
+            &grant.token,
+            &tab,
+            "document.title = 'ran'",
+            Some(timeout),
+        )
+        .await;
+        assert_eq!(reply["err"]["code"], "bad_request", "{reply}");
+    }
+    assert_ne!(agent.tab_info(&tab).await.unwrap().title.text, "ran");
+    let reply = raw_script_with(
+        &service,
+        &grant.token,
+        &tab,
+        "new Promise(() => {})",
+        Some(json!(100)),
+    )
+    .await;
+    assert_eq!(reply["err"]["code"], "timeout", "{reply}");
+    let reply = raw_script_with(
+        &service,
+        &grant.token,
+        &tab,
+        "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})",
+        Some(json!(100)),
+    )
+    .await;
+    assert_eq!(reply["err"]["code"], "timeout", "{reply}");
+
+    // This outlasts the previous two-second default.
+    let delayed = "new Promise(resolve => setTimeout(() => resolve(7), 2200))";
+    let reply = raw_script_with(&service, &grant.token, &tab, delayed, None).await;
+    assert_eq!(reply["ok"]["text"], "7", "{reply}");
+    let reply = raw_script_with(&service, &grant.token, &tab, "8", Some(json!(30000))).await;
+    assert_eq!(reply["ok"]["text"], "8", "{reply}");
+    let multiplex = Client::connect_negotiated(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let timed_out = multiplex
+        .multiplex()
+        .unwrap()
+        .run_page_script(&tab, "new Promise(() => {})", Some(100))
+        .await
+        .unwrap_err();
+    assert_eq!(timed_out.code(), Some(ErrorCode::Timeout));
 }
 
 #[tokio::test]
@@ -115,9 +195,10 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
     let read = "document.querySelector('#who').value";
     let initial = agent
         .automation()
-        .run_page_script(&other, read)
+        .run_page_script(&other, read, None)
         .await
         .unwrap()
+        .content
         .text;
     let multiplex = Client::connect_negotiated(&service.socket, &grant.token)
         .await
@@ -126,9 +207,10 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         multiplex
             .multiplex()
             .unwrap()
-            .run_page_script(&other, read)
+            .run_page_script(&other, read, Some(30000))
             .await
             .unwrap()
+            .content
             .text,
         initial,
     );
@@ -136,54 +218,96 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         .automation().run_page_script(
             &tab,
             "/* fictional-source-marker */ document.querySelector('#who').value = ['Bramble', 'Vale'].join(' ')",
+            None,
         )
         .await
         .unwrap();
-    assert_eq!(result.text, "\"Bramble Vale\"");
-    assert_eq!(result.origin, base);
-    assert!(result.marked().contains("<<<untrusted-page-content"));
+    assert_eq!(
+        result.outcome,
+        clast_browser_sdk::PageScriptOutcome::Returned
+    );
+    assert_eq!(result.content.text, "\"Bramble Vale\"");
+    assert_eq!(result.content.origin, base);
+    assert!(
+        result
+            .content
+            .marked()
+            .contains("<<<untrusted-page-content")
+    );
     let nested = agent
         .automation()
         .run_page_script(
             &tab,
             "Promise.resolve({list: [document.querySelector('#who').value, {ok: true}]})",
+            None,
         )
         .await
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&nested.text).unwrap(),
+        serde_json::from_str::<Value>(&nested.content.text).unwrap(),
         json!({"list": ["Bramble Vale", {"ok": true}]})
     );
     assert_eq!(
         agent
             .automation()
-            .run_page_script(&other, read)
+            .run_page_script(&other, read, None)
             .await
             .unwrap()
+            .content
             .text,
         initial
     );
     assert_eq!(
         agent
             .automation()
-            .run_page_script(&tab, "null")
+            .run_page_script(&tab, "null", None)
             .await
             .unwrap()
+            .content
             .text,
         "null"
     );
-    for (source, wanted) in [
-        ("throw Error('fictional-thrown-detail')", "threw"),
-        ("Promise.reject('fictional-rejected-detail')", "rejected"),
-        ("const x = {}; x.self = x; x", "serializable"),
+    for (source, outcome, expected) in [
+        (
+            "throw Error('fictional-thrown-detail')",
+            "threw",
+            "Error: fictional-thrown-detail",
+        ),
+        (
+            "Promise.reject('fictional-rejected-detail')",
+            "rejected",
+            "fictional-rejected-detail",
+        ),
+        ("Promise.resolve(undefined)", "undefined", ""),
+        ("null", "returned", "null"),
+        ("let =", "threw", "SyntaxError:"),
+        ("throw Symbol('sample')", "threw", "Symbol(sample)"),
+    ] {
+        let reply = raw_script_with(&service, &grant.token, &tab, source, None).await;
+        assert_eq!(reply["ok"]["outcome"], outcome, "{reply}");
+        let text = reply["ok"]["text"].as_str().unwrap();
+        if expected == "SyntaxError:" {
+            assert!(
+                text.starts_with(expected) && text.len() > expected.len(),
+                "{reply}"
+            );
+        } else {
+            assert_eq!(text, expected);
+        }
+        assert!(!text.contains("clast-internal"), "{reply}");
+    }
+    for source in [
+        "const x = {}; x.self = x; x",
+        "(() => {})",
+        "Symbol('sample')",
     ] {
         let error = agent
             .automation()
-            .run_page_script(&tab, source)
+            .run_page_script(&tab, source, None)
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains(wanted), "{error}");
+        assert!(error.contains("serializable"), "{error}");
         assert!(!error.contains("fictional-"), "{error}");
     }
 
@@ -207,19 +331,40 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         .run_page_script(
             &tab,
             "({field: document.querySelector('#who').value, apiKey: 'fictional-key'})",
+            None,
         )
         .await
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&evidence.text).unwrap(),
+        serde_json::from_str::<Value>(&evidence.content.text).unwrap(),
         json!({"field": "[secret]", "apiKey": "[redacted]"})
     );
+    let reply = raw_script_with(
+        &service, &grant.token, &tab,
+        r"throw Error(document.querySelector('#who').value + '\nAuthorization: Bearer fictional-token-123')",
+        None,
+    ).await;
+    let text = reply["ok"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[secret]") && text.contains("[redacted]"),
+        "{reply}"
+    );
+    assert!(!text.contains("fictional-token"), "{reply}");
+    for source in [
+        "throw Error('例'.repeat(1 << 20))",
+        "Promise.reject('例'.repeat(1 << 20))",
+    ] {
+        let reply = raw_script_with(&service, &grant.token, &tab, source, None).await;
+        let text = reply["ok"]["text"].as_str().unwrap();
+        assert!(text.contains('例') && text.len() <= 2048);
+    }
 
     agent
         .automation()
         .run_page_script(
             &tab,
             "globalThis.fixtureCheck = () => 'fictional-source-only'; 0",
+            None,
         )
         .await
         .unwrap();
@@ -246,13 +391,17 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         .unwrap();
     assert!(events.iter().any(|event| event.op == "run_page_script"));
     let journal = serde_json::to_string(&events).unwrap();
+    let console = agent.inspect().console(&tab, None).await.unwrap();
+    let console = serde_json::to_string(&console).unwrap();
     for hidden in [
         "fictional-source-marker",
         "Bramble Vale",
         "fictional-thrown-detail",
         "fictional-rejected-detail",
+        "fictional-token",
     ] {
         assert!(!journal.contains(hidden), "{journal}");
+        assert!(!console.contains(hidden), "{console}");
     }
 }
 
@@ -276,6 +425,7 @@ async fn page_script_in_flight_is_interrupted_by_takeover() {
     let run = agent.automation().run_page_script(
         &tab,
         "document.title = 'fixture running'; new Promise(() => {})",
+        Some(2000),
     );
     let take = async {
         while host.tab_info(&tab).await.unwrap().title.text != "fixture running" {
@@ -295,9 +445,10 @@ async fn page_script_in_flight_is_interrupted_by_takeover() {
     assert_eq!(
         agent
             .automation()
-            .run_page_script(&tab, "5")
+            .run_page_script(&tab, "5", None)
             .await
             .unwrap()
+            .content
             .text,
         "5"
     );

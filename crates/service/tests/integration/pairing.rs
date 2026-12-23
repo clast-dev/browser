@@ -1965,7 +1965,7 @@ async fn page_script_is_forbidden_to_a_shared_tab_grant() {
     let mut agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
     let error = agent
         .automation()
-        .run_page_script(&tab, "document.title = 'changed'")
+        .run_page_script(&tab, "document.title = 'changed'", None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Forbidden));

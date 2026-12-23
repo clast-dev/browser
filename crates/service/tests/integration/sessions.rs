@@ -703,7 +703,7 @@ async fn page_script_requires_an_engine_capability() {
     );
     let tab = agent.open_tab(None).await.unwrap();
     assert_eq!(
-        code(agent.automation().run_page_script(&tab, "1").await),
+        code(agent.automation().run_page_script(&tab, "1", None).await),
         ErrorCode::Unsupported,
     );
 }

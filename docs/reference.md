@@ -932,27 +932,45 @@ events record the call, but `journal save` cannot replay it yet.
 ## Run a page script
 
 Start a [private test workspace](#unattended-runs) and open a Chromium tab.
-Call MCP's `run_page_script` with `tab` and `source`, or run:
+Call MCP's `run_page_script` with `tab` and `source`, or use the CLI.
 
 ```sh
-clast-browser run-page-script t1 'Promise.resolve({title: document.title})'
+clast-browser run-page-script t1 'Promise.resolve({title: document.title})' --timeout-ms 1000
 ```
 
-The script runs in the current document's main frame as JavaScript. The
-browser awaits its completion value and returns JSON inside an untrusted
-content marker. `null` is a value. A synchronous exception, a rejected
-promise, and a value that JSON cannot represent (such as a cycle or
-`undefined`) have separate failure messages. Exception details and
-rejection reasons stay in the page. The SDK's `Client::automation().run_page_script`
-returns the marked value as `Untrusted`, with JSON in its `text` field.
+The browser runs the script in the current document's main frame and awaits
+its completion value. To use `await`, wrap it in an async function, for example
+`(async () => await Promise.resolve(document.title))()`.
 
-Source is limited to 32 KiB. An evaluation has two seconds, with a short
-cleanup period when Chromium has to stop it. A result over 16,384 UTF-16
+The CLI and MCP print the outcome followed by the untrusted content marker.
+Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
+
+| Outcome | Marked text | CLI exit | MCP `isError` |
+| --- | --- | --- | --- |
+| `returned` | JSON, including `null` | 0 | omitted |
+| `undefined` | Empty | 0 | omitted |
+| `threw` | Exception detail, including JavaScript syntax errors | 1 | true |
+| `rejected` | Rejection detail | 1 | true |
+
+Exception and rejection details contain the error name and message, or the
+string form of the thrown value. Chromium limits the detail to 2 KiB and
+omits the stack. A function, symbol or cyclic value as a result fails
+serialization. A malformed CLI command exits 2. A service error exits 1
+and MCP reports it with `isError: true`.
+
+Source is limited to 32 KiB. The optional time limit is `timeout_ms` in MCP
+and both SDK clients and `--timeout-ms` in the CLI. It defaults to 5000 ms
+and accepts whole numbers from 100 through 30000 ms. Chromium can take a
+short time to clean up after the deadline. A result over 16,384 UTF-16
 code units of serialized JSON is refused in the renderer. The service
 also limits the final JSON to 64 KiB after redaction. Navigation or lost
 control ends the call. Changes already made and work independently
 started by the script, such as timers and network requests, can outlive
 the call. The tab can take another call after cleanup.
+
+Pages whose Content Security Policy or Trusted Types enforcement blocks
+string evaluation refuse the call with `page script blocked by the page's
+script policy (CSP or Trusted Types)`. The page's policy remains in effect.
 
 Page code can read or change the DOM, page globals, accessible cookies and
 web storage, and anything else available to the page under its origin's
@@ -960,7 +978,8 @@ browser permissions. It can send requests using a test account's sign-in.
 Use test accounts and fixture values. A page can alter serialization,
 transform or send values it can read, and see the supplied source by
 overriding `eval`. The usual credential and known-secret filters apply to
-results. The journal records the operation without its source or result.
+results and exception details. The journal records the operation without
+its source, result or exception detail.
 A script that writes a value to the page or sends it over the network
 creates ordinary page activity. Shells can retain command arguments.
 

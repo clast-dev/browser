@@ -259,6 +259,17 @@ mod tests {
     }
 
     #[test]
+    fn page_script_debug_keeps_exception_details_out_of_protocol_errors() {
+        let wire = json!({
+            "kind": "page_script", "outcome": "threw", "origin": "https://example.test",
+            "nonce": "fixture", "text": "Error: fictional-detail"
+        });
+        let reply: crate::Reply = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!format!("{reply:?}").contains("fictional-detail"));
+        assert_eq!(serde_json::to_value(reply).unwrap(), wire);
+    }
+
+    #[test]
     fn workspace_capabilities_use_snake_case_and_accept_future_names() {
         assert_eq!(
             serde_json::to_value(Op::WorkspaceCapabilities { session: None }).unwrap(),

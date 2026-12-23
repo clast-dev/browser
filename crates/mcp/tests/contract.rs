@@ -1166,6 +1166,26 @@ async fn lists_the_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let page_script = tools
+        .iter()
+        .find(|tool| tool["name"] == "run_page_script")
+        .unwrap();
+    assert_eq!(
+        page_script["inputSchema"]["properties"]["timeout_ms"],
+        json!({
+            "type": "integer", "minimum": 100, "maximum": 30000
+        })
+    );
+    let click = tools.iter().find(|tool| tool["name"] == "click").unwrap();
+    assert_eq!(
+        click["inputSchema"]["properties"]["ref"]["description"],
+        "From the tab's latest snapshot."
+    );
+    assert_eq!(
+        click["inputSchema"]["properties"]["action"]["description"],
+        "Fresh id for receipt."
+    );
     assert_eq!(
         names,
         [

@@ -1,16 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::{EngineError, Result, StartCheck};
+use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{InUse, Shared};
 
-const WALL_TIME: Duration = Duration::from_secs(2);
-// Chromium can report its own synchronous timeout as "Internal error".
-// The wall deadline classifies it before this renderer-side fallback fires.
-const SYNC_MS: u64 = 2_500;
 const MAX_JSON_UNITS: usize = 16 << 10;
 const PROBE_TIME: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(1);
@@ -20,8 +16,9 @@ pub(super) async fn run(
     engine: Arc<Shared>,
     tab: InUse,
     source: String,
+    timeout: Duration,
     check: StartCheck,
-    mut reply: oneshot::Sender<Result<(String, Value)>>,
+    mut reply: oneshot::Sender<Result<(String, PageScriptValue)>>,
 ) {
     let _turn = tokio::select! {
         () = reply.closed() => return,
@@ -45,8 +42,8 @@ pub(super) async fn run(
             return Err(navigated());
         }
         check.run()?;
-        let json = evaluate(&engine, &tab.session, &source).await?;
-        Ok((url, json))
+        let value = evaluate(&engine, &tab.session, &source, timeout).await?;
+        Ok((url, value))
     };
     let stopped = tab.revision.opened();
     let result = tokio::select! {
@@ -54,6 +51,7 @@ pub(super) async fn run(
         () = reply.closed() => None,
         () = stopped => Some(Err(navigated())),
         () = committed => Some(Err(navigated())),
+        () = tokio::time::sleep(timeout) => Some(Err(timed_out())),
         done = engine.unless_dialog(&tab, evaluate) => {
             let done = if revision != tab.revision.get() || tab.revision.opening() {
                 Err(navigated())
@@ -66,7 +64,6 @@ pub(super) async fn run(
             }
             Some(done)
         }
-        () = tokio::time::sleep(WALL_TIME) => Some(Err(timed_out())),
     };
     if tab.revision.get() == revision && tab.revision.dialog().borrow().is_none() {
         stop_busy_renderer(&engine, &tab, revision).await;
@@ -76,7 +73,12 @@ pub(super) async fn run(
     }
 }
 
-async fn evaluate(engine: &Shared, session: &str, source: &str) -> Result<Value> {
+async fn evaluate(
+    engine: &Shared,
+    session: &str,
+    source: &str,
+    timeout: Duration,
+) -> Result<PageScriptValue> {
     let source = serde_json::to_string(source).expect("a string serializes");
     let source_url = serde_json::to_string(SOURCE_URL).expect("a string serializes");
     let wrapper = include_str!("page_script.js");
@@ -85,11 +87,16 @@ async fn evaluate(engine: &Shared, session: &str, source: &str) -> Result<Value>
         "awaitPromise": true,
         "returnByValue": true,
         "silent": true,
-        "timeout": SYNC_MS,
+        // CDP normally disables eval restrictions while it runs, including
+        // for the page's own synchronous callbacks.
+        "allowUnsafeEvalBlockedByCSP": false,
+        // Chromium can report this fallback as "Internal error". Let the
+        // wall deadline classify it first.
+        "timeout": (timeout + Duration::from_millis(500)).as_millis() as u64,
     });
     let reply = engine
         .cdp
-        .call_within(Some(session), "Runtime.evaluate", command, WALL_TIME)
+        .call_within(Some(session), "Runtime.evaluate", command, timeout)
         .await
         .map_err(|error| {
             // CDP errors and exception details can contain the evaluated source.
@@ -105,11 +112,18 @@ async fn evaluate(engine: &Shared, session: &str, source: &str) -> Result<Value>
         })?;
     let output = reply.pointer("/result/value").and_then(Value::as_str);
     match output {
-        Some("threw") => Err(script_error("threw an exception")),
-        Some("rejected") => Err(script_error("promise rejected")),
+        Some("undefined") => Ok(PageScriptValue::Undefined),
+        Some("policy") => Err(script_error(
+            "blocked by the page's script policy (CSP or Trusted Types)",
+        )),
         Some("invalid") => Err(script_error("result is not JSON-serializable")),
         Some("large") => Err(script_error("result is too large")),
+        Some(value) if value.starts_with('!') => Ok(PageScriptValue::Threw(value[1..].to_owned())),
+        Some(value) if value.starts_with('?') => {
+            Ok(PageScriptValue::Rejected(value[1..].to_owned()))
+        }
         Some(value) if value.starts_with('=') => clast_browser_engine::from_page_json(&value[1..])
+            .map(PageScriptValue::Returned)
             .map_err(|_| script_error("result is not JSON-serializable")),
         _ => Err(script_error("could not return a result")),
     }
