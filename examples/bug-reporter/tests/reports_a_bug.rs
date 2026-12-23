@@ -81,6 +81,10 @@ async fn the_badge_survives_a_reload_and_goes_with_the_reporter() {
     let marked = screenshot_unlike(&mut agent, &tab, &clean).await;
     assert_reports_pay(&reporter.bug().await);
 
+    // Someone else's pick on the tab is not the reporter's.
+    agent.pick_start(&tab).await.unwrap();
+    agent.pick_cancel(&tab).await.unwrap();
+
     agent.reload(&tab).await.unwrap();
     screenshot_like(&mut agent, &tab, &marked).await;
     assert_reports_pay(&reporter.bug().await);

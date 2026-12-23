@@ -80,8 +80,10 @@ struct Bug {
 
 impl Bug {
     async fn hear(&mut self, event: Event) -> Result<(), Box<dyn std::error::Error>> {
+        // Every feature hears every pick on the tab, also a later one.
+        let picking = self.anchor.is_none();
         match event {
-            Event::Picked { tab, r#ref, .. } if tab == self.tab.0 => {
+            Event::Picked { tab, r#ref, .. } if picking && tab == self.tab.0 => {
                 match self.client.anchors().picked(&self.tab, &r#ref).await {
                     Ok(anchor) => self.anchor = Some(anchor),
                     // The page went on under the click: pick again.
@@ -92,7 +94,7 @@ impl Bug {
                 }
                 self.redraw().await?;
             }
-            Event::PickCancelled { tab } if tab == self.tab.0 => {
+            Event::PickCancelled { tab } if picking && tab == self.tab.0 => {
                 return Err("the pick was cancelled".into());
             }
             // A new document has none of our drawing. After missed events
