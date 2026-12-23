@@ -574,6 +574,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "navigate",
     "set_viewport",
     "emulate_media",
+    "run_page_script",
     "click",
     "type",
     "press",
@@ -681,6 +682,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("color_scheme", Kind::OneOf(COLOR_SCHEMES), false),
             ("reduced_motion", Kind::OneOf(REDUCED_MOTIONS), false),
         ],
+        "run_page_script" => &[TAB, ("source", Kind::Str, true)],
         "workflow" => &[
             TAB,
             ("steps", Kind::Steps, true),
@@ -1877,6 +1879,11 @@ impl Session {
                     tab.0
                 ))]
             }
+            "run_page_script" => {
+                let value = c.automation().run_page_script(&tab, arg("source")).await;
+                main.capture(c);
+                vec![text_item(value?.marked())]
+            }
             "tabs" => {
                 let tabs = c.list_tabs().await;
                 main.capture(c);
@@ -2674,22 +2681,27 @@ fn initialize(params: &Value) -> Value {
 /// Topics of `browser_help`: the long reference text that used to sit in
 /// tool descriptions, which every agent paid for in each `tools/list` (#927).
 const HELP_TOPICS: &[&str] = &[
-    "workflow", "saved", "pointer", "keys", "notes", "actions", "viewport",
+    "workflow",
+    "saved",
+    "pointer",
+    "keys",
+    "notes",
+    "actions",
+    "viewport",
+    "run_page_script",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
-/// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
-/// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
-/// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
-/// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
-/// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
-/// 17 KiB since `emulate_media` (#613).
+/// Keep shared guidance in the server instructions and browser_help.
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 17 * 1024;
+const TOOLS_BUDGET: usize = 16 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
     Some(match topic {
+        "run_page_script" => format!(
+            "run_page_script takes tab and JavaScript source. It evaluates in the current page's main frame in a private Chromium workspace (start with --unattended) and awaits the value. For example, Promise.resolve({{title: document.title}}) returns marked JSON. null is a value. A throw, rejection, cyclic or otherwise unrepresentable result, timeout or navigation returns an error. Source is limited to 32 KiB and evaluation to two seconds. Results are limited to 16,384 UTF-16 code units of JSON. Code can read and modify anything the page can access. Use test data. {UNTRUSTED_NOTE}"
+        ),
         "saved" => format!(
             "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
@@ -2718,12 +2730,11 @@ fn tools() -> Value {
     // What a tab id and a ref are, the instructions say once.
     let string = json!({ "type": "string" });
     let tab = string.clone();
-    let r#ref = json!({ "type": "string", "description": "From the tab's latest snapshot." });
     let schema = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
     let on_tab = schema(json!({ "tab": tab }), &["tab"]);
     let count = json!({ "type": "integer", "minimum": 0 });
     let tab_ref = |extra: Value, required: &[&str]| {
-        let mut props = json!({ "tab": tab, "ref": r#ref });
+        let mut props = json!({ "tab": tab, "ref": string });
         for (key, value) in extra.as_object().into_iter().flatten() {
             props[key] = value.clone();
         }
@@ -2789,6 +2800,7 @@ fn tools() -> Value {
             "description": "Set a Chromium tab's color scheme or reduced motion. Give at least one. Use default to clear an override.",
             "inputSchema": media
         },
+        { "name": "run_page_script", "description": "Evaluate JavaScript in a private test tab. See browser_help.", "inputSchema": schema(json!({ "tab": tab, "source": string }), &["tab", "source"]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },
@@ -2851,10 +2863,9 @@ fn tools() -> Value {
         { "name": "browser_help", "description": "Reference text for a topic.", "inputSchema": schema(json!({ "topic": { "enum": HELP_TOPICS } }), &["topic"]) },
     ]);
     // The service checks its form; browser_help actions describes it.
-    let action = json!({ "type": "string", "description": "Fresh id for receipt." });
     for tool in tools.as_array_mut().into_iter().flatten() {
         if CHANGE_TOOLS.contains(&tool["name"].as_str().unwrap_or_default()) {
-            tool["inputSchema"]["properties"]["action"] = action.clone();
+            tool["inputSchema"]["properties"]["action"] = string.clone();
         }
     }
     tools

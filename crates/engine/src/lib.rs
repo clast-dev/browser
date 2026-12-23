@@ -1488,6 +1488,22 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
     }
 
+    /// Evaluate JavaScript in the tab's current page and await its result.
+    /// Returns the document URL and a bounded JSON value.
+    fn run_page_script(
+        &self,
+        tab: &TabId,
+        source: &str,
+    ) -> impl Future<Output = Result<(String, serde_json::Value)>> + Send {
+        let _ = (tab, source);
+        async { Err(EngineError::Unsupported(Capability::RunPageScript)) }
+    }
+
+    /// Wait for cleanup after dropping a page script during takeover.
+    fn wait_page_script_idle(&self, _tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Goes to the previous history entry and waits for the page.
     /// Fails with `NavigationFailed` if there is no previous entry.
     fn back(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {

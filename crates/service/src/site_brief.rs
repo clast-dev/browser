@@ -104,6 +104,7 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
         Op::Navigate { .. } => "navigate",
         Op::SetViewport { .. } => "set_viewport",
         Op::EmulateMedia { .. } => "emulate_media",
+        Op::RunPageScript { .. } => "run_page_script",
         Op::Back { .. } => "back",
         Op::Forward { .. } => "forward",
         Op::Reload { .. } => "reload",

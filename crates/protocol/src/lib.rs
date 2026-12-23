@@ -2196,6 +2196,11 @@ pub enum Op {
         #[serde(default)]
         query: ScriptsQuery,
     },
+    /// Evaluate JavaScript in the current page of a private test tab.
+    RunPageScript {
+        tab: String,
+        source: SecretValue,
+    },
     /// Structural evidence for the origin of `tab` in the asking session.
     SiteBrief {
         tab: String,
@@ -4772,6 +4777,8 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    /// The JSON result, marked as untrusted page content.
+    PageScript(Untrusted),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
     Trace(TraceSummary),

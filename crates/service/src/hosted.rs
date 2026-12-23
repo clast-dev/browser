@@ -64,6 +64,8 @@ impl<C: Context> Context for Ctx<C> {
         navigate(tab: &TabId, url: &str) -> ();
         set_viewport(tab: &TabId, viewport: Option<Viewport>) -> ();
         emulate_media(tab: &TabId, features: MediaFeatures) -> ();
+        run_page_script(tab: &TabId, source: &str) -> (String, serde_json::Value);
+        wait_page_script_idle(tab: &TabId) -> ();
         back(tab: &TabId) -> ();
         forward(tab: &TabId) -> ();
         reload(tab: &TabId) -> ();

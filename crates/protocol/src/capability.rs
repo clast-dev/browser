@@ -11,6 +11,7 @@ pub enum Capability {
     SetViewport,
     /// Override a tab's color scheme and reduced motion media features.
     EmulateMedia,
+    RunPageScript,
     /// Traverse history, reload the page and stop a load.
     History,
     Snapshot,
@@ -123,6 +124,7 @@ impl Capability {
             Capability::Navigate => "navigate",
             Capability::SetViewport => "set_viewport",
             Capability::EmulateMedia => "emulate_media",
+            Capability::RunPageScript => "run_page_script",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
             Capability::SnapshotRoot => "snapshot_root",
@@ -240,6 +242,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Capability::EmulateMedia).unwrap(),
             "emulate_media"
+        );
+    }
+
+    #[test]
+    fn page_script_has_an_explicit_operation_and_redacts_its_source_in_debug() {
+        let wire = json!({"op": "run_page_script", "tab": "t1", "source": "'fictional-source'"});
+        let op: Op = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(op, Op::RunPageScript { .. }));
+        assert!(!format!("{op:?}").contains("fictional-source"));
+        assert_eq!(serde_json::to_value(op).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(Capability::RunPageScript).unwrap(),
+            "run_page_script"
         );
     }
 

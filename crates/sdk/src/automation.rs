@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Client, JournalCursor, JournalDay, JournalEvent, Op, Receipt, Reply, Result, Screenshot,
-    SecretValue, Snapshot, Tab, WorkflowReport, WorkflowStep, unexpected,
+    SecretValue, Snapshot, Tab, Untrusted, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -42,6 +42,21 @@ pub enum Evidence {
 }
 
 impl Automation<'_> {
+    /// Evaluate JavaScript in a private test tab and await marked JSON.
+    pub async fn run_page_script(self, tab: &Tab, source: &str) -> Result<Untrusted> {
+        match self
+            .0
+            .request(Op::RunPageScript {
+                tab: tab.0.clone(),
+                source: SecretValue(source.to_owned()),
+            })
+            .await?
+        {
+            Reply::PageScript(value) => Ok(value),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Runs `steps` on the tab in one request, stopping at the first that
     /// fails and is not optional. A failed step, also one naming an unknown
     /// tab, is part of the report; an error means no step ran (malformed

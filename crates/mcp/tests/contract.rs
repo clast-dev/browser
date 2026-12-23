@@ -1190,6 +1190,7 @@ async fn lists_the_tools() {
             "tabs",
             "set_viewport",
             "emulate_media",
+            "run_page_script",
             "close",
             "console",
             "network",

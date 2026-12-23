@@ -929,6 +929,46 @@ on its next frame, which a tab in the background gets later, so read a page
 that reacts to them with a workflow `wait` step rather than at once. Journal
 events record the call, but `journal save` cannot replay it yet.
 
+## Run a page script
+
+Start a [private test workspace](#unattended-runs) and open a Chromium tab.
+Call MCP's `run_page_script` with `tab` and `source`, or run:
+
+```sh
+clast-browser run-page-script t1 'Promise.resolve({title: document.title})'
+```
+
+The script runs in the current document's main frame as JavaScript. The
+browser awaits its completion value and returns JSON inside an untrusted
+content marker. `null` is a value. A synchronous exception, a rejected
+promise, and a value that JSON cannot represent (such as a cycle or
+`undefined`) have separate failure messages. Exception details and
+rejection reasons stay in the page. The SDK's `Client::automation().run_page_script`
+returns the marked value as `Untrusted`, with JSON in its `text` field.
+
+Source is limited to 32 KiB. An evaluation has two seconds, with a short
+cleanup period when Chromium has to stop it. A result over 16,384 UTF-16
+code units of serialized JSON is refused in the renderer. The service
+also limits the final JSON to 64 KiB after redaction. Navigation or lost
+control ends the call. Changes already made and work independently
+started by the script, such as timers and network requests, can outlive
+the call. The tab can take another call after cleanup.
+
+Page code can read or change the DOM, page globals, accessible cookies and
+web storage, and anything else available to the page under its origin's
+browser permissions. It can send requests using a test account's sign-in.
+Use test accounts and fixture values. A page can alter serialization,
+transform or send values it can read, and see the supplied source by
+overriding `eval`. The usual credential and known-secret filters apply to
+results. The journal records the operation without its source or result.
+A script that writes a value to the page or sends it over the network
+creates ordinary page activity. Shells can retain command arguments.
+
+Only the private workspace's agent can run page scripts. Shared tabs and
+personal workspaces are refused, as are tabs under human control. Check for
+`run_page_script` in the workspace capabilities. Engines without it answer
+`unsupported`. Use [Scripts](#scripts) to inspect existing page code.
+
 ## Snapshots and refs
 
 A snapshot is the page's accessibility tree as indented lines. Elements an

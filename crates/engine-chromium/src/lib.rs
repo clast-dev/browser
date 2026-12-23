@@ -8,6 +8,7 @@ mod evidence;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod page_script;
 mod pick;
 mod pointer;
 mod recording;
@@ -73,6 +74,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::SetViewport,
     Capability::EmulateMedia,
+    Capability::RunPageScript,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -998,6 +1000,8 @@ struct Tab {
     pick_gate: Mutex<()>,
     /// What reads of the page's scripts found; they take turns ([`scripts`]).
     scripts: Mutex<scripts::Seen>,
+    /// Keeps the next evaluation behind cancellation of its predecessor.
+    page_script: Mutex<()>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -2124,6 +2128,7 @@ impl Shared {
             world: Mutex::default(),
             frame_worlds: std::sync::Mutex::default(),
             busy: Arc::default(),
+            page_script: Mutex::default(),
             loading: navigation::Loading::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),
@@ -4976,6 +4981,26 @@ impl Context for ChromiumContext {
         })
         .await
         .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
+    async fn run_page_script(&self, tab: &TabId, source: &str) -> Result<(String, Value)> {
+        clast_browser_engine::may_start()?;
+        let tab = self.tab(tab).await?;
+        let engine = self.0.clone();
+        let source = source.to_owned();
+        let check = clast_browser_engine::StartCheck::current();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(page_script::run(engine, tab, source, check, reply));
+        result
+            .await
+            .map_err(|_| EngineError::Engine("page script did not finish".into()))?
+    }
+
+    async fn wait_page_script_idle(&self, tab: &TabId) -> Result<()> {
+        if let Some(tab) = self.live_tab(tab).await? {
+            drop(tab.page_script.lock().await);
+        }
+        Ok(())
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {

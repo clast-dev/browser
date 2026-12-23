@@ -192,6 +192,25 @@ impl MultiplexClient {
         expect_done(response.result?)
     }
 
+    /// Evaluate JavaScript in a private test tab and await marked JSON.
+    #[cfg(feature = "automation")]
+    pub async fn run_page_script(&self, tab: &Tab, source: &str) -> Result<super::Untrusted> {
+        match self
+            .request(Op::RunPageScript {
+                tab: tab.0.clone(),
+                source: super::SecretValue(source.to_owned()),
+            })
+            .await?
+            .result?
+        {
+            MultiplexReply::Reply(Reply::PageScript(value)) => Ok(value),
+            MultiplexReply::Reply(other) => Err(unexpected(other)),
+            MultiplexReply::Screenshot(_) => Err(Error::Protocol(
+                "expected page script result, got screenshot".into(),
+            )),
+        }
+    }
+
     /// Capture the viewport, full page or an element as raw PNG bytes.
     pub async fn screenshot_of(&self, tab: &Tab, area: Area) -> Result<Screenshot> {
         match self

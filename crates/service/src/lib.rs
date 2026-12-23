@@ -3583,6 +3583,14 @@ impl<E: Engine> Service<E> {
             let denied = forbidden("only the workspace's host token may do this");
             return (Err(denied), None);
         }
+        if matches!(op, Op::RunPageScript { .. })
+            && !(ws.private_test && matches!(access, Access::Agent | Access::Resumed))
+        {
+            let denied = forbidden(
+                "page scripts require the agent of a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
         if ws.private_test
             && matches!(
                 op,
@@ -3655,6 +3663,17 @@ impl<E: Engine> Service<E> {
         }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
+        }
+        if let Op::RunPageScript { source, .. } = &op
+            && (source.0.trim().is_empty() || source.0.len() > 32 << 10)
+        {
+            return (
+                Err(err(
+                    ErrorCode::BadRequest,
+                    "page script source must be nonempty and at most 32 KiB",
+                )),
+                None,
+            );
         }
         // Staging needs no browser and no tab.
         match op {
@@ -3762,7 +3781,7 @@ impl<E: Engine> Service<E> {
             ws.leases.remove(&tab);
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
-        let mutates = lease::mutates(&op);
+        let mutates = lease::mutates(&op) || matches!(op, Op::RunPageScript { .. });
         // A dialog refuses every change but its answer, and a tab's close.
         // A workflow is refused whole: it would stop at its first step.
         let refused_by_dialog = (mutates
@@ -4336,6 +4355,43 @@ impl<E: Engine> Service<E> {
                     .await
                     .map_err(fail)?;
                 Ok(Reply::Done)
+            }
+            Op::RunPageScript { tab, source } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = TabId(tab);
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                entry.leases.check(conn, &client)?;
+                let call = ws.run_page_script(&tab, &source.0);
+                let Some(done) = entry.holds.gestures.run(&client, call).await else {
+                    // Finish any renderer interruption before the person can drive it.
+                    let _ = ws.wait_page_script_idle(&tab).await;
+                    return Err(lease::under_control(&client).into());
+                };
+                let (mut origin, mut json) = done.map_err(fail)?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                origin = crate::origin(&origin);
+                if let Some(redactor) = entry.events.tab_secrets.known(&client, &passwords) {
+                    redactor.str(&mut origin);
+                    redactor.json(&mut json);
+                }
+                redact::text(&mut origin);
+                let mut text = json.to_string();
+                redact::text(&mut text);
+                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                    text = serde_json::Value::String(clast_browser_protocol::REDACTED.into())
+                        .to_string();
+                }
+                if text.len() > 64 << 10 {
+                    return Err(fail(EngineError::Engine(
+                        "page script result is too large".into(),
+                    )));
+                }
+                Ok(Reply::PageScript(Untrusted {
+                    origin,
+                    nonce: self.nonce.clone(),
+                    text,
+                }))
             }
             Op::Back { tab } => {
                 ws.back(&TabId(tab)).await.map_err(fail)?;
@@ -9596,6 +9652,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
+        | Op::RunPageScript { tab, .. }
         | Op::Back { tab }
         | Op::Forward { tab }
         | Op::Reload { tab }
@@ -9718,6 +9775,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
+        | Op::RunPageScript { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::PickedAnchor { tab, .. }
@@ -9914,6 +9972,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Navigate { .. } => Capability::Navigate,
         Op::SetViewport { .. } => Capability::SetViewport,
         Op::EmulateMedia { .. } => Capability::EmulateMedia,
+        Op::RunPageScript { .. } => Capability::RunPageScript,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
         }

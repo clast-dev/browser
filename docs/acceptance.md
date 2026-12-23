@@ -28,6 +28,13 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
 
+## Private page scripts
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Evaluate in one private Chromium tab | Open the workflow fixture in two tabs in a private test workspace | A script can set and read the first tab's field and return marked JSON, including null. The second tab's field stays at its initial value. | `page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_journal`, `run_page_script_returns_marked_json_through_cli_and_mcp` | Set a fixture field with `run-page-script`, read it inside a promise with `run_page_script` and check a rejected promise. | `crates/cli/`, `crates/mcp/`, `crates/service/` |
+| Interrupt or refuse a script | Start a pending script in a private tab, or send an operation outside the private agent's authority | Navigation and takeover interrupt the call. Synchronous, asynchronous and idle timeouts leave a usable tab. Oversized replies and unauthorized calls fail. | `page_script_bounds_replies_and_interrupts_on_navigation`, `page_script_recovers_after_sync_async_and_idle_timeouts`, `page_script_raw_clients_need_the_private_agent_and_its_lease`, `page_script_is_forbidden_to_a_shared_tab_grant` | Time out a pending promise, navigate, and run another script. Try the same operation with a personal token. | `crates/engine-chromium/`, `crates/service/` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |

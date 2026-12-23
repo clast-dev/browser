@@ -551,6 +551,7 @@ impl Pending {
                 "set_viewport"
             }
             Op::EmulateMedia { .. } => "emulate_media",
+            Op::RunPageScript { .. } => "run_page_script",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps

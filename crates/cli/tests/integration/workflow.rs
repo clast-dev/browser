@@ -21,6 +21,10 @@ struct Browser {
 
 impl Browser {
     async fn start() -> Self {
+        Self::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium)).await
+    }
+
+    async fn start_on(options: WorkspaceOptions) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let endpoint = Endpoint {
@@ -50,10 +54,7 @@ impl Browser {
         })
         .await
         .expect("test daemon did not start");
-        let grant = owner
-            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
-            .await
-            .unwrap();
+        let grant = owner.create_workspace_on(options).await.unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             daemon,
@@ -126,6 +127,50 @@ impl Browser {
             _ => panic!("wrong evidence kind for {handle}"),
         }
     }
+}
+
+#[tokio::test]
+async fn run_page_script_returns_marked_json_through_cli_and_mcp() {
+    let mut browser =
+        Browser::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test()).await;
+    let url = format!("{}/workflow.html", fixtures().await);
+    let tab = browser.client.open_tab(Some(&url)).await.unwrap().0;
+    let result = browser
+        .run(
+            &[
+                "run-page-script",
+                &tab,
+                "document.querySelector('#who').value = 'Juniper'",
+            ],
+            None,
+        )
+        .await;
+    assert!(stdout(&result).contains("<<<untrusted-page-content"));
+    assert!(stdout(&result).contains("\"Juniper\""));
+
+    let reply = browser.mcp("run_page_script", json!({
+        "tab": tab, "source": "Promise.resolve([document.querySelector('#who').value, null])"
+    })).await;
+    assert_ne!(reply["isError"], true, "{reply}");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("<<<untrusted-page-content"));
+    assert!(text.contains(r#"["Juniper",null]"#));
+
+    let result = browser
+        .run(
+            &[
+                "run-page-script",
+                &tab,
+                "Promise.reject('fictional-detail')",
+            ],
+            None,
+        )
+        .await;
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("rejected"), "{stderr}");
+    assert!(!stderr.contains("fictional-detail"));
+    browser.stop().await;
 }
 
 async fn run(mut cmd: Command, input: Option<&str>) -> Output {
