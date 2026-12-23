@@ -204,6 +204,49 @@ jobs:
           path: target/windows-window
           retention-days: 14
 
+  # What `scripts/check` lists as `macos`. The window programs need a longer
+  # run and have their own workflow (window-tests.yml).
+  macos:
+    name: macos
+    if: github.event_name != 'schedule'
+    # The image window-tests.yml uses, for the same reason.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Restore Cargo registry, build outputs and Chromium
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs') }}
+
+      - name: Lint
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --locked --test '*' -- -D warnings
+
+      # A test that needs Chromium fails while the service still downloads it.
+      - name: Pinned Chromium
+        timeout-minutes: 10
+        run: cargo run -q --locked --bin clast-browser -- serve --install
+
+      - name: Build and test
+        run: cargo test --locked --no-fail-fast
+
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
   licenses:
