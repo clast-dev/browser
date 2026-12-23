@@ -975,13 +975,14 @@ The service also limits the final JSON to 64 KiB after redaction. Navigation or 
 control ends the call and stops code that is running. It does not undo
 changes or cancel what the page still waits for: code after an unsettled
 `await`, timers and network requests can run later, also while a person
-controls the tab. Navigate to drop them. If such code then never ends, the
-tab stops answering. The next script call frees it when it times out, or
-navigate or close the tab. The tab can take another call after
-cleanup. If the page's own code keeps it busy for the whole time limit, the
-script does not run and the page keeps working.
+controls the tab. Navigate to drop them. The tab can take another call after
+cleanup.
+If the page stays busy for the whole time limit before the script can start,
+the script does not run and the page keeps working, for example on a
+calculation an earlier script began: try again. Code that never ends then
+keeps the tab busy: close the tab.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out after about 5 more seconds, and the
+returns is one. The call then times out after up to 8 more seconds, and the
 service unloads the page. Its state is lost and the next command loads it
 again. A recording, trace, live view or other call on the tab can keep the
 page loaded and stuck. The error says so: end that and run a script again, or

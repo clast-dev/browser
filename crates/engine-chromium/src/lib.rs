@@ -1035,9 +1035,8 @@ struct Tab {
     /// Keeps the next evaluation behind cancellation of its predecessor. Held
     /// also while the tab unloads, which needs its last reference.
     page_script: Arc<Mutex<()>>,
-    /// The revision a page script last ran at, and whether it left that page
-    /// stuck.
-    page_script_ran: std::sync::Mutex<Option<(u64, bool)>>,
+    /// The revision whose page a page script left stuck.
+    page_script_stuck: std::sync::Mutex<Option<u64>>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -2206,7 +2205,7 @@ impl Shared {
             frame_worlds: std::sync::Mutex::default(),
             busy: Arc::default(),
             page_script: Arc::default(),
-            page_script_ran: std::sync::Mutex::default(),
+            page_script_stuck: std::sync::Mutex::default(),
             loading: navigation::Loading::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),

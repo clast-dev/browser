@@ -46,10 +46,8 @@ pub(super) async fn run(
     check: StartCheck,
     mut reply: oneshot::Sender<Result<(String, PageScriptValue)>>,
 ) {
-    let ran = *last_run(&tab);
-    if let Some((revision, true)) = ran
-        && revision == tab.revision.get()
-    {
+    let revision = tab.revision.get();
+    if *stuck(&tab) == Some(revision) {
         // An unload that something else held up, such as a recording.
         let target = tab.target.clone();
         drop(tab);
@@ -63,7 +61,6 @@ pub(super) async fn run(
         )));
         return;
     }
-    let revision = tab.revision.get();
     let mut events = engine.cdp.subscribe();
     let committed = async {
         while tab.revision.get() == revision {
@@ -88,7 +85,6 @@ pub(super) async fn run(
             .await
             .map_err(call_error)?;
         check.run()?;
-        *last_run(&tab) = Some((revision, false));
         sent.store(true, Ordering::Relaxed);
         let value = evaluate(&engine, &tab.session, &source, timeout).await?;
         Ok((url, value))
@@ -113,13 +109,11 @@ pub(super) async fn run(
             Some(done)
         }
     };
-    // A busy page that no script has touched is doing its own work.
-    if !sent.load(Ordering::Relaxed) && ran.is_none_or(|(at, _)| at != revision) {
+    // Nothing to stop: what keeps the page busy can be its own work.
+    if !sent.load(Ordering::Relaxed) {
         if let Some(result) = result {
             let _ = reply.send(result.map_err(|error| match error {
-                EngineError::Timeout(_) => EngineError::Timeout(
-                    "page script; the page was busy and the script did not run".into(),
-                ),
+                EngineError::Timeout(_) => never_ran(),
                 error => error,
             }));
         }
@@ -130,7 +124,7 @@ pub(super) async fn run(
         result
     } else {
         let target = tab.target.clone();
-        *last_run(&tab) = Some((revision, true));
+        *stuck(&tab) = Some(revision);
         // For a popup or opener, which shares the stuck process.
         engine
             .cdp
@@ -460,9 +454,9 @@ async fn discard(
     }
 }
 
-/// The revision a page script last ran at, and whether the page is stuck.
-fn last_run(tab: &InUse) -> std::sync::MutexGuard<'_, Option<(u64, bool)>> {
-    tab.page_script_ran
+/// The revision whose page a page script left stuck.
+fn stuck(tab: &InUse) -> std::sync::MutexGuard<'_, Option<u64>> {
+    tab.page_script_stuck
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -477,6 +471,14 @@ fn probe() -> Value {
 
 fn timed_out() -> EngineError {
     EngineError::Timeout("page script".into())
+}
+
+fn never_ran() -> EngineError {
+    EngineError::Timeout(
+        "page script; the page was busy and the script did not run: try again, or close the tab \
+         if it stays busy"
+            .into(),
+    )
 }
 
 fn unstoppable(end: Discard) -> EngineError {
