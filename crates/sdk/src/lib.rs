@@ -153,6 +153,19 @@ pub fn new_action_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// This process's working directory as the project a join request
+/// reports ([`Client::request_join_from`]); `None` when it is unreadable,
+/// not UTF-8, or longer than a project may be.
+pub fn working_project() -> Option<String> {
+    let dir = std::env::current_dir()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    let plain = !dir.chars().any(char::is_control) && dir.chars().count() <= 1024;
+    plain.then_some(dir)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("socket: {0}")]
@@ -891,19 +904,6 @@ impl Client {
             }),
             other => Err(unexpected(other)),
         }
-    }
-
-    /// This process's working directory as the project a join request
-    /// reports ([`Self::request_join_from`]); `None` when it is unreadable,
-    /// not UTF-8, or longer than a project may be.
-    pub fn working_project() -> Option<String> {
-        let dir = std::env::current_dir()
-            .ok()?
-            .into_os_string()
-            .into_string()
-            .ok()?;
-        let plain = !dir.chars().any(char::is_control) && dir.chars().count() <= 1024;
-        plain.then_some(dir)
     }
 
     pub async fn open_tab(&mut self, url: Option<&str>) -> Result<Tab> {

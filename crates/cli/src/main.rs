@@ -774,7 +774,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["request-site-signin", site] => {
                 // The project is the working directory, as for a join.
-                let project = Client::working_project();
+                let project = clast_browser_sdk::working_project();
                 let signin = c
                     .signin()
                     .request_site_signin(site, project.as_deref())

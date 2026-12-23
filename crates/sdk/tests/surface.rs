@@ -28,7 +28,6 @@ const CORE: &[&str] = &[
     "claim_tab",
     "request_join_from",
     "request_feature_join",
-    "working_project",
     "report_context",
     "request_own_space",
     "list_joinable",
