@@ -21,7 +21,9 @@ mod page_json;
 pub mod passwords;
 pub mod popup;
 
-pub use clast_browser_protocol::{AnchorMatch, Capability, Viewport};
+pub use clast_browser_protocol::{
+    AnchorMatch, Capability, OverlayItem, OverlayPlacement, Viewport,
+};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
 
@@ -139,6 +141,11 @@ pub struct MarkerTarget {
 pub struct MarkerPlacement {
     pub drawn: Vec<String>,
     pub hidden: Vec<String>,
+}
+
+/// One isolated-world expression taking a layer id, its items and their DOM nodes.
+pub fn overlay_expression() -> &'static str {
+    include_str!("overlay.js").trim_end().trim_end_matches(';')
 }
 
 /// The overlay every engine's picker runs ([`Context::pick_start`]): one
@@ -2008,6 +2015,24 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<AnchorMatch>> + Send {
         let _ = (tab, anchor);
         async { Err(EngineError::Unsupported(Capability::AnchorLookup)) }
+    }
+
+    /// Replaces one grant's overlay using refs from the supplied revision.
+    fn set_overlay(
+        &self,
+        tab: &TabId,
+        layer: &str,
+        revision: u64,
+        items: &[OverlayItem],
+    ) -> impl Future<Output = Result<OverlayPlacement>> + Send {
+        let _ = (tab, layer, revision, items);
+        async { Err(EngineError::Unsupported(Capability::Overlay)) }
+    }
+
+    /// Clears one grant's overlay, regardless of the current revision.
+    fn clear_overlay(&self, tab: &TabId, layer: &str) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, layer);
+        async { Err(EngineError::Unsupported(Capability::Overlay)) }
     }
 
     /// Replaces the tab's markers and reports which live anchors got a badge.

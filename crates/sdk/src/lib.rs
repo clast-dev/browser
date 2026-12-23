@@ -27,6 +27,8 @@ pub mod host;
 mod inspect;
 #[cfg(feature = "unstable-notes")]
 mod notes;
+#[cfg(feature = "overlay")]
+mod overlay;
 #[cfg(feature = "recording")]
 mod recording;
 #[cfg(feature = "signin")]
@@ -53,6 +55,8 @@ pub use endpoint::{
 pub use inspect::Inspector;
 #[cfg(feature = "unstable-notes")]
 pub use notes::Notes;
+#[cfg(feature = "overlay")]
+pub use overlay::{Overlay, OverlayItem, OverlayPlacement};
 #[cfg(feature = "recording")]
 pub use recording::Recorder;
 #[cfg(feature = "signin")]

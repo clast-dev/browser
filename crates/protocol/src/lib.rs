@@ -347,17 +347,18 @@ pub enum ServerMessage {
         error: ErrorBody,
     },
     /// To a host connection: run one engine call on `tab`'s view. A tab's
-    /// calls come in order; the host skips a call once the wall clock passes
-    /// `deadline_unix_ms`, when the service stops waiting for the answer (host
-    /// and service share a machine, so a clock). It is set when the call is
-    /// written, not when it is received: time spent in the socket counts.
+    /// calls come in order. At `deadline_unix_ms` the service stops waiting
+    /// for the answer. The host and service share a machine and its clock.
+    /// The service sets the deadline when it writes the call, so time in
+    /// the socket counts.
     /// `remaining_ms` is the same wait as a duration from the write, for a
     /// host to also measure on its own monotonic clock from receipt (a wall
     /// clock that steps back must not revive a call).
     /// `deadline_mono_ms` is the same moment on [`monotonic_now_ms`]'s
     /// clock, which no clock step moves, so time in the socket counts even
     /// when the wall clock steps back; absent when the service has no such
-    /// clock. A host skips the call once any of the three bounds passes.
+    /// clock. A host skips a call once any of the three bounds passes, except
+    /// queued [overlay cleanup](HostOp::ClearOverlay).
     /// `revision` is the page revision
     /// the caller expects, in the host's own numbering: the host answers
     /// [`ErrorCode::StaleRevision`] instead of acting on a newer page.
@@ -606,6 +607,13 @@ pub enum HostOp {
     LookupAnchor {
         anchor: String,
     },
+    SetOverlay {
+        layer: String,
+        items: Vec<OverlayItem>,
+    },
+    ClearOverlay {
+        layer: String,
+    },
     /// The first element in the page that matches the CSS `selector`;
     /// answers [`HostResult::Found`], with none when nothing matches and
     /// `more` when another element matches too. A
@@ -833,6 +841,8 @@ impl HostOp {
                 | HostOp::Drive { .. }
                 | HostOp::CopyCookies { .. }
                 | HostOp::DeleteCookies { .. }
+                | HostOp::SetOverlay { .. }
+                | HostOp::ClearOverlay { .. }
                 // A scroll may run page handlers.
                 | HostOp::Place { scroll: true, .. }
         )
@@ -920,6 +930,7 @@ pub enum HostResult {
     AnchorMatch {
         outcome: AnchorMatch,
     },
+    OverlayPlacement(OverlayPlacement),
     /// Answers [`HostOp::Drive`]: the copied text, or the CSS cursor under
     /// a hover.
     Text {
@@ -2102,6 +2113,16 @@ pub enum Op {
         tab: String,
         anchor: ElementAnchor,
     },
+    /// Replaces the calling grant's overlay on this tab.
+    SetOverlay {
+        tab: String,
+        revision: u64,
+        items: Vec<OverlayItem>,
+    },
+    /// Removes the calling grant's overlay on this tab.
+    ClearOverlay {
+        tab: String,
+    },
     /// Turns this connection into the workspace's event stream: after the
     /// [`Reply::Done`], the service sends only [`ServerMessage::Event`]s,
     /// from that point on, and closes the connection when the client sends
@@ -3230,6 +3251,30 @@ pub enum AnchorLookup {
     Missing,
     /// The tab is currently on this other URL. Fragments are ignored.
     OtherPage { url: String },
+}
+
+/// A badge, an outline, or both on an element at the supplied tab revision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverlayItem {
+    pub r#ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
+}
+
+/// Maximum number of characters rendered in an overlay badge.
+pub const MAX_OVERLAY_BADGE_CHARS: usize = 32;
+
+/// What was placed when an overlay was applied.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverlayPlacement {
+    /// Refs drawn in the viewport.
+    pub drawn: Vec<String>,
+    /// Refs for live elements that could not be drawn in the viewport.
+    pub hidden: Vec<String>,
+    /// Refs with no live element.
+    pub missing: Vec<String>,
 }
 
 /// The one element a marker set outlines ([`Op::SetNoteMarkers`]).
@@ -4484,6 +4529,7 @@ pub enum Reply {
     AnchorLookup {
         outcome: AnchorLookup,
     },
+    OverlayPlacement(OverlayPlacement),
     Receipt(Receipt),
     Settings {
         settings: Vec<settings::Setting>,
@@ -7321,6 +7367,58 @@ mod tests {
             assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
             assert_eq!(serde_json::from_value::<Reply>(wire).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn overlay_messages_round_trip() {
+        let items = vec![OverlayItem {
+            r#ref: "e7".into(),
+            badge: Some("Review".into()),
+            outline: true,
+        }];
+        let set = Op::SetOverlay {
+            tab: "t1".into(),
+            revision: 3,
+            items: items.clone(),
+        };
+        let json = serde_json::json!({"op":"set_overlay","tab":"t1","revision":3,"items":[{"ref":"e7","badge":"Review","outline":true}]});
+        assert_eq!(serde_json::to_value(&set).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Op>(json).unwrap(), set);
+        let clear = Op::ClearOverlay { tab: "t1".into() };
+        let json = serde_json::json!({"op":"clear_overlay","tab":"t1"});
+        assert_eq!(serde_json::to_value(&clear).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Op>(json).unwrap(), clear);
+        for op in [
+            HostOp::SetOverlay {
+                layer: "g1".into(),
+                items,
+            },
+            HostOp::ClearOverlay { layer: "g1".into() },
+        ] {
+            assert_eq!(
+                serde_json::from_value::<HostOp>(serde_json::to_value(&op).unwrap()).unwrap(),
+                op
+            );
+        }
+        let placement = OverlayPlacement {
+            drawn: vec!["e7".into()],
+            hidden: vec!["e8".into()],
+            missing: vec!["e9".into()],
+        };
+        let reply = Reply::OverlayPlacement(placement.clone());
+        let hosted = HostResult::OverlayPlacement(placement);
+        assert_eq!(
+            serde_json::from_value::<Reply>(serde_json::to_value(&reply).unwrap()).unwrap(),
+            reply
+        );
+        assert_eq!(
+            serde_json::from_value::<HostResult>(serde_json::to_value(&hosted).unwrap()).unwrap(),
+            hosted
+        );
+        assert_eq!(
+            serde_json::to_value(Capability::Overlay).unwrap(),
+            "overlay"
+        );
     }
 
     #[test]

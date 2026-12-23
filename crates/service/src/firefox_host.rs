@@ -859,6 +859,7 @@ fn missing(op: &HostOp) -> Capability {
         }
         HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,
+        HostOp::SetOverlay { .. } | HostOp::ClearOverlay { .. } => Capability::Overlay,
         HostOp::FindAnchor { .. } => Capability::Anchor,
         HostOp::LookupAnchor { .. } => Capability::AnchorLookup,
         HostOp::Locate { .. } | HostOp::IsVisible { .. } => Capability::Locate,

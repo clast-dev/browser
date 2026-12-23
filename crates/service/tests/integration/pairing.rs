@@ -9,8 +9,8 @@ use clast_browser_engine::Engine;
 use clast_browser_engine::fake::{DrivingEngine, FakeEngine, KeyLog};
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, Role, Step, Subscription,
-    Tab, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, OverlayItem, Role, Step,
+    Subscription, Tab, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -1530,6 +1530,139 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
             .is_empty()
     );
     agent.list_tabs().await.unwrap();
+}
+
+#[tokio::test]
+async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_revocation() {
+    let log = KeyLog::default();
+    let env = start_with(clast_browser_engine::fake::LoggingEngine(log.clone())).await;
+    let workspace = env.workspace().await;
+    let mut agent = env.client(&workspace.token).await;
+    let mut host = env.client(&workspace.host_token).await;
+    let mut owner = env.client(&env.owner).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let revision = agent.snapshot(&tab).await.unwrap().revision;
+    let items = [OverlayItem {
+        r#ref: "e1".into(),
+        badge: Some("Review".into()),
+        outline: true,
+    }];
+    for denied in [&mut agent, &mut host, &mut owner] {
+        assert_eq!(
+            code(denied.overlay().set(&tab, revision, &items).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(denied.overlay().clear(&tab).await),
+            ErrorCode::Forbidden
+        );
+    }
+    let feature = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let app = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "App", JoinRole::App)
+        .await
+        .unwrap();
+    let mut first = env.client(&feature.token).await;
+    let mut second = env.client(&feature.token).await;
+    let mut app_client = env.client(&app.token).await;
+    assert_eq!(
+        first
+            .overlay()
+            .set(&tab, revision, &items)
+            .await
+            .unwrap()
+            .drawn,
+        ["e1"]
+    );
+    assert_eq!(
+        app_client
+            .overlay()
+            .set(&tab, revision, &items)
+            .await
+            .unwrap()
+            .drawn,
+        ["e1"]
+    );
+    let clears = |grant: &str| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|line| **line == format!("clear_overlay t1 {grant}"))
+            .count()
+    };
+    drop(first);
+    let wait_for_clear = |grant: String| async move {
+        loop {
+            if clears(&grant) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_clear(feature.grant.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        second
+            .overlay()
+            .set(&tab, revision, &items)
+            .await
+            .unwrap()
+            .drawn,
+        ["e1"]
+    );
+    drop(second);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_clear(feature.grant.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clears(&feature.grant), 1);
+    assert_eq!(clears(&app.grant), 0);
+
+    owner
+        .browser()
+        .revoke_grant(&workspace.workspace, &app.grant)
+        .await
+        .unwrap();
+    assert_eq!(clears(&app.grant), 1);
+    assert!(app_client.list_tabs().await.is_err());
+    assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+
+    let _requests = env
+        .client(&workspace.host_token)
+        .await
+        .subscribe()
+        .await
+        .unwrap();
+    host.set_joinable(Some("Fixture workspace")).await.unwrap();
+    let joined = env
+        .pair()
+        .await
+        .request_join(&workspace.workspace, "Agent")
+        .await
+        .unwrap();
+    let mut paired = env.client(&joined.token).await;
+    assert_eq!(paired.list_tabs().await.unwrap()[0].tab, tab);
+    assert_eq!(
+        code(paired.overlay().set(&tab, revision, &items).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(paired.overlay().clear(&tab).await),
+        ErrorCode::Forbidden
+    );
 }
 
 #[tokio::test]

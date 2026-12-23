@@ -65,6 +65,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Events,
     Capability::Pick,
     Capability::Markers,
+    Capability::Overlay,
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Locate,
@@ -108,6 +109,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Traffic,
     Capability::Pick,
     Capability::Markers,
+    Capability::Overlay,
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Locate,
@@ -891,6 +893,7 @@ impl Shared {
             capability,
             Capability::Anchor
                 | Capability::AnchorLookup
+                | Capability::Overlay
                 | Capability::Describe
                 | Capability::Inspect
                 | Capability::Locate
@@ -977,6 +980,7 @@ impl Shared {
         // saw; the host refuses to act on another.
         let uses_refs = reference.is_some()
             || matches!(&op, wire::HostOp::SetMarkers { markers } if !markers.is_empty())
+            || matches!(&op, wire::HostOp::SetOverlay { .. })
             // A mouse event goes to the page the points were placed in; only
             // a release goes to whatever page is there, so a button never
             // stays down.
@@ -1425,6 +1429,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
+        O::SetOverlay { .. } | O::ClearOverlay { .. } => Capability::Overlay,
         O::FindAnchor { .. } => Capability::Anchor,
         O::LookupAnchor { .. } => Capability::AnchorLookup,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
@@ -2717,6 +2722,87 @@ impl Context for HostedContext {
                 }
                 Ok(outcome)
             }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn set_overlay(
+        &self,
+        tab: &TabId,
+        layer: &str,
+        revision: u64,
+        items: &[wire::OverlayItem],
+    ) -> Result<wire::OverlayPlacement> {
+        if items.is_empty() {
+            self.clear_overlay(tab, layer).await?;
+            return Ok(Default::default());
+        }
+        let mut missing = Vec::new();
+        let (queued, suffix, epoch) = {
+            let mut st = self.shared.lock();
+            let state = st.tab(tab)?;
+            if revision != state.revision || state.asleep {
+                return Err(EngineError::StaleRevision("the page changed".into()));
+            }
+            let epoch = state.ref_epoch;
+            let suffix = ref_suffix(epoch, revision);
+            let items = items
+                .iter()
+                .filter_map(|item| match resolve_ref(&item.r#ref, &suffix) {
+                    Ok(r#ref) => Some(wire::OverlayItem {
+                        r#ref,
+                        ..item.clone()
+                    }),
+                    Err(_) => {
+                        missing.push(item.r#ref.clone());
+                        None
+                    }
+                })
+                .collect();
+            let op = wire::HostOp::SetOverlay {
+                layer: layer.to_owned(),
+                items,
+            };
+            (self.enqueue(&mut st, tab, op)?, suffix, epoch)
+        };
+        let answer = self.wait(queued, None).await?;
+        if answer.revision != revision || answer.epoch != epoch {
+            return Err(EngineError::StaleRevision("the page changed".into()));
+        }
+        match answer.result {
+            wire::HostResult::OverlayPlacement(mut placement) => {
+                for reference in placement
+                    .drawn
+                    .iter_mut()
+                    .chain(&mut placement.hidden)
+                    .chain(&mut placement.missing)
+                {
+                    reference.push_str(&suffix);
+                }
+                placement.missing.extend(missing);
+                Ok(placement)
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
+        self.require_host_capability(Capability::Overlay)?;
+        let queued = {
+            let mut st = self.shared.lock();
+            if st.tab(tab)?.asleep {
+                return Ok(());
+            }
+            self.enqueue(
+                &mut st,
+                tab,
+                wire::HostOp::ClearOverlay {
+                    layer: layer.to_owned(),
+                },
+            )?
+        };
+        match self.wait(queued, None).await?.result {
+            wire::HostResult::Done => Ok(()),
             other => Err(unexpected(&other)),
         }
     }

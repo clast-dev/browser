@@ -323,6 +323,10 @@
 		return JSON.stringify({ status: 'ok', visible });
 	}
 
+	if (operation === 'overlay_nodes') {
+		return argument.map((ref) => state.nodes.get(ref));
+	}
+
 	if (operation === 'markers') {
 		state.stopMarkers?.();
 		const [generation, targets] = argument;

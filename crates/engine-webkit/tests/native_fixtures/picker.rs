@@ -87,6 +87,87 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.an_anchor_lookup_requires_a_unique_match_in_the_same_context();
     fixture.closes_tab();
     window.close();
+    a_feature_disconnect_removes_its_webkit_overlay(mtm, runtime, run_loop);
+}
+
+pub(super) fn a_feature_disconnect_removes_its_webkit_overlay(
+    mtm: MainThreadMarker,
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+) {
+    use clast_browser_sdk::{Client, JoinRole, OverlayItem};
+    use clast_browser_service::Service;
+
+    fn orange_pixels(png: &[u8]) -> usize {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        pixels[..info.buffer_size()]
+            .chunks_exact(info.color_type.samples())
+            .filter(|pixel| pixel.starts_with(&[255, 165, 0]))
+            .count()
+    }
+
+    let engine = WebKitEngine::new(mtm);
+    run_on_worker(runtime, run_loop, async move {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("browser.sock");
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+        let (service, token) = Service::new(engine, dir.path().join("files"));
+        let serving = tokio::spawn(service.clone().serve(listener));
+        let mut owner = Client::connect(&socket, &token).await.unwrap();
+        let workspace = owner.create_workspace().await.unwrap();
+        let mut agent = Client::connect(&socket, &workspace.token).await.unwrap();
+        let tab = agent
+            .open_tab(Some(&fixture_url("counter.html")))
+            .await
+            .unwrap();
+        let snapshot = agent.snapshot(&tab).await.unwrap();
+        let r#ref = button_ref(&snapshot.content.text, "Add one").to_owned();
+        let initial = orange_pixels(&agent.screenshot(&tab).await.unwrap().png);
+        let grant = owner
+            .browser()
+            .issue_grant(&workspace.workspace, "Reporter", JoinRole::Feature)
+            .await
+            .unwrap();
+        let mut feature = Client::connect(&socket, &grant.token).await.unwrap();
+        let placement = feature
+            .overlay()
+            .set(
+                &tab,
+                snapshot.revision,
+                &[OverlayItem {
+                    r#ref: r#ref.clone(),
+                    badge: Some("Review".into()),
+                    outline: true,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(placement.drawn, [r#ref]);
+        let painted = |png: &[u8]| orange_pixels(png) > initial;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !painted(&agent.screenshot(&tab).await.unwrap().png) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("WebKit painted the overlay");
+        drop(feature);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while painted(&agent.screenshot(&tab).await.unwrap().png) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("WebKit cleared the overlay when the grant disconnected");
+        assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+        service.close_browsers().await;
+        serving.abort();
+    });
+    println!("a_feature_disconnect_removes_its_webkit_overlay passed");
 }
 
 struct PickerFixture<'a> {

@@ -12,10 +12,10 @@ use tokio::sync::broadcast;
 use crate::{
     AnchorMatch, Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
-    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot,
-    PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption,
-    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, UploadFile,
+    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, OverlayItem,
+    OverlayPlacement, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
+    Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -56,6 +56,7 @@ impl Engine for LoggingEngine {
             Capability::Pick,
             Capability::Anchor,
             Capability::AnchorLookup,
+            Capability::Overlay,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -163,6 +164,7 @@ impl Engine for FakeEngine {
             Capability::Pick,
             Capability::Anchor,
             Capability::AnchorLookup,
+            Capability::Overlay,
             Capability::Takeover,
             Capability::KeyHold,
         ]
@@ -1151,6 +1153,42 @@ impl Context for FakeContext {
                 AnchorMatch::Missing
             }
         })
+    }
+
+    async fn set_overlay(
+        &self,
+        tab: &TabId,
+        layer: &str,
+        revision: u64,
+        items: &[OverlayItem],
+    ) -> Result<OverlayPlacement> {
+        let placement = self.with_page(tab, |page| {
+            if revision != page.revision {
+                return Err(EngineError::StaleRevision("the page changed".into()));
+            }
+            let mut placed = OverlayPlacement::default();
+            let button = page.button_ref();
+            for item in items {
+                let refs = if item.r#ref != button {
+                    &mut placed.missing
+                } else if item.badge.as_ref().is_some_and(|badge| !badge.is_empty()) || item.outline
+                {
+                    &mut placed.drawn
+                } else {
+                    &mut placed.hidden
+                };
+                refs.push(item.r#ref.clone());
+            }
+            Ok(placed)
+        })??;
+        self.log(format!("set_overlay {} {layer}", tab.0));
+        Ok(placement)
+    }
+
+    async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
+        self.with_page(tab, |_| ())?;
+        self.log(format!("clear_overlay {} {layer}", tab.0));
+        Ok(())
     }
 
     /// A tab whose URL contains `stall` takes its time to press a key, until
