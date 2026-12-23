@@ -986,7 +986,8 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   items.
 - **Errors in the page:** a script that throws while it starts shows `failed: TypeError at line 2`
   in the list, until it next runs well, and its message in `console`; the page and
-  the other items go on. What it throws later, from a callback, is in `console`
+  the other items go on. A script that replaces the events of `window` can keep a
+  later one from reporting, which then shows as `failed: unknown`. What it throws later, from a callback, is in `console`
   only.
   Storage that does not fit shows `failed: QuotaExceededError` and is not tried
   again.
@@ -994,7 +995,7 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 Replies about setup show origins, storage keys and source sizes, never a value or
 a source; an error names only its kind and line. The journal records only that
 setup was added or removed, and hides cookie and storage values where a later
-event would show one whole. A part of one, such as a token inside stored JSON, it
+event would show one whole; so does the browsing history, if it records agents. A part of one, such as a token inside stored JSON, it
 does not know. Page code can read and send everything set up here, and a snapshot
 shows what the page shows: use test credentials.
 

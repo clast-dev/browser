@@ -718,6 +718,9 @@ use shared::Shared;
 struct Budget {
     max: Option<usize>,
     loading: usize,
+    /// The restore locks of the pages being given up ([`Restoring`]), held
+    /// until each is closed. Those the budget let in still count in `loading`.
+    leaving: Vec<Arc<Mutex<()>>>,
 }
 
 /// One load the budget let in. Drop it right after the tab is registered,
@@ -766,6 +769,10 @@ struct Parked {
 /// A page's sessionStorage items and the top-level origin they belong to.
 type SessionStorage = (String, Vec<(String, String)>);
 
+/// How long the scripts of a page that is given up may still run. What one
+/// that is cut off writes after that may be written again.
+const GIVE_UP_WITHIN: Duration = Duration::from_secs(10);
+
 /// How long an unload waits for a page's sessionStorage; a page that does
 /// not answer unloads without it.
 const SESSION_STORAGE_WITHIN: Duration = Duration::from_secs(2);
@@ -798,21 +805,32 @@ impl Drop for TargetGuard {
 /// The page an unloaded tab loads again in, until it is the tab's. Given up,
 /// by an error or because its caller went away, the page is closed only once
 /// what runs in it ended, and followed until it is gone: what it took of the
-/// tab's setup must not be given again. Other calls on the tab wait for that.
-struct Restoring {
+/// tab's setup must not be given again. Other calls on the tab wait for that,
+/// and the page counts as loaded until then.
+struct Restoring<'a> {
     context: Arc<Shared>,
     page: Option<Arc<Tab>>,
-    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    restoring: Arc<Mutex<()>>,
+    held: Option<OwnedMutexGuard<()>>,
+    admission: Admission<'a>,
 }
 
-impl Drop for Restoring {
+impl Drop for Restoring<'_> {
     fn drop(&mut self) {
-        let (Some(page), held) = (self.page.take(), self.held.take()) else {
+        let Some(page) = self.page.take() else {
             return;
         };
-        let context = self.context.clone();
+        let (context, held) = (self.context.clone(), self.held.take());
+        let restoring = self.restoring.clone();
+        // Its place under the cap goes on to the task.
+        let counted = self.admission.0.take().is_some();
+        context.budget().leaving.push(restoring.clone());
         tokio::spawn(async move {
             context.give_up(&page).await;
+            let mut budget = context.budget();
+            budget.leaving.retain(|lock| !Arc::ptr_eq(lock, &restoring));
+            drop(budget);
+            drop(Admission(counted.then_some(&context.budget)));
             drop(held);
         });
     }
@@ -1489,7 +1507,7 @@ impl Shared {
             Err(lock) => lock,
         };
         // Only calls on this tab wait; other tabs restore in parallel.
-        let held = restoring.lock_owned().await;
+        let held = restoring.clone().lock_owned().await;
         let (info, log, loading, session_storage, viewport, media, setup) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
@@ -1534,7 +1552,9 @@ impl Shared {
         let mut restoring = Restoring {
             context: self.clone(),
             page: Some(fresh.clone()),
+            restoring,
             held: Some(held),
+            admission,
         };
         if let Some(viewport) = viewport {
             self.override_viewport(&fresh, Some(viewport)).await?;
@@ -1602,8 +1622,9 @@ impl Shared {
                 clast_browser_engine::report_reload(shown.to_owned());
                 fresh.revision.setup().restored();
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
-                drop(admission);
+                // With the registry locked, so the tab is never counted twice.
                 restoring.page = None;
+                drop(restoring);
                 let _ = registered.send(());
                 Ok((InUse(fresh), true))
             }
@@ -1621,9 +1642,12 @@ impl Shared {
     async fn give_up(&self, page: &Tab) {
         if page.revision.setup().writes_storage() {
             // Nothing new starts, and the reply comes after what runs now.
-            let _ = self.call_any(page, "Page.stopLoading", json!({})).await;
-            let nothing = json!({ "expression": "0" });
-            let _ = self.call_any(page, "Runtime.evaluate", nothing).await;
+            let ended = async {
+                let _ = self.call_any(page, "Page.stopLoading", json!({})).await;
+                let nothing = json!({ "expression": "0" });
+                let _ = self.call_any(page, "Runtime.evaluate", nothing).await;
+            };
+            let _ = tokio::time::timeout(GIVE_UP_WITHIN, ended).await;
         }
         let target = json!({ "targetId": page.target });
         let _ = self.cdp.call(None, "Target.closeTarget", target).await;
@@ -1772,6 +1796,10 @@ impl Shared {
         }
     }
 
+    fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
+        self.budget.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Room for one more loaded tab under the budget: while the cap is
     /// reached, unloads the loaded tab no call is using that has been idle
     /// longest. A tab whose page is still closing counts as loaded; with
@@ -1783,7 +1811,7 @@ impl Shared {
         loop {
             let (max, victim, closing) = {
                 let registry = self.tabs.lock().await;
-                let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                let mut budget = self.budget();
                 let Some(max) = budget.max else {
                     return Ok(Admission(None));
                 };
@@ -1806,11 +1834,13 @@ impl Shared {
                     Slot::Unloaded(p) if p.closing => Some(p.restoring.clone()),
                     _ => None,
                 });
+                let closing = closing.or_else(|| budget.leaving.first().cloned());
                 (max, victim, closing)
             };
             let Some((_, id, target)) = victim else {
                 match closing {
-                    // Its unload holds this lock until the close settles.
+                    // Its unload, or the restore given up, holds this lock
+                    // until the close settles.
                     Some(lock) => {
                         drop(lock.lock().await);
                         continue;

@@ -363,7 +363,7 @@ impl Redactor {
         }
     }
 
-    fn event(&self, e: &mut Event) {
+    pub(crate) fn event(&self, e: &mut Event) {
         match e {
             Event::NavigationStarted { url, .. }
             | Event::NavigationCommitted { url, .. }

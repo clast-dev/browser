@@ -152,3 +152,56 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
         assert!(!shown.contains(KEY) && !shown.contains(PIN), "{shown}");
     }
 }
+
+/// With agents' visits recorded, the person's history outlives the test.
+#[tokio::test]
+async fn the_history_keeps_no_value_a_page_shows() {
+    let service = Service::launch(|cmd| {
+        let state = cmd
+            .get_args()
+            .skip_while(|arg| *arg != "--state-dir")
+            .nth(1);
+        let state = std::path::PathBuf::from(state.unwrap());
+        std::fs::create_dir_all(&state).unwrap();
+        let settings = "[history]\nrecord_agents = \"on\"\n";
+        std::fs::write(state.join("settings.toml"), settings).unwrap();
+    })
+    .await;
+    let private = WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test();
+    let (mut owner, mut agent) = agent(&service, private).await;
+    let base = super::fixtures().await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let items = json!({ "origin": base, "items": { "token": KEY } });
+    let storage = item(json!({ "local_storage": items }));
+    agent
+        .automation()
+        .add_test_setup(&tab, storage)
+        .await
+        .unwrap();
+    let shows = item(json!({ "script": { "source":
+        "addEventListener('load', () => document.title = 'Token ' + localStorage.token)" } }));
+    agent
+        .automation()
+        .add_test_setup(&tab, shows)
+        .await
+        .unwrap();
+    agent
+        .navigate(&tab, &format!("{base}/counter.html?t={KEY}"))
+        .await
+        .unwrap();
+    let title = agent.tab_info(&tab).await.unwrap().title.text;
+    assert_eq!(title, format!("Token {KEY}"), "the page itself shows it");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let visits = owner.browser().history(None, None).await.unwrap();
+        assert!(!format!("{visits:?}").contains(KEY), "{visits:?}");
+        if visits.iter().any(|v| v.title.starts_with("Token ")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no such visit: {visits:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}

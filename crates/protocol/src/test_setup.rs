@@ -120,7 +120,8 @@ pub struct SetupInfo {
     pub keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bytes: Option<u64>,
-    /// The kind of error it last ended with, such as `TypeError at line 2`.
+    /// The kind of error it last ended with, such as `TypeError at line 2`,
+    /// or that this is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

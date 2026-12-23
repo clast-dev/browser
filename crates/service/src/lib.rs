@@ -803,7 +803,9 @@ impl Stream {
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
-        self.history.event(&event, person);
+        if let Some(event) = self.journal.for_history(&event) {
+            self.history.event(&event, person);
+        }
         if let Event::TabOpened { identity, .. } = &mut event
             && let Some(cell) = self.identity.get()
         {
@@ -3673,8 +3675,6 @@ impl<E: Engine> Service<E> {
                 Ok(checked) => *item = checked,
                 Err(why) => return (Err(err(ErrorCode::BadRequest, &why)), None),
             }
-            // From here on a page can show it.
-            ws.events.journal.remember_setup(item);
         }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
@@ -4364,7 +4364,12 @@ impl<E: Engine> Service<E> {
                 Ok(Reply::Done)
             }
             Op::AddTestSetup { tab, item } => {
+                // Before a page can show it; a refusal leaves no trace.
+                let kept = entry.events.journal.remember_setup(&item);
                 let added = ws.change_setup(&TabId(tab), SetupChange::Add(item)).await;
+                if matches!(added, Ok(Err(_)) | Err(EngineError::UnknownTab(_))) {
+                    entry.events.journal.forget_setup(kept);
+                }
                 Ok(setup_reply(added.map_err(fail)?)?)
             }
             Op::RemoveTestSetup { tab, id } => {

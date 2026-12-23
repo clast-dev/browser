@@ -24,6 +24,9 @@ pub(crate) const BINDING: &str = "__clastSetup";
 /// Starts the URL of a script of the setup; its id and the nonce follow.
 const SCRIPT_URL: &str = "clast-setup:";
 
+/// Shown for a script that did not say how it ended.
+const SILENT: &str = "unknown, an earlier script replaced window events";
+
 /// The error names a list shows. A page's script can choose any other.
 const ERRORS: &[&str] = &[
     "AggregateError",
@@ -154,7 +157,10 @@ impl Active {
     pub fn hear(&mut self, report: &str) -> Vec<String> {
         let report: Value = serde_json::from_str(report).unwrap_or_default();
         let id = report["id"].as_str().unwrap_or_default();
-        let error = report["error"].as_str().map(class);
+        let error = match report["error"].as_str() {
+            Some(SILENT) => Some(SILENT),
+            error => error.map(class),
+        };
         let mut items = self.setup.items().iter();
         let Some(item) = items.find(|i| i.id == id).map(|i| &i.item) else {
             return self.scripts.remove(id).unwrap_or_default();
@@ -200,6 +206,7 @@ impl Active {
             SetupItem::Script(script) => {
                 commands.push(isolated(self.listen(id, script)));
                 commands.push((ADD, json!({ "source": self.run(id, script) })));
+                commands.push(isolated(self.ask(id, script)));
             }
             SetupItem::Cookie(_) => {}
         }
@@ -229,9 +236,22 @@ impl Active {
         let (event, id) = (json!(self.url(id)), json!(id));
         format!(
             "if ({only}) addEventListener({event}, (e) => {{
+                globalThis[{event}] = true;
                 const {{ error, line }} = JSON.parse(e.detail);
                 {BINDING}(JSON.stringify({{ id: {id}, error, line }}));
             }}, {{ once: true }});"
+        )
+    }
+
+    /// Says so when the script `id` ran and was not heard: one before it can
+    /// have replaced what reports.
+    fn ask(&self, id: &str, script: &SetupScript) -> String {
+        let only = only(script.origin.as_deref());
+        let (event, id) = (json!(self.url(id)), json!(id));
+        let silent = json!(SILENT);
+        format!(
+            "if ({only} && !globalThis[{event}])
+                {BINDING}(JSON.stringify({{ id: {id}, error: {silent} }}));"
         )
     }
 
@@ -246,8 +266,8 @@ impl Active {
              try {{ run.call(window); }} \
              catch (e) {{ error = String(e?.name); \
              line = parseInt(String(e?.stack).split({event} + ':')[1]) || 0; throw e; }} \
-             finally {{ dispatchEvent(new CustomEvent({event}, \
-             {{ detail: JSON.stringify({{ error, line }}) }})); }} }}"
+             finally {{ EventTarget.prototype.dispatchEvent.call(window, \
+             new CustomEvent({event}, {{ detail: JSON.stringify({{ error, line }}) }})); }} }}"
         );
         format!(
             "if ({only}) ({report})({});\n//# sourceURL={url}",

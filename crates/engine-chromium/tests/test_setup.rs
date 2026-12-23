@@ -617,6 +617,26 @@ async fn only_a_script_itself_says_how_it_ended() {
     // The page stored what the script asks for: it runs well now.
     context.reload(&tab).await.unwrap();
     assert_eq!(errors().await, [None, None]);
+    // A mock of the window's own events does not hide a failure, and one of
+    // all events is told.
+    change(&context, &tab, SetupChange::Remove(None)).await;
+    for (mock, said) in [
+        ("window.dispatchEvent = () => true", "TypeError at line 1"),
+        (
+            "EventTarget.prototype.dispatchEvent = () => true",
+            "unknown, an earlier script replaced window events",
+        ),
+    ] {
+        add(&context, &tab, script(mock)).await.unwrap();
+        add(&context, &tab, script("null.x")).await.unwrap();
+        context.reload(&tab).await.unwrap();
+        assert_eq!(
+            errors().await.pop().unwrap().as_deref(),
+            Some(said),
+            "{mock}"
+        );
+        change(&context, &tab, SetupChange::Remove(None)).await;
+    }
 }
 
 #[tokio::test]
@@ -653,10 +673,11 @@ async fn adding_to_an_unloaded_tab_loads_nothing() {
 #[tokio::test]
 async fn a_restore_given_up_in_its_first_script_is_followed_to_its_end() {
     let (port, requests) = serve().await;
-    let (_chromium, context) = launch().await;
+    let (chromium, context) = launch().await;
     let here = format!("http://127.0.0.1:{port}");
     context.set_max_loaded_tabs(Some(1)).unwrap();
     let tab = context.open_tab(Some(&here)).await.unwrap();
+    let one_tab = chromium.page_count().await.unwrap();
     let slow = "const x = new XMLHttpRequest(); x.open('GET', '/started', false); x.send();\
         const end = Date.now() + 1000; while (Date.now() < end) {}";
     add(&context, &tab, script(slow)).await.unwrap();
@@ -676,6 +697,10 @@ async fn a_restore_given_up_in_its_first_script_is_followed_to_its_end() {
         _ = context.snapshot(&tab) => panic!("the script still runs"),
         () = asked(&requests, "/started") => {}
     }
+    // Under the cap of one, another tab waits for that page too.
+    let next = context.open_tab(None).await.unwrap();
+    assert_eq!(chromium.page_count().await.unwrap(), one_tab);
+    context.close_tab(&next).await.unwrap();
     let left = change(&context, &tab, SetupChange::Remove(Some(slow))).await;
     let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
     assert_eq!(ids, ["s3"], "written, though nobody waited");
