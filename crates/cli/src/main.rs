@@ -447,6 +447,10 @@ fn human_reason(reason: &str) -> Option<HumanReason> {
 
 /// The verbs that change something and so may carry `--action ID`.
 fn takes_action(args: &[&str]) -> bool {
+    // Without a change it only lists.
+    if args == ["certificate-hosts"] {
+        return false;
+    }
     matches!(
         args.first(),
         Some(
@@ -1641,6 +1645,26 @@ mod tests {
         let args = ["media", "t1", "--reduced-motion", "default"];
         assert!(valid(&args));
         assert!(takes_action(&args));
+    }
+
+    #[test]
+    fn only_a_change_of_certificate_hosts_takes_an_action_id() {
+        for (args, changes) in [
+            (&["certificate-hosts"][..], false),
+            (&["certificate-hosts", "add", "localhost"], true),
+            (&["certificate-hosts", "remove", "localhost"], true),
+            (&["certificate-hosts", "clear"], true),
+        ] {
+            assert!(valid(args), "{args:?}");
+            assert_eq!(takes_action(args), changes, "{args:?}");
+        }
+        for bad in [
+            &["certificate-hosts", "add"][..],
+            &["certificate-hosts", "localhost"],
+            &["certificate-hosts", "clear", "localhost"],
+        ] {
+            assert!(!valid(bad), "{bad:?}");
+        }
     }
 
     /// #610: `--unattended` takes an engine, never revealed passwords.

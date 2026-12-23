@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use clast_browser_engine::{EngineError, Result};
+use clast_browser_engine::{EngineError, Result, TrafficPoint};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
@@ -117,10 +117,11 @@ fn load_error(tab: &Tab, reply: &Value) -> Option<String> {
 }
 
 /// The URL and certificate error of the tab's document whose
-/// `Network.loadingFailed` has `params`, if that is what ended it.
-fn refused_document(tab: &Tab, params: &Value) -> Option<(String, String)> {
+/// `Network.loadingFailed` has `params`, if that is what ended it and it
+/// was asked for after `since`.
+fn refused_document(tab: &Tab, params: &Value, since: TrafficPoint) -> Option<(String, String)> {
     let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-    log.refused_document(params["requestId"].as_str()?, &tab.target)
+    log.refused_document(params["requestId"].as_str()?, &tab.target, since)
 }
 
 impl Shared {
@@ -275,6 +276,7 @@ impl Shared {
 
     async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
         let mut events = self.cdp.subscribe();
+        let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
         let (method, params, frame, same_url_index) = match &navigation {
             Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None, None),
             Navigation::History {
@@ -345,8 +347,12 @@ impl Shared {
                 };
                 let p = &event.params;
                 match event.method.as_str() {
-                    // It commits no error page, so nothing else ends the load.
-                    "Network.loadingFailed" if let Some((url, err)) = refused_document(tab, p) => {
+                    // It commits no error page, so nothing else ends a reload
+                    // or a step. The reply names a URL's own failure above.
+                    "Network.loadingFailed"
+                        if loader.is_none()
+                            && let Some((url, err)) = refused_document(tab, p, since) =>
+                    {
                         return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
                     }
                     "Page.frameStartedLoading"

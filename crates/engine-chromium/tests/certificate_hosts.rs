@@ -138,6 +138,12 @@ async fn a_reload_ends_when_its_certificate_is_refused() {
     let reload = tokio::time::timeout(ends, context.reload(&tab)).await;
     let why = reload.expect("the reload went on").unwrap_err().to_string();
     assert!(why.contains(REFUSED), "{why}");
+
+    // Without any host Chromium shows its error page, which ends the reload.
+    change(&context, Remove(None)).await;
+    let reload = tokio::time::timeout(ends, context.reload(&tab)).await;
+    reload.expect("the last reload went on").unwrap();
+    assert_ne!(context.tab_info(&tab).await.unwrap().title, "Secure");
 }
 
 #[tokio::test]

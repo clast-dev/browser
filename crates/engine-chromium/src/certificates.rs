@@ -102,6 +102,8 @@ impl Certificates {
         if change == CertificateHostChange::List {
             return Ok(Ok(self.listed()));
         }
+        let before = self.hosts();
+        let adds = matches!(change, CertificateHostChange::Add(_));
         if let Err(why) = self.set(change).await {
             return Ok(Err(why));
         }
@@ -123,8 +125,11 @@ impl Certificates {
             Ok(())
         });
         let told: Result<Vec<()>, _> = join_all(told).await.into_iter().collect();
-        // The hosts already hold: a tab that missed this refuses more
-        // certificates, never fewer.
+        if told.is_err() && adds {
+            // An add that failed accepts nothing, also in the tabs that heard
+            // it: the hosts decide. A removal holds either way.
+            self.restore(before);
+        }
         told.map(|_| Ok(self.listed()))
     }
 
@@ -221,6 +226,17 @@ impl Answering {
             task,
         };
         (answering, ask)
+    }
+}
+
+impl Answering {
+    /// Takes [`ask`] back if the last host went while the session was sent
+    /// it. A later change tells the session itself.
+    pub(super) async fn settle(&self, cdp: &Cdp) -> Result<(), CdpError> {
+        if self.certificates.hosts().is_empty() {
+            tell(cdp, &self.session, "Security.disable", &json!({})).await?;
+        }
+        Ok(())
     }
 }
 

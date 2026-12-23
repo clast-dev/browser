@@ -972,7 +972,7 @@ struct Tab {
     log: Arc<std::sync::Mutex<evidence::Log>>,
     /// Sends the tab's events ([`events::watch`]).
     watcher: tokio::task::AbortHandle,
-    _certificates: certificates::Answering,
+    certificates: certificates::Answering,
     /// False once closed; the watcher sends only under this lock while true.
     open: Arc<std::sync::Mutex<bool>>,
     closing: AtomicBool,
@@ -2126,7 +2126,7 @@ impl Shared {
             open,
             closing: AtomicBool::default(),
             watcher,
-            _certificates: answering,
+            certificates: answering,
             session,
             revision,
             refs: Mutex::default(),
@@ -2228,6 +2228,9 @@ impl Shared {
             for (method, params) in setup {
                 self.call(&tab, method, params).await?;
             }
+        }
+        if ask {
+            tab.certificates.settle(&self.cdp).await.map_err(engine)?;
         }
         Ok(tab)
     }
@@ -7548,6 +7551,29 @@ mod tests {
         let replacement = chromium.create_context().await.unwrap();
         replacement.adopt_unloaded(carried).await.unwrap();
         assert_eq!(replacement.viewport(&tab).await.unwrap(), [400.0, 500.0]);
+    }
+
+    #[tokio::test]
+    async fn an_add_that_a_tab_does_not_take_accepts_nothing() {
+        let (_chromium, context) = launched().await;
+        context.open_tab(None).await.unwrap();
+        let add = |host: &str| {
+            context.change_certificate_hosts(CertificateHostChange::Add(host.to_owned()))
+        };
+        add("127.0.0.1").await.unwrap().unwrap();
+        // A tab whose session the browser does not know.
+        let (lost, asked) = certificates::Answering::start(
+            &context.cdp,
+            &context.certificates,
+            "lost",
+            &Arc::default(),
+        );
+        assert!(asked);
+        add("localhost").await.unwrap_err();
+        assert_eq!(context.certificates.hosts(), ["127.0.0.1"]);
+        drop(lost);
+        add("localhost").await.unwrap().unwrap();
+        assert_eq!(context.certificates.hosts(), ["127.0.0.1", "localhost"]);
     }
 
     #[tokio::test]

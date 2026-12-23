@@ -335,8 +335,9 @@ impl Log {
     }
 
     /// Notes that what waits for `url` ends because of its certificate:
-    /// Chromium then reports it as aborted, like one the page gave up. All of
-    /// it, as Chromium does not say which request it asks about.
+    /// Chromium then reports it as aborted, like one the page gave up.
+    /// Chromium does not say which request it asks about, so all of it: the
+    /// same host answers each with the same certificate.
     pub fn refuse_certificate(&mut self, url: &str, error: &str) {
         let url = bounded(url.split('#').next().unwrap_or_default());
         for e in &mut self.requests {
@@ -354,13 +355,21 @@ impl Log {
     }
 
     /// The URL and certificate error of this request, if one ended it while
-    /// it loaded a document for `frame`.
-    pub fn refused_document(&self, id: &str, frame: &str) -> Option<(String, String)> {
-        let latest = self.requests.iter().rev().find(|e| e.request.id == id)?;
-        let document = latest.request.resource_type == "Document";
-        (document && latest.frame.as_deref() == Some(frame))
-            .then(|| Some((latest.request.url.clone(), latest.refused.clone()?)))
-            .flatten()
+    /// it loaded a document for `frame` and it started after `since`.
+    pub fn refused_document(
+        &self,
+        id: &str,
+        frame: &str,
+        since: TrafficPoint,
+    ) -> Option<(String, String)> {
+        // A redirect is listed as one more request with the same id.
+        let mut hops = self.requests.iter().filter(|e| e.request.id == id);
+        let first = hops.next()?;
+        let last = hops.next_back().unwrap_or(first);
+        let ours = first.number > since.requests
+            && last.request.resource_type == "Document"
+            && last.frame.as_deref() == Some(frame);
+        Some((last.request.url.clone(), last.refused.clone()?)).filter(|_| ours)
     }
 
     pub fn record(&mut self, method: &str, p: &Value) {
@@ -938,6 +947,7 @@ mod tests {
     fn a_refused_certificate_is_told_from_an_abort() {
         const URL: &str = "https://localhost:8443/a";
         let mut log = Log::default();
+        let start = log.now();
         for id in ["1", "2", "3"] {
             let url = if id == "3" {
                 "https://localhost:8443/b"
@@ -966,11 +976,13 @@ mod tests {
             assert_eq!(log.details(id).unwrap().failure.as_deref(), Some(failure));
         }
         assert_eq!(
-            log.refused_document("2", "F"),
+            log.refused_document("2", "F", start),
             Some((URL.into(), error.into()))
         );
-        assert_eq!(log.refused_document("2", "G"), None, "another frame's");
-        assert_eq!(log.refused_document("3", "F"), None);
+        assert_eq!(log.refused_document("2", "G", start), None);
+        assert_eq!(log.refused_document("3", "F", start), None);
+        // A load that starts now does not end with an earlier one's refusal.
+        assert_eq!(log.refused_document("2", "F", log.now()), None);
     }
 
     #[test]

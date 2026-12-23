@@ -779,8 +779,8 @@ and lists the hosts without any of them. The SDK has
   an engine without the `local_certificates` capability answers `unsupported`.
 - **Hosts:** `localhost`, a name under it, a loopback address (`127.0.0.0/8`,
   `::1`), or a name that the system resolves to loopback alone, looked up again
-  for each certificate. A scheme, port, path or `*`, a LAN address and more
-  than 16 hosts are `bad_request`, and nothing changes.
+  for each certificate. A scheme, port, path, `*` or final dot, a LAN address
+  and more than 16 hosts are `bad_request`, and nothing changes.
 - **Reach:** all tabs of the workspace, with their popups, frames, dedicated
   workers and WebSockets. Another workspace, a later session and the system's
   trust store never see it. It lasts through an idle unload and a browser
@@ -1647,8 +1647,8 @@ it (SDK: `Client::set_action(new_action_id())` before the call); `receipt`
 (SDK: `Client::automation().receipt`, feature `automation`) looks it up from any connection of the workspace.
 Changes are the ops that need a lease (navigate, history moves, stop, click,
 type, press, fill, select, paste, upload, pointer, keys, dialog answers,
-pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
-id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
+pick start and cancel), plus `open_tab`, `workflow`, `add_certificate_host` and
+`remove_certificate_hosts`. Any other op with an id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
 use 128 random bits. The MCP server's change tools take an optional
 `action` argument and its `receipt` tool looks one up; the CLI takes a
 leading `--action ID` on a change and `clast-browser receipt ID`. Both

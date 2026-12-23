@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use url::Host;
 
-const FORM: &str = "give one exact local host without a scheme, port, path or `*`, such as localhost, app.localhost or 127.0.0.1";
+const FORM: &str = "give one exact local host without a scheme, port, path, `*` or final dot, such as localhost, app.localhost or 127.0.0.1";
 
 /// Longest wait for the system to look a name up.
 const LOOKUP_WITHIN: Duration = Duration::from_secs(2);
