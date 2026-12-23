@@ -6689,11 +6689,182 @@ mod file_url;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clast_browser_engine::Script;
+    use clast_browser_engine::{OverlayItem, Script};
+
+    #[tokio::test]
+    async fn feature_overlays_follow_positioned_targets_outside_a_static_clipper() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<!doctype html><div style='overflow:hidden;width:40px;height:40px'>\
+                 <button id='fixed' style='position:fixed;left:120px'>Fixed</button>\
+                 <button id='absolute' style='position:absolute;left:120px'>Absolute</button>\
+                 <button id='clipped' style='margin-left:120px'>Clipped</button></div>\
+                 <div style='transform:translateX(10px);overflow:hidden;width:40px;height:40px'>\
+                 <button id='trapped' style='position:fixed;left:120px'>Trapped</button></div>",
+            ))
+            .await
+            .unwrap();
+        let mut items = Vec::new();
+        for selector in ["#fixed", "#absolute", "#clipped", "#trapped"] {
+            items.push(OverlayItem {
+                r#ref: context.locate(&tab, selector).await.unwrap().unwrap().r#ref,
+                badge: None,
+                outline: true,
+            });
+        }
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let placement = context
+            .set_overlay(&tab, "reporter", revision, &items)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement.drawn,
+            [items[0].r#ref.as_str(), items[1].r#ref.as_str()]
+        );
+        assert_eq!(
+            placement.hidden,
+            [items[2].r#ref.as_str(), items[3].r#ref.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn feature_overlays_rise_above_dialogs_without_intercepting_input() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<!doctype html><dialog id='first'><button>Confirm</button></dialog>\
+                 <dialog id='second'>Another dialog</dialog>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        context
+            .in_world(&page, "document.querySelector('#first').showModal()")
+            .await
+            .unwrap();
+        let button = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        let item = OverlayItem {
+            r#ref: button,
+            badge: None,
+            outline: true,
+        };
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let placement = context
+            .set_overlay(&tab, "reporter", revision, std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        assert_eq!(placement.drawn, [item.r#ref.as_str()]);
+        let inspect = context
+            .in_world(&page, r#"
+                (() => {
+                    const {host, root} = globalThis.__clastOverlay;
+                    const rect = root.firstElementChild.getBoundingClientRect();
+                    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                    return [host.matches(':popover-open'), getComputedStyle(host).pointerEvents, hit?.textContent];
+                })()
+            "#)
+            .await
+            .unwrap();
+        assert_eq!(inspect, json!([true, "none", "Confirm"]));
+
+        context
+            .in_world(
+                &page,
+                r#"
+                globalThis.__overlayRaisedAgain = false;
+                globalThis.__clastOverlay.host.addEventListener('beforetoggle', (event) => {
+                    if (event.newState === 'open') globalThis.__overlayRaisedAgain = true;
+                });
+                document.querySelector('#second').showModal();
+            "#,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context
+                .in_world(&page, "globalThis.__overlayRaisedAgain")
+                .await
+                .unwrap()
+                != true
+            {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("overlay rises again after a later dialog opens");
+    }
+
+    #[tokio::test]
+    async fn feature_overlays_follow_scroll_inside_a_shadow_root() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<!doctype html><div id='host'><template shadowrootmode='open'>\
+                 <div id='scroller' style='height:180px;width:200px;overflow:auto'>\
+                 <button style='margin-top:100px;margin-bottom:300px'>Confirm</button>\
+                 </div></template></div>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let button = context
+            .locate_by(
+                &tab,
+                "document.querySelector('#host').shadowRoot.querySelector('button')",
+                None,
+                || EngineError::InvalidSelector("shadow button".into()),
+            )
+            .await
+            .unwrap()
+            .located()
+            .unwrap()
+            .r#ref;
+        let item = OverlayItem {
+            r#ref: button,
+            badge: None,
+            outline: true,
+        };
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let placement = context
+            .set_overlay(&tab, "reporter", revision, std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        assert_eq!(placement.drawn, [item.r#ref.as_str()]);
+        let world = context.isolated_world(&page).await.unwrap();
+        // Let the first draw settle before scrolling so its scheduled frame
+        // cannot account for the movement.
+        context.call(&page, "Runtime.evaluate", json!({
+            "contextId": world,
+            "expression": "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
+            "awaitPromise": true
+        })).await.unwrap();
+        let marker = "globalThis.__clastOverlay.root.firstElementChild.getBoundingClientRect().top";
+        let before = context.in_world(&page, marker).await.unwrap();
+        let moved = context
+            .in_world(
+                &page,
+                r#"
+            const scroller = document.querySelector('#host').shadowRoot.querySelector('#scroller');
+            scroller.scrollTop = 55;
+            scroller.querySelector('button').getBoundingClientRect().top
+        "#,
+            )
+            .await
+            .unwrap();
+        assert_ne!(before, moved);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context.in_world(&page, marker).await.unwrap() != moved {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("the mark follows the shadow scroller");
+    }
 
     #[tokio::test]
     async fn feature_overlays_draw_separate_layers_and_end_on_navigation() {
-        use clast_browser_engine::{OverlayItem, OverlayPlacement};
+        use clast_browser_engine::OverlayPlacement;
 
         let (_chromium, context) = launched().await;
         let tab = context

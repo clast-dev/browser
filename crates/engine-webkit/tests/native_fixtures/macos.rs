@@ -69,7 +69,7 @@ pub(super) fn run() {
                 return;
             }
             Some("overlay") => {
-                picker::a_feature_disconnect_removes_its_webkit_overlay(mtm, &runtime, &run_loop);
+                picker::draw_and_clear_feature_overlay(mtm, &runtime, &run_loop);
                 return;
             }
             _ => {}

@@ -21,9 +21,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-clast-browser-os.workspace = true
-clast-browser-sdk = { workspace = true, features = ["browser", "overlay"] }
-clast-browser-service.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace", "libc"] }
 objc2-foundation = { workspace = true, features = ["block2", "NSDate", "NSNotification", "NSObjCRuntime", "NSOperation", "NSRunLoop"] }
 png.workspace = true
