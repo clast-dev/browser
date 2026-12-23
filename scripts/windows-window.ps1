@@ -180,6 +180,7 @@ function SettledIcon {
 function Menu {
   foreach ($try in 1..3) {
     $at = SettledIcon
+    if (-not $at) { $text = 'no icon'; Start-Sleep 1; continue }
     [Desk]::RightClick($at.X, $at.Y)
     Start-Sleep -Milliseconds 700
     $text = [Desk]::MenuText()
