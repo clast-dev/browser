@@ -734,6 +734,17 @@ const ELEMENT_BOX: &str = "(number) => {
     return JSON.stringify({ status: 'ok', rect });
 }";
 
+/// Whether the DOM projection's click would pass its checks before the hit
+/// test, read without moving the focus or scrolling: `"true"` or `"false"`.
+const CLICKABLE: &str = "(number) => {
+    const node = globalThis.__clastPage?.nodes.get(number);
+    if (!node?.isConnected) return 'false';
+    const r = node.getBoundingClientRect();
+    if (!r.width || !r.height || getComputedStyle(node).visibility !== 'visible') return 'false';
+    const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
+    return String(!disabled);
+}";
+
 impl FirefoxContext {
     /// The browsing context behind `tab`, if it is still open.
     fn context(&self, tab: &TabId) -> Result<String> {
@@ -1180,13 +1191,12 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         self.unless_dialog(&context, async {
             // The click's user activation comes before its script runs, so
-            // an element that is gone or has no box gets none; the click
-            // then reports why. The check moves no focus, so the page's
-            // focus handlers run in the click, with the activation.
+            // an element the click would refuse gets none; the click then
+            // reports why. The check moves no focus, so the page's focus
+            // handlers run in the click, with the activation.
             let (number, _) = self.number(&context, r)?;
-            let measure = format!("({ELEMENT_BOX})({number})");
-            let found = from_page_json::<BoxResult>(&self.evaluate(&context, measure).await?);
-            let activated = matches!(found, Ok(BoxResult::Ok { .. }));
+            let probe = format!("({CLICKABLE})({number})");
+            let activated = self.evaluate(&context, probe).await? == "true";
             self.input_as(&context, r, "click", json!([]), activated)
                 .await
         })

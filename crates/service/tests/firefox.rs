@@ -859,26 +859,33 @@ async fn a_page_opens_one_tab_per_input_and_none_on_load() {
     }
 }
 
-/// #534: a click that finds its element gone gives the page no user
-/// activation, so the page cannot open a tab on its strength.
+/// #534: a click the element refuses, gone or disabled since the snapshot,
+/// gives the page no user activation, so the page cannot open a tab on its
+/// strength.
 #[tokio::test]
-async fn a_stale_click_lets_the_page_open_no_tab() {
+async fn a_refused_click_lets_the_page_open_no_tab() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;
-    let url = format!("{base}/popup-refusals.html?poll");
-    let tab = ws.open_tab(Some(&url)).await.unwrap();
-    let page = ws.snapshot(&tab).await.unwrap();
-    let button = ref_of(&page.content.text, "Open two");
-    // A resize removes the buttons. A new snapshot would refuse the old
-    // ref before the engine sees it, so the click is the next call.
-    let viewport = clast_browser_sdk::Viewport::new(640, 480, 1.0);
-    ws.set_viewport(&tab, Some(viewport)).await.unwrap();
-    let stale = ws.click(&tab, &button).await.unwrap_err();
-    assert_eq!(stale.code(), Some(ErrorCode::StaleRef), "{stale:?}");
-    // The page tries to open a tab every 100 ms.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let tabs = ws.list_tabs().await.unwrap();
-    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    for (mode, code) in [
+        ("poll", ErrorCode::StaleRef),
+        ("poll-disable", ErrorCode::NotInteractable),
+    ] {
+        let url = format!("{base}/popup-refusals.html?{mode}");
+        let tab = ws.open_tab(Some(&url)).await.unwrap();
+        let page = ws.snapshot(&tab).await.unwrap();
+        let button = ref_of(&page.content.text, "Open two");
+        // A resize changes the buttons. A new snapshot would refuse the old
+        // ref before the engine sees it, so the click is the next call.
+        let viewport = clast_browser_sdk::Viewport::new(640, 480, 1.0);
+        ws.set_viewport(&tab, Some(viewport)).await.unwrap();
+        let refused = ws.click(&tab, &button).await.unwrap_err();
+        assert_eq!(refused.code(), Some(code), "{mode}: {refused:?}");
+        // The page tries to open a tab every 100 ms.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let tabs = ws.list_tabs().await.unwrap();
+        assert!(tabs.iter().all(|t| t.opener.is_none()), "{mode}: {tabs:?}");
+        ws.close_tab(&tab).await.unwrap();
+    }
 }
 
 /// Waits up to 15 s until the text the page logs contains `wanted`.

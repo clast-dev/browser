@@ -6,12 +6,13 @@
 	const log = (name, opened) => {
 		document.getElementById('log').textContent += `${name}: ${opened ? 'opened' : 'refused'}. `;
 	};
-	if (location.search === '?poll') {
+	if (location.search.startsWith('?poll')) {
 		// Tries to open a tab every 100 ms; only user activation lets it.
 		setInterval(() => window.open('popup-target.html?late') && log('late', true), 100);
 		// A resize, which is no user input, removes the buttons, so their
-		// refs go stale.
-		addEventListener('resize', () => document.querySelectorAll('button').forEach((b) => b.remove()));
+		// refs go stale, or with `?poll-disable` disables them.
+		const change = location.search === '?poll-disable' ? (b) => (b.disabled = true) : (b) => b.remove();
+		addEventListener('resize', () => document.querySelectorAll('button').forEach(change));
 	} else {
 		log('load', window.open('popup-target.html?load'));
 	}
