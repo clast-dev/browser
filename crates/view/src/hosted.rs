@@ -1330,6 +1330,9 @@ impl HostedViews {
                 r#ref: ctx.find_anchor(page, anchor).await?,
                 more: false,
             },
+            HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
+                outcome: ctx.lookup_anchor(page, anchor).await?,
+            },
             HostOp::Locate { selector } => {
                 let found = ctx.locate(page, selector).await?;
                 HostResult::Found {
@@ -1976,7 +1979,7 @@ fn error_body(error: EngineError) -> ErrorBody {
         EngineError::NoDialog(_) => ErrorCode::NoDialog,
         EngineError::Interrupted(_) => ErrorCode::Interrupted,
         EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
-        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
+        EngineError::InvalidSelector(_) | EngineError::InvalidAnchor => ErrorCode::BadRequest,
         _ => ErrorCode::Engine,
     };
     let message = match error {

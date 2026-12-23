@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason,
-    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions,
-    InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep,
-    ResponseBody, Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint,
-    UploadFile, Usage, from_page_json,
+    AnchorMatch, Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord,
+    CloseReason, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog,
+    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey,
+    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
+    RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -66,6 +66,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Locate,
     Capability::Describe,
     Capability::Inspect,
@@ -108,6 +109,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::Pick,
     Capability::Markers,
     Capability::Anchor,
+    Capability::AnchorLookup,
     Capability::Locate,
     Capability::Describe,
     Capability::Inspect,
@@ -888,6 +890,7 @@ impl Shared {
         let declared = matches!(
             capability,
             Capability::Anchor
+                | Capability::AnchorLookup
                 | Capability::Describe
                 | Capability::Inspect
                 | Capability::Locate
@@ -1251,6 +1254,14 @@ impl HostedContext {
         }
     }
 
+    fn require_host_capability(&self, capability: Capability) -> Result<()> {
+        let state = self.shared.lock();
+        match &state.host {
+            Some(host) if host.capabilities.contains(&capability) => Ok(()),
+            _ => Err(EngineError::Unsupported(capability)),
+        }
+    }
+
     /// For input: a host that shows tabs (`select_tab`) needs the view on
     /// screen, and a sleeping view is not, so the call fails instead of
     /// waking it, and never takes the waking path: a view that falls asleep
@@ -1415,6 +1426,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
         O::FindAnchor { .. } => Capability::Anchor,
+        O::LookupAnchor { .. } => Capability::AnchorLookup,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
         O::Inspect { .. } => Capability::Inspect,
@@ -2676,15 +2688,7 @@ impl Context for HostedContext {
     }
 
     async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
-        let declared = self
-            .shared
-            .lock()
-            .host
-            .as_ref()
-            .map(|h| h.capabilities.clone());
-        if !declared.is_some_and(|c| c.contains(&Capability::Anchor)) {
-            return Err(EngineError::Unsupported(Capability::Anchor));
-        }
+        self.require_host_capability(Capability::Anchor)?;
         let op = wire::HostOp::FindAnchor {
             anchor: anchor.to_owned(),
         };
@@ -2692,6 +2696,26 @@ impl Context for HostedContext {
         match answer.result {
             wire::HostResult::Found { r#ref, .. } => {
                 Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        self.require_host_capability(Capability::AnchorLookup)?;
+        let op = wire::HostOp::LookupAnchor {
+            anchor: anchor.to_owned(),
+        };
+        let answer = match self.page_call(tab, op).await {
+            Err(EngineError::InvalidSelector(_)) => return Err(EngineError::InvalidAnchor),
+            answer => answer?,
+        };
+        match answer.result {
+            wire::HostResult::AnchorMatch { mut outcome } => {
+                if let AnchorMatch::Found { r#ref } = &mut outcome {
+                    r#ref.push_str(&ref_suffix(answer.epoch, answer.revision));
+                }
+                Ok(outcome)
             }
             other => Err(unexpected(&other)),
         }

@@ -9,8 +9,9 @@ use std::time::Duration;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence, EvidenceKind, LoadState,
-    NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target, Untrusted, WorkflowStep,
+    AnchorLookup, Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence,
+    EvidenceKind, LoadState, NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target,
+    Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -950,6 +951,54 @@ async fn a_pick_ends_in_an_event_for_its_tab() {
     assert_eq!(next(&mut events).await, want);
     // Nothing runs now: a cancel sends nothing.
     ws.pick_cancel(&tab).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
+    let running = start().await;
+    let (mut ws, mut events) = subscribed(&running).await;
+    let tab = ws.open_tab(Some("http://FIXTURE.test:80")).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    assert_eq!(
+        ws.anchors().picked(&tab, "e1").await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRef)
+    );
+    for _ in 0..7 {
+        next(&mut events).await;
+    }
+    ws.pick_start(&tab).await.unwrap();
+    let Event::Picked { r#ref, .. } = next(&mut events).await else {
+        panic!("expected a pick");
+    };
+    let anchor = ws.anchors().picked(&tab, &r#ref).await.unwrap();
+
+    let other = "http://fixture.test/?utm_source=other";
+    ws.navigate(&tab, other).await.unwrap();
+    assert_eq!(
+        ws.anchors().lookup(&tab, &anchor).await.unwrap(),
+        AnchorLookup::OtherPage { url: other.into() }
+    );
+    assert_eq!(
+        ws.anchors().picked(&tab, &r#ref).await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRef)
+    );
+
+    ws.navigate(&tab, "http://fixture.test/#choices")
+        .await
+        .unwrap();
+    let found = ws.anchors().lookup(&tab, &anchor).await.unwrap();
+    let AnchorLookup::Found {
+        r#ref: found_ref,
+        revision,
+    } = found
+    else {
+        panic!("expected a match, got {found:?}");
+    };
+    let now = ws.snapshot(&tab).await.unwrap();
+    assert_ne!(found_ref, r#ref);
+    assert!(now.content.text.contains(&format!("[ref={found_ref}]")));
+    assert_eq!(revision, now.revision);
+    assert_ne!(revision, snap.revision);
 }
 
 /// A cancel settles a running pick with an event, once; a start while one

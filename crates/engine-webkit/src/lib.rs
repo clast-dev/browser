@@ -106,6 +106,7 @@ impl WebKitEngine {
         Capability::Pick,
         Capability::Markers,
         Capability::Anchor,
+        Capability::AnchorLookup,
         Capability::Locate,
         Capability::Describe,
         Capability::Inspect,
@@ -1335,6 +1336,18 @@ impl Context for WebKitContext {
         let anchor = anchor.to_owned();
         self.on_page(tab, "find anchor", move |view, delegate, reply| {
             page::find_anchor(view, delegate.clone(), &anchor, reply);
+        })
+        .await
+    }
+
+    async fn lookup_anchor(
+        &self,
+        tab: &TabId,
+        anchor: &str,
+    ) -> Result<clast_browser_engine::AnchorMatch> {
+        let anchor = anchor.to_owned();
+        self.on_page(tab, "look up anchor", move |view, delegate, reply| {
+            page::lookup_anchor(view, delegate.clone(), &anchor, reply);
         })
         .await
     }

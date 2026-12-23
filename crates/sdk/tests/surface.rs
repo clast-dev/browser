@@ -69,6 +69,7 @@ const CORE: &[&str] = &[
 
 /// Handles of the optional modules, one per Cargo feature.
 const MODULES: &[&str] = &[
+    "anchors",
     "automation",
     "browser",
     "inspect",

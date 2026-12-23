@@ -10,9 +10,9 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    ALT, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions, InspectTarget,
-    Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink, SelectedOption,
-    describe_expression, inspect_expression, parse_inspected,
+    ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
+    InspectTarget, Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink,
+    SelectedOption, describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -970,6 +970,74 @@ pub(crate) fn find_anchor(
                 remember(&view, candidate..candidate + 1);
             }
             Ok(Some(format!("e{number}")))
+        });
+        let _ = reply.send(result);
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum AnchorResult {
+    Found {
+        number: u64,
+    },
+    Ambiguous,
+    Missing,
+    Invalid,
+    Unreadable,
+    /// The match is unique, but the page already holds the most refs it
+    /// may: `dom('pick')` could not name it.
+    Full,
+}
+
+pub(crate) fn lookup_anchor(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    anchor: &str,
+    reply: Sender<Result<AnchorMatch>>,
+) {
+    let revision = delegate.revision();
+    let candidate = match reserve_refs(1) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let dom = DOM.trim_end().trim_end_matches(';');
+    let anchor = serde_json::Value::from(anchor);
+    let script = format!(
+        "((dom, anchor) => {{ const match = anchor('lookup', {anchor}); \
+         if (match.status !== 'found') return JSON.stringify(match); \
+         const ref = dom('pick', [{candidate}, match.element]); \
+         return JSON.stringify(ref === null ? {{ status: 'full' }} : {{ status: 'found', number: ref }}); }})\
+         (({dom}), ({}))",
+        clast_browser_engine::anchor_expression(),
+    );
+    let weak_view = Weak::new(view);
+    evaluate_script(view, &script, move |result| {
+        let result = result.and_then(|json| {
+            if delegate.revision() != revision {
+                return Err(EngineError::StaleRevision(
+                    "page changed while looking up the anchor".into(),
+                ));
+            }
+            match parse::<AnchorResult>(&json)? {
+                AnchorResult::Found { number } => {
+                    if number == candidate {
+                        let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
+                        remember(&view, candidate..candidate + 1);
+                    }
+                    Ok(AnchorMatch::Found {
+                        r#ref: format!("e{number}"),
+                    })
+                }
+                AnchorResult::Ambiguous => Ok(AnchorMatch::Ambiguous),
+                AnchorResult::Missing => Ok(AnchorMatch::Missing),
+                AnchorResult::Invalid => Err(EngineError::InvalidAnchor),
+                AnchorResult::Unreadable => Err(engine("could not read the anchor's matches")),
+                AnchorResult::Full => Err(engine("too many element refs on this page")),
+            }
         });
         let _ = reply.send(result);
     });

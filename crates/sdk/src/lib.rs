@@ -15,6 +15,8 @@
 
 use std::path::Path;
 
+#[cfg(feature = "anchors")]
+mod anchors;
 #[cfg(feature = "automation")]
 mod automation;
 #[cfg(feature = "browser")]
@@ -33,6 +35,8 @@ mod site_brief;
 mod start;
 mod unit;
 mod v4;
+#[cfg(feature = "anchors")]
+pub use anchors::Anchors;
 #[cfg(feature = "automation")]
 pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
@@ -63,6 +67,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub use clast_browser_protocol::WatchedDialog;
 pub use clast_browser_protocol::{AgentMark, TabAgent};
+pub use clast_browser_protocol::{AnchorLookup, ElementAnchor};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,

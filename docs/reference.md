@@ -1887,6 +1887,29 @@ bindings. WebKit sees the host of a closed shadow root when a click comes
 from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
 
+With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
+`client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
+the current revision. A ref without an anchor answers `unknown_ref`. The
+anchor includes the page URL and may contain untrusted page text. Keep it
+opaque when storing or passing it on.
+
+`lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
+four statuses.
+
+- `found {ref, revision}` when exactly one element matches the saved tag,
+  text, identity attributes, context and scope, and exactly one matched
+  when picked. Use the ref at the returned revision.
+- `ambiguous` when several elements match now, or when several matched at
+  pick time and one remains, or when the match has no text or identity
+  attributes. DOM position cannot settle a tie.
+- `missing` when the current document has no match.
+- `other_page {url}` with the tab's current URL if it differs from the saved
+  URL after ignoring fragments.
+
+A replacement element with the same recorded identity can take over an
+anchor. An unreadable page answers `engine`, and an invalid anchor answers
+`bad_request`. If the page changes during lookup, retry on `stale_revision`.
+
 ## Record an element on Mac
 
 In WebKit, pick an element and choose **Record element**. When watching
@@ -2604,7 +2627,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | Tab grant operations | Result |
 | --- | --- |
 | `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
-| `tab_info`, `snapshot`, `inspect`, `screenshot` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
+| `tab_info`, `snapshot`, `inspect`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
 | `close_tab`, `navigate`, `set_viewport`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
 | `upload_start`, `upload_chunk`, `upload_discard` | Stage or discard an upload on the caller's connection. |

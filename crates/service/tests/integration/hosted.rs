@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
-use clast_browser_engine::{Context, EngineError, TabEventKind, TabId};
+use clast_browser_engine::{AnchorMatch, Context, EngineError, TabEventKind, TabId};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
     HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
-    Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error, ErrorBody,
-    ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery, SnapshotScope,
-    Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
+    ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery,
+    SnapshotScope, Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -323,6 +323,7 @@ impl FakeHost {
             "screenshot",
             "markers",
             "anchor",
+            "anchor_lookup",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "webkit", &caps).await?;
         let host = FakeHost {
@@ -578,6 +579,18 @@ async fn run(
                 })
                 .map_err(failed)
         }
+        HostOp::LookupAnchor { anchor } => {
+            assert_eq!(anchor, FAKE_ANCHOR);
+            ctx.locate(&tab, "button")
+                .await
+                .map(|found| HostResult::AnchorMatch {
+                    outcome: match found {
+                        Some(found) if !removed => AnchorMatch::Found { r#ref: found.r#ref },
+                        _ => AnchorMatch::Missing,
+                    },
+                })
+                .map_err(failed)
+        }
         HostOp::Wake => ctx
             .reload(&tab)
             .await
@@ -708,6 +721,95 @@ async fn next_event(events: &mut Subscription, mut want: impl FnMut(&Event) -> b
 fn ref_of(content: &str) -> String {
     let start = content.find("[ref=").unwrap() + "[ref=".len();
     content[start..].split(']').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let url = Some("https://fixture.test/a");
+    let tab = client.open_tab(url).await.unwrap();
+    let other = client.open_tab(url).await.unwrap();
+    client.pick_start(&tab).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
+    else {
+        unreachable!()
+    };
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut scoped = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    let anchor = scoped.anchors().picked(&tab, &r#ref).await.unwrap();
+    assert_eq!(
+        scoped.anchors().lookup(&tab, &anchor).await.unwrap(),
+        AnchorLookup::Found {
+            r#ref: r#ref.clone(),
+            revision
+        }
+    );
+    assert_eq!(
+        scoped
+            .anchors()
+            .lookup(&other, &anchor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        scoped
+            .anchors()
+            .picked(&other, &r#ref)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn an_old_host_cannot_receive_an_anchor_lookup() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let (_calls, sender) = Host::connect(
+        &env.socket,
+        &env.host_token(&token),
+        "webkit",
+        &["open", "anchor"],
+    )
+    .await
+    .unwrap();
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = Tab("old-host-tab".into());
+    sender
+        .event(&tab.0, HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    next_event(&mut events, |e| matches!(e, Event::TabOpened { .. })).await;
+    let anchor = clast_browser_sdk::ElementAnchor::from_pick(
+        "about:blank".into(),
+        clast_browser_sdk::Untrusted {
+            origin: "unknown".into(),
+            nonce: "fixture".into(),
+            text: FAKE_ANCHOR.into(),
+        },
+    );
+    assert_eq!(
+        client
+            .anchors()
+            .lookup(&tab, &anchor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert!(client.tab_info(&tab).await.is_ok());
 }
 
 #[tokio::test]

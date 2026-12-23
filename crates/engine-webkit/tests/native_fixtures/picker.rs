@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use clast_browser_engine::{
-    Area, Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent, TabEventKind,
-    TabId,
+    AnchorMatch, Area, Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent,
+    TabEventKind, TabId, anchor_expression,
 };
 use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
@@ -84,6 +84,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.the_clicked_element_stays_picked_when_the_layout_shifts();
     fixture.a_picked_div_resolves_after_reload();
     fixture.markers_follow_scroll_and_stay_outside_the_page();
+    fixture.an_anchor_lookup_requires_a_unique_match_in_the_same_context();
     fixture.closes_tab();
     window.close();
 }
@@ -99,6 +100,49 @@ struct PickerFixture<'a> {
 }
 
 impl PickerFixture<'_> {
+    fn an_anchor_lookup_requires_a_unique_match_in_the_same_context(&self) {
+        self.navigate("counter.html");
+        self.eval(
+            "document.body.innerHTML = \"<section aria-label='Choices'><button>Keep</button>\
+             <button>Swap</button><button>Repeat</button><button>Repeat</button></section>\"; 'ok'",
+        );
+        let anchor_at = |index: usize| {
+            self.client_eval(&format!(
+                "({})('describe', document.querySelectorAll('button')[{index}])",
+                anchor_expression()
+            ))
+        };
+        let lookup = |anchor: &str| {
+            let (context, tab, anchor) =
+                (self.context.clone(), self.tab.clone(), anchor.to_owned());
+            run_on_worker(self.runtime, self.run_loop, async move {
+                context.lookup_anchor(&tab, &anchor).await.unwrap()
+            })
+        };
+        let keep = anchor_at(0);
+        let repeated = anchor_at(2);
+        assert_eq!(lookup(&repeated), AnchorMatch::Ambiguous);
+
+        self.eval("window.buttons = document.querySelectorAll('button'); buttons[0].before(buttons[1]); 'ok'");
+        let AnchorMatch::Found { r#ref } = lookup(&keep) else {
+            panic!("expected the moved button");
+        };
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        let named = run_on_worker(self.runtime, self.run_loop, async move {
+            context.describe(&tab, &r#ref).await.unwrap()
+        });
+        assert_eq!(named.text.as_deref(), Some("Keep"));
+
+        self.eval("buttons[2].remove(); 'ok'");
+        assert_eq!(lookup(&repeated), AnchorMatch::Ambiguous);
+        self.eval("buttons[3].remove(); 'ok'");
+        assert_eq!(lookup(&repeated), AnchorMatch::Missing);
+        self.eval("buttons[0].after(buttons[0].cloneNode(true)); 'ok'");
+        assert_eq!(lookup(&keep), AnchorMatch::Ambiguous);
+        self.eval("buttons[0].nextElementSibling.remove(); buttons[0].parentElement.setAttribute('aria-label', 'Other choices'); 'ok'");
+        assert_eq!(lookup(&keep), AnchorMatch::Missing);
+    }
+
     fn a_picked_div_resolves_after_reload(&mut self) {
         self.navigate("picked-div.html");
         let snapshot = self.snapshot();

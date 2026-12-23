@@ -29,6 +29,7 @@ use clast_browser_engine::{
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
+use clast_browser_protocol::{AnchorLookup, AnchorMatch, ElementAnchor};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
     DialogKind, ErrorBody, ErrorCode, JoinRole, Joinable, JournalAgent, Level, LoginField, Notice,
@@ -4723,6 +4724,51 @@ impl<E: Engine> Service<E> {
                     .map_err(fail)?;
                 Ok(Reply::Done)
             }
+            Op::PickedAnchor { tab, r#ref } => {
+                let tab = TabId(tab);
+                let info = ws.tab_info(&tab).await.map_err(fail)?;
+                let dom = ws
+                    .picked_anchor(&tab, &r#ref, info.revision)
+                    .await
+                    .map_err(fail)?
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::UnknownRef,
+                            "the ref has no picked anchor at this revision",
+                        )
+                    })?;
+                let dom = self.untrusted(&info.url, dom);
+                Ok(Reply::Anchor {
+                    anchor: ElementAnchor::from_pick(info.url, dom),
+                })
+            }
+            Op::LookupAnchor { tab, anchor } => {
+                let tab = TabId(tab);
+                let before = ws.tab_info(&tab).await.map_err(fail)?;
+                let (url, dom) = anchor.parts();
+                let page = anchor_page_url(url);
+                if page != anchor_page_url(&before.url) {
+                    return Ok(Reply::AnchorLookup {
+                        outcome: AnchorLookup::OtherPage { url: before.url },
+                    });
+                }
+                let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
+                let after = ws.tab_info(&tab).await.map_err(fail)?;
+                if after.revision != before.revision || page != anchor_page_url(&after.url) {
+                    return Err(fail(EngineError::StaleRevision(
+                        "page changed while looking up the anchor; retry".into(),
+                    )));
+                }
+                let outcome = match matched {
+                    AnchorMatch::Found { r#ref } => AnchorLookup::Found {
+                        r#ref,
+                        revision: before.revision,
+                    },
+                    AnchorMatch::Ambiguous => AnchorLookup::Ambiguous,
+                    AnchorMatch::Missing => AnchorLookup::Missing,
+                };
+                Ok(Reply::AnchorLookup { outcome })
+            }
             Op::ChromiumTraceStart { tab } => {
                 ws.trace_start(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
@@ -7752,6 +7798,8 @@ impl TabScope<'_> {
             | Op::Reload { .. }
             | Op::Stop { .. }
             | Op::Snapshot { .. }
+            | Op::PickedAnchor { .. }
+            | Op::LookupAnchor { .. }
             | Op::Inspect { .. }
             | Op::Click { .. }
             | Op::Type { .. }
@@ -8772,10 +8820,20 @@ fn taken(refused: ErrorBody) -> EngineError {
     EngineError::UnderHumanControl(refused.message)
 }
 
+fn anchor_page_url(url: &str) -> Cow<'_, str> {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_fragment(None);
+            Cow::Owned(parsed.into())
+        }
+        Err(_) => Cow::Borrowed(url.split_once('#').map_or(url, |(page, _)| page)),
+    }
+}
+
 pub(crate) fn error(e: EngineError) -> ErrorBody {
     let code = match &e {
         EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
-        EngineError::InvalidSelector(_) => ErrorCode::BadRequest,
+        EngineError::InvalidSelector(_) | EngineError::InvalidAnchor => ErrorCode::BadRequest,
         EngineError::StaleRef(_) | EngineError::StaleBeforeInput(_) => ErrorCode::StaleRef,
         EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
         EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
@@ -9331,6 +9389,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Stop { tab }
         | Op::PickStart { tab }
         | Op::PickCancel { tab }
+        | Op::PickedAnchor { tab, .. }
+        | Op::LookupAnchor { tab, .. }
         | Op::Snapshot { tab, .. }
         | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
@@ -9443,6 +9503,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::SetViewport { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
+        | Op::PickedAnchor { tab, .. }
+        | Op::LookupAnchor { tab, .. }
         | Op::Snapshot { tab, .. }
         | Op::Inspect { tab, .. }
         | Op::Click { tab, .. }
@@ -9614,6 +9676,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => Capability::Screenshot,
         Op::SetNoteMarkers { .. } => Capability::Markers,
+        Op::PickedAnchor { .. } | Op::LookupAnchor { .. } => Capability::AnchorLookup,
         Op::OpenTab { .. }
         | Op::TabInfo { .. }
         | Op::ListTabs
