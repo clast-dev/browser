@@ -8707,3 +8707,11 @@ async fn a_tab_whose_opener_closed_is_listed() {
     assert!(tabs[0].url.ends_with("?report"), "{tabs:?}");
     assert_eq!(tabs[0].opener.as_ref(), Some(&launcher), "{tabs:?}");
 }
+
+// Temporary proof for #595, revert before merge: the hook prints its report.
+#[cfg(windows)]
+#[tokio::test]
+async fn issue_595_report_proof() {
+    let _ = fixtures().await;
+    panic!("navigation failed: net::ERR_NO_BUFFER_SPACE (deliberate)");
+}
