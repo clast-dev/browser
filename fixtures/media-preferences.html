@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Media preferences</title>
+<style>
+  body {
+    background-color: rgb(245, 245, 245);
+    color: rgb(24, 24, 24);
+    transition-property: transform;
+    transition-duration: 0.25s;
+  }
+  @media (prefers-color-scheme: dark) {
+    body {
+      background-color: rgb(24, 24, 24);
+      color: rgb(245, 245, 245);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    body { transition-duration: 0s; }
+  }
+</style>
+<script>
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+  const scheme = () => dark.matches ? "dark" : "light";
+  const motion = () => reduce.matches ? "reduce" : "no-preference";
+  const initial = `${scheme()} / ${motion()}`;
+</script>
+<h1>Media preferences</h1>
+<p id="initial"></p>
+<p id="current"></p>
+<p id="styles"></p>
+<p id="events"></p>
+<script>
+  const changes = [];
+  document.querySelector("#initial").textContent = `First script: ${initial}`;
+  function report() {
+    const style = getComputedStyle(document.body);
+    document.querySelector("#current").textContent = `Current: ${scheme()} / ${motion()}`;
+    document.querySelector("#styles").textContent = `CSS: ${style.backgroundColor} / ${style.transitionDuration}`;
+    document.querySelector("#events").textContent = `Events: ${changes.join(", ") || "none"}`;
+  }
+  dark.addEventListener("change", () => {
+    changes.push(scheme());
+    report();
+  });
+  reduce.addEventListener("change", () => {
+    changes.push(motion());
+    report();
+  });
+  report();
+</script>
+</html>

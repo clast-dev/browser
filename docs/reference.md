@@ -904,6 +904,25 @@ it only when the app declares it. The Mac app uses WebKit's private device
 scale override and omits the capability if that API is unavailable. WebKit
 can round fractional pixel dimensions down.
 
+## Tab media preferences
+
+On Chromium, set a tab's CSS `prefers-color-scheme` and
+`prefers-reduced-motion` through MCP's `emulate_media` or the CLI (#613).
+The overrides apply to one tab. Its page sees them through CSS and
+`matchMedia`, including in its first script after a reload.
+
+```sh
+clast-browser media t1 --color-scheme dark --reduced-motion reduce
+clast-browser media t1 --color-scheme light
+clast-browser media t1 --color-scheme default --reduced-motion default
+```
+
+In MCP, pass the tab and at least one of `color_scheme` (`dark`, `light`,
+`default`) or `reduced_motion` (`reduce`, `no-preference`, `default`). Omitting
+a feature keeps its current setting. `default` follows the browser's
+underlying preference for that feature. Check `workspace_capabilities` for
+`emulate_media`. Other engines return `unsupported`.
+
 ## Snapshots and refs
 
 A snapshot is the page's accessibility tree as indented lines. Elements an

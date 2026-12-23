@@ -125,6 +125,28 @@ async fn set_viewport_is_unsupported_without_an_engine_capability() {
 }
 
 #[tokio::test]
+async fn emulate_media_is_unsupported_without_an_engine_capability() {
+    use clast_browser_sdk::{ColorScheme, MediaFeatures, ReducedMotion};
+
+    within(async {
+        let env = start().await;
+        let client = connect(&env, &env.token).await;
+        let error = client
+            .emulate_media(
+                &env.tab,
+                MediaFeatures {
+                    color_scheme: Some(ColorScheme::Dark),
+                    reduced_motion: Some(ReducedMotion::Reduce),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unsupported));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sdk_workspace_overlaps_calls_events_and_binary_screenshots() {
     within(async {
         let env = start().await;

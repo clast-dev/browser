@@ -22,6 +22,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Size one WebKit tab | Open two tabs in one workspace | At 393 × 852 and scale 3, the first tab captures 1179 × 2556 pixels. The other tab keeps its size. Reset restores automatic sizing. | `context_fixtures`, `embedded_view`, `only_a_host_declaring_set_viewport_receives_sizes_and_resets` | Check `workspace_capabilities`, set the first viewport through the SDK, resize the window, then reset. Check both PNG sizes and the page's `devicePixelRatio`. A host omitting `set_viewport` returns `unsupported`. | `crates/engine-webkit/`, `crates/engine-hosted/`, `crates/view/`, `crates/service/`, `crates/protocol/` |
 
+## Tab media preferences
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |
