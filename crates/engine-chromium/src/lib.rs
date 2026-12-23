@@ -6112,35 +6112,41 @@ async fn stream_frames(
         }
         was_scaled = scaled;
         let size = |key| frame.pointer(&format!("/metadata/{key}"))?.as_f64();
+        // The frame's picture, decoded once for its size and for sending.
+        let mut decoded = None;
         if let (None, Some(width), Some(height)) =
             (scaled, size("deviceWidth"), size("deviceHeight"))
         {
+            decoded = decode_frame(&frame);
+            let picture = decoded
+                .as_deref()
+                .and_then(movie::jpeg_size)
+                .map(|(w, h)| [f64::from(w), f64::from(h)]);
             // Such a frame can also give the CSS size while its picture is
             // still twice as wide (#314): a picture wider than its device
             // size was painted at a density above 1.
-            let denser = || {
-                let data = frame.get("data")?.as_str()?;
-                let jpeg = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .ok()?;
-                movie::jpeg_size(&jpeg).map(|(pixels, _)| f64::from(pixels) > width)
-            };
-            match unscaling {
-                Some((css, until))
-                    if tokio::time::Instant::now() < until
-                        && (css != [width, height] || denser() == Some(true)) =>
-                {
-                    if owed.is_none() {
-                        continue;
-                    }
-                    frame = Value::Null;
+            let denser = picture.is_some_and(|[w, _]| w > width);
+            // Or while its picture keeps the shape of the size before: after
+            // a reset the 393 by 852 phone came as 277 by 600 at 800 by 600
+            // (#574). It would replace the capture at the new size, and a
+            // page that does not change sends no other frame. A picture off
+            // by more than a pixel of rounding is such a leftover.
+            let misshapen =
+                picture.is_some_and(|[w, h]| (w * height - h * width).abs() > width.max(height));
+            let still_scaled = unscaling.is_some_and(|(css, until)| {
+                tokio::time::Instant::now() < until && (css != [width, height] || denser)
+            });
+            if misshapen || still_scaled {
+                if owed.is_none() {
+                    continue;
                 }
-                _ => {
-                    if owed.is_none() {
-                        unscaling = None;
-                    }
-                    known = Some([width, height]);
+                frame = Value::Null;
+                decoded = None;
+            } else {
+                if owed.is_none() {
+                    unscaling = None;
                 }
+                known = Some([width, height]);
             }
         } else if owed.is_some() {
             frame = Value::Null;
@@ -6227,10 +6233,7 @@ async fn stream_frames(
         if unchanged > 0 || (owed.is_some() && !resize_waits_for_release) {
             continue;
         }
-        let jpeg = shot.or_else(|| {
-            let data = frame.get("data")?.as_str()?;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
-        });
+        let jpeg = shot.or(decoded).or_else(|| decode_frame(&frame));
         // A frame of a density that has ended meanwhile is not sent (#314):
         // the change's own wakeup takes the next. Held while sending, so a
         // change returns either before this check or after the frame went.
@@ -6356,6 +6359,12 @@ async fn scaled_shot(cdp: &Cdp, session: &str, css: [f64; 2], scale: f64) -> Opt
         .await
         .ok()?;
     let data = shot.get("data")?.as_str()?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
+/// The JPEG a screencast frame carries.
+fn decode_frame(frame: &Value) -> Option<Vec<u8>> {
+    let data = frame.get("data")?.as_str()?;
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
