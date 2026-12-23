@@ -393,10 +393,15 @@ fn walk(
         }
         return;
     }
+    // A top line of a part of a frame: no line above it names the frame.
+    let in_frame = match depth == 0 && document > 0 {
+        true => format!(" [in frame={}]", page.documents[document].origin),
+        false => String::new(),
+    };
     if node.role == "StaticText" {
         // A label's own text repeats its parent's name; say it once.
         if !node.name.trim().is_empty() && node.name != parent_name {
-            line(out, depth, "text", node.name, "");
+            line(out, depth, "text", node.name, &in_frame);
         }
         return;
     }
@@ -429,10 +434,7 @@ fn walk(
         Some(None) => attrs.push_str(" [frame unread]"),
         None => {}
     }
-    // The top line of a part of a frame: no line above it names the frame.
-    if depth == 0 && document > 0 {
-        attrs.push_str(&format!(" [in frame={}]", page.documents[document].origin));
-    }
+    attrs.push_str(&in_frame);
     if node.draggable {
         attrs.push_str(" [draggable]");
     }
@@ -560,6 +562,20 @@ mod tests {
         assert_eq!(
             super::render(&documents, Some((1, 2)), assign).unwrap(),
             "- button \"Send\" [in frame=https://bank.test] [ref=e12]\n"
+        );
+
+        // A root without a line of its own: its text names the frame.
+        let plain = Document {
+            nodes: vec![
+                json!({"nodeId":"1","role":{"value":"generic"},"childIds":["2"],"backendDOMNodeId":9}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Due"}}),
+            ],
+            origin: "https://bank.test".into(),
+            ..Document::default()
+        };
+        assert_eq!(
+            super::render(&[Document::default(), plain], Some((1, 9)), assign).unwrap(),
+            "- text \"Due\" [in frame=https://bank.test]\n"
         );
 
         // The page shows what was typed into its frame.

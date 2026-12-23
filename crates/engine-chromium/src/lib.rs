@@ -154,11 +154,18 @@ const HIT_CHECK: &str = "function (x, y) {
 }";
 
 /// Run on an element in an isolated world: `visible` when it is attached,
-/// has a size and CSS does not hide it.
-const VISIBLE_CHECK: &str = "function () {
+/// has a size and CSS does not hide it. `around`: it is a frame element, and
+/// needs room for its content inside its border and padding.
+const VISIBLE_CHECK: &str = "function (around) {
     if (!this.isConnected || !this.getBoundingClientRect) return 'hidden';
     const r = this.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return 'hidden';
+    if (around) {
+        const s = getComputedStyle(this);
+        const width = this.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+        const height = this.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom);
+        if (width < 1 || height < 1) return 'hidden';
+    }
     const shown = this.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     return shown ? 'visible' : 'hidden';
 }";
@@ -3366,28 +3373,46 @@ impl Shared {
         if !show_revealed_passwords {
             snapshot::redact_copied_password_values(&mut documents);
         }
+        let mut hidden = false;
         let within = match &root {
             None => None,
             Some((r, element)) => {
-                let same = |frame: &Option<Arc<FrameDocument>>| {
-                    frame.as_ref().map(|f| f.loader()) == element.loader()
+                let document = |of: &Element| {
+                    let same = |frame: &Option<Arc<FrameDocument>>| {
+                        frame.as_ref().map(|f| f.loader()) == of.loader()
+                    };
+                    frames.iter().position(same)
                 };
-                let document = frames.iter().position(same).ok_or_else(|| {
-                    EngineError::Engine(format!("the frame of {r} could not be read; retry"))
-                })?;
-                Some((document, element.node))
+                let read = document(element);
+                // The innermost frame element around it whose document was
+                // read: that document leaves out a frame it hides.
+                let unread = read.is_none()
+                    && element.outwards()[1..].iter().find_map(|frame| {
+                        let around = &documents[document(frame)?];
+                        Some(around.frames.contains_key(&frame.node))
+                    }) != Some(false);
+                if unread {
+                    return Err(EngineError::Engine(format!(
+                        "the frame of {r} could not be read; retry"
+                    )));
+                }
+                hidden = read.is_none();
+                read.map(|document| (document, element.node))
             }
         };
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
             refs.retire(&gone);
-            snapshot::render(&documents, within, |document, node| {
+            let assign = |document: usize, node| {
                 refs.assign(Element {
                     node,
                     frame: frames[document].clone(),
                 })
-            })
+            };
+            (!hidden)
+                .then(|| snapshot::render(&documents, within, assign))
+                .flatten()
         };
         let text = match (rendered, root) {
             (Some(text), _) => text,
@@ -5417,11 +5442,11 @@ impl Context for ChromiumContext {
         let group = "clast-visible";
         let mut visible = Ok(true);
         // A document cannot tell that the frame around it is hidden.
-        for part in element.outwards() {
+        for (i, part) in element.outwards().into_iter().enumerate() {
+            let around = json!([{ "value": i > 0 }]);
             let seen = async {
                 let object = self.isolated_element(&tab, r, part, group).await?;
-                self.on_isolated(&tab, &object, VISIBLE_CHECK, json!([]))
-                    .await
+                self.on_isolated(&tab, &object, VISIBLE_CHECK, around).await
             }
             .await;
             self.release(&tab, part, group).await;

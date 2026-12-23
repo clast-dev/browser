@@ -477,7 +477,8 @@ async fn hides_with_its_frame(isolated: bool) {
         ("", true),
         ("opacity:0", false),
         ("visibility:hidden", false),
-        ("height:0;border:0", false),
+        ("height:0", false),
+        ("height:0;border:0;padding:0", false),
         ("display:none", false),
         ("", true),
     ] {
@@ -488,6 +489,13 @@ async fn hides_with_its_frame(isolated: bool) {
                 async || context.is_visible(&tab, field).await.unwrap() == wanted,
             )
             .await;
+        }
+        if css == "display:none" {
+            // As for a hidden element of the page.
+            for field in &fields[..2] {
+                let part = context.snapshot_root(&tab, field).await.unwrap();
+                assert_eq!(part.text, "", "{isolated} {field}");
+            }
         }
     }
 }

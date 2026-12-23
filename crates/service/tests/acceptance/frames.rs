@@ -2,7 +2,7 @@
 //! may act in them.
 
 use clast_browser_sdk::{
-    Client, ErrorCode, SnapshotScope, Target, WorkspaceEngine, WorkspaceOptions,
+    Client, ErrorCode, SnapshotScope, Step, Target, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -145,6 +145,46 @@ async fn frames_follow_the_scope_and_the_tabs_access() {
 
 /// A saved step names no frame: it finds the page's own elements only, and
 /// one recorded in a frame does not save.
+#[tokio::test]
+async fn an_extract_names_the_document_it_read() {
+    let (service, port) = (Service::start().await, serve().await);
+    let connect = |token| Client::connect(&service.socket, token);
+    let owner = service.owner_token();
+    let grant = connect(&owner)
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = connect(&grant.token).await.unwrap();
+    let (page, frame) = (
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+    );
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let extract = |target| Step::Extract { target };
+    let report = agent
+        .automation()
+        .workflow(
+            &tab,
+            vec![
+                extract(Target::Ref(ref_of(&text, "\"Pay now\""))),
+                extract(Target::Selector("body".into())),
+            ],
+        )
+        .await
+        .unwrap();
+    let read: Vec<_> = (report.extracted.iter())
+        .map(|x| (x.text.origin.as_str(), x.text.text.as_str()))
+        .collect();
+    assert_eq!(read[0], (frame.as_str(), "Pay now"), "{report:?}");
+    // The page's own text, without that of its frames.
+    let (origin, own) = read[1];
+    assert_eq!(origin, page);
+    assert!(own.contains("Name") && !own.contains("Pay now"), "{own}");
+}
+
 #[tokio::test]
 async fn a_saved_workflow_never_acts_in_a_frame() {
     let (service, port) = (journaling_service().await, serve().await);

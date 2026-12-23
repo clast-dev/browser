@@ -131,6 +131,25 @@ pub(crate) fn refs(text: &str) -> impl Iterator<Item = Ref<'_>> {
     })
 }
 
+/// The part of a snapshot below one element without what the frames in it
+/// show, and the origin of the frame the element itself is in.
+pub(crate) fn own_text(text: &str) -> (Option<&str>, String) {
+    let mut origin = None;
+    let mut frame = usize::MAX;
+    let mut own = String::new();
+    for raw in text.lines() {
+        let line = Line::parse(raw);
+        if line.level > frame {
+            continue;
+        }
+        frame = line.frame().map_or(usize::MAX, |_| line.level);
+        origin = origin.or_else(|| line.origin("[in frame="));
+        own.push_str(raw);
+        own.push('\n');
+    }
+    (origin, own)
+}
+
 /// The role and name of every line that has a name, with or without a ref.
 pub(crate) fn named(text: &str) -> impl Iterator<Item = (&str, String)> {
     text.lines().filter_map(|raw| {
@@ -248,6 +267,25 @@ mod tests {
             "- link \"Two\" [ref=e2]\n- textbox \"Name\" [ref=e3]: \"[ref=e98]\"\n- listbox \"Size\" [ref=e4]\n  - option \"S\" [ref=e5]\n- button \"Send\" [ref=e6]\n"
         );
         assert_eq!(omitted, 7);
+    }
+
+    #[test]
+    fn own_text_leaves_out_what_frames_inside_show() {
+        let page = "- main\n  - heading \"Cart\" [level=1]\n  \
+                    - Iframe \"Pay\" [frame=https://pay.test]\n    - button \"Buy\" [ref=e1]\n  \
+                    - text \"Total\"\n";
+        let (origin, own) = own_text(page);
+        assert_eq!(origin, None);
+        assert_eq!(
+            own,
+            "- main\n  - heading \"Cart\" [level=1]\n  \
+             - Iframe \"Pay\" [frame=https://pay.test]\n  - text \"Total\"\n"
+        );
+        let part = "- form [in frame=https://[secret].test]\n  - textbox \"[frame=x]\" [ref=e2]\n";
+        assert_eq!(
+            own_text(part),
+            (Some("https://[secret].test"), part.to_owned())
+        );
     }
 
     #[test]
