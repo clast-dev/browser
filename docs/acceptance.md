@@ -26,7 +26,7 @@ merging, including changes from dependency updates.
 
 | Journey | Start | Success signal | Test | Native check | Paths |
 | --- | --- | --- | --- | --- | --- |
-| Draw on a page from a feature grant | Open a tab as an agent and connect two feature grants | Each layer follows its target. Disconnecting one grant clears only its layer. Reload clears both drawings. | `feature_overlays_draw_separate_layers_and_end_on_navigation`, `hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocation`, `native_fixtures` | On a real Chromium and app-hosted WebKit tab, set both layers, scroll their targets and disconnect one grant. Verify the other layer and any note badges remain. Reload and verify the remaining feature layer clears. | `crates/engine/`, `crates/engine-chromium/`, `crates/engine-webkit/`, `crates/engine-hosted/`, `crates/view/`, `crates/service/`, `crates/protocol/`, `crates/sdk/` |
+| Draw on a page from a feature grant | Open a tab as an agent and connect two feature grants | Each layer follows its target. Disconnecting one grant clears only its layer. Reload clears both drawings. | `feature_overlays_draw_separate_layers_and_end_on_navigation`, `hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocation`, `native_fixtures`, `the_badge_survives_a_reload_and_goes_with_the_reporter` (`examples/bug-reporter`) | On a real Chromium and app-hosted WebKit tab, set both layers, scroll their targets and disconnect one grant. Verify the other layer and any note badges remain. Reload and verify the remaining feature layer clears. | `crates/engine/`, `crates/engine-chromium/`, `crates/engine-webkit/`, `crates/engine-hosted/`, `crates/view/`, `crates/service/`, `crates/protocol/`, `crates/sdk/` |
 
 ## Address bar and Settings
 
