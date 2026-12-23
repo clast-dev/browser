@@ -8516,18 +8516,19 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
 async fn a_page_opens_one_tab_per_click_and_none_on_load() {
     let (service, base) = (Service::start().await, fixtures().await);
     let (mut ws, mut events) = service.subscribed().await;
-    let opener = ws
+    // Two tabs, so a late refusal of one cannot stand in for the other's.
+    let load = ws
         .open_tab(Some(&format!("{base}/popup-on-load.html")))
         .await
         .unwrap();
-    let page = ws.snapshot(&opener).await.unwrap();
-    let refused = |e: &Event| matches!(e, Event::PopupRefused { tab } if *tab == opener.0);
-    let opened = |e: &Event| matches!(e, Event::TabOpened { tab, .. } if *tab != opener.0);
-    let mut seen = events_until(&mut events, refused).await;
-    settle(&mut events, &mut seen).await;
-    assert_eq!(seen.iter().filter(|e| refused(e)).count(), 1, "{seen:#?}");
-    assert_eq!(seen.iter().filter(|e| opened(e)).count(), 0, "{seen:#?}");
-    ws.click(&opener, &ref_of(&page.content.text, "Open two"))
+    let refused = |tab: &Tab, e: &Event| matches!(e, Event::PopupRefused { tab: t } if *t == tab.0);
+    let mut seen = events_until(&mut events, |e| refused(&load, e)).await;
+    let click = ws
+        .open_tab(Some(&format!("{base}/popup-click.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&click).await.unwrap();
+    ws.click(&click, &ref_of(&page.content.text, "Open two"))
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -8541,21 +8542,26 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         assert!(Instant::now() < deadline, "the click's tab opens");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let opened =
+        |e: &Event| matches!(e, Event::TabOpened { tab, .. } if *tab != load.0 && *tab != click.0);
     // The click's tab and its refusal come in either order.
-    let mut seen = events_until(&mut events, |e| opened(e) || refused(e)).await;
-    let tab_came = seen.iter().any(&opened);
-    seen.extend(
-        events_until(
-            &mut events,
-            |e| {
-                if tab_came { refused(e) } else { opened(e) }
-            },
-        )
-        .await,
-    );
+    let either = |e: &Event| opened(e) || refused(&click, e);
+    let next = events_until(&mut events, either).await;
+    let tab_came = next.iter().any(opened);
+    seen.extend(next);
+    let other = |e: &Event| {
+        if tab_came {
+            refused(&click, e)
+        } else {
+            opened(e)
+        }
+    };
+    seen.extend(events_until(&mut events, other).await);
     settle(&mut events, &mut seen).await;
-    assert_eq!(seen.iter().filter(|e| refused(e)).count(), 1, "{seen:#?}");
-    assert_eq!(seen.iter().filter(|e| opened(e)).count(), 1, "{seen:#?}");
+    let count = |f: &dyn Fn(&Event) -> bool| seen.iter().filter(|e| f(e)).count();
+    assert_eq!(count(&|e| refused(&load, e)), 1, "{seen:#?}");
+    assert_eq!(count(&|e| refused(&click, e)), 1, "{seen:#?}");
+    assert_eq!(count(&opened), 1, "{seen:#?}");
     let urls: Vec<_> = ws
         .list_tabs()
         .await
@@ -8563,7 +8569,14 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         .into_iter()
         .map(|t| t.url.rsplit('/').next().unwrap().to_owned())
         .collect();
-    assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+    assert_eq!(
+        urls,
+        [
+            "popup-on-load.html",
+            "popup-click.html",
+            "popup-target.html?one"
+        ]
+    );
 }
 
 /// #546: a tab a click opened whose page alerts at once is listed, its

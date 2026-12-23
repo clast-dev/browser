@@ -3511,6 +3511,9 @@ impl Opens {
                 }
                 true
             }
+            // A refused popup is gone: a scan reports it.
+            ("Target.targetDestroyed", None) => (e.params["targetId"].as_str())
+                .is_some_and(|target| self.refused.contains_key(target)),
             ("Page.windowOpen", Some(session)) => {
                 let allowed = e.params["userGesture"] == true;
                 (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
@@ -3621,7 +3624,8 @@ impl Opens {
     /// Notes that popup `target` is refused, for the tab that made it: the
     /// opener heard with it, or for one not heard (after a lag) the one the
     /// `Target.getTargets` `reply` names. An opener never seen live gets no
-    /// report.
+    /// report. The first one found holds: later the browser may name the
+    /// opener's opener.
     fn refuse(&mut self, target: &str, reply: &Value) {
         let opener = match (self.created.iter()).find(|(_, t, ..)| t == target) {
             Some((_, _, opener, _, _)) => Some(opener.as_str()),
@@ -3630,7 +3634,7 @@ impl Opens {
                 .and_then(|info| info["openerId"].as_str()),
         };
         if let Some((id, ..)) = opener.and_then(|opener| self.known.get(opener)) {
-            self.refused.insert(target.to_owned(), id.clone());
+            (self.refused.entry(target.to_owned())).or_insert_with(|| id.clone());
         }
     }
 
@@ -3942,7 +3946,7 @@ impl ChromiumContext {
     async fn report_refused(&self, opener: &TabId) {
         // Under the lock: nothing follows the opener's `Closed`.
         let registry = self.tabs.lock().await;
-        if matches!(registry.get(&opener.0), Some(Slot::Live(_))) {
+        if registry.contains_key(&opener.0) {
             self.emit(opener, TabEventKind::PopupRefused);
         }
     }
@@ -8038,6 +8042,14 @@ mod tests {
         let gone = json!({ "targetInfos": [] });
         opens.refuse("popup", &listed);
         assert!(opens.refused_gone(&listed).is_empty(), "still open");
+        // Its end wakes a scan, should the close's own have failed.
+        let destroyed = |target: &str| cdp::Event {
+            session: None,
+            method: "Target.targetDestroyed".into(),
+            params: json!({ "targetId": target }),
+        };
+        assert!(!opens.hear(&destroyed("other")));
+        assert!(opens.hear(&destroyed("popup")));
         assert_eq!(opens.refused_gone(&gone), [TabId("t1".into())]);
         assert!(opens.refused_gone(&gone).is_empty(), "reported once");
     }
@@ -8061,8 +8073,36 @@ mod tests {
         for target in ["missed", "stranger", "heard"] {
             opens.refuse(target, &reply);
         }
+        // A retry after its opener closed lists another; the first holds.
+        opens.live("page-b", TabId("t2".into()), "b".into());
+        let later = json!({ "targetInfos": [{ "targetId": "missed", "openerId": "page-b" }] });
+        opens.refuse("missed", &later);
         let gone = json!({ "targetInfos": [] });
         assert_eq!(opens.refused_gone(&gone), [TabId("t1".into())]);
+    }
+
+    /// #534: a refusal reaches an opener that was unloaded to make room,
+    /// and none that closed.
+    #[tokio::test]
+    async fn an_unloaded_opener_hears_of_its_refusal() {
+        let (_chromium, context) = capped_context(1).await;
+        let opener = context.open_tab(None).await.unwrap();
+        context.open_tab(None).await.unwrap();
+        assert!(matches!(
+            context.tabs.lock().await[&opener.0],
+            Slot::Unloaded(_)
+        ));
+        let mut events = context.events().unwrap();
+        context.report_refused(&opener).await;
+        let event = events.try_recv().unwrap();
+        assert_eq!(
+            (event.tab, event.kind),
+            (opener.clone(), TabEventKind::PopupRefused)
+        );
+        context.close_tab(&opener).await.unwrap();
+        while events.try_recv().is_ok() {}
+        context.report_refused(&opener).await;
+        assert!(events.try_recv().is_err());
     }
 
     /// #546: a popup of the context that the browser holds before its first
