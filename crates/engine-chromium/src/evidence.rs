@@ -375,7 +375,10 @@ impl Log {
         let ours = first.number > since.requests
             && last.request.resource_type == "Document"
             && last.frame.as_deref() == Some(frame);
-        Some((last.request.url.clone(), last.refused.clone()?)).filter(|_| ours)
+        if !ours {
+            return None;
+        }
+        Some((last.request.url.clone(), last.refused.clone()?))
     }
 
     pub fn record(&mut self, method: &str, p: &Value) {

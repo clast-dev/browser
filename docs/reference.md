@@ -789,9 +789,10 @@ and lists the hosts without any of them. The SDK has
   certificate that has expired or names another host, which Chromium reports
   the same way. A certificate of a known issuer with an error still fails.
 - **What still fails:** every other host, also behind a redirect, with its own
-  certificate error in the reply and in `network`. The tab then stays on the
-  page it shows, without Chromium's error page. A service worker's script does
-  not load from an accepted host either.
+  certificate error in the reply and in `network`. While the workspace has a
+  host, the tab then stays on the page it shows; without one it goes to
+  Chromium's error page, and a reload there replies like one that worked. A
+  service worker's script does not load from an accepted host either.
 - **After a removal,** a connection that is already open stays usable until it
   closes. The next one fails. Restart the server or start a new test session
   to be sure.
