@@ -28,6 +28,39 @@ pub(super) fn ask() -> [(&'static str, Value); 2] {
     ]
 }
 
+fn commands(asks: bool) -> Vec<(&'static str, Value)> {
+    if asks {
+        ask().to_vec()
+    } else {
+        vec![("Security.disable", json!({}))]
+    }
+}
+
+/// `hosts` with `host` added or removed, or without any; the error says why
+/// not.
+fn changed(
+    mut hosts: Vec<String>,
+    host: Option<String>,
+    adds: bool,
+) -> Result<Vec<String>, String> {
+    let Some(host) = host else {
+        return Ok(Vec::new());
+    };
+    let at = hosts.iter().position(|h| *h == host);
+    match (adds, at) {
+        (true, Some(_)) => {}
+        (true, None) if hosts.len() == MAX_CERTIFICATE_HOSTS => {
+            return Err(format!(
+                "a workspace has at most {MAX_CERTIFICATE_HOSTS} certificate hosts"
+            ));
+        }
+        (true, None) => hosts.push(host),
+        (false, Some(at)) => drop(hosts.remove(at)),
+        (false, None) => return Err(format!("{host} is not one of the certificate hosts")),
+    }
+    Ok(hosts)
+}
+
 /// Sends one command to `session`, again while a navigation swaps the page's
 /// renderer: Chromium answers "Not attached to an active page" meanwhile.
 async fn tell(cdp: &Cdp, session: &str, method: &str, params: &Value) -> Result<(), CdpError> {
@@ -54,6 +87,9 @@ pub struct Certificates {
 #[derive(Default)]
 struct State {
     hosts: Vec<String>,
+    /// Whether tabs are sent [`ask`]: before the first host counts, until
+    /// the last one is gone.
+    asks: bool,
     sessions: Vec<String>,
 }
 
@@ -67,7 +103,9 @@ impl Certificates {
     }
 
     pub(super) fn restore(&self, hosts: Vec<String>) {
-        self.state().hosts = hosts;
+        let mut state = self.state();
+        state.asks = !hosts.is_empty();
+        state.hosts = hosts;
     }
 
     /// Whether Chromium may go on with the request to `url` that failed
@@ -98,22 +136,53 @@ impl Certificates {
         cdp: &Cdp,
         change: CertificateHostChange,
     ) -> Result<Result<CertificateHosts, String>, CdpError> {
-        let _turn = self.turn.lock().await;
-        if change == CertificateHostChange::List {
-            return Ok(Ok(self.listed()));
-        }
-        let before = self.hosts();
-        let adds = matches!(change, CertificateHostChange::Add(_));
-        if let Err(why) = self.set(change).await {
-            return Ok(Err(why));
-        }
-        let commands = if self.hosts().is_empty() {
-            vec![("Security.disable", json!({}))]
-        } else {
-            ask().to_vec()
+        let (host, adds) = match change {
+            CertificateHostChange::List => return Ok(Ok(self.listed())),
+            CertificateHostChange::Add(given) => (Some(given), true),
+            CertificateHostChange::Remove(given) => (given, false),
         };
-        // Every tab each time, so a change that failed can be sent again.
-        let sessions = self.state().sessions.clone();
+        let host = match host.as_deref().map(canonical).transpose() {
+            Ok(host) => host,
+            Err(why) => return Ok(Err(why)),
+        };
+        if adds
+            && let Some(host) = &host
+            && !is_local(host).await
+        {
+            return Ok(Err(format!(
+                "{host} is not this machine: only loopback addresses, localhost and names that resolve to loopback alone can be added"
+            )));
+        }
+        let _turn = self.turn.lock().await;
+        let next = match changed(self.hosts(), host, adds) {
+            Ok(next) => next,
+            Err(why) => return Ok(Err(why)),
+        };
+        {
+            let mut state = self.state();
+            state.asks = !next.is_empty();
+            // A removal counts at once, an add once every tab took it.
+            if !adds {
+                state.hosts.clone_from(&next);
+            }
+        }
+        let told = self.tell_all(cdp).await;
+        let mut state = self.state();
+        match told {
+            Ok(()) => state.hosts = next,
+            Err(_) => state.asks = !state.hosts.is_empty(),
+        }
+        drop(state);
+        told.map(|()| Ok(self.listed()))
+    }
+
+    /// Sends every loaded tab whether to ask. Each time, so that a change
+    /// that failed can be made again.
+    async fn tell_all(&self, cdp: &Cdp) -> Result<(), CdpError> {
+        let (commands, sessions) = {
+            let state = self.state();
+            (commands(state.asks), state.sessions.clone())
+        };
         let told = sessions.iter().map(async |session| {
             for (method, params) in &commands {
                 if let Err(e) = tell(cdp, session, method, params).await {
@@ -124,47 +193,7 @@ impl Certificates {
             }
             Ok(())
         });
-        let told: Result<Vec<()>, _> = join_all(told).await.into_iter().collect();
-        if told.is_err() && adds {
-            // An add that failed accepts nothing, also in the tabs that heard
-            // it: the hosts decide. A removal holds either way.
-            self.restore(before);
-        }
-        told.map(|_| Ok(self.listed()))
-    }
-
-    /// Makes `change` to the hosts alone.
-    async fn set(&self, change: CertificateHostChange) -> Result<(), String> {
-        match change {
-            CertificateHostChange::List => {}
-            CertificateHostChange::Remove(None) => self.state().hosts.clear(),
-            CertificateHostChange::Remove(Some(given)) => {
-                let host = canonical(&given)?;
-                let mut state = self.state();
-                let at = state.hosts.iter().position(|h| *h == host);
-                let at = at.ok_or_else(|| format!("{host} is not one of the certificate hosts"))?;
-                state.hosts.remove(at);
-            }
-            CertificateHostChange::Add(given) => {
-                let host = canonical(&given)?;
-                if !is_local(&host).await {
-                    return Err(format!(
-                        "{host} is not this machine: only loopback addresses, localhost and names that resolve to loopback alone can be added"
-                    ));
-                }
-                let mut state = self.state();
-                if state.hosts.contains(&host) {
-                    return Ok(());
-                }
-                if state.hosts.len() == MAX_CERTIFICATE_HOSTS {
-                    return Err(format!(
-                        "a workspace has at most {MAX_CERTIFICATE_HOSTS} certificate hosts"
-                    ));
-                }
-                state.hosts.push(host);
-            }
-        }
-        Ok(())
+        join_all(told).await.into_iter().collect()
     }
 
     fn listed(&self) -> CertificateHosts {
@@ -218,7 +247,7 @@ impl Answering {
         .abort_handle();
         let mut state = certificates.state();
         state.sessions.push(session.to_owned());
-        let ask = !state.hosts.is_empty();
+        let ask = state.asks;
         drop(state);
         let answering = Self {
             certificates: certificates.clone(),
@@ -231,9 +260,11 @@ impl Answering {
 
 impl Answering {
     /// Takes [`ask`] back if the last host went while the session was sent
-    /// it. A later change tells the session itself.
+    /// it. In turn with the changes: the next one tells the session itself.
     pub(super) async fn settle(&self, cdp: &Cdp) -> Result<(), CdpError> {
-        if self.certificates.hosts().is_empty() {
+        let _turn = self.certificates.turn.lock().await;
+        let asks = self.certificates.state().asks;
+        if !asks {
             tell(cdp, &self.session, "Security.disable", &json!({})).await?;
         }
         Ok(())
@@ -251,6 +282,21 @@ impl Drop for Answering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_keeps_the_order_and_the_limit() {
+        let on = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+        let add = |hosts, host: &str| changed(hosts, Some(host.to_owned()), true);
+        let remove = |hosts, host: &str| changed(hosts, Some(host.to_owned()), false);
+        assert_eq!(add(on(&["b"]), "a"), Ok(on(&["b", "a"])));
+        assert_eq!(add(on(&["b", "a"]), "b"), Ok(on(&["b", "a"])));
+        assert_eq!(remove(on(&["b", "a"]), "b"), Ok(on(&["a"])));
+        assert!(remove(on(&["b"]), "a").is_err());
+        assert_eq!(changed(on(&["b", "a"]), None, false), Ok(on(&[])));
+        let full: Vec<_> = (0..MAX_CERTIFICATE_HOSTS).map(|n| n.to_string()).collect();
+        assert!(add(full.clone(), "a").is_err());
+        assert_eq!(add(full.clone(), "0"), Ok(full));
+    }
 
     #[tokio::test]
     async fn only_an_unknown_issuer_on_an_accepted_host_goes_on() {

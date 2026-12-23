@@ -209,8 +209,9 @@ impl Log {
         })
     }
 
-    /// Lists a request. The oldest makes room, but not an open connection
-    /// as long as there is another.
+    /// Lists a request. The oldest makes room, but not an open connection or
+    /// a document still on its way, whose end a load waits for
+    /// ([`Log::refused_document`]), as long as there is another.
     fn push_request(
         &mut self,
         request: NetworkRequest,
@@ -219,7 +220,12 @@ impl Log {
         frame: Option<String>,
     ) {
         if self.requests.len() == MAX_ENTRIES {
-            let open = |e: &Entry| e.stream.as_ref().is_some_and(|s| s.open);
+            let open = |e: &Entry| {
+                let r = &e.request;
+                let on_its_way = r.status.is_none() && r.failure.is_none();
+                e.stream.as_ref().is_some_and(|s| s.open)
+                    || (r.resource_type == "Document" && on_its_way)
+            };
             let at = self.requests.iter().position(|e| !open(e)).unwrap_or(0);
             if let Some(gone) = self.requests.remove(at).and_then(|e| e.stream) {
                 self.unlisted = self.unlisted.max(gone.last);
@@ -941,6 +947,29 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_document_on_its_way_stays_listed_until_it_ends() {
+        const URL: &str = "https://localhost:8443/";
+        let mut log = Log::default();
+        let start = log.now();
+        let sent = |id: &str, kind: &str, url: &str| json!({"requestId": id, "type": kind, "frameId": "F", "request": {"url": url}});
+        log.record("Network.requestWillBeSent", &sent("d", "Document", URL));
+        let images = |log: &mut Log| {
+            for n in 0..=MAX_ENTRIES {
+                let image = sent(&format!("i{n}"), "Image", "https://localhost/i");
+                log.record("Network.requestWillBeSent", &image);
+            }
+        };
+        images(&mut log);
+        log.refuse_certificate(URL, "ERR_CERT_AUTHORITY_INVALID");
+        assert!(log.refused_document("d", "F", start).is_some());
+        let failed = json!({"requestId": "d", "errorText": "net::ERR_ABORTED"});
+        log.record("Network.loadingFailed", &failed);
+        images(&mut log);
+        assert!(log.url_of("d").is_none(), "it makes room once it ended");
+        assert_eq!(log.requests.len(), MAX_ENTRIES);
+    }
 
     /// Chromium says only "aborted" for a certificate the engine refused.
     #[test]
