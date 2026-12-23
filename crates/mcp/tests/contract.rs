@@ -1189,6 +1189,7 @@ async fn lists_the_tools() {
             "screenshot",
             "tabs",
             "set_viewport",
+            "emulate_media",
             "close",
             "console",
             "network",
@@ -1556,6 +1557,35 @@ async fn tabs_lists_and_close_removes() {
 }
 
 #[tokio::test]
+async fn emulate_media_changes_the_preferences_seen_on_navigation() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({})).await;
+    mcp.ok(
+        "emulate_media",
+        json!({"tab": "t1", "color_scheme": "dark", "action": "set-dark"}),
+    )
+    .await;
+    mcp.ok(
+        "emulate_media",
+        json!({"tab": "t1", "reduced_motion": "reduce"}),
+    )
+    .await;
+    mcp.ok(
+        "navigate",
+        json!({"tab": "t1", "url": format!("{base}/media-preferences.html")}),
+    )
+    .await;
+    let snapshot = mcp.ok("snapshot", json!({"tab": "t1"})).await;
+    assert!(
+        snapshot.contains("First script: dark / reduce"),
+        "{snapshot}"
+    );
+    let receipt = mcp.ok("receipt", json!({"action": "set-dark"})).await;
+    assert!(receipt.contains("done"), "{receipt}");
+}
+
+#[tokio::test]
 async fn bad_calls_are_tool_errors() {
     let browser = browser().await;
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -1684,6 +1714,14 @@ async fn bad_calls_never_reach_the_service() {
         ("snapshot", json!({})),
         ("open", json!({ "url": 1 })),
         ("type", json!({ "tab": "t1", "ref": "e1" })),
+        (
+            "emulate_media",
+            json!({ "tab": "t1", "action": "empty-media" }),
+        ),
+        (
+            "emulate_media",
+            json!({ "tab": "t1", "color_scheme": "dark", "reduced_motion": "off" }),
+        ),
     ] {
         let err = mcp.err(tool, args.clone()).await;
         assert!(err.starts_with("bad_request: "), "{tool} {args}: {err}");

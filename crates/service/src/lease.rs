@@ -176,6 +176,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
         Op::CloseTab { .. }
             | Op::Navigate { .. }
             | Op::SetViewport { .. }
+            | Op::EmulateMedia { .. }
             | Op::Back { .. }
             | Op::Forward { .. }
             | Op::Reload { .. }

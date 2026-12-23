@@ -9,6 +9,8 @@ pub enum Capability {
     Navigate,
     /// Set a tab's CSS viewport and device pixel ratio.
     SetViewport,
+    /// Override a tab's color scheme and reduced motion media features.
+    EmulateMedia,
     /// Traverse history, reload the page and stop a load.
     History,
     Snapshot,
@@ -120,6 +122,7 @@ impl Capability {
             Capability::Open => "open",
             Capability::Navigate => "navigate",
             Capability::SetViewport => "set_viewport",
+            Capability::EmulateMedia => "emulate_media",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
             Capability::SnapshotRoot => "snapshot_root",
@@ -165,7 +168,9 @@ impl Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Op, Reply, Viewport, WorkspaceCapabilities};
+    use crate::{
+        ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport, WorkspaceCapabilities,
+    };
     use serde_json::json;
 
     #[test]
@@ -195,6 +200,46 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Capability::SetViewport).unwrap(),
             "set_viewport"
+        );
+    }
+
+    #[test]
+    fn emulate_media_distinguishes_omitting_setting_and_clearing() {
+        for (request, features) in [
+            (
+                json!({"op": "emulate_media", "tab": "t1", "color_scheme": "dark", "reduced_motion": "no-preference"}),
+                MediaFeatures {
+                    color_scheme: Some(ColorScheme::Dark),
+                    reduced_motion: Some(ReducedMotion::NoPreference),
+                },
+            ),
+            (
+                json!({"op": "emulate_media", "tab": "t1", "color_scheme": "default"}),
+                MediaFeatures {
+                    color_scheme: Some(ColorScheme::Default),
+                    reduced_motion: None,
+                },
+            ),
+        ] {
+            let op: Op = serde_json::from_value(request.clone()).unwrap();
+            assert!(matches!(op, Op::EmulateMedia { features: actual, .. } if actual == features));
+            assert_eq!(serde_json::to_value(op).unwrap(), request);
+        }
+        for invalid in [
+            json!({"color_scheme": "sepia", "reduced_motion": "reduce"}),
+            json!({"color_scheme": "light", "reduced_motion": "off"}),
+            json!({"color_scheme": null, "reduced_motion": "reduce"}),
+        ] {
+            let mut request = json!({"op": "emulate_media", "tab": "t1"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<Op>(request).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(Capability::EmulateMedia).unwrap(),
+            "emulate_media"
         );
     }
 
