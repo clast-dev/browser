@@ -3525,9 +3525,10 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
 async fn a_tab_past_the_budget_is_refused_while_every_loaded_one_is_in_use() {
     let base = fixtures().await;
     let service = Service::launch(|cmd| {
-        // The deadline also applies to the idle replacement's setup calls.
-        cmd.args(["--max-loaded-tabs", "1"])
-            .env("CLAST_BROWSER_CDP_TIMEOUT_MS", "10000");
+        // The default 30 s call deadline: a shorter one also bounds a cold
+        // browser's first navigation, which a loaded Windows runner once took
+        // more than 10 s to answer (#592).
+        cmd.args(["--max-loaded-tabs", "1"]);
     })
     .await;
     let grant = Client::connect(&service.socket, &service.owner_token())
