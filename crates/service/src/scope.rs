@@ -57,6 +57,14 @@ impl<'a> Line<'a> {
         self.element().is_some()
     }
 
+    /// Whether the element is a frame whose document shows below it.
+    fn is_frame(&self) -> bool {
+        let attrs = self
+            .parts()
+            .and_then(|(.., attrs)| attrs.split(": \"").next());
+        attrs.is_some_and(|attrs| attrs.contains("[frame="))
+    }
+
     /// Its role, its name as JSON, and what follows them.
     fn parts(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
         let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
@@ -127,20 +135,29 @@ fn cut_depth(lines: Vec<Line<'_>>, depth: usize) -> Vec<Line<'_>> {
     kept
 }
 
+/// The controls, and the frames that hold one: a control in a frame can
+/// look just like one of the page.
 fn controls_only(lines: Vec<Line<'_>>) -> Vec<Line<'_>> {
-    // Original levels of the kept controls that contain the current line.
+    // Original levels of the kept lines that contain the current one.
     let mut open: Vec<usize> = Vec::new();
+    // Frames that contain the current line and no control so far.
+    let mut frames: Vec<Line> = Vec::new();
     let mut kept = Vec::new();
-    for mut line in lines {
+    for line in lines {
         while open.last().is_some_and(|&l| l >= line.level) {
             open.pop();
         }
+        while frames.last().is_some_and(|f| f.level >= line.level) {
+            frames.pop();
+        }
         if line.has_ref() {
-            let level = line.level;
-            // A depth cut under a kept control still shows on it.
-            line.level = open.len();
-            open.push(level);
-            kept.push(line);
+            for mut line in frames.drain(..).chain([line]) {
+                // A depth cut under a kept control still shows on it.
+                open.push(std::mem::replace(&mut line.level, open.len()));
+                kept.push(line);
+            }
+        } else if line.is_frame() {
+            frames.push(line);
         }
     }
     kept
@@ -198,6 +215,39 @@ mod tests {
             "- link \"Two\" [ref=e2]\n- textbox \"Name\" [ref=e3]: \"[ref=e98]\"\n- listbox \"Size\" [ref=e4]\n  - option \"S\" [ref=e5]\n- button \"Send\" [ref=e6]\n"
         );
         assert_eq!(omitted, 7);
+    }
+
+    #[test]
+    fn interactive_names_the_frames_that_hold_a_control() {
+        let page = "- document \"Shop\"
+  - button \"Pay\" [ref=e1]
+  - Iframe \"Ad [frame=x]\" [frame=https://ads.test]
+    - document \"Ad\"
+  - text \"[frame=y]\"
+  - Iframe \"Card\" [frame=https://pay.test]
+    - document \"Card\"
+      - Iframe [frame=https://bank.test]
+        - document
+          - button \"Pay\" [ref=e2]
+      - button \"Pay\" [ref=e3]
+  - button \"Pay\" [ref=e4]
+";
+        let scope = SnapshotScope {
+            interactive: true,
+            ..Default::default()
+        };
+        let (text, omitted) = apply(page, &scope);
+        assert_eq!(
+            text,
+            "- button \"Pay\" [ref=e1]
+- Iframe \"Card\" [frame=https://pay.test]
+  - Iframe [frame=https://bank.test]
+    - button \"Pay\" [ref=e2]
+  - button \"Pay\" [ref=e3]
+- button \"Pay\" [ref=e4]
+"
+        );
+        assert_eq!(omitted, 6);
     }
 
     #[test]

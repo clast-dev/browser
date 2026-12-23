@@ -2711,7 +2711,7 @@ fn tools() -> Value {
         { "name": "navigate", "description": "Load a URL in a tab and wait for it. The tab's earlier refs go stale.", "inputSchema": schema(json!({ "tab": tab, "url": string }), &["tab", "url"]) },
         {
             "name": "snapshot",
-            "description": "The tab's accessibility tree; elements you can act on carry [ref=eN] or [ref=eN~n] (use it as written). Scope it to a ref or a CSS selector, not both.",
+            "description": "The tab's accessibility tree; elements you can act on carry [ref=eN] or [ref=eN~n] (use it as written), also inside frames, whose line names their origin. Scope it to a ref or a CSS selector, not both.",
             "inputSchema": schema(json!({
                 "tab": tab, "ref": string, "selector": string,
                 "depth": { "type": "integer", "minimum": 0 },

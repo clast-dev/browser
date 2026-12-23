@@ -5,6 +5,7 @@ mod cdp;
 mod download;
 mod events;
 mod evidence;
+mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
@@ -32,12 +33,12 @@ use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
     DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, Located, Messages, NetworkRequest, PageScripts, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
-    Screenshot, ScriptQuery, SearchLink, SelectedOption, SiteData, StreamFrame, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression,
-    describe_expression, from_page_json, inspect_expression, parse_inspected,
+    InspectTarget, Inspected, InspectedPlace, Located, Messages, NetworkRequest, PageScripts,
+    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
+    ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SiteData,
+    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -108,6 +109,7 @@ pub const CAPABILITIES: &[Capability] = &[
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
+use frames::{Element, FrameDocument, Object};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -206,6 +208,23 @@ const WATCH_PASSWORD_FIELDS: &str = "(() => {
         addEventListener(type, (event) => mark(event.composedPath()[0]), true);
     }
 })()";
+
+/// What tells password fields in every document of a session: a binding and
+/// a script that report their values, so that replies about traffic can hide
+/// them, and a script that marks the fields for snapshots and fill. `now`
+/// reports from the documents already there too.
+fn password_setup(now: bool) -> [(&'static str, Value); 3] {
+    let script = |source: &str, world: &str, now: bool| {
+        let params = json!({ "source": source, "worldName": world, "runImmediately": now });
+        ("Page.addScriptToEvaluateOnNewDocument", params)
+    };
+    let binding = json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD });
+    [
+        ("Runtime.addBinding", binding),
+        script(passwords::WATCH, passwords::WORLD, now),
+        script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
+    ]
+}
 
 /// Run on a field in an isolated world before input focuses it: marks a
 /// password field, so that a focus handler that shows the password as text
@@ -350,6 +369,9 @@ pub struct LaunchOptions {
     pub window_size: Option<(u32, u32)>,
     /// Pixels per CSS pixel of every tab; Chromium's default (1) when unset.
     pub scale: Option<f64>,
+    /// Give each site's frames a renderer of their own, as desktop Chromium
+    /// does. The pinned `chrome-headless-shell` does it only for some sites.
+    pub isolate_sites: bool,
     /// A profile directory the caller owns and keeps across launches (#48):
     /// the browser then has one context, its default one, whose site data
     /// stays there after [`Engine::close`]. Unset, the browser gets a
@@ -370,6 +392,7 @@ impl Default for LaunchOptions {
             call_timeout: CALL_TIMEOUT,
             window_size: None,
             scale: None,
+            isolate_sites: false,
             profile: None,
             adopt_popups: false,
         }
@@ -1175,11 +1198,12 @@ impl Drop for Tab {
 struct Refs {
     next: u64,
     revision: u64,
-    by_ref: HashMap<u64, i64>,
-    by_node: HashMap<i64, u64>,
+    by_ref: HashMap<u64, Element>,
+    /// By [`Element::loader`] and node.
+    by_node: HashMap<(Option<String>, i64), u64>,
     picked: PickedRefs,
     /// A recording survives a hand back but pins only its original node.
-    recording: Option<(String, i64)>,
+    recording: Option<(String, Element)>,
 }
 
 impl Refs {
@@ -1191,13 +1215,15 @@ impl Refs {
         }
     }
 
-    fn assign(&mut self, backend: i64) -> String {
-        let n = match self.by_node.get(&backend) {
+    fn assign(&mut self, element: impl Into<Element>) -> String {
+        let element = element.into();
+        let key = (element.loader().map(str::to_owned), element.node);
+        let n = match self.by_node.get(&key) {
             Some(n) => *n,
             None => {
                 self.next += 1;
-                self.by_ref.insert(self.next, backend);
-                self.by_node.insert(backend, self.next);
+                self.by_ref.insert(self.next, element);
+                self.by_node.insert(key, self.next);
                 self.next
             }
         };
@@ -1212,26 +1238,26 @@ impl Refs {
         self.picked.clear();
     }
 
-    fn resolve(&self, r: &str) -> Result<i64> {
+    fn resolve(&self, r: &str) -> Result<Element> {
         let n = r
             .strip_prefix('e')
             .and_then(|n| n.parse::<u64>().ok())
             .ok_or_else(|| EngineError::UnknownRef(r.to_owned()))?;
         match self.by_ref.get(&n) {
-            Some(backend) => Ok(*backend),
+            Some(element) => Ok(element.clone()),
             None if n >= 1 && n <= self.next => Err(EngineError::StaleRef(r.to_owned())),
             None => Err(EngineError::UnknownRef(r.to_owned())),
         }
     }
 
-    fn recording_node(&mut self, r: &str) -> Result<i64> {
+    fn recording_node(&mut self, r: &str) -> Result<Element> {
         if let Some((reference, node)) = &self.recording
             && reference == r
         {
-            return Ok(*node);
+            return Ok(node.clone());
         }
-        let node = self.resolve(r)?;
-        self.recording = Some((r.to_owned(), node));
+        let node = in_page(r, self.resolve(r)?)?;
+        self.recording = Some((r.to_owned(), node.clone()));
         Ok(node)
     }
 }
@@ -2009,9 +2035,17 @@ impl Shared {
         past_swap(SCREENCAST_WAIT, start).await.map(drop)
     }
 
-    /// A call on the element behind ref `r`; CDP errors become element errors.
-    async fn on_element(&self, tab: &Tab, r: &str, method: &str, params: Value) -> Result<Value> {
-        let sent = self.cdp.call(Some(&tab.session), method, params);
+    /// A call on the element behind ref `r`, in the session it is in; CDP
+    /// errors become element errors.
+    async fn on_element(
+        &self,
+        tab: &Tab,
+        r: &str,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let sent = self.cdp.call(Some(session), method, params);
         self.unless_dialog(tab, async { sent.await.map_err(|e| element_error(r, e)) })
             .await
     }
@@ -2148,9 +2182,11 @@ impl Shared {
         {
             attached.push((target.to_owned(), id.clone(), tab.session.clone()));
         }
+        let [report_passwords, watch_passwords, mark_passwords] = password_setup(false);
         let setup = [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
+            cdp::follow_frames(),
             // Title changes for the watcher, from every later document.
             (
                 "Runtime.addBinding",
@@ -2160,19 +2196,9 @@ impl Shared {
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
             ),
-            // Password field values, so that replies about traffic can hide them.
-            (
-                "Runtime.addBinding",
-                json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD }),
-            ),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": passwords::WATCH, "worldName": passwords::WORLD }),
-            ),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": WATCH_PASSWORD_FIELDS, "worldName": INPUT_WORLD, "runImmediately": true }),
-            ),
+            report_passwords,
+            watch_passwords,
+            mark_passwords,
             // The element picker's report, from its own isolated world only.
             (
                 "Runtime.addBinding",
@@ -2223,7 +2249,7 @@ impl Shared {
         let left = || EngineError::Engine("the upload's caller went away".into());
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self.element(tab, r).await?;
+        let element = self.element(tab, r).await?;
         tab.mark_input();
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -2233,7 +2259,7 @@ impl Shared {
         // The element whose copy a dialog kept this from dropping (#855).
         let mut stranded = None;
         let reply = async {
-            let object = self.isolated_element(tab, r, node, &group).await?;
+            let object = self.isolated_element(tab, r, &element, &group).await?;
             let checked = self
                 .on_isolated(tab, &object, UPLOAD_CHECK, json!([{ "value": files.len() }]))
                 .await?;
@@ -2251,7 +2277,7 @@ impl Shared {
                         self.on_isolated(tab, &object, UPLOAD_CHUNK, args).await?;
                     }
                 }
-                if tab.revision.get() != revision {
+                if self.moved(tab, revision, &element).await? {
                     return Err(EngineError::StaleRef(r.to_owned()));
                 }
                 // The caller's gate and lease end with it: no commit after.
@@ -2289,19 +2315,25 @@ impl Shared {
             "Runtime.releaseObjectGroup",
             json!({ "objectGroup": group }),
         );
+        // The page's own commands wait in one queue, in order.
+        let later = match element.frame {
+            None => Deferred::new(&self.cdp, tab),
+            Some(_) => Deferred::in_session(&self.cdp, tab, element.session(tab)),
+        };
         if let Some(object) = stranded {
             // Under a dialog the page takes neither: both wait for it to go.
             let drop = json!({
-                "objectId": object,
+                "objectId": object.id,
                 "functionDeclaration": UPLOAD_DROP,
                 "arguments": [{ "value": attempt }],
                 "returnByValue": true,
             });
-            self.after_dialog_all(tab, vec![("Runtime.callFunctionOn", drop), release]);
-        } else if let Err(EngineError::DialogOpen(_)) =
-            self.call(tab, release.0, release.1.clone()).await
+            later.send(vec![("Runtime.callFunctionOn", drop), release]);
+        } else if let Err(EngineError::DialogOpen(_)) = self
+            .frame_call(tab, Some(&later.session), release.0, release.1.clone())
+            .await
         {
-            self.after_dialog(tab, release.0, release.1);
+            later.send(vec![release]);
         }
         let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not set the file input".into()))?;
@@ -2509,16 +2541,17 @@ impl Shared {
     async fn on_isolated(
         &self,
         tab: &Tab,
-        object: &str,
+        object: &Object,
         function: &str,
         args: Value,
     ) -> Result<String> {
         let reply = self
-            .call(
+            .frame_call(
                 tab,
+                Some(&object.session),
                 "Runtime.callFunctionOn",
                 json!({
-                    "objectId": object,
+                    "objectId": object.id,
                     "functionDeclaration": function,
                     "arguments": args,
                     "returnByValue": true,
@@ -3071,58 +3104,93 @@ impl Shared {
         }))
     }
 
-    /// The element as an object in the isolated world of the main frame.
-    async fn isolated_element(&self, tab: &Tab, r: &str, node: i64, group: &str) -> Result<String> {
-        let context = self.isolated_world(tab).await?;
-        let object = self
-            .on_element(
+    /// The element as an object in the isolated world of its document.
+    async fn isolated_element(
+        &self,
+        tab: &Tab,
+        r: &str,
+        element: &Element,
+        group: &str,
+    ) -> Result<Object> {
+        let resolved = async {
+            let context = self.world_of(tab, element).await?;
+            self.on_element(
                 tab,
                 r,
+                element.session(tab),
                 "DOM.resolveNode",
-                json!({ "backendNodeId": node, "executionContextId": context, "objectGroup": group }),
+                json!({ "backendNodeId": element.node, "executionContextId": context, "objectGroup": group }),
             )
-            .await;
-        if object.is_err() {
-            self.forget_world(tab).await;
+            .await
         }
-        let object = object?;
-        object
+        .await;
+        match element.frame {
+            // The frame's next document can have an element with this id.
+            Some(_) if self.moved(tab, tab.revision.get(), element).await? => {
+                return Err(EngineError::StaleRef(r.to_owned()));
+            }
+            Some(_) => {}
+            None if resolved.is_err() => self.forget_world(tab).await,
+            None => {}
+        }
+        let id = resolved?
             .pointer("/object/objectId")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| EngineError::StaleRef(r.to_owned()))
+            .ok_or_else(|| EngineError::StaleRef(r.to_owned()))?;
+        Ok(Object {
+            session: element.session(tab).to_owned(),
+            id,
+        })
     }
 
     /// Marks the target on both sides of focus. A closed shadow root can
     /// retarget the focus event to its host before our listener sees it.
-    async fn focus_for_input(&self, tab: &Tab, r: &str, node: i64) -> Result<()> {
+    async fn focus_for_input(&self, tab: &Tab, r: &str, element: &Element) -> Result<()> {
         let group = "clast-focus";
         let focused = async {
-            let object = self.isolated_element(tab, r, node, group).await?;
+            let object = self.isolated_element(tab, r, element, group).await?;
             self.on_isolated(tab, &object, MARK_PASSWORD, json!([]))
                 .await?;
-            self.on_element(tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-                .await?;
+            self.focus(tab, r, &object).await?;
             self.on_isolated(tab, &object, MARK_PASSWORD, json!([]))
-                .await
+                .await?;
+            self.focus_reaches(tab, r, element).await
         }
         .await;
-        let _ = self
-            .call(
-                tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        self.release(tab, element, group).await;
         focused?;
         self.element(tab, r).await.map(drop)
     }
 
+    /// Types `text` where the focus is in `element`'s renderer. A frame with a
+    /// renderer of its own never lets it reach the page around it.
+    async fn insert_text(&self, tab: &Tab, element: &Element, text: &str) -> Result<()> {
+        let session = Some(element.session(tab));
+        self.frame_call(tab, session, "Input.insertText", json!({ "text": text }))
+            .await
+            .map(drop)
+    }
+
+    async fn focus(&self, tab: &Tab, r: &str, object: &Object) -> Result<()> {
+        let target = json!({ "objectId": object.id });
+        self.on_element(tab, r, &object.session, "DOM.focus", target)
+            .await
+            .map(drop)
+    }
+
     /// Checks the element (see [`HIT_CHECK`]), then presses and releases at
     /// (x, y).
-    async fn checked_click(&self, tab: &Tab, r: &str, node: i64, x: f64, y: f64) -> Result<()> {
+    async fn checked_click(
+        &self,
+        tab: &Tab,
+        r: &str,
+        element: &Element,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
         let group = "clast-click";
-        let object = self.isolated_element(tab, r, node, group).await?;
+        let object = self.isolated_element(tab, r, element, group).await?;
         let checked = self
             .on_isolated(
                 tab,
@@ -3131,15 +3199,14 @@ impl Shared {
                 json!([{ "value": x }, { "value": y }]),
             )
             .await;
-        let _ = self
-            .call(
-                tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        self.release(tab, element, group).await;
         verdict(r, &checked?, "ok")?;
         self.element(tab, r).await?;
+        self.press_at(tab, [x, y]).await
+    }
+
+    /// Presses and releases the left button where the pointer is.
+    async fn press_at(&self, tab: &Tab, [x, y]: [f64; 2]) -> Result<()> {
         let held = keys::modifiers(&lock_held(tab));
         let mouse = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": held });
         // A press is always followed by a release, so a dropped click never
@@ -3196,35 +3263,7 @@ impl Shared {
             None => None,
         };
         let url = str_field(&self.main_frame(&tab).await?, "url")?;
-        let (mut missing, passwords) = self
-            .snapshot_elements(&tab, show_revealed_passwords)
-            .await?;
-        let mut tree = self
-            .call(&tab, "Accessibility.getFullAXTree", json!({}))
-            .await?;
-        let draggable = missing.keys().copied().collect();
-        let mut nodes = match tree["nodes"].take() {
-            Value::Array(nodes) => nodes,
-            _ => Vec::new(),
-        };
-        if !missing.is_empty() {
-            for node in &nodes {
-                if let Some(backend) = node["backendDOMNodeId"].as_i64() {
-                    missing.remove(&backend);
-                }
-            }
-        }
-        if !missing.is_empty()
-            && let Ok(dom) = self
-                .call(
-                    &tab,
-                    "DOMSnapshot.captureSnapshot",
-                    json!({ "computedStyles": [] }),
-                )
-                .await
-        {
-            snapshot::restore_draggables(&mut nodes, &missing, &dom);
-        }
+        let (mut documents, frames) = self.documents(&tab, show_revealed_passwords).await?;
         // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
@@ -3233,39 +3272,44 @@ impl Shared {
             ));
         }
         if !show_revealed_passwords {
-            snapshot::redact_copied_password_values(&mut nodes, &passwords);
+            snapshot::redact_copied_password_values(&mut documents);
         }
+        let within = match &root {
+            None => None,
+            Some((r, element)) => {
+                let same = |frame: &Option<Arc<FrameDocument>>| {
+                    frame.as_ref().map(|f| f.loader()) == element.loader()
+                };
+                let document = frames.iter().position(same).ok_or_else(|| {
+                    EngineError::Engine(format!("the frame of {r} could not be read; retry"))
+                })?;
+                Some((document, element.node))
+            }
+        };
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
-            snapshot::render_from(
-                &nodes,
-                root.map(|(_, b)| b),
-                &draggable,
-                &passwords,
-                |backend| refs.assign(backend),
-            )
+            snapshot::render(&documents, within, |document, node| {
+                refs.assign(Element {
+                    node,
+                    frame: frames[document].clone(),
+                })
+            })
         };
         let text = match (rendered, root) {
             (Some(text), _) => text,
             (None, None) => String::new(),
             // No node in the tree: a removed element is stale, as in WebKit;
-            // a live one that is hidden (or in another frame) shows nothing.
-            (None, Some((r, node))) => {
+            // a live one that is hidden shows nothing.
+            (None, Some((r, element))) => {
                 let group = "clast-root";
                 let state = async {
-                    let object = self.isolated_element(&tab, r, node, group).await?;
+                    let object = self.isolated_element(&tab, r, &element, group).await?;
                     self.on_isolated(&tab, &object, CONNECTED_CHECK, json!([]))
                         .await
                 }
                 .await;
-                let _ = self
-                    .call(
-                        &tab,
-                        "Runtime.releaseObjectGroup",
-                        json!({ "objectGroup": group }),
-                    )
-                    .await;
+                self.release(&tab, &element, group).await;
                 if state? != "connected" || tab.revision.get() != revision {
                     return Err(EngineError::StaleRef(r.to_owned()));
                 }
@@ -3283,23 +3327,27 @@ impl Shared {
     async fn snapshot_elements(
         &self,
         tab: &Tab,
+        within: &Element,
         show_revealed_passwords: bool,
     ) -> Result<(HashMap<i64, Value>, HashSet<i64>)> {
-        enum Element {
+        enum Found {
             Password(i64),
             Draggable(i64, Value),
         }
-        let group = "clast-snapshot";
-        let context = self.isolated_world(tab).await?;
+        // Documents of one renderer are read at once: each frees its own.
+        let group = format!("clast-snapshot-{}", within.loader().unwrap_or_default());
+        let session = Some(within.session(tab));
+        let context = self.world_of(tab, within).await?;
         let expression = format!("({SNAPSHOT_ELEMENTS})({show_revealed_passwords})");
         let found = self
-            .call(
+            .frame_call(
                 tab,
+                session,
                 "Runtime.evaluate",
                 json!({ "expression": expression, "contextId": context, "objectGroup": group }),
             )
             .await;
-        if found.is_err() {
+        if found.is_err() && within.frame.is_none() {
             self.forget_world(tab).await;
         }
         let elements = async {
@@ -3309,8 +3357,9 @@ impl Shared {
             }
             let object = str_field(&found["result"], "objectId")?;
             let properties = self
-                .call(
+                .frame_call(
                     tab,
+                    session,
                     "Runtime.getProperties",
                     json!({ "objectId": object, "ownProperties": true }),
                 )
@@ -3323,8 +3372,9 @@ impl Shared {
                 let object = str_field(&property["value"], "objectId")?;
                 if name.starts_with("password") {
                     let node = self
-                        .call(
+                        .frame_call(
                             tab,
+                            session,
                             "DOM.describeNode",
                             json!({ "objectId": object, "depth": 0 }),
                         )
@@ -3332,12 +3382,13 @@ impl Shared {
                     let backend = node["node"]["backendNodeId"].as_i64().ok_or_else(|| {
                         EngineError::Engine("password field without a backend node".into())
                     })?;
-                    Ok(Some(Element::Password(backend)))
+                    Ok(Some(Found::Password(backend)))
                 } else {
                     // DescribeNode would send an inline image's whole source.
                     let tree = self
-                        .call(
+                        .frame_call(
                             tab,
+                            session,
                             "Accessibility.getPartialAXTree",
                             json!({ "objectId": object, "fetchRelatives": false }),
                         )
@@ -3346,17 +3397,17 @@ impl Shared {
                         let node = tree.pointer_mut("/nodes/0")?;
                         let backend = node["backendDOMNodeId"].as_i64()?;
                         snapshot::draggable_in_ax(node)
-                            .then(|| Element::Draggable(backend, node.take()))
+                            .then(|| Found::Draggable(backend, node.take()))
                     }))
                 }
             });
             let (mut draggables, mut passwords) = (HashMap::new(), HashSet::new());
             for node in join_all(nodes).await {
                 match node? {
-                    Some(Element::Password(backend)) => {
+                    Some(Found::Password(backend)) => {
                         passwords.insert(backend);
                     }
-                    Some(Element::Draggable(backend, node)) => {
+                    Some(Found::Draggable(backend, node)) => {
                         draggables.insert(backend, node);
                     }
                     None => {}
@@ -3365,21 +3416,28 @@ impl Shared {
             Ok((draggables, passwords))
         }
         .await;
-        let _ = self
-            .call(
-                tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        self.release(tab, within, &group).await;
         elements
     }
 
-    /// Backend node id for `r`, checked against the tab's current revision.
-    async fn element(&self, tab: &Tab, r: &str) -> Result<i64> {
-        let mut refs = tab.refs.lock().await;
-        refs.enter(tab.revision.get());
-        refs.resolve(r)
+    /// The element behind `r`, checked against the tab's current revision
+    /// and the document its frame shows.
+    async fn element(&self, tab: &Tab, r: &str) -> Result<Element> {
+        let revision = tab.revision.get();
+        let element = {
+            let mut refs = tab.refs.lock().await;
+            refs.enter(revision);
+            refs.resolve(r)?
+        };
+        if element.frame.is_some() && self.moved(tab, revision, &element).await? {
+            return Err(EngineError::StaleRef(r.to_owned()));
+        }
+        Ok(element)
+    }
+
+    /// [`Shared::element`] for work in the page's own coordinates.
+    async fn page_element(&self, tab: &Tab, r: &str) -> Result<Element> {
+        in_page(r, self.element(tab, r).await?)
     }
 
     async fn viewport_sample(&self, tab: &Tab) -> Result<[f64; 6]> {
@@ -3406,14 +3464,22 @@ impl Shared {
 
     /// Border box of the element behind `r` in document CSS pixels:
     /// (x, y, width, height). Scrolls it into view first, as for a click.
-    /// Main-frame elements only: a ref inside an out-of-process iframe would
-    /// get that frame's coordinates.
+    /// Main-frame elements only: one inside a frame has other coordinates.
     async fn element_box(&self, tab: &Tab, r: &str) -> Result<(f64, f64, f64, f64)> {
-        let node = self.element(tab, r).await?;
+        let node = self.page_element(tab, r).await?.node;
         let target = json!({ "backendNodeId": node });
-        self.on_element(tab, r, "DOM.scrollIntoViewIfNeeded", target.clone())
+        let session = &tab.session;
+        self.on_element(
+            tab,
+            r,
+            session,
+            "DOM.scrollIntoViewIfNeeded",
+            target.clone(),
+        )
+        .await?;
+        let model = self
+            .on_element(tab, r, session, "DOM.getBoxModel", target)
             .await?;
-        let model = self.on_element(tab, r, "DOM.getBoxModel", target).await?;
         let metrics = self.call(tab, "Page.getLayoutMetrics", json!({})).await?;
         let scroll = |key: &str| {
             metrics
@@ -4942,16 +5008,26 @@ impl Context for ChromiumContext {
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let node = self
+        let element = self
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
         tab.mark_input();
-        let target = json!({ "backendNodeId": node });
-        self.on_element(&tab, r, "DOM.scrollIntoViewIfNeeded", target.clone())
-            .await?;
+        if element.frame.is_some() {
+            return self.click_in_frame(&tab, r, &element).await;
+        }
+        let target = json!({ "backendNodeId": element.node });
+        let session = &tab.session;
+        self.on_element(
+            &tab,
+            r,
+            session,
+            "DOM.scrollIntoViewIfNeeded",
+            target.clone(),
+        )
+        .await?;
         let quads = self
-            .on_element(&tab, r, "DOM.getContentQuads", target)
+            .on_element(&tab, r, session, "DOM.getContentQuads", target)
             .await?;
         let metrics = self.call(&tab, "Page.getLayoutMetrics", json!({})).await?;
         let viewport = (
@@ -4977,7 +5053,7 @@ impl Context for ChromiumContext {
             json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": keys::modifiers(&lock_held(&tab)) }),
         )
         .await?;
-        self.checked_click(&tab, r, node, x, y).await
+        self.checked_click(&tab, r, &element, x, y).await
     }
 
     async fn pointer(
@@ -5100,12 +5176,13 @@ impl Context for ChromiumContext {
         let result = async {
             let mut args = vec![json!({ "value": layer }), json!({ "value": items })];
             for item in items {
-                let argument = match self.element(&tab, &item.r#ref).await {
-                    Ok(node) => {
+                let argument = match self.page_element(&tab, &item.r#ref).await {
+                    Ok(Element { node, .. }) => {
                         let resolved = self
                             .on_element(
                                 &tab,
                                 &item.r#ref,
+                                &tab.session,
                                 "DOM.resolveNode",
                                 json!({
                                     "backendNodeId": node,
@@ -5123,7 +5200,11 @@ impl Context for ChromiumContext {
                             Err(error) => return Err(error),
                         }
                     }
-                    Err(EngineError::UnknownRef(_) | EngineError::StaleRef(_)) => {
+                    Err(
+                        EngineError::UnknownRef(_)
+                        | EngineError::StaleRef(_)
+                        | EngineError::NotInteractable(..),
+                    ) => {
                         json!({ "value": null })
                     }
                     Err(error) => return Err(error),
@@ -5207,22 +5288,16 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self.element(&tab, r).await?;
+        let element = self.element(&tab, r).await?;
         let group = "clast-visible";
         let seen = async {
-            let object = self.isolated_element(&tab, r, node, group).await?;
+            let object = self.isolated_element(&tab, r, &element, group).await?;
             self.on_isolated(&tab, &object, VISIBLE_CHECK, json!([]))
                 .await
         }
         .await;
-        let _ = self
-            .call(
-                &tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
-        if tab.revision.get() != revision {
+        self.release(&tab, &element, group).await;
+        if self.moved(&tab, revision, &element).await? {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         Ok(seen? == "visible")
@@ -5232,26 +5307,21 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self.element(&tab, r).await?;
+        let element = self.element(&tab, r).await?;
         let group = "clast-describe";
         let function = format!(
             "function () {{ return this.isConnected ? ({})(this) : 'detached'; }}",
             describe_expression()
         );
         let json = async {
-            let object = self.isolated_element(&tab, r, node, group).await?;
+            let object = self.isolated_element(&tab, r, &element, group).await?;
             self.on_isolated(&tab, &object, &function, json!([])).await
         }
         .await;
-        let _ = self
-            .call(
-                &tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        self.release(&tab, &element, group).await;
+        let moved = self.moved(&tab, revision, &element).await?;
         let json = json?;
-        if tab.revision.get() != revision || json == "detached" {
+        if moved || json == "detached" {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         from_page_json(&json)
@@ -5268,6 +5338,8 @@ impl Context for ChromiumContext {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let (script, options) = (inspect_expression(), options.arguments());
+        let mut framed = false;
+        let mut moved = false;
         let json = match target {
             InspectTarget::Selector(selector) => {
                 let call = format!("({script})(null, {}, {options})", json!(selector));
@@ -5275,23 +5347,24 @@ impl Context for ChromiumContext {
                 answer.map(|v| v.as_str().unwrap_or("").to_owned())
             }
             InspectTarget::Ref(r) => {
-                let node = self.element(&tab, r).await?;
+                let element = self.element(&tab, r).await?;
                 let group = "clast-inspect";
                 let function = format!(
                     "function () {{ return this.isConnected ? ({script})(this, null, {options}) \
                      : 'detached'; }}"
                 );
                 let json = async {
-                    let object = self.isolated_element(&tab, r, node, group).await?;
+                    let object = self.isolated_element(&tab, r, &element, group).await?;
                     self.on_isolated(&tab, &object, &function, json!([])).await
                 }
                 .await;
-                let release = json!({ "objectGroup": group });
-                let _ = self.call(&tab, "Runtime.releaseObjectGroup", release).await;
+                self.release(&tab, &element, group).await;
+                framed = element.frame.is_some();
+                moved = self.moved(&tab, revision, &element).await?;
                 json
             }
         };
-        let moved = tab.revision.get() != revision;
+        moved |= tab.revision.get() != revision;
         match target {
             InspectTarget::Ref(r) if moved || json.as_deref().ok() == Some("detached") => {
                 return Err(EngineError::StaleRef(r.clone()));
@@ -5303,7 +5376,17 @@ impl Context for ChromiumContext {
             }
             _ => {}
         }
-        parse_inspected(&json?, target)
+        let mut inspected = parse_inspected(&json?, target)?;
+        if framed && let Some(inspected) = &mut inspected {
+            // The script took the frame's document for the page's, which its
+            // selectors do not reach.
+            inspected.place = InspectedPlace::Frame;
+            for candidate in &mut inspected.candidates {
+                candidate.unique = false;
+            }
+            inspected.url = str_field(&self.main_frame(&tab).await?, "url")?;
+        }
+        Ok(inspected)
     }
 
     async fn hold_live_tab(&self, tab: &TabId) -> Result<Option<Box<dyn Send>>> {
@@ -5357,15 +5440,13 @@ impl Context for ChromiumContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let node = self
+        let element = self
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
         tab.mark_input();
-        self.focus_for_input(&tab, r, node).await?;
-        self.call(&tab, "Input.insertText", json!({ "text": text }))
-            .await?;
-        Ok(())
+        self.focus_for_input(&tab, r, &element).await?;
+        self.insert_text(&tab, &element, text).await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
@@ -5376,11 +5457,11 @@ impl Context for ChromiumContext {
         key.check_held(keys::modifiers(&lock_held(&tab)))
             .map_err(EngineError::Engine)?;
         if let Some(r) = r {
-            let node = self
+            let element = self
                 .element(&tab, r)
                 .await
                 .map_err(EngineError::before_input)?;
-            self.focus_for_input(&tab, r, node).await?;
+            self.focus_for_input(&tab, r, &element).await?;
         }
         tab.mark_input();
         self.press_keys(&tab, key, busy, false).await
@@ -5469,18 +5550,17 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self
+        let element = self
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
         tab.mark_input();
         let group = "clast-fill";
         let value = async {
-            let object = self.isolated_element(&tab, r, node, group).await?;
+            let object = self.isolated_element(&tab, r, &element, group).await?;
             self.on_isolated(&tab, &object, MARK_PASSWORD, json!([]))
                 .await?;
-            self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-                .await?;
+            self.focus(&tab, r, &object).await?;
             let selected = self
                 .on_isolated(&tab, &object, FILL_SELECT, json!([]))
                 .await?;
@@ -5490,14 +5570,14 @@ impl Context for ChromiumContext {
                 "" => return Err(EngineError::Engine("could not select the field".into())),
                 why => return Err(EngineError::NotInteractable(r.to_owned(), why.into())),
             }
+            self.focus_reaches(&tab, r, &element).await?;
             // Inserting nothing leaves the selection in place; deleting it
             // is the browser's own edit, with its input events.
             if text.is_empty() {
                 self.on_isolated(&tab, &object, FILL_CLEAR, json!([]))
                     .await?;
             } else {
-                self.call(&tab, "Input.insertText", json!({ "text": text }))
-                    .await?;
+                self.insert_text(&tab, &element, text).await?;
             }
             // A password field's value never leaves the page, also when the
             // page cancelled the edit and the field still holds the person's
@@ -5509,14 +5589,8 @@ impl Context for ChromiumContext {
                 .await
         }
         .await;
-        let _ = self
-            .call(
-                &tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
-        if tab.revision.get() != revision {
+        self.release(&tab, &element, group).await;
+        if self.moved(&tab, revision, &element).await? {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         value
@@ -5526,30 +5600,24 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let node = self
+        let element = self
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
         tab.mark_input();
-        self.on_element(&tab, r, "DOM.focus", json!({ "backendNodeId": node }))
-            .await?;
         let group = "clast-select";
         let reply = async {
-            let object = self.isolated_element(&tab, r, node, group).await?;
+            let object = self.isolated_element(&tab, r, &element, group).await?;
+            self.focus(&tab, r, &object).await?;
             self.on_isolated(&tab, &object, SELECT_OPTION, json!([{ "value": option }]))
                 .await
         }
         .await;
-        let _ = self
-            .call(
-                &tab,
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": group }),
-            )
-            .await;
+        self.release(&tab, &element, group).await;
+        let moved = self.moved(&tab, revision, &element).await?;
         let reply: Value = from_page_json(&reply?)
             .map_err(|_| EngineError::Engine("could not read the select".into()))?;
-        if tab.revision.get() != revision {
+        if moved {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         match (reply.get("error").and_then(Value::as_str), &reply) {
@@ -5566,20 +5634,23 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
+        // Any node of the page: without a ref the focus says where.
+        let mut element = Element::from(0);
         if let Some(r) = r {
-            let node = self
+            element = self
                 .element(&tab, r)
                 .await
                 .map_err(EngineError::before_input)?;
-            self.focus_for_input(&tab, r, node).await?;
+            self.focus_for_input(&tab, r, &element).await?;
         }
         tab.mark_input();
         // The payload goes in as a JSON literal, which is valid JavaScript.
         let payload = serde_json::to_string(text).expect("a string serializes");
-        let context = self.isolated_world(&tab).await?;
+        let context = self.world_of(&tab, &element).await?;
         let reply = self
-            .call(
+            .frame_call(
                 &tab,
+                Some(element.session(&tab)),
                 "Runtime.evaluate",
                 json!({
                     "expression": format!("({PASTE_EVENT})({payload})"),
@@ -5597,7 +5668,7 @@ impl Context for ChromiumContext {
         }
         // A handler that replaced the document gets no text: it would land
         // in a page the caller never saw.
-        if tab.revision.get() != revision {
+        if self.moved(&tab, revision, &element).await? {
             return Err(match r {
                 Some(r) => EngineError::StaleRef(r.to_owned()),
                 None => EngineError::Engine("the page changed during the paste".into()),
@@ -5608,8 +5679,7 @@ impl Context for ChromiumContext {
         if reply.pointer("/result/value").and_then(Value::as_str) == Some("insert")
             && !text.is_empty()
         {
-            self.call(&tab, "Input.insertText", json!({ "text": text }))
-                .await?;
+            self.insert_text(&tab, &element, text).await?;
             // Inserted text commits a composition; a cancelled paste
             // leaves it open.
             tab.composing.store(false, Ordering::Relaxed);
@@ -6673,11 +6743,23 @@ fn verdict(r: &str, got: &str, want: &str) -> Result<()> {
     }
 }
 
-/// A node removed from its document is a stale ref, not an engine fault.
 fn overlay_stale() -> EngineError {
     EngineError::StaleRevision("the page changed while placing the overlay".into())
 }
 
+/// `element` for work in the page's own coordinates, which an element
+/// inside a frame does not have.
+fn in_page(r: &str, element: Element) -> Result<Element> {
+    match element.frame {
+        None => Ok(element),
+        Some(_) => Err(EngineError::NotInteractable(
+            r.to_owned(),
+            "it is inside a frame, where this does not work yet".into(),
+        )),
+    }
+}
+
+/// A node removed from its document is a stale ref, not an engine fault.
 fn element_error(r: &str, e: CdpError) -> EngineError {
     if e.timed_out || e.exited {
         engine(e)
@@ -8203,7 +8285,7 @@ mod tests {
         let tab = context.tab(tab).await.unwrap();
         let node = context.element(&tab, r).await.unwrap();
         let object = context
-            .isolated_element(&tab, r, node, "probe")
+            .isolated_element(&tab, r, &node, "probe")
             .await
             .unwrap();
         let count = context.on_isolated(&tab, &object, COUNT, json!([])).await;
@@ -9284,7 +9366,7 @@ mod tests {
         assert_eq!(refs.assign(10), "e1");
         assert_eq!(refs.assign(11), "e2");
         assert_eq!(refs.assign(10), "e1", "same element keeps its ref");
-        assert_eq!(refs.resolve("e2").unwrap(), 11);
+        assert_eq!(refs.resolve("e2").unwrap().node, 11);
 
         refs.enter(2);
         assert!(matches!(refs.resolve("e1"), Err(EngineError::StaleRef(_))));

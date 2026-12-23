@@ -1,6 +1,7 @@
 //! Renders Chromium's accessibility tree (`Accessibility.getFullAXTree`) as
 //! compact indented lines, `- role "name" [ref=eN]`. Only elements an agent can
-//! act on get a ref. Single frame for now: iframe contents are not walked.
+//! act on get a ref. Each frame has a tree of its own, which shows under the
+//! line of its frame element.
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,6 +40,9 @@ const TRANSPARENT: &[&str] = &[
     "LineBreak",
 ];
 
+/// Roles of an element that shows another document.
+const FRAMES: &[&str] = &["Iframe", "IframePresentational"];
+
 /// Where the name a draggable element gets from its text is cut, as in
 /// WebKit's `page_dom.js`.
 const MAX_TEXT_NAME: usize = 256;
@@ -66,11 +70,12 @@ pub fn draggable_in_ax(node: &Value) -> bool {
     })
 }
 
-/// Restores omitted draggables using the main frame's flat DOM preorder.
+/// Restores omitted draggables using the flat DOM preorder of `document`, an
+/// entry of a `DOMSnapshot.captureSnapshot` reply's `documents`.
 /// The AX tree promotes their children, so move the children back under the
 /// restored node while keeping existing AX siblings in their original order.
-pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>, dom: &Value) {
-    let document = &dom["documents"][0]["nodes"];
+pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>, document: &Value) {
+    let document = &document["nodes"];
     let (Some(backends), Some(parents)) = (
         document["backendNodeId"].as_array(),
         document["parentIndex"].as_array(),
@@ -143,20 +148,70 @@ pub fn restore_draggables(nodes: &mut Vec<Value>, missing: &HashMap<i64, Value>,
     }
 }
 
-/// Renders `nodes` (the `nodes` array of `getFullAXTree`), calling `assign`
-/// with the backend DOM node id of every actionable element to get its ref.
-/// An element in `draggable`, by backend DOM node id, is actionable whatever
-/// its role, and named by its text if by nothing else. With `root`, from the
-/// node of that DOM element down instead of the document. `None` when no node
-/// of the tree belongs to the element, or the tree is empty.
-/// For a backend id in `passwords`, suppress the AX value and its text subtree.
-pub fn render_from(
-    nodes: &[Value],
-    root: Option<i64>,
-    draggable: &HashSet<i64>,
-    passwords: &HashSet<i64>,
-    mut assign: impl FnMut(i64) -> String,
+/// One document of a page: its own, or that of a frame.
+#[derive(Default)]
+pub struct Document {
+    /// The `nodes` array of `getFullAXTree`.
+    pub nodes: Vec<Value>,
+    /// Draggable elements, by backend DOM node id: each is actionable
+    /// whatever its role, and named by its text if by nothing else.
+    pub draggable: HashSet<i64>,
+    /// Password fields, whose AX value and text subtree do not show.
+    pub passwords: HashSet<i64>,
+    /// `scheme://host:port`, or `null` for one with no origin of its own.
+    pub origin: String,
+    /// Its frame elements, each with the index of the document it shows;
+    /// `None` for one that was not read.
+    pub frames: HashMap<i64, Option<usize>>,
+}
+
+/// The frame elements in a `getFullAXTree` reply's `nodes`, by backend DOM
+/// node id. A hidden frame has no node.
+pub fn frame_elements(nodes: &[Value]) -> impl Iterator<Item = i64> {
+    let framed =
+        |n: &&Value| n["ignored"] != true && FRAMES.contains(&str_at(n, &["role", "value"]));
+    (nodes.iter().filter(framed)).filter_map(|n| n["backendDOMNodeId"].as_i64())
+}
+
+/// A document's nodes by their AX id, and the id of its root.
+type Tree<'a> = (HashMap<&'a str, Node<'a>>, Option<&'a str>);
+
+/// Renders the page's document, the first of `documents`, and its frames
+/// inside it, calling `assign` with the document and backend DOM node id of
+/// every actionable element to get its ref. With `root`, from the node of
+/// that element down instead. `None` when no node of the tree belongs to the
+/// element, or the tree is empty.
+pub fn render(
+    documents: &[Document],
+    root: Option<(usize, i64)>,
+    mut assign: impl FnMut(usize, i64) -> String,
 ) -> Option<String> {
+    let trees: Vec<_> = documents.iter().map(tree).collect();
+    let (document, start) = match root {
+        None => (0, trees.first()?.1?),
+        // The first in tree order, should two nodes share the element.
+        Some((document, backend)) => {
+            let nodes = &documents.get(document)?.nodes;
+            let start = nodes.iter().find_map(|n| {
+                let id = n.get("nodeId")?.as_str()?;
+                (trees[document].0.get(id)?.backend == Some(backend)).then_some(id)
+            })?;
+            (document, start)
+        }
+    };
+    let page = Page { documents, trees };
+    let mut out = String::new();
+    walk(&page, document, start, 0, "", &mut assign, &mut out);
+    Some(out)
+}
+
+fn tree(document: &Document) -> Tree<'_> {
+    let Document {
+        nodes,
+        draggable,
+        passwords,
+        ..
+    } = document;
     let mut by_id: HashMap<&str, Node> = HashMap::new();
     let mut first = None;
     for n in nodes {
@@ -214,30 +269,20 @@ pub fn render_from(
             },
         );
     }
-    let start = match root {
-        None => first?,
-        // The first in tree order, should two nodes share the element.
-        Some(backend) => nodes.iter().find_map(|n| {
-            let id = n.get("nodeId")?.as_str()?;
-            (by_id.get(id)?.backend == Some(backend)).then_some(id)
-        })?,
-    };
-    let mut out = String::new();
-    walk(&by_id, start, 0, "", &mut assign, &mut out);
-    Some(out)
+    (by_id, first)
 }
 
-/// Chromium can include an embedded textbox's value in another node's name.
-/// Check the full AX tree before picking the scope and quoting its text.
-pub fn redact_copied_password_values(nodes: &mut [Value], passwords: &HashSet<i64>) {
-    if passwords.is_empty() {
-        return;
-    }
+/// Chromium can include an embedded textbox's value in another node's name,
+/// and a page can show what was typed into one of its frames. Check every
+/// full AX tree before picking the scope and quoting its text.
+pub fn redact_copied_password_values(documents: &mut [Document]) {
     let mut hidden_values = HashSet::new();
-    for node in nodes.iter().filter(|n| {
-        n["backendDOMNodeId"]
-            .as_i64()
-            .is_some_and(|id| passwords.contains(&id))
+    for node in documents.iter().flat_map(|d| {
+        d.nodes.iter().filter(|n| {
+            n["backendDOMNodeId"]
+                .as_i64()
+                .is_some_and(|id| d.passwords.contains(&id))
+        })
     }) {
         let value = str_at(node, &["value", "value"]);
         if value.is_empty() {
@@ -253,7 +298,7 @@ pub fn redact_copied_password_values(nodes: &mut [Value], passwords: &HashSet<i6
     if hidden_values.is_empty() {
         return;
     }
-    for node in nodes {
+    for node in documents.iter_mut().flat_map(|d| &mut d.nodes) {
         for field in ["/name/value", "/value/value"] {
             if let Some(value) = node.pointer_mut(field)
                 && let Some(redacted) = value.as_str().and_then(|s| redact(s, &hidden_values))
@@ -316,19 +361,26 @@ fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
     }
 }
 
+struct Page<'a> {
+    documents: &'a [Document],
+    trees: Vec<Tree<'a>>,
+}
+
 fn walk(
-    nodes: &HashMap<&str, Node>,
+    page: &Page,
+    document: usize,
     id: &str,
     depth: usize,
     parent_name: &str,
-    assign: &mut impl FnMut(i64) -> String,
+    assign: &mut impl FnMut(usize, i64) -> String,
     out: &mut String,
 ) {
+    let nodes = &page.trees[document].0;
     let Some(node) = nodes.get(id) else { return };
     let lifted = node.ignored || TRANSPARENT.contains(&node.role);
     if lifted && !node.draggable {
         for c in &node.children {
-            walk(nodes, c, depth, parent_name, assign, out);
+            walk(page, document, c, depth, parent_name, assign, out);
         }
         return;
     }
@@ -360,13 +412,21 @@ fn walk(
             _ => {}
         }
     }
+    let frame = (node.backend).and_then(|b| page.documents[document].frames.get(&b).copied());
+    match frame {
+        Some(Some(shown)) => {
+            attrs.push_str(&format!(" [frame={}]", page.documents[shown].origin));
+        }
+        Some(None) => attrs.push_str(" [frame unread]"),
+        None => {}
+    }
     if node.draggable {
         attrs.push_str(" [draggable]");
     }
     if (INTERACTIVE.contains(&role) || node.draggable)
         && let Some(backend) = node.backend
     {
-        attrs.push_str(&format!(" [ref={}]", assign(backend)));
+        attrs.push_str(&format!(" [ref={}]", assign(document, backend)));
     }
     if let Some(v) = node.value.as_deref().filter(|v| !v.is_empty()) {
         attrs.push_str(&format!(": {}", quote(v)));
@@ -382,7 +442,17 @@ fn walk(
     };
     line(out, depth, role, name, &attrs);
     for c in &node.children {
-        walk(nodes, c, depth + 1, name, assign, out);
+        walk(page, document, c, depth + 1, name, assign, out);
+    }
+    if let Some(Some(shown)) = frame
+        && let Some(root) = page.trees[shown].1
+    {
+        let start = out.len();
+        walk(page, shown, root, depth + 1, "", assign, out);
+        // A blank frame says nothing.
+        if out[start..].trim() == "- document" {
+            out.truncate(start);
+        }
     }
 }
 
@@ -419,6 +489,76 @@ mod tests {
 
     fn render(nodes: &[Value], assign: impl FnMut(i64) -> String) -> String {
         render_from(nodes, None, &HashSet::new(), &HashSet::new(), assign).unwrap()
+    }
+
+    /// A page without frames.
+    fn render_from(
+        nodes: &[Value],
+        root: Option<i64>,
+        draggable: &HashSet<i64>,
+        passwords: &HashSet<i64>,
+        mut assign: impl FnMut(i64) -> String,
+    ) -> Option<String> {
+        let page = Document {
+            nodes: nodes.to_vec(),
+            draggable: draggable.clone(),
+            passwords: passwords.clone(),
+            ..Document::default()
+        };
+        super::render(&[page], root.map(|b| (0, b)), |_, b| assign(b))
+    }
+
+    #[test]
+    fn a_frames_document_shows_under_its_element() {
+        let framed = |name: &str, button: i64, frames: &[(i64, Option<usize>)]| Document {
+            nodes: vec![
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":name},"childIds":["2","3","4"]}),
+                json!({"nodeId":"2","role":{"value":"button"},"name":{"value":"Send"},"backendDOMNodeId":button}),
+                json!({"nodeId":"3","role":{"value":"Iframe"},"name":{"value":"Pay"},"backendDOMNodeId":3}),
+                json!({"nodeId":"4","role":{"value":"Iframe"},"name":{"value":"Ad"},"backendDOMNodeId":4}),
+            ],
+            origin: format!("https://{name}.test"),
+            frames: frames.iter().copied().collect(),
+            ..Document::default()
+        };
+        let blank = Document {
+            nodes: vec![json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":""}})],
+            origin: "null".into(),
+            ..Document::default()
+        };
+        // Both documents number their nodes on their own.
+        let mut documents = [
+            framed("shop", 2, &[(3, Some(1)), (4, Some(2))]),
+            framed("bank", 2, &[(3, None)]),
+            blank,
+        ];
+        assert_eq!(
+            frame_elements(&documents[0].nodes).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        let assign = |document: usize, node: i64| format!("e{document}{node}");
+        assert_eq!(
+            super::render(&documents, None, assign).unwrap(),
+            "- document \"shop\"\n  - button \"Send\" [ref=e02]\n  \
+             - Iframe \"Pay\" [frame=https://bank.test]\n    - document \"bank\"\n      \
+             - button \"Send\" [ref=e12]\n      - Iframe \"Pay\" [frame unread]\n      \
+             - Iframe \"Ad\"\n  - Iframe \"Ad\" [frame=null]\n"
+        );
+        assert_eq!(
+            super::render(&documents, Some((1, 2)), assign).unwrap(),
+            "- button \"Send\" [ref=e12]\n"
+        );
+
+        // The page shows what was typed into its frame.
+        documents[1].nodes[1]["value"] = json!({"value": "hunter22"});
+        documents[1].passwords.insert(2);
+        documents[0].nodes[1]["name"]["value"] = json!("Send hunter22");
+        redact_copied_password_values(&mut documents);
+        let text = super::render(&documents, None, assign).unwrap();
+        assert!(
+            text.contains("\"Send [secret]\"") && !text.contains("hunter22"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -465,15 +605,16 @@ mod tests {
 
     #[test]
     fn redacts_a_normalized_password_in_a_scoped_accessible_name() {
-        let mut nodes = [
-            json!({"nodeId":"1","role":{"value":"button"},"name":{"value":"Code élan \"demo\""},"backendDOMNodeId":1}),
-            json!({"nodeId":"2","role":{"value":"textbox"},"value":{"value":"élan  \"demo\""},"backendDOMNodeId":2}),
-        ];
-        let passwords = HashSet::from([2]);
-        redact_copied_password_values(&mut nodes, &passwords);
-        let hidden = render_from(&nodes, Some(1), &HashSet::new(), &passwords, |b| {
-            format!("e{b}")
-        });
+        let mut page = [Document {
+            nodes: vec![
+                json!({"nodeId":"1","role":{"value":"button"},"name":{"value":"Code élan \"demo\""},"backendDOMNodeId":1}),
+                json!({"nodeId":"2","role":{"value":"textbox"},"value":{"value":"élan  \"demo\""},"backendDOMNodeId":2}),
+            ],
+            passwords: HashSet::from([2]),
+            ..Document::default()
+        }];
+        redact_copied_password_values(&mut page);
+        let hidden = super::render(&page, Some((0, 1)), |_, b| format!("e{b}"));
         assert_eq!(
             hidden.as_deref(),
             Some("- button \"Code [secret]\" [ref=e1]\n")
