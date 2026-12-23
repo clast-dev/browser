@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo, str_field};
+use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// How long a person's address bar waits to hear that a load failed.
@@ -13,10 +13,50 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// longer would hold back their next input.
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 const LOAD_STOPPED: &str = "load stopped";
+const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
 /// The error of a load that [`Shared::stop_tab`] ended.
 pub(super) fn stopped(e: &EngineError) -> bool {
     matches!(e, EngineError::NavigationFailed(m) if m == LOAD_STOPPED)
+}
+
+/// The error of a load that [`Dropped`] ended.
+pub(super) fn crashed(e: &EngineError) -> bool {
+    matches!(e, EngineError::NavigationFailed(m) if m == LOAD_CRASHED)
+}
+
+/// Tells from a tab's events that a renderer crash dropped a load.
+///
+/// Chromium can hand a page to a renderer that is dying: it reports success,
+/// then drops the load, and no page or `load` event ever comes (#641). The
+/// frame stops loading, then the crash is reported. A load of another site
+/// goes on in its own renderer: it has not stopped when the old one's crash
+/// is reported.
+#[derive(Default)]
+struct Dropped {
+    /// Whether the frame stopped loading; `None` until the load starts.
+    stopped: Option<bool>,
+}
+
+impl Dropped {
+    /// Whether `method` ends the load of the main frame `main`. `loader` is
+    /// the load's own, if known: events of an earlier load say nothing.
+    fn on(&mut self, method: &str, p: &Value, main: &str, loader: Option<&str>) -> bool {
+        let in_main = p["frameId"] == main;
+        match method {
+            "Page.frameStartedNavigating" if in_main => {
+                if self.stopped.is_some() || loader.is_none_or(|l| p["loaderId"] == l) {
+                    self.stopped = Some(false);
+                }
+            }
+            "Page.frameStoppedLoading" if in_main && self.stopped.is_some() => {
+                self.stopped = Some(true);
+            }
+            "Inspector.targetCrashed" => return self.stopped == Some(true),
+            _ => {}
+        }
+        false
+    }
 }
 
 pub(super) struct History {
@@ -96,7 +136,6 @@ enum Navigation<'a> {
     Url(&'a str),
     History {
         entry: i64,
-        frame: String,
         /// Set for an entry with the same top-level URL: the step may move
         /// only an iframe, so the history index tells when it is done.
         same_url_index: Option<usize>,
@@ -157,11 +196,9 @@ impl Shared {
     pub(super) async fn traverse(&self, tab: &Tab, offset: isize) -> Result<()> {
         let wait = tab.loading.begin();
         let (entry, index, same_url) = self.history(tab).await?.entry(offset)?;
-        let frame = str_field(&self.main_frame(tab).await?, "id")?;
         let same_url_index = same_url.then_some(index);
         let navigation = Navigation::History {
             entry,
-            frame,
             same_url_index,
         };
         clast_browser_engine::may_start()?;
@@ -277,19 +314,17 @@ impl Shared {
     async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
         let mut events = self.cdp.subscribe();
         let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
-        let (method, params, frame, same_url_index) = match &navigation {
-            Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None, None),
+        let (method, params, same_url_index) = match &navigation {
+            Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None),
             Navigation::History {
                 entry,
-                frame,
                 same_url_index,
             } => (
                 "Page.navigateToHistoryEntry",
                 json!({ "entryId": entry }),
-                Some(frame.as_str()),
                 *same_url_index,
             ),
-            Navigation::Reload => ("Page.reload", json!({}), None, None),
+            Navigation::Reload => ("Page.reload", json!({}), None),
         };
         let timeout = || {
             let load = match navigation {
@@ -298,6 +333,9 @@ impl Shared {
             };
             EngineError::Timeout(load)
         };
+        // The main frame's id is the target's, also once its renderer died
+        // and nothing could answer for the page.
+        let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
         let run = async {
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
@@ -310,12 +348,6 @@ impl Shared {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            let mut frame = frame.map(str::to_owned).or_else(|| {
-                reply
-                    .get("frameId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
             // An iframe's history step commits nothing in the main frame,
             // and an out-of-process iframe sends this session no event at
             // all: the history index is the only sign it is done. A
@@ -326,6 +358,7 @@ impl Shared {
             let start = tokio::time::Instant::now() + HISTORY_POLL;
             let mut poll = tokio::time::interval_at(start, HISTORY_POLL);
             let (mut main_loading, mut index_reached) = (false, false);
+            let (asked, mut dropped) = (loader.clone(), Dropped::default());
             loop {
                 let index_only = loader.is_none() && !main_loading;
                 if index_only && index_reached && events.is_empty() {
@@ -340,12 +373,20 @@ impl Shared {
                 };
                 let event = match received {
                     Ok(event) if event.session.as_deref() == Some(&tab.session) => event,
-                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Ok(_) => continue,
+                    // The lost events can include the start of another load.
+                    Err(RecvError::Lagged(_)) => {
+                        dropped = Dropped::default();
+                        continue;
+                    }
                     Err(RecvError::Closed) => {
                         return Err(EngineError::Crashed("browser exited".into()));
                     }
                 };
                 let p = &event.params;
+                if dropped.on(&event.method, p, &tab.target, asked.as_deref()) {
+                    return Err(EngineError::NavigationFailed(LOAD_CRASHED.into()));
+                }
                 match event.method.as_str() {
                     // It commits no error page, so nothing else ends a reload
                     // or a step. The reply names a URL's own failure above.
@@ -355,12 +396,7 @@ impl Shared {
                     {
                         return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
                     }
-                    "Page.frameStartedLoading"
-                        if frame.is_some()
-                            && p.get("frameId").and_then(Value::as_str) == frame.as_deref() =>
-                    {
-                        main_loading = true;
-                    }
+                    "Page.frameStartedLoading" if in_main(p) => main_loading = true,
                     "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
                         // Cached documents already loaded. A client-side
                         // redirect before load can commit a different loader.
@@ -368,10 +404,6 @@ impl Shared {
                         {
                             return Ok(());
                         }
-                        frame = p
-                            .pointer("/frame/id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
                         loader = p
                             .pointer("/frame/loaderId")
                             .and_then(Value::as_str)
@@ -382,8 +414,7 @@ impl Shared {
                     "Page.navigatedWithinDocument"
                         if !matches!(navigation, Navigation::Reload)
                             && loader.is_none()
-                            && frame.is_some()
-                            && p.get("frameId").and_then(Value::as_str) == frame.as_deref() =>
+                            && in_main(p) =>
                     {
                         return Ok(());
                     }
@@ -391,7 +422,7 @@ impl Shared {
                         if p.get("name").and_then(Value::as_str) == Some("load")
                             && loader.is_some()
                             && p.get("loaderId").and_then(Value::as_str) == loader.as_deref()
-                            && p.get("frameId").and_then(Value::as_str) == frame.as_deref() =>
+                            && in_main(p) =>
                     {
                         return Ok(());
                     }
@@ -427,5 +458,46 @@ impl Shared {
                 result
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether these events, in order, end a load of loader `L2` (`None`: a
+    /// load whose loader is not known).
+    fn dropped(loader: Option<&str>, events: &[(&str, &str)]) -> bool {
+        let mut dropped = Dropped::default();
+        events.iter().any(|(event, of)| {
+            let (method, params) = match *event {
+                "start" => (
+                    "Page.frameStartedNavigating",
+                    json!({ "frameId": "T", "loaderId": of }),
+                ),
+                "stop" => ("Page.frameStoppedLoading", json!({ "frameId": of })),
+                _ => ("Inspector.targetCrashed", json!({})),
+            };
+            dropped.on(method, &params, "T", loader)
+        })
+    }
+
+    #[test]
+    fn a_crash_ends_only_a_load_that_stopped() {
+        let (start, stop, crash) = (("start", "L2"), ("stop", "T"), ("crash", ""));
+        for loader in [Some("L2"), None] {
+            assert!(dropped(loader, &[start, stop, crash]));
+            // Another site: the page before crashes, the load goes on.
+            assert!(!dropped(loader, &[start, crash]));
+            // A crash reported before the load started.
+            assert!(!dropped(loader, &[stop, crash, start]));
+            // An iframe stopped.
+            assert!(!dropped(loader, &[start, ("stop", "F"), crash]));
+            // The page went on to another one, which is still on its way.
+            assert!(!dropped(loader, &[start, stop, ("start", "L3"), crash]));
+        }
+        // An earlier load's own end, seen only now.
+        let earlier = [("start", "L1"), stop, crash, start];
+        assert!(!dropped(Some("L2"), &earlier));
     }
 }

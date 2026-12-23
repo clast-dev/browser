@@ -128,6 +128,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a screencast waits to start while a navigation swaps the page's
 /// renderer. A stalled machine takes seconds for that swap (#608).
 const SCREENCAST_WAIT: Duration = Duration::from_secs(5);
+/// How long the stop of a recording waits for its first picture.
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// How long `stats` waits for one tab's heap; past it the heap is unknown.
 const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1022,7 +1024,7 @@ struct Tab {
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
     /// The running recording, if any; unloading would end it.
-    recording: Mutex<Option<Recorder>>,
+    recording: Arc<Mutex<Option<Recorder>>>,
     /// A frame stream ([`Context::frames`]) runs; it and a recording share
     /// the tab's one screencast.
     streaming: AtomicBool,
@@ -1139,6 +1141,9 @@ impl Drop for ClearOnDrop<'_> {
 struct Recorder {
     stop: tokio::sync::oneshot::Sender<()>,
     done: tokio::task::JoinHandle<Result<Recording>>,
+    restarts: Restarts,
+    /// Notified once a picture is in the file.
+    pictured: Arc<tokio::sync::Notify>,
 }
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
@@ -1196,7 +1201,7 @@ impl Drop for Tab {
     fn drop(&mut self) {
         self.watcher.abort();
         // A closed tab's recording is discarded with its unfinished file.
-        if let Some(r) = self.recording.get_mut().take() {
+        if let Some(r) = self.recording.try_lock().ok().and_then(|mut r| r.take()) {
             r.done.abort();
         }
         if let Some(p) = self
@@ -1529,7 +1534,8 @@ impl Shared {
                 // have committed, fail: the tab stays unloaded for a retry.
                 // A stopped restore fails even after its commit, as the
                 // stop promises.
-                if navigation::stopped(&e) {
+                // Nor is there a page when its renderer died.
+                if navigation::stopped(&e) || navigation::crashed(&e) {
                     return Err(e);
                 }
                 // A dialog while it loads is a restore that worked, as for
@@ -2056,14 +2062,32 @@ impl Shared {
     }
 
     async fn start_screencast(&self, tab: &Tab, max_side: u32) -> Result<()> {
-        let params = json!({
-            "format": "jpeg",
-            "quality": RECORDING_QUALITY,
-            "maxWidth": max_side,
-            "maxHeight": max_side,
-        });
-        let start = || self.call(tab, "Page.startScreencast", params.clone());
+        let start = || self.call(tab, "Page.startScreencast", screencast(max_side));
         past_swap(SCREENCAST_WAIT, start).await.map(drop)
+    }
+
+    /// Ends `recorder`, taken from the tab's `slot`. The slot is held until
+    /// Chromium has stopped: the stop must not reach a screencast that
+    /// starts next.
+    async fn stop_recording(
+        &self,
+        tab: &Tab,
+        recorder: Recorder,
+        slot: tokio::sync::OwnedMutexGuard<Option<Recorder>>,
+    ) -> Result<Recording> {
+        // A page that just loaded again after a crash can still owe the
+        // recording its only picture.
+        let _ = tokio::time::timeout(FIRST_FRAME_WAIT, recorder.pictured.notified()).await;
+        recorder.restarts.end().await;
+        // Stopped first, so a frame still on its way reaches the route
+        // (and the movie) instead of the broadcast every tab reads.
+        let _ = self.call_any(tab, "Page.stopScreencast", json!({})).await;
+        drop(slot);
+        let _ = recorder.stop.send(());
+        recorder
+            .done
+            .await
+            .map_err(|e| EngineError::Engine(format!("recording: {e}")))?
     }
 
     /// A call on the element behind ref `r`, in the session it is in; CDP
@@ -2190,7 +2214,7 @@ impl Shared {
             frozen: Mutex::default(),
             trace_call: Default::default(),
             tracing: Default::default(),
-            recording: Mutex::default(),
+            recording: Default::default(),
             streaming: AtomicBool::default(),
             composing: AtomicBool::default(),
             picking: Default::default(),
@@ -6366,6 +6390,7 @@ impl Context for ChromiumContext {
             .map_err(|e| EngineError::Engine(format!("recording file {}: {e}", out.display())))?;
         // Routed before the screencast starts, so the first frame is kept.
         let frames = self.cdp.route(&tab.session, "Page.screencastFrame");
+        let revived = self.cdp.route(&tab.session, REVIVED);
         let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
         self.start_screencast(&tab, RECORDING_MAX_SIDE).await?;
         // Taken here, not when the task first runs: a busy runtime can poll
@@ -6374,15 +6399,22 @@ impl Context for ChromiumContext {
         let started = Instant::now();
         stop.disarm();
         let (stop, stopped) = tokio::sync::oneshot::channel();
+        let pictured = Arc::<tokio::sync::Notify>::default();
         let done = tokio::spawn(record(
             self.cdp.clone(),
             tab.session.clone(),
-            frames,
+            (frames, pictured.clone()),
             movie,
             (out.to_owned(), started),
             stopped,
         ));
-        *slot = Some(Recorder { stop, done });
+        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+        *slot = Some(Recorder {
+            stop,
+            done,
+            restarts: Restarts::new(cdp, session, RECORDING_MAX_SIDE, revived),
+            pictured,
+        });
         Ok(())
     }
 
@@ -6409,17 +6441,20 @@ impl Context for ChromiumContext {
         let stop = Undo::new(&self.cdp, &tab, "Page.stopScreencast", json!({}));
         // Routed before the screencast starts, so the first frame is kept.
         let routed = self.cdp.route(&tab.session, "Page.screencastFrame");
+        let revived = self.cdp.route(&tab.session, REVIVED);
         self.start_screencast(&tab, STREAM_MAX_SIDE).await?;
         drop(recording);
         stop.disarm();
         // The task clears the mark when the stream ends.
         std::mem::forget(streaming);
+        let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+        let restarts = Restarts::new(cdp, session, STREAM_MAX_SIDE, revived);
         let (sender, frames) = tokio::sync::watch::channel(None);
         tokio::spawn(stream_frames(
             self.cdp.clone(),
             Arc::downgrade(&tab.0),
             tab.session.clone(),
-            routed,
+            (routed, restarts),
             sender,
             tab.restyled.clone(),
         ));
@@ -6445,19 +6480,14 @@ impl Context for ChromiumContext {
     }
 
     async fn record_stop(&self, tab: &TabId) -> Result<Recording> {
-        let tab = self.tab(tab).await?;
-        let recorder = tab
-            .recording
-            .lock()
-            .await
+        let (this, tab) = (self.0.clone(), self.tab(tab).await?);
+        let mut slot = tab.recording.clone().lock_owned().await;
+        let recorder = slot
             .take()
             .ok_or_else(|| EngineError::Engine("this tab is not recording".into()))?;
-        // Stopped first, so a frame still on its way reaches the route
-        // (and the movie) instead of the broadcast every tab reads.
-        let _ = self.call_any(&tab, "Page.stopScreencast", json!({})).await;
-        let _ = recorder.stop.send(());
-        recorder
-            .done
+        // Its own task: a dropped call still stops the screencast, or the
+        // tab could start no other.
+        tokio::spawn(async move { this.stop_recording(&tab, recorder, slot).await })
             .await
             .map_err(|e| EngineError::Engine(format!("recording: {e}")))?
     }
@@ -6478,6 +6508,54 @@ async fn unless_left<T>(left: impl Fn() -> bool, capture: impl Future<Output = T
     }
 }
 
+/// What `Page.startScreencast` takes for frames of up to `max_side`.
+fn screencast(max_side: u32) -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": RECORDING_QUALITY,
+        "maxWidth": max_side,
+        "maxHeight": max_side,
+    })
+}
+
+/// The event that a crashed page has a renderer again.
+const REVIVED: &str = "Inspector.targetReloadedAfterCrash";
+
+/// Starts a session's screencast again each time its page is [`REVIVED`],
+/// until dropped. One that started while the page had no renderer can miss
+/// the picture the new one paints, and a page that stands still paints no
+/// other (#641).
+struct Restarts(tokio::task::JoinHandle<()>);
+
+impl Restarts {
+    fn new(cdp: Arc<Cdp>, session: String, max_side: u32, mut revived: Routed) -> Self {
+        Self(tokio::spawn(async move {
+            let call = async |method, params| {
+                let sent = cdp.call(Some(&session), method, params);
+                sent.await.map_err(engine)
+            };
+            while revived.rx.recv().await.is_some() {
+                // Chromium refuses to start one that still runs.
+                let _ = call("Page.stopScreencast", json!({})).await;
+                let start = || call("Page.startScreencast", screencast(max_side));
+                let _ = past_swap(SCREENCAST_WAIT, start).await;
+            }
+        }))
+    }
+
+    /// Returns once no restart can follow the caller's own stop.
+    async fn end(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for Restarts {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Hands screencast frames to `sender`, the newest replacing any unread,
 /// until the receiver is dropped or the tab is gone; then stops the
 /// screencast. Each frame is acknowledged once taken: Chromium sends the
@@ -6486,7 +6564,7 @@ async fn stream_frames(
     cdp: Arc<Cdp>,
     tab: Weak<Tab>,
     session: String,
-    mut routed: Routed,
+    (mut routed, restarts): (Routed, Restarts),
     sender: tokio::sync::watch::Sender<Option<StreamFrame>>,
     restyled: Arc<tokio::sync::Notify>,
 ) {
@@ -6728,6 +6806,7 @@ async fn stream_frames(
         }
     }
     drop(routed);
+    restarts.end().await;
     if let Some(tab) = tab.upgrade() {
         let _ = cdp
             .call(Some(&session), "Page.stopScreencast", json!({}))
@@ -6759,12 +6838,7 @@ async fn count_changes(
     };
     // Routed before the screencast starts, so the first frame is kept.
     let mut routed = cdp.route(&session, "Page.screencastFrame");
-    let params = json!({
-        "format": "jpeg",
-        "quality": RECORDING_QUALITY,
-        "maxWidth": STREAM_MAX_SIDE,
-        "maxHeight": STREAM_MAX_SIDE,
-    });
+    let params = screencast(STREAM_MAX_SIDE);
     let started = cdp.call(Some(&session), "Page.startScreencast", params);
     if started.await.is_ok() {
         let mut last = None;
@@ -6853,7 +6927,7 @@ fn decode_frame(frame: &Value) -> Option<Vec<u8>> {
 async fn record(
     cdp: Arc<Cdp>,
     session: String,
-    mut frames: Routed,
+    (mut frames, pictured): (Routed, Arc<tokio::sync::Notify>),
     mut movie: movie::Movie,
     (file, start): (std::path::PathBuf, Instant),
     mut stop: tokio::sync::oneshot::Receiver<()>,
@@ -6883,6 +6957,7 @@ async fn record(
             .decode(str_field(&frame, "data")?)
             .map_err(|e| EngineError::Engine(format!("screencast frame: {e}")))?;
         movie.push(&jpeg, at).map_err(failed)?;
+        pictured.notify_one();
     }
     let end = start.elapsed();
     let finished = tokio::task::spawn_blocking(move || movie.finish(end))
