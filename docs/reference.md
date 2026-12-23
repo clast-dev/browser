@@ -976,12 +976,14 @@ control ends the call and stops code that is running. It does not undo
 changes or cancel what the page still waits for: code after an unsettled
 `await`, timers and network requests can run later, also while a person
 controls the tab. Navigate to drop them. If such code then never ends, the
-tab stops answering until the next script call times out, which stops it. The tab can take another call after
+tab stops answering. The next script call frees it when it times out, or
+navigate or close the tab. The tab can take another call after
 cleanup.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out and the service closes the tab's
-page, along with any page that shares its process, such as a popup and its
-opener. The message says to navigate, which loads a page again.
+returns is one. The call then times out after a few more seconds, and the
+service unloads the page. Its state is lost and the next command loads it
+again. A page that shares its process, such as a popup or its opener, was
+stuck with it and crashes: navigate that tab to load a page again.
 
 The page's Content Security Policy and Trusted Types enforcement stay in
 effect, including for `eval` and `Function` calls made by the script or page callbacks.

@@ -1030,8 +1030,9 @@ struct Tab {
     pick_gate: Mutex<()>,
     /// What reads of the page's scripts found; they take turns ([`scripts`]).
     scripts: Mutex<scripts::Seen>,
-    /// Keeps the next evaluation behind cancellation of its predecessor.
-    page_script: Mutex<()>,
+    /// Keeps the next evaluation behind cancellation of its predecessor. Held
+    /// also while the tab unloads, which needs its last reference.
+    page_script: Arc<Mutex<()>>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -2177,7 +2178,7 @@ impl Shared {
             world: Mutex::default(),
             frame_worlds: std::sync::Mutex::default(),
             busy: Arc::default(),
-            page_script: Mutex::default(),
+            page_script: Arc::default(),
             loading: navigation::Loading::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),
@@ -5117,20 +5118,24 @@ impl Context for ChromiumContext {
         timeout: Duration,
     ) -> Result<(String, clast_browser_engine::PageScriptValue)> {
         clast_browser_engine::may_start()?;
+        let id = tab.0.clone();
         let tab = self.tab(tab).await?;
         let engine = self.0.clone();
         let source = source.to_owned();
         let check = clast_browser_engine::StartCheck::current();
         let (reply, result) = tokio::sync::oneshot::channel();
-        tokio::spawn(page_script::run(engine, tab, source, timeout, check, reply));
+        tokio::spawn(page_script::run(
+            engine, id, tab, source, timeout, check, reply,
+        ));
         result
             .await
             .map_err(|_| EngineError::Engine("page script did not finish".into()))?
     }
 
     async fn wait_page_script_idle(&self, tab: &TabId) -> Result<()> {
-        if let Some(tab) = self.live_tab(tab).await? {
-            drop(tab.page_script.lock().await);
+        let turn = self.live_tab(tab).await?.map(|tab| tab.page_script.clone());
+        if let Some(turn) = turn {
+            drop(turn.lock().await);
         }
         Ok(())
     }

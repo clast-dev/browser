@@ -170,16 +170,15 @@ async fn page_script_timeout_applies_to_the_run_and_rejects_bad_values_before_ev
     .await;
     assert_eq!(reply["err"]["code"], "timeout", "{reply}");
     // Chromium cannot stop this getter: it runs while the error is formatted.
-    // Only this tab's page goes, and it loads again.
+    // Only this tab's page is unloaded.
     let other = agent.open_tab(None).await.unwrap();
     let source = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
     let reply = raw_script_with(&service, &grant.token, &tab, source, Some(json!(100))).await;
     assert_eq!(reply["err"]["code"], "timeout", "{reply}");
     let message = reply["err"]["message"].as_str().unwrap();
-    assert!(message.contains("navigate to load it again"), "{reply}");
+    assert!(message.contains("loads it again"), "{reply}");
     let reply = raw_script_with(&service, &grant.token, &other, "6", None).await;
     assert_eq!(reply["ok"]["text"], "6", "{reply}");
-    agent.navigate(&tab, "about:blank").await.unwrap();
 
     // This outlasts the previous two-second default.
     let delayed = "new Promise(resolve => setTimeout(() => resolve(7), 2200))";
@@ -528,7 +527,7 @@ async fn a_takeover_waits_until_a_cancelled_page_script_is_cleaned_up() {
         .await
         .unwrap();
     let tab = host.open_tab(None).await.unwrap();
-    // Only a crash of the page ends this one, about two seconds after the
+    // Only unloading the page ends this one, about three seconds after the
     // client gives up.
     let source = "document.title = 'running'; await new Promise((r) => setTimeout(r, 300)); \
                   throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
@@ -549,7 +548,7 @@ async fn a_takeover_waits_until_a_cancelled_page_script_is_cleaned_up() {
     host.browser().take_over(&tab).await.unwrap();
     let url = format!("{base}/workflow.html");
     host.navigate(&tab, &url).await.unwrap();
-    // A crash that comes late would empty the page the person just loaded.
+    // An unload that comes late would take the page the person just loaded.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let snapshot = tokio::time::timeout(Duration::from_secs(5), host.snapshot(&tab))
         .await

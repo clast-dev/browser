@@ -435,16 +435,19 @@ async fn page_script_is_refused_while_another_document_loads() {
     assert!(matches!(title, PageScriptValue::Returned(title) if title == "slow"));
 }
 
-/// Runs a script that signals the server, then executes `busy`. Meanwhile the
-/// tab navigates to `path`, which answers once the script has ended.
+/// Runs `script`, whose `signal()` blocks the page until the server has seen
+/// it. The tab then navigates to `path`, which answers once the script ended.
 async fn navigate_during(
     context: &ChromiumContext,
     tab: &TabId,
     pages: &SlowPages,
     path: &str,
-    busy: &str,
+    script: &str,
 ) -> EngineError {
-    let source = format!("globalThis.kept = 6; await fetch('/busy'); {busy}");
+    let source = format!(
+        "globalThis.kept = 6; const signal = () => {{ const request = new XMLHttpRequest(); \
+         request.open('GET', '/busy', false); request.send(); }}; {script}"
+    );
     let script = async {
         let limit = Duration::from_secs(20);
         let ended = context.run_page_script(tab, &source, limit).await;
@@ -452,9 +455,11 @@ async fn navigate_during(
         ended.unwrap_err()
     };
     let load = async {
-        pages.busy.acquire().await.unwrap().forget();
-        // Time for the answer to reach the script.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(15), pages.busy.acquire())
+            .await
+            .expect("the script signals")
+            .unwrap()
+            .forget();
         let url = format!("{}{path}", pages.base);
         // A 204 answer ends no load.
         let _ = tokio::time::timeout(Duration::from_secs(5), context.navigate(tab, &url)).await;
@@ -469,9 +474,9 @@ async fn page_script_ended_by_a_slow_navigation_leaves_a_usable_tab() {
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
     // An empty answer keeps the document that ran the script.
     for (path, busy, kept) in [
-        ("empty", "await new Promise(() => {})", 6),
-        ("empty", "for (;;) {}", 6),
-        ("slow", "for (;;) {}", 0),
+        ("empty", "signal(); await new Promise(() => {})", 6),
+        ("empty", "signal(); for (;;) {}", 6),
+        ("slow", "signal(); for (;;) {}", 0),
     ] {
         let error = navigate_during(&context, &tab, &pages, path, busy).await;
         assert!(
@@ -486,15 +491,58 @@ async fn page_script_ended_by_a_slow_navigation_leaves_a_usable_tab() {
     }
 }
 
+const STUCK: &str = "throw Object.defineProperty(new Error(), 'name', \
+                     {get() { signal(); for (;;) {} }})";
+
 #[tokio::test]
-async fn a_page_that_cannot_be_stopped_during_a_load_is_closed_and_loads_again() {
+async fn a_page_that_cannot_be_stopped_during_a_load_loads_again() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
-    let busy = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
-    let error = navigate_during(&context, &tab, &pages, "empty", busy).await;
-    let error = error.to_string();
-    assert!(error.contains("navigate to load it again"), "{error}");
-    context.navigate(&tab, &pages.base).await.unwrap();
-    assert_number(&context, &tab, "7", 7).await;
+    let error = navigate_during(&context, &tab, &pages, "empty", STUCK).await;
+    assert!(error.to_string().contains("loads it again"), "{error}");
+    // The next command loads the page of the tab, without a navigation.
+    let title = run_when_shown(&context, &tab, "document.title").await;
+    assert!(matches!(title, PageScriptValue::Returned(title) if title == "first"));
+}
+
+#[tokio::test]
+async fn a_script_that_loops_as_another_document_shows_leaves_a_usable_tab() {
+    let pages = slow_pages().await;
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let getter = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    for busy in ["for (;;) {}", getter, "for (;;) {}", getter] {
+        // `/next` answers at once, so the loop races its commit.
+        let source =
+            format!("await new Promise((r) => setTimeout(r, 10)); location.href = '/next'; {busy}");
+        let _ = context.run_page_script(&tab, &source, limit).await;
+        let value =
+            tokio::time::timeout(Duration::from_secs(20), run_when_shown(&context, &tab, "7"))
+                .await
+                .unwrap_or_else(|_| panic!("the tab stays stuck after {busy}"));
+        assert!(matches!(value, PageScriptValue::Returned(value) if value == 7));
+    }
+}
+
+#[tokio::test]
+async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
+    let pages = slow_pages().await;
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    // The page's own task keeps the renderer from the script for a while.
+    let busy = "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end); \
+                document.title = 'page done'; }, 50); 1";
+    assert_number(&context, &tab, busy, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let late = "const end = Date.now() + 300; while (Date.now() < end); document.title = 'late'";
+    let error = context
+        .run_page_script(&tab, late, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Timeout(_)), "{error}");
+    context.wait_page_script_idle(&tab).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(context.tab_info(&tab).await.unwrap().title, "late");
 }

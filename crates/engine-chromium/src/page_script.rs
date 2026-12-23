@@ -1,13 +1,14 @@
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
+use tokio::time::Instant;
 
-use crate::{InUse, Shared, cdp, evidence::cut};
+use crate::{InUse, Shared, Slot, cdp, evidence::cut};
 
 const MAX_JSON_UNITS: usize = 16 << 10;
 const MAX_EXCEPTION_BYTES: usize = 2 << 10;
@@ -16,12 +17,13 @@ const TOO_LARGE: &str =
     "result or thrown value is too large; the limit is 16384 UTF-16 code units of JSON";
 const BAD_RESULT: &str = "result is not JSON-serializable";
 const PROBE_TIME: Duration = Duration::from_millis(100);
-const CLEANUP_TIME: Duration = Duration::from_secs(1);
-const CRASH_TIME: Duration = Duration::from_secs(5);
+const CLEANUP_TIME: Duration = Duration::from_secs(3);
+const DISCARD_TIME: Duration = Duration::from_secs(5);
 pub(super) const SOURCE_URL: &str = "clast-internal://run-page-script";
 
 pub(super) async fn run(
     engine: Arc<Shared>,
+    id: String,
     tab: InUse,
     source: String,
     timeout: Duration,
@@ -30,7 +32,7 @@ pub(super) async fn run(
 ) {
     let _turn = tokio::select! {
         () = reply.closed() => return,
-        turn = tab.page_script.lock() => turn,
+        turn = tab.page_script.clone().lock_owned() => turn,
     };
     if tab.revision.opening() {
         let _ = reply.send(Err(EngineError::Busy(
@@ -47,11 +49,20 @@ pub(super) async fn run(
             }
         }
     };
+    let page = OnceLock::new();
     let evaluate = async {
         let (url, _) = engine.target_info(&tab.target).await?;
+        let _ = page.set(url.clone());
         if tab.revision.get() != revision || tab.revision.opening() {
             return Err(navigated());
         }
+        // Behind a busy page the script would wait in the renderer, where a
+        // takeover cannot take it back.
+        engine
+            .cdp
+            .call_within(Some(&tab.session), "Runtime.evaluate", probe(), timeout)
+            .await
+            .map_err(call_error)?;
         check.run()?;
         let value = evaluate(&engine, &tab.session, &source, timeout).await?;
         Ok((url, value))
@@ -76,9 +87,22 @@ pub(super) async fn run(
             Some(done)
         }
     };
-    let crashed = free_renderer(&engine, &tab, revision).await;
+    let freed = free_renderer(&engine, &tab, revision).await;
+    let result = if freed {
+        result
+    } else {
+        let target = tab.target.clone();
+        // For a popup or opener, which shares the stuck process.
+        engine
+            .cdp
+            .send_and_forget(Some(&tab.session), "Page.crash", json!({}));
+        drop(tab);
+        let page = page.get().map_or("about:blank", String::as_str);
+        let unloaded = discard(&engine, &id, &target, page).await;
+        result.map(|_| Err(unstoppable(unloaded)))
+    };
     if let Some(result) = result {
-        let _ = reply.send(if crashed { Err(unstoppable()) } else { result });
+        let _ = reply.send(result);
     }
 }
 
@@ -314,75 +338,88 @@ fn call_error(error: cdp::CdpError) -> EngineError {
     }
 }
 
-/// Ends a script that keeps the page's renderer busy. True if only a crash of
-/// that renderer could: the tab then has no page until it loads one.
+/// Ends a script that keeps the page's renderer busy, and waits until nothing
+/// sent before is left to run. False if the page stays stuck.
 async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
-    // A page that commits another document or shows a dialog is not stuck.
-    let alive = || tab.revision.get() != revision || tab.revision.dialog().borrow().is_some();
-    let answers = async |method, params, within| {
-        cdp.call_within(session, method, params, within)
-            .await
-            .is_ok()
-    };
-    let probe = json!({
+    let deadline = Instant::now() + CLEANUP_TIME;
+    loop {
+        // A page that commits another document or shows a dialog is not stuck.
+        if tab.revision.get() != revision || tab.revision.dialog().borrow().is_some() {
+            return true;
+        }
+        // A pending promise alone leaves the renderer able to answer. While
+        // another document loads, Chromium holds this probe back.
+        let loading = tab.revision.opening();
+        if !loading
+            && cdp
+                .call_within(session, "Runtime.evaluate", probe(), PROBE_TIME)
+                .await
+                .is_ok()
+        {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        // Chromium passes this on also during a load, and answers once it
+        // has ended the code that runs. It never does while it formats a
+        // thrown error whose getter does not return.
+        let ended = cdp
+            .call_within(session, "Runtime.terminateExecution", json!({}), left)
+            .await;
+        if loading && ended.is_ok() {
+            return true;
+        }
+        // Refused while a document commits.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Unloads a tab whose page is stuck: its next use loads it again. Another
+/// call can hold the tab for a moment. `page` is the URL the script ran at.
+async fn discard(engine: &Arc<Shared>, id: &str, target: &str, page: &str) -> bool {
+    let deadline = Instant::now() + DISCARD_TIME;
+    loop {
+        if engine.unload(id, target, Duration::ZERO, false).await {
+            // Chromium names no URL while one document replaces another.
+            if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(id)
+                && parked.info.url.is_empty()
+            {
+                page.clone_into(&mut parked.info.url);
+            }
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn probe() -> Value {
+    json!({
         "expression": "0",
         "silent": true,
         "allowUnsafeEvalBlockedByCSP": false,
-    });
-    // A pending promise alone leaves the renderer able to answer. While
-    // another document loads, Chromium holds this probe back.
-    if alive() || !tab.revision.opening() && answers("Runtime.evaluate", probe, PROBE_TIME).await {
-        return false;
-    }
-    // Chromium passes this on also during a load, and answers once no code
-    // runs. It never does while it formats a thrown error whose getter does not
-    // return. A document that commits meanwhile fails the first try.
-    for _ in 0..2 {
-        if alive() || answers("Runtime.terminateExecution", json!({}), CLEANUP_TIME).await {
-            return false;
-        }
-    }
-    if alive() {
-        return false;
-    }
-    // A pending load holds the crash back too.
-    if tab.revision.opening() {
-        let _ = cdp
-            .call_within(session, "Page.stopLoading", json!({}), CLEANUP_TIME)
-            .await;
-    }
-    // The crash has no reply. Chromium drops a load that starts before it is
-    // over, so wait for its event.
-    let mut events = cdp.subscribe();
-    cdp.send_and_forget(session, "Page.crash", json!({}));
-    let crashed = async {
-        loop {
-            match events.recv().await {
-                Ok(event)
-                    if event.method == "Inspector.targetCrashed"
-                        && event.session.as_deref() == session =>
-                {
-                    break;
-                }
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => std::future::pending().await,
-            }
-        }
-    };
-    tokio::time::timeout(CRASH_TIME, crashed).await.is_ok()
+    })
 }
 
 fn timed_out() -> EngineError {
     EngineError::Timeout("page script".into())
 }
 
-fn unstoppable() -> EngineError {
+fn unstoppable(unloaded: bool) -> EngineError {
     EngineError::Timeout(
-        "page script; the page could not be stopped, so it and any page sharing its process, \
-         such as a popup, was closed; navigate to load it again"
-            .into(),
+        if unloaded {
+            "page script; the page could not be stopped and was unloaded, so its state is lost \
+             and the next command loads it again"
+        } else {
+            "page script; the page could not be stopped, close the tab"
+        }
+        .into(),
     )
 }
 
