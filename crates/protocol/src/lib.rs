@@ -20,6 +20,46 @@ pub mod v4;
 pub use capability::Capability;
 pub use site_brief::*;
 
+/// Updates the tab's media preferences. An omitted feature keeps its
+/// current override, and `default` restores the browser's preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFeatures {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color_scheme: Option<ColorScheme>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reduced_motion: Option<ReducedMotion>,
+}
+
+impl MediaFeatures {
+    pub fn is_empty(self) -> bool {
+        self.color_scheme.is_none() && self.reduced_motion.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorScheme {
+    Dark,
+    Light,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReducedMotion {
+    Reduce,
+    NoPreference,
+    Default,
+}
+
 /// A tab's size in CSS pixels and its device pixel ratio.
 ///
 /// The service accepts dimensions from 1 to 8192, scale greater than 0 and
@@ -1865,6 +1905,12 @@ pub enum Op {
         tab: String,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         viewport: Option<Viewport>,
+    },
+    /// Set or clear the tab's color scheme and reduced motion overrides.
+    EmulateMedia {
+        tab: String,
+        #[serde(flatten)]
+        features: MediaFeatures,
     },
     Back {
         tab: String,

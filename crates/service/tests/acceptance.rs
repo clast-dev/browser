@@ -1,4 +1,4 @@
-//! Acceptance for #619, #610, #615, #612, #614 and #906: the public SDK against a running
+//! Acceptance for #619, #610, #615, #612, #613, #614 and #906: the public SDK against a running
 //! `clast-browserd` with real Chromium and the pages in `browser/fixtures/`,
 //! served from the test. Assertions are what a client observes, plus the
 //! process and port checks the tickets ask for.
@@ -104,6 +104,218 @@ async fn invalid_viewport_values_are_bad_requests() {
     ] {
         let error = client.set_viewport(&tab, Some(viewport)).await.unwrap_err();
         assert_eq!(error.code(), Some(ErrorCode::BadRequest), "{viewport:?}");
+    }
+}
+
+#[tokio::test]
+async fn chromium_emulates_media_independently_per_tab() {
+    use clast_browser_sdk::{Capability, ColorScheme, MediaFeatures, ReducedMotion};
+
+    let service = Service::start().await;
+    let base = fixtures().await;
+    let page = format!("{base}/media-preferences.html");
+    let grant = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut ws = Client::connect_negotiated(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    assert!(
+        ws.workspace_capabilities()
+            .await
+            .unwrap()
+            .capabilities
+            .contains(&Capability::EmulateMedia)
+    );
+    let tab = ws.open_tab(None).await.unwrap();
+    let sibling = ws.open_tab(Some(&page)).await.unwrap();
+    let defaults = ws.snapshot(&sibling).await.unwrap().content.text;
+    let host_dark = defaults.contains("First script: dark");
+    let host_reduce = defaults.contains("/ reduce");
+    let host_color = if host_dark { "dark" } else { "light" };
+    let host_motion = if host_reduce {
+        "reduce"
+    } else {
+        "no-preference"
+    };
+    let other_color = if host_dark {
+        ColorScheme::Light
+    } else {
+        ColorScheme::Dark
+    };
+    let other_motion = if host_reduce {
+        ReducedMotion::NoPreference
+    } else {
+        ReducedMotion::Reduce
+    };
+    let other_motion_name = if host_reduce {
+        "no-preference"
+    } else {
+        "reduce"
+    };
+    let update = |color_scheme, reduced_motion| MediaFeatures {
+        color_scheme,
+        reduced_motion,
+    };
+
+    ws.emulate_media(
+        &tab,
+        update(Some(ColorScheme::Light), Some(ReducedMotion::NoPreference)),
+    )
+    .await
+    .unwrap();
+    ws.navigate(&tab, &page).await.unwrap();
+    let first = media_snapshot(&mut ws, &tab, "light", "no-preference", "none").await;
+    assert!(
+        first.contains("First script: light / no-preference"),
+        "{first}"
+    );
+
+    for (features, color, motion, events) in [
+        (
+            update(Some(ColorScheme::Dark), None),
+            "dark",
+            "no-preference",
+            "dark",
+        ),
+        (
+            update(None, Some(ReducedMotion::Reduce)),
+            "dark",
+            "reduce",
+            "dark, reduce",
+        ),
+        (
+            update(Some(ColorScheme::Light), None),
+            "light",
+            "reduce",
+            "dark, reduce, light",
+        ),
+        (
+            update(None, Some(ReducedMotion::NoPreference)),
+            "light",
+            "no-preference",
+            "dark, reduce, light, no-preference",
+        ),
+    ] {
+        ws.emulate_media(&tab, features).await.unwrap();
+        media_snapshot(&mut ws, &tab, color, motion, events).await;
+    }
+
+    ws.emulate_media(
+        &tab,
+        update(Some(ColorScheme::Dark), Some(ReducedMotion::Reduce)),
+    )
+    .await
+    .unwrap();
+    ws.reload(&tab).await.unwrap();
+    let reloaded = media_snapshot(&mut ws, &tab, "dark", "reduce", "none").await;
+    assert!(
+        reloaded.contains("First script: dark / reduce"),
+        "{reloaded}"
+    );
+    assert_eq!(ws.snapshot(&sibling).await.unwrap().content.text, defaults);
+
+    // Refuse the whole update if one field is invalid, even with a valid
+    // change for the other. The typed SDK cannot send that request.
+    use clast_browser_os::local::Stream;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut wire = BufReader::new(Stream::connect(&service.socket).await.unwrap());
+    for (request, kind) in [
+        (
+            json!({"type": "hello", "protocol": clast_browser_protocol::PROTOCOL_VERSION, "token": grant.token}),
+            "welcome",
+        ),
+        (
+            json!({"type": "request", "id": 1, "op": {
+                "op": "emulate_media", "tab": tab.0, "color_scheme": "light", "reduced_motion": "off"
+            }}),
+            "response",
+        ),
+    ] {
+        wire.get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        wire.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["type"], kind);
+        if kind == "response" {
+            assert_eq!(reply["result"]["err"]["code"], "bad_request");
+        }
+    }
+    let error = ws
+        .emulate_media(&tab, MediaFeatures::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::BadRequest));
+    media_snapshot(&mut ws, &tab, "dark", "reduce", "none").await;
+
+    ws.emulate_media(&tab, update(Some(other_color), Some(other_motion)))
+        .await
+        .unwrap();
+    ws.emulate_media(&tab, update(Some(ColorScheme::Default), None))
+        .await
+        .unwrap();
+    ws.reload(&tab).await.unwrap();
+    let cleared = media_snapshot(&mut ws, &tab, host_color, other_motion_name, "none").await;
+    assert!(
+        cleared.contains(&format!("First script: {host_color} / {other_motion_name}")),
+        "{cleared}"
+    );
+
+    ws.emulate_media(&tab, update(Some(other_color), None))
+        .await
+        .unwrap();
+    ws.emulate_media(
+        &tab,
+        update(Some(ColorScheme::Default), Some(ReducedMotion::Default)),
+    )
+    .await
+    .unwrap();
+    ws.reload(&tab).await.unwrap();
+    let reset = media_snapshot(&mut ws, &tab, host_color, host_motion, "none").await;
+    assert!(
+        reset.contains(&format!("First script: {host_color} / {host_motion}")),
+        "{reset}"
+    );
+    assert_eq!(ws.snapshot(&sibling).await.unwrap().content.text, defaults);
+}
+
+async fn media_snapshot(
+    ws: &mut Client,
+    tab: &Tab,
+    color: &str,
+    motion: &str,
+    events: &str,
+) -> String {
+    let current = format!("Current: {color} / {motion}");
+    let background = if color == "dark" {
+        "rgb(24, 24, 24)"
+    } else {
+        "rgb(245, 245, 245)"
+    };
+    let duration = if motion == "reduce" { "0s" } else { "0.25s" };
+    let css = format!("CSS: {background} / {duration}");
+    let events = format!("Events: {events}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = ws.snapshot(tab).await.unwrap().content.text;
+        if [&current, &css, &events]
+            .into_iter()
+            .all(|text| snapshot.contains(text))
+        {
+            return snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wanted {current}, {css}, {events}; got {snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use clast_browser_engine::{
     AnchorMatch, Area, Carried, Changes, Chord, ConsoleMessage, Context, Cookie, CookieCopy,
     CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages,
-    NetworkRequest, OverlayItem, OverlayPlacement, PageScripts, PageSnapshot, PointFrame, Pointer,
-    Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
+    InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, MediaFeatures,
+    Messages, NetworkRequest, OverlayItem, OverlayPlacement, PageScripts, PageSnapshot, PointFrame,
+    Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
     SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, Traffic,
     TrafficPoint, UploadFile, Usage, Viewport,
 };
@@ -63,6 +63,7 @@ impl<C: Context> Context for Ctx<C> {
         close_tab(tab: &TabId) -> ();
         navigate(tab: &TabId, url: &str) -> ();
         set_viewport(tab: &TabId, viewport: Option<Viewport>) -> ();
+        emulate_media(tab: &TabId, features: MediaFeatures) -> ();
         back(tab: &TabId) -> ();
         forward(tab: &TabId) -> ();
         reload(tab: &TabId) -> ();
