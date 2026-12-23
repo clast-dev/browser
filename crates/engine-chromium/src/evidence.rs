@@ -615,6 +615,8 @@ impl Log {
                 let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
                     return;
                 };
+                // Answered: its certificate does not end it any more.
+                e.refused = None;
                 let r = &mut e.request;
                 r.status = p
                     .pointer("/response/status")
@@ -1009,11 +1011,15 @@ mod tests {
         send(&mut log, "1", URL);
         send(&mut log, "2", URL);
         send(&mut log, "3", "https://localhost/b");
+        // On a connection that is open already: it is answered.
+        send(&mut log, "5", URL);
         let asked = log.waiting_for(URL);
         send(&mut log, "4", URL);
         log.record("Network.loadingFailed", &failed("1"));
         log.drop_certificate(&asked);
-        for id in ["2", "3", "4"] {
+        let answer = json!({"requestId": "5", "response": {"status": 200}});
+        log.record("Network.responseReceived", &answer);
+        for id in ["2", "3", "4", "5"] {
             log.record("Network.loadingFailed", &failed(id));
         }
         for (id, failure) in [
@@ -1022,6 +1028,7 @@ mod tests {
             ("2", DROPPED),
             ("3", ABORTED),
             ("4", ABORTED),
+            ("5", ABORTED),
         ] {
             let listed = log.requests.iter().find(|e| e.request.id == id).unwrap();
             assert_eq!(listed.request.failure.as_deref(), Some(failure), "{id}");
