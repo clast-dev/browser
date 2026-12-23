@@ -283,6 +283,11 @@ impl Shared {
                 }
             }
         }
+        // A frame that crashed alone is left out; without the page's own
+        // renderer the rest is gone as well.
+        if self.cdp.crashed(&tab.session) {
+            return Err(EngineError::PageCrashed);
+        }
         Ok((documents, frames))
     }
 

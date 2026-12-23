@@ -111,7 +111,7 @@ impl Calls {
 fn needs_renderer(method: &str) -> bool {
     let (domain, command) = method.split_once('.').unwrap_or((method, ""));
     match domain {
-        "Browser" | "IO" | "Storage" | "Target" => false,
+        "Browser" | "IO" | "Storage" | "Target" | "Tracing" => false,
         "Page" => !matches!(
             command,
             "getNavigationHistory"
@@ -130,7 +130,7 @@ fn needs_renderer(method: &str) -> bool {
             command,
             "clearDeviceMetricsOverride" | "setDeviceMetricsOverride"
         ),
-        _ => method != "Tracing.end",
+        _ => true,
     }
 }
 

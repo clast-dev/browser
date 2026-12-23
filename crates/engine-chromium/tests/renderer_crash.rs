@@ -2,6 +2,8 @@
 #![cfg(unix)]
 
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clast_browser_engine::{Area, Context, Engine, EngineError, TabId};
@@ -22,20 +24,29 @@ async fn launch() -> Chromium {
 }
 
 /// Serves a page that paints once, `/slow` only after 300 ms, and at `/shown`
-/// one that says whether it is visible.
+/// one that asks for `/visible` whenever it is shown.
 async fn serve() -> u16 {
+    serve_counting(Arc::default()).await
+}
+
+/// As [`serve`]; `visible` counts the requests for `/visible`.
+async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let visible = visible.clone();
             tokio::spawn(async move {
                 let mut head = [0; 4096];
                 let n = stream.read(&mut head).await.unwrap_or(0);
                 if head[..n].starts_with(b"GET /slow") {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
+                if head[..n].starts_with(b"GET /visible") {
+                    visible.fetch_add(1, Ordering::Relaxed);
+                }
                 let body = if head[..n].starts_with(b"GET /shown") {
-                    "<title>here</title><p id=p></p><script>(document.onvisibilitychange = () => p.textContent = document.visibilityState)()</script>"
+                    "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible'))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
                 };
@@ -200,6 +211,11 @@ async fn a_crashed_tab_and_its_popup_say_so_until_they_load_a_page() {
         .expect("a call on a crashed tab waits");
     }
     crashed(context.click(&opener, link).await);
+    // The browser traces without the page.
+    let dir = tempfile::tempdir().unwrap();
+    context.trace_start(&opener).await.unwrap();
+    let trace = dir.path().join("trace.json");
+    context.trace_stop(&opener, &trace).await.unwrap();
 
     past_the_crash(async || context.navigate(&opener, &url).await).await;
     assert!(!context.crashed(&opener).await.unwrap());
@@ -229,9 +245,22 @@ async fn a_crashed_tab_goes_back() {
 async fn a_frozen_tab_that_crashed_loads_a_page() {
     let chromium = launch().await;
     let context = chromium.create_context().await.unwrap();
-    let url = format!("http://127.0.0.1:{}/shown", serve().await);
+    let visible = Arc::<AtomicUsize>::default();
+    let port = serve_counting(visible.clone()).await;
+    let url = format!("http://127.0.0.1:{port}/shown");
+    let shown = async |times: usize| {
+        let asked = async {
+            while visible.load(Ordering::Relaxed) < times {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+        asked.expect("the page stays hidden");
+    };
     for frozen_first in [false, true] {
+        let before = visible.load(Ordering::Relaxed);
         let tab = context.open_tab(Some(&url)).await.unwrap();
+        shown(before + 1).await;
         let freeze = async || {
             let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
             assert_eq!(frozen, std::slice::from_ref(&tab));
@@ -245,17 +274,8 @@ async fn a_frozen_tab_that_crashed_loads_a_page() {
             freeze().await;
         }
         past_the_crash(async || context.navigate(&tab, &url).await).await;
-        let shown = async {
-            while !context
-                .snapshot(&tab)
-                .await
-                .unwrap()
-                .text
-                .contains("visible")
-            {}
-        };
-        let shown = tokio::time::timeout(Duration::from_secs(5), shown).await;
-        shown.expect("the page stays hidden");
+        // Without another call, which would show it too.
+        shown(before + 2).await;
         context.close_tab(&tab).await.unwrap();
     }
 }

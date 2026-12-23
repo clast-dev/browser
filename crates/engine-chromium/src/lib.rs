@@ -1976,7 +1976,7 @@ impl Shared {
         {
             Ok(_) => *frozen = false,
             // No page to show. The call that loads one must get through, and
-            // the one after it shows that page, which comes up hidden.
+            // shows that page, which comes up hidden, once it is there.
             Err(EngineError::PageCrashed) => {}
             Err(e) => return Err(e),
         }

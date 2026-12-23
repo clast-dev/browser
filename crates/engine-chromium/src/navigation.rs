@@ -426,6 +426,11 @@ impl Shared {
                 if matches!(result, Ok(()) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))) {
                     stop.disarm();
                 }
+                if result.is_ok() {
+                    // Still marked when the page before crashed: this one
+                    // came up hidden. A failure is left to the next call.
+                    let _ = self.thaw(tab).await;
+                }
                 result
             }
         }

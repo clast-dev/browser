@@ -508,7 +508,7 @@ enum Kept {
 }
 
 /// A read that goes on without what is gone or did not come in time. A
-/// dialog, a closed tab or the browser's exit ends it.
+/// dialog, a closed or crashed tab or the browser's exit ends it.
 async fn kept(
     shared: &Shared,
     tab: &Tab,
@@ -524,7 +524,7 @@ async fn kept(
         match sent.await {
             Ok(v) => Ok(Kept::Value(v)),
             Err(e) if e.timed_out => Ok(Kept::Late),
-            Err(e) if e.exited || e.detached => Err(engine(e)),
+            Err(e) if e.exited || e.detached || e.crashed => Err(engine(e)),
             Err(_) => Ok(Kept::Gone),
         }
     };
