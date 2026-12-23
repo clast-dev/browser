@@ -24,7 +24,7 @@ const GRACE: &str = "grace-password-91bc";
 struct Env {
     socket: PathBuf,
     owner: String,
-    service: Arc<Service<LoginEngine>>,
+    service: Arc<Service>,
     logins: FakeLogins,
     dir: tempfile::TempDir,
 }

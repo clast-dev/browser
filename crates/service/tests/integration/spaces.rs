@@ -28,7 +28,7 @@ const HOSTS: [&str; 3] = ["open", "navigate", "site_cookies"];
 /// One service process on state directory `dir`; dropping it ends it.
 struct Daemon {
     socket: PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: String,
     serving: JoinHandle<()>,
 }

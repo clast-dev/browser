@@ -19,7 +19,7 @@ use tokio::time::timeout;
 struct Env {
     socket: PathBuf,
     owner: String,
-    service: Arc<Service<CookieEngine>>,
+    service: Arc<Service>,
     jars: FakeJars,
     _dir: tempfile::TempDir,
 }

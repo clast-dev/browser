@@ -15,7 +15,7 @@ use clast_browser_service::Service;
 use serde_json::json;
 
 struct Env {
-    service: Arc<Service<LoggingEngine>>,
+    service: Arc<Service>,
     log: KeyLog,
     token: String,
     grant: WorkspaceGrant,

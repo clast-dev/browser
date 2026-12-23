@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod drive_script;
+mod dyn_engine;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod geometry;
@@ -27,6 +28,7 @@ pub use clast_browser_protocol::{
     OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
     Viewport,
 };
+pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
 

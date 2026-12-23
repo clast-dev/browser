@@ -28,7 +28,7 @@ const FAKE_ANCHOR: &str = r#"{"root":null,"path":[["div",0]],"tag":"div","text":
 
 struct Env {
     socket: std::path::PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: String,
     /// Each hosted workspace's host token, by its agent token.
     host_tokens: Mutex<std::collections::HashMap<String, String>>,

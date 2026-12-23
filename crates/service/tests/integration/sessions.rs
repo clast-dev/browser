@@ -17,7 +17,7 @@ use clast_browser_service::Service;
 
 struct Env {
     socket: std::path::PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: Client,
     _dir: tempfile::TempDir,
 }

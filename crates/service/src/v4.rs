@@ -32,10 +32,10 @@ pub(super) async fn welcome(write: &mut WriteHalf, role: Role) -> io::Result<()>
     .await
 }
 
-impl<E: Engine> Service<E> {
+impl Service {
     pub(super) async fn requests_v4(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         agent: Option<JournalAgent>,
         mut reader: BufReader<ReadHalf>,
@@ -112,19 +112,19 @@ async fn read(
     Ok(Some(message))
 }
 
-type ContextOf<E> = Ctx<<E as Engine>::Context>;
+type ContextOf = Ctx<DynContext>;
 type Jobs<'a, C> = FuturesUnordered<BoxFuture<'a, (u64, io::Result<Finished<C>>)>>;
 
-struct Connection<'a, E: Engine> {
-    service: &'a Service<E>,
-    grant: &'a Grant<ContextOf<E>>,
+struct Connection<'a> {
+    service: &'a Service,
+    grant: &'a Grant<ContextOf>,
     conn: u64,
     agent: &'a Option<JournalAgent>,
     output: &'a Arc<Output>,
     clips: &'a Mutex<Option<Arc<ClipSession>>>,
     announce: &'a (dyn Fn(Event) + Sync),
     active: HashMap<u64, Active>,
-    jobs: Jobs<'a, ContextOf<E>>,
+    jobs: Jobs<'a, ContextOf>,
     turns: HashMap<Lane, watch::Sender<VecDeque<u64>>>,
 }
 
@@ -148,12 +148,12 @@ enum Finished<C> {
     Canceled,
 }
 
-impl<'a, E: Engine> Connection<'a, E> {
+impl<'a> Connection<'a> {
     fn start(
         &mut self,
         id: u64,
         kind: Kind,
-        task: impl Future<Output = io::Result<Finished<ContextOf<E>>>> + Send + 'a,
+        task: impl Future<Output = io::Result<Finished<ContextOf>>> + Send + 'a,
     ) {
         let (abort, registration) = AbortHandle::new_pair();
         self.active.insert(id, Active { abort, kind });
@@ -359,7 +359,7 @@ impl<'a, E: Engine> Connection<'a, E> {
             .reliable(response(id, Outcome::Err(error), identity)?)
     }
 
-    fn finished(&mut self, id: u64, done: Finished<ContextOf<E>>) -> io::Result<()> {
+    fn finished(&mut self, id: u64, done: Finished<ContextOf>) -> io::Result<()> {
         let active = self.active.remove(&id).expect("job has an active id");
         match done {
             Finished::Reply(packet) => self.output.reliable(packet),
@@ -544,8 +544,8 @@ async fn subscription(
     }
 }
 
-async fn watch_clip<E: Engine>(
-    service: &Service<E>,
+async fn watch_clip(
+    service: &Service,
     clips: &Mutex<Option<Arc<ClipSession>>>,
     conn: u64,
     session: &str,
@@ -594,14 +594,14 @@ async fn watch_clip<E: Engine>(
     result
 }
 
-struct PickCleanup<E: Engine> {
-    service: Option<Arc<Service<E>>>,
-    entry: Arc<WorkspaceEntry<ContextOf<E>>>,
+struct PickCleanup {
+    service: Option<Arc<Service>>,
+    entry: Arc<WorkspaceEntry<ContextOf>>,
     conn: u64,
     turn: Option<Turn>,
 }
 
-impl<E: Engine> Drop for PickCleanup<E> {
+impl Drop for PickCleanup {
     fn drop(&mut self) {
         if let Some(service) = self.service.take() {
             let (entry, conn) = (self.entry.clone(), self.conn);

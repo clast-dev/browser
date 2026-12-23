@@ -130,7 +130,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
 async fn workspace_engine_flag_and_environment_override_the_saved_default() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
-    let (service, owner) = Service::<FakeEngine>::unstarted(
+    let (service, owner) = Service::unstarted(
         FakeEngine.name(),
         FakeEngine.capabilities(),
         Config {

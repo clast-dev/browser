@@ -5,13 +5,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::DynEngine;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
 use clast_browser_service::Service;
 use serde_json::json;
 
 struct Shared {
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     person: Client,
     agent: Client,
     events: Subscription,
@@ -30,7 +31,9 @@ async fn shared() -> Shared {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);

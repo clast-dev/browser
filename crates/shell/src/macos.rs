@@ -3237,7 +3237,7 @@ fn start_test_service(
     dir: &std::path::Path,
 ) -> (
     tokio::runtime::Runtime,
-    Arc<clast_browser_service::Service<clast_browser_engine::fake::FakeEngine>>,
+    Arc<clast_browser_service::Service>,
     Endpoint,
 ) {
     start_test_service_with(dir, clast_browser_engine::fake::FakeEngine)
@@ -3249,7 +3249,7 @@ fn start_test_service_with<E: clast_browser_engine::Engine>(
     engine: E,
 ) -> (
     tokio::runtime::Runtime,
-    Arc<clast_browser_service::Service<E>>,
+    Arc<clast_browser_service::Service>,
     Endpoint,
 ) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -4528,7 +4528,7 @@ mod tests {
         engine: E,
     ) -> (
         tokio::runtime::Runtime,
-        Arc<clast_browser_service::Service<E>>,
+        Arc<clast_browser_service::Service>,
         Endpoint,
         clast_browser_sdk::Client,
     ) {

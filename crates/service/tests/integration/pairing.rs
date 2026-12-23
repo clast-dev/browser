@@ -16,9 +16,9 @@ use clast_browser_sdk::{
 };
 use clast_browser_service::Service;
 
-struct Env<E: Engine = FakeEngine> {
+struct Env {
     socket: std::path::PathBuf,
-    service: Arc<Service<E>>,
+    service: Arc<Service>,
     owner: String,
     _dir: tempfile::TempDir,
 }
@@ -34,7 +34,7 @@ async fn start_default() -> Env {
     start_with(FakeEngine).await
 }
 
-async fn start_with<E: Engine>(engine: E) -> Env<E> {
+async fn start_with(engine: impl Engine) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
@@ -56,7 +56,7 @@ struct Shown {
     requests: Subscription,
 }
 
-impl<E: Engine> Env<E> {
+impl Env {
     async fn client(&self, token: &str) -> Client {
         Client::connect(&self.socket, token).await.unwrap()
     }

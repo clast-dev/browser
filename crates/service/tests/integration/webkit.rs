@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct Env {
     socket: PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: String,
     dir: tempfile::TempDir,
 }

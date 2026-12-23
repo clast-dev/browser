@@ -15,7 +15,7 @@ use clast_browser_sdk::{
 use clast_browser_service::Service;
 
 struct Env {
-    _service: Arc<Service<DrivingEngine>>,
+    _service: Arc<Service>,
     log: KeyLog,
     socket: std::path::PathBuf,
     owner: String,

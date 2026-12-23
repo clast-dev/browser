@@ -16,7 +16,7 @@ use clast_browser_service::{Config, Service};
 struct Running {
     socket: PathBuf,
     owner: Client,
-    _service: Arc<Service<FakeEngine>>,
+    _service: Arc<Service>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 

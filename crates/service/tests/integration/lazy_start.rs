@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::Engine as _;
 use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine::{DynEngine, Engine as _};
 use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::{Config, Installer, Service};
 
@@ -32,7 +32,7 @@ fn service(
             Box::pin(async move {
                 installer.get().await?;
                 launches.fetch_add(1, Ordering::SeqCst);
-                Ok(FakeEngine)
+                Ok(DynEngine::new(FakeEngine))
             })
         })),
         settings: Vec::new(),

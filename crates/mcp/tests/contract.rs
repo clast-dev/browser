@@ -274,7 +274,7 @@ struct PairingFixture {
     state: tempfile::TempDir,
     socket: PathBuf,
     owner: Client,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
 }
 
 struct ShownWorkspace {

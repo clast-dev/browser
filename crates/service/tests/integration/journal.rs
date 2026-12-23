@@ -18,7 +18,7 @@ use serde_json::json;
 struct Running {
     socket: PathBuf,
     owner: Client,
-    service: Arc<Service<LoggingEngine>>,
+    service: Arc<Service>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 

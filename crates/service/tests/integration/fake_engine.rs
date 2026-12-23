@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clast_browser_engine::DynEngine;
 use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
@@ -27,7 +28,7 @@ async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
-    let (service, owner): (Arc<Service<FakeEngine>>, String) =
+    let (service, owner): (Arc<Service>, String) =
         Service::new(FakeEngine, dir.path().join("files"));
     tokio::spawn(service.serve(listener));
     Running {
@@ -391,7 +392,7 @@ async fn a_request_ends_when_its_client_disconnects() {
 
 /// A raw connection to a fresh service, authenticated as a new workspace.
 async fn raw_workspace() -> (
-    Arc<Service<FakeEngine>>,
+    Arc<Service>,
     tokio::io::BufReader<clast_browser_os::local::Stream>,
     tempfile::TempDir,
 ) {
@@ -590,7 +591,9 @@ async fn after_an_idle_exit_old_tab_ids_stay_retired() {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
@@ -794,7 +797,9 @@ async fn evidence_stays_in_its_workspace_and_expires_with_its_context() {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
@@ -1135,7 +1140,9 @@ async fn notices_reach_the_stream_too() {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
@@ -1447,7 +1454,9 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
@@ -1643,7 +1652,9 @@ async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
     let config = clast_browser_service::Config {
         files_dir: dir.path().join("files"),
         max_loaded_tabs: None,
-        relaunch: Some(Box::new(|| Box::pin(async { Ok(FakeEngine) }))),
+        relaunch: Some(Box::new(|| {
+            Box::pin(async { Ok(DynEngine::new(FakeEngine)) })
+        })),
         settings: Vec::new(),
     };
     let (service, owner) = Service::with_config(FakeEngine, config);
