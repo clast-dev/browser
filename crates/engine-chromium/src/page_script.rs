@@ -6,7 +6,6 @@ use std::time::Duration;
 use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
-use tokio::time::Instant;
 
 use crate::{InUse, Shared, cdp, evidence::cut};
 
@@ -33,20 +32,12 @@ pub(super) async fn run(
         () = reply.closed() => return,
         turn = tab.page_script.lock() => turn,
     };
-    let deadline = Instant::now() + timeout;
     if tab.revision.opening() {
-        let parsed = tokio::select! {
-            () = reply.closed() => return,
-            parsed = tokio::time::timeout_at(deadline, next_document(&engine, &tab)) => parsed,
-        };
-        if parsed.is_err() {
-            let _ = reply.send(Err(EngineError::Timeout(
-                "page script; the page is still loading another document".into(),
-            )));
-            return;
-        }
+        let _ = reply.send(Err(EngineError::Busy(
+            "the tab is loading another document; run the script once it shows".into(),
+        )));
+        return;
     }
-    let timeout = deadline.saturating_duration_since(Instant::now());
     let revision = tab.revision.get();
     let mut events = engine.cdp.subscribe();
     let committed = async {
@@ -85,22 +76,10 @@ pub(super) async fn run(
             Some(done)
         }
     };
-    let crashed = stop_busy_renderer(&engine, &tab, revision).await;
+    let crashed = free_renderer(&engine, &tab, revision).await;
     if let Some(result) = result {
         let _ = reply.send(if crashed { Err(unstoppable()) } else { result });
     }
-}
-
-/// Waits for the document the tab is loading, and until it is parsed.
-/// Chromium holds back every command to the page before that document shows.
-async fn next_document(engine: &Shared, tab: &InUse) {
-    const PARSED: &str = "document.readyState === 'loading' && new Promise((done) => \
-         document.addEventListener('DOMContentLoaded', () => done(), { once: true }))";
-    tab.revision.settled().await;
-    let session = Some(tab.session.as_str());
-    let wait = internal_eval(PARSED.to_owned(), true, false);
-    // A document that goes away meanwhile is for the evaluation to report.
-    let _ = engine.cdp.call(session, "Runtime.evaluate", wait).await;
 }
 
 async fn evaluate(
@@ -337,45 +316,42 @@ fn call_error(error: cdp::CdpError) -> EngineError {
 
 /// Ends a script that keeps the page's renderer busy. True if only a crash of
 /// that renderer could: the tab then has no page until it loads one.
-async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
+async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
-    let here = || {
-        tab.revision.get() == revision
-            // No answer is no sign of a busy page while another one loads.
-            && !tab.revision.opening()
-            && tab.revision.dialog().borrow().is_none()
+    // A page that commits another document or shows a dialog is not stuck.
+    let alive = || tab.revision.get() != revision || tab.revision.dialog().borrow().is_some();
+    let answers = async |method, params, within| {
+        cdp.call_within(session, method, params, within)
+            .await
+            .is_ok()
     };
-    // A pending promise alone leaves the renderer able to answer this probe.
-    let busy = async |within| {
-        let probe = json!({
-            "expression": "0",
-            "silent": true,
-            "allowUnsafeEvalBlockedByCSP": false,
-        });
-        here()
-            && cdp
-                .call_within(session, "Runtime.evaluate", probe, within)
-                .await
-                .is_err_and(|error| error.timed_out)
-            && here()
-    };
-    // Terminating an idle isolate can interrupt its next evaluation.
-    if !busy(PROBE_TIME).await {
+    let probe = json!({
+        "expression": "0",
+        "silent": true,
+        "allowUnsafeEvalBlockedByCSP": false,
+    });
+    // A pending promise alone leaves the renderer able to answer. While
+    // another document loads, Chromium holds this probe back.
+    if alive() || !tab.revision.opening() && answers("Runtime.evaluate", probe, PROBE_TIME).await {
         return false;
     }
-    let _ = cdp
-        .call_within(
-            session,
-            "Runtime.terminateExecution",
-            json!({}),
-            CLEANUP_TIME,
-        )
-        .await;
-    // Chromium ignores a termination while it formats a thrown error, which
-    // can run a getter of that error that never returns.
-    if !busy(CLEANUP_TIME).await {
+    // Chromium passes this on also during a load, and answers once no code
+    // runs. It never does while it formats a thrown error whose getter does not
+    // return. A document that commits meanwhile fails the first try.
+    for _ in 0..2 {
+        if alive() || answers("Runtime.terminateExecution", json!({}), CLEANUP_TIME).await {
+            return false;
+        }
+    }
+    if alive() {
         return false;
+    }
+    // A pending load holds the crash back too.
+    if tab.revision.opening() {
+        let _ = cdp
+            .call_within(session, "Page.stopLoading", json!({}), CLEANUP_TIME)
+            .await;
     }
     // The crash has no reply. Chromium drops a load that starts before it is
     // over, so wait for its event.

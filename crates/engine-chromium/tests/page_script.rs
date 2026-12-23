@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::{Chord, Context, Engine, EngineError, PageScriptValue, TabId};
@@ -329,81 +330,171 @@ async fn page_script_bounds_replies_and_interrupts_on_navigation() {
     assert_number(&context, &tab, "4", 4).await;
 }
 
-/// Serves `/` at once, `/slow` as a page after a second and any other path as
-/// an empty 204 answer after a second.
-async fn slow_pages() -> String {
+/// Serves `/` at once, and other paths once `answer` is notified: `/slow` as a
+/// page and `/empty` as a 204. `asked` counts the requests for those, and
+/// `busy` the ones for `/busy`.
+struct SlowPages {
+    base: String,
+    asked: Arc<tokio::sync::Semaphore>,
+    busy: Arc<tokio::sync::Semaphore>,
+    answer: Arc<tokio::sync::Semaphore>,
+}
+
+async fn slow_pages() -> SlowPages {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let pages = SlowPages {
+        base: format!("http://{}/", listener.local_addr().unwrap()),
+        asked: Arc::new(tokio::sync::Semaphore::new(0)),
+        busy: Arc::new(tokio::sync::Semaphore::new(0)),
+        answer: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (asked, busy, answer) = (
+        pages.asked.clone(),
+        pages.busy.clone(),
+        pages.answer.clone(),
+    );
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let (asked, busy, answer) = (asked.clone(), busy.clone(), answer.clone());
             tokio::spawn(async move {
                 let mut request = [0; 2048];
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]).into_owned();
-                let answer = if request.starts_with("GET / ") {
-                    "200 OK\r\ncontent-type: text/html\r\ncontent-length: 20\r\n\r\n<title>first</title>"
-                } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if request.starts_with("GET /slow ") {
-                        "200 OK\r\ncontent-type: text/html\r\ncontent-length: 19\r\n\r\n<title>slow</title>"
-                    } else {
-                        "204 No Content\r\n\r\n"
-                    }
+                let page = |title: &str| {
+                    let body = format!("<title>{title}</title>");
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
+                    format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len())
                 };
-                let answer = answer.replacen("\r\n", "\r\nconnection: close\r\n", 1);
-                let _ = stream
-                    .write_all(format!("HTTP/1.1 {answer}").as_bytes())
-                    .await;
+                let reply =
+                    if request.starts_with("GET /slow ") || request.starts_with("GET /empty ") {
+                        asked.add_permits(1);
+                        answer.acquire().await.unwrap().forget();
+                        if request.starts_with("GET /slow ") {
+                            page("slow")
+                        } else {
+                            "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".into()
+                        }
+                    } else {
+                        if request.starts_with("GET /busy ") {
+                            busy.add_permits(1);
+                        }
+                        page("first")
+                    };
+                let _ = stream.write_all(reply.as_bytes()).await;
             });
         }
     });
-    base
+    pages
+}
+
+/// Runs `source` on the tab once no other document loads.
+async fn run_when_shown(context: &ChromiumContext, tab: &TabId, source: &str) -> PageScriptValue {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match context
+            .run_page_script(tab, source, Duration::from_secs(5))
+            .await
+        {
+            Ok((_, value)) => return value,
+            Err(EngineError::Busy(_) | EngineError::Interrupted(_))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("{source}: {error}"),
+        }
+    }
 }
 
 #[tokio::test]
-async fn page_script_waits_for_a_document_that_is_loading() {
-    let base = slow_pages().await;
+async fn page_script_is_refused_while_another_document_loads() {
+    let pages = slow_pages().await;
     let (_chromium, context) = context().await;
-    let tab = context.open_tab(Some(&base)).await.unwrap();
-    assert_number(&context, &tab, "location.href = '/slow'; 1", 1).await;
-    while !context.opening(&tab).await.unwrap() {
-        tokio::task::yield_now().await;
-    }
-    let short = context
-        .run_page_script(&tab, "document.title", Duration::from_millis(200))
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    let url = format!("{}slow", pages.base);
+    let load = context.navigate(&tab, &url);
+    let script = async {
+        pages.asked.acquire().await.unwrap().forget();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !context.opening(&tab).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(short.contains("still loading another document"), "{short}");
-    let limit = Duration::from_secs(5);
-    let (_, title) = context
-        .run_page_script(&tab, "document.title", limit)
-        .await
-        .unwrap();
+        .expect("the load is reported");
+        let refused = context
+            .run_page_script(&tab, "document.title", TEST_LIMIT)
+            .await;
+        pages.answer.add_permits(1);
+        refused
+    };
+    let (loaded, refused) = tokio::join!(load, script);
+    loaded.unwrap();
+    assert!(matches!(refused, Err(EngineError::Busy(_))), "{refused:?}");
+    let title = run_when_shown(&context, &tab, "document.title").await;
     assert!(matches!(title, PageScriptValue::Returned(title) if title == "slow"));
 }
 
+/// Runs a script that signals the server, then executes `busy`. Meanwhile the
+/// tab navigates to `path`, which answers once the script has ended.
+async fn navigate_during(
+    context: &ChromiumContext,
+    tab: &TabId,
+    pages: &SlowPages,
+    path: &str,
+    busy: &str,
+) -> EngineError {
+    let source = format!("globalThis.kept = 6; await fetch('/busy'); {busy}");
+    let script = async {
+        let limit = Duration::from_secs(20);
+        let ended = context.run_page_script(tab, &source, limit).await;
+        pages.answer.add_permits(1);
+        ended.unwrap_err()
+    };
+    let load = async {
+        pages.busy.acquire().await.unwrap().forget();
+        // Time for the answer to reach the script.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let url = format!("{}{path}", pages.base);
+        // A 204 answer ends no load.
+        let _ = tokio::time::timeout(Duration::from_secs(5), context.navigate(tab, &url)).await;
+    };
+    tokio::join!(script, load).0
+}
+
 #[tokio::test]
-async fn page_script_ended_by_a_slow_navigation_leaves_the_page_alone() {
-    let base = slow_pages().await;
+async fn page_script_ended_by_a_slow_navigation_leaves_a_usable_tab() {
+    let pages = slow_pages().await;
     let (_chromium, context) = context().await;
-    let tab = context.open_tab(Some(&base)).await.unwrap();
-    let limit = Duration::from_secs(5);
-    // The answer is empty, so the document that ran the script stays.
-    let source = "globalThis.kept = 6; location.href = '/empty'; new Promise(() => {})";
-    let error = context
-        .run_page_script(&tab, source, limit)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, EngineError::Interrupted(_)), "{error}");
-    let (_, kept) = context.run_page_script(&tab, "kept", limit).await.unwrap();
-    assert!(matches!(kept, PageScriptValue::Returned(kept) if kept == 6));
-    // A loop that also navigates ends with the document it runs in.
-    let source = "location.href = '/slow'; for (;;) {}";
-    let _ = context
-        .run_page_script(&tab, source, Duration::from_millis(300))
-        .await
-        .unwrap_err();
-    let (_, value) = context.run_page_script(&tab, "7", limit).await.unwrap();
-    assert!(matches!(value, PageScriptValue::Returned(value) if value == 7));
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    // An empty answer keeps the document that ran the script.
+    for (path, busy, kept) in [
+        ("empty", "await new Promise(() => {})", 6),
+        ("empty", "for (;;) {}", 6),
+        ("slow", "for (;;) {}", 0),
+    ] {
+        let error = navigate_during(&context, &tab, &pages, path, busy).await;
+        assert!(
+            matches!(error, EngineError::Interrupted(_)),
+            "{path}, {busy}: {error}"
+        );
+        let value = run_when_shown(&context, &tab, "globalThis.kept ?? 0").await;
+        assert!(
+            matches!(&value, PageScriptValue::Returned(value) if *value == kept),
+            "{path}, {busy}: {value:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_cannot_be_stopped_during_a_load_is_closed_and_loads_again() {
+    let pages = slow_pages().await;
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    let busy = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    let error = navigate_during(&context, &tab, &pages, "empty", busy).await;
+    let error = error.to_string();
+    assert!(error.contains("navigate to load it again"), "{error}");
+    context.navigate(&tab, &pages.base).await.unwrap();
+    assert_number(&context, &tab, "7", 7).await;
 }

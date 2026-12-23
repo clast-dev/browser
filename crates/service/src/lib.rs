@@ -8632,6 +8632,9 @@ async fn take_tab<C: Context>(
         .map(|(t, _)| client_tab(t.0, epoch))
         .collect();
     entry.leases.prune(|t| open.contains(t));
+    if !open.contains(&client) {
+        return Err(fail(EngineError::UnknownTab(client.clone())));
+    }
     let taken = Event::TakenOver {
         tab: client.clone(),
     };

@@ -944,8 +944,9 @@ its completion value, which is that of the last expression: write it without
 directly. Values follow `JSON.stringify`, so a DOM node gives `{}` and `NaN`
 gives `null`. Bindings such as `const` remain available to later calls in the
 same document. Navigating to a new document clears them. While the tab loads
-another document, a script waits for it within its time limit and runs there
-once it is parsed.
+another document, the call fails as `busy`: try again once it shows. A new
+document can still be parsing then, so check `document.readyState` or use a
+workflow `wait` step first.
 
 The CLI and MCP print the outcome followed by the untrusted content marker.
 Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
@@ -974,7 +975,8 @@ The service also limits the final JSON to 64 KiB after redaction. Navigation or 
 control ends the call and stops code that is running. It does not undo
 changes or cancel what the page still waits for: code after an unsettled
 `await`, timers and network requests can run later, also while a person
-controls the tab. Navigate to drop them. The tab can take another call after
+controls the tab. Navigate to drop them. If such code then never ends, the
+tab stops answering until the next script call times out, which stops it. The tab can take another call after
 cleanup.
 Chromium cannot stop every script: a thrown error whose `name` getter never
 returns is one. The call then times out and the service closes the tab's

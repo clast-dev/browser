@@ -530,14 +530,22 @@ async fn a_takeover_waits_until_a_cancelled_page_script_is_cleaned_up() {
     let tab = host.open_tab(None).await.unwrap();
     // Only a crash of the page ends this one, about two seconds after the
     // client gives up.
-    let source = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    let source = "document.title = 'running'; await new Promise((r) => setTimeout(r, 300)); \
+                  throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
     let run = agent
         .multiplex()
         .unwrap()
-        .run_page_script(&tab, source, None);
-    tokio::time::timeout(Duration::from_millis(500), run)
-        .await
-        .unwrap_err();
+        .run_page_script(&tab, source, Some(30_000));
+    let started = async {
+        while host.tab_info(&tab).await.unwrap().title.text != "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        ended = run => panic!("{ended:?}"),
+        () = started => {}
+    }
     host.browser().take_over(&tab).await.unwrap();
     let url = format!("{base}/workflow.html");
     host.navigate(&tab, &url).await.unwrap();

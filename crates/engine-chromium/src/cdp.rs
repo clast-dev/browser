@@ -389,15 +389,6 @@ impl Revision {
         }
     }
 
-    /// Resolves once the main frame loads no other document, at once if it
-    /// does not now.
-    pub fn settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let mut opening = self.opening.subscribe();
-        async move {
-            let _ = opening.wait_for(Option::is_none).await;
-        }
-    }
-
     /// The session's open dialog now, and every change of it. Set when
     /// Chromium reports it opening, cleared when it reports it closed or
     /// the main frame commits another document.

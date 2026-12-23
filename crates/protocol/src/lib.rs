@@ -5706,7 +5706,7 @@ impl PageScriptOutcome {
     }
 
     pub fn is_error(self) -> bool {
-        matches!(self, Self::Threw | Self::Rejected)
+        !matches!(self, Self::Returned | Self::Undefined)
     }
 }
 
