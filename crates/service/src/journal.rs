@@ -939,10 +939,10 @@ fn scrub(
     secrets: Option<&secrets::Redactor>,
     passwords: &[String],
 ) {
-    // One typed as the lowercase form too has a variable for it.
-    let untyped = passwords
-        .iter()
-        .filter(|p| !values.typed(&p.to_ascii_lowercase()));
+    // One typed as an address has it, in lowercase and without spaces around
+    // it, has a variable that is found there.
+    let as_typed = |p: &String| values.typed(&p.to_ascii_lowercase()) && secrets::norm(p) == *p;
+    let untyped = passwords.iter().filter(|p| !as_typed(p));
     let hidden = secrets::Redactor::combined(
         (secrets.into_iter()).chain(secrets::Redactor::held(untyped).as_deref()),
     )
@@ -1780,6 +1780,7 @@ mod tests {
             // The user name is the start of the password.
             (["hunter", "Hunter22"], "Hunter22", SECRET_MARK),
             (["hunter", "other"], "Hunter22", SECRET_MARK),
+            (["hunter", " hunter22 "], " hunter22 ", SECRET_MARK),
             // Typed as the host has it, it is a replay's variable.
             (["hunter", "hunter22"], "hunter22", "https://{value_2}.test"),
         ] {
