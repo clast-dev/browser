@@ -433,12 +433,13 @@ impl Session {
         scoped: bool,
     ) {
         let refs = scope::refs(&snap.text)
-            .map(|(role, name, reference)| {
+            .map(|found| {
                 (
-                    reference.to_owned(),
+                    found.reference.to_owned(),
                     JournalTarget {
-                        role: Some(role.to_owned()),
-                        name,
+                        role: Some(found.role.to_owned()),
+                        name: found.name,
+                        frame: found.frame.map(str::to_owned),
                         ..JournalTarget::default()
                     },
                 )
@@ -1382,10 +1383,17 @@ mod tests {
   - text "A literal [ref=wrong]"
 "#;
         assert_eq!(
-            scope::refs(snapshot).collect::<Vec<_>>(),
+            scope::refs(snapshot)
+                .map(|r| (r.role, r.name, r.reference, r.frame))
+                .collect::<Vec<_>>(),
             [
-                ("button", Some(r#"A "quote" [ref=wrong]"#.into()), "e1~4.2"),
-                ("link", None, "e2"),
+                (
+                    "button",
+                    Some(r#"A "quote" [ref=wrong]"#.into()),
+                    "e1~4.2",
+                    None
+                ),
+                ("link", None, "e2", None),
             ],
         );
     }

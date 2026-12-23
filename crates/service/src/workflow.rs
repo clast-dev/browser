@@ -697,9 +697,13 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Snapshot)?;
                 let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
                 (self.observe_snapshot)(&snap);
-                let mut named = crate::scope::refs(&snap.text).filter_map(|(r, n, found)| {
-                    (r == role && n.as_deref() == Some(name.as_str())).then(|| found.to_owned())
-                });
+                // The page's own elements only: a saved step names no frame, and
+                // another site's could have a control that looks the same.
+                let mut named = crate::scope::refs(&snap.text)
+                    .filter(|r| {
+                        r.frame.is_none() && r.role == role && r.name.as_ref() == Some(name)
+                    })
+                    .map(|r| r.reference.to_owned());
                 return Ok(named.next().map(|first| (first, named.next().is_some())));
             }
         };

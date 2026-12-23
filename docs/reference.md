@@ -949,10 +949,18 @@ checks every document around the frame, so an element that covers the frame
 stops it. The page's origin rules stay as they are: scripts and CSS selectors do
 not reach another origin's frame.
 
-- `pointer`, element screenshots, clips and overlays do not take a ref in a
-  frame and answer `not_interactable`.
-- A frame that does not answer within two seconds, and any past the 64th or
-  nested deeper than eight levels, shows as `[frame unread]`.
+- A snapshot whose `root` is in a frame says so on its first line:
+  `- button "Pay" [in frame=https://pay.example] [ref=e8]`.
+- If a script moves the focus out of the frame, text and keys still to come
+  are not sent, and the call answers `not_interactable`.
+- `pointer`, element screenshots and clips do not take a ref in a frame and
+  answer `not_interactable`. An overlay reports its item as missing.
+- Saved workflows find the page's own elements only, and a step recorded in a
+  frame does not save.
+- Any frame past the 64th or nested deeper than eight levels shows as
+  `[frame unread]`, and so does one with a renderer of its own that does not
+  answer within two seconds. A frame that shares the page's renderer, as most
+  do in the pinned build, holds up the snapshot like a busy page.
 - WebKit and Firefox show the frame element only.
 
 A snapshot can be scoped (`Client::snapshot_scoped`, MCP `snapshot`'s

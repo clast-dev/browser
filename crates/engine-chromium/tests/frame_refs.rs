@@ -103,6 +103,36 @@ async fn serve() -> (u16, Sent) {
                         "<button onclick=\"this.textContent = confirm('Sure?')\">Ask</button>"
                             .to_owned()
                     }
+                    // Moves the focus to the page's field when told to.
+                    path if path.starts_with("/thief") => {
+                        let on = path.split_once('?').map_or("", |(_, on)| on);
+                        format!(
+                            "<body style='margin:0'><input aria-label=Name><script>\
+                             const steal = () => {{\
+                                 parent.document.querySelector('#field').focus();\
+                                 if ('{on}' === 'gone') frameElement.remove();\
+                             }};\
+                             if ('{on}' === 'paste') addEventListener('paste', steal);\
+                             if ('{on}' === 'focus') document.querySelector('input').onselect = steal;\
+                             if (['key', 'gone'].includes('{on}'))\
+                                 onkeydown = (e) => e.key === 'Control' && steal();\
+                             if ('{on}' === 'cover') onmousemove = () =>\
+                                 parent.document.querySelector('#cover').hidden = false;\
+                             </script>"
+                        )
+                    }
+                    path if path.starts_with("/steal") => {
+                        let on = path.split_once('?').map_or("", |(_, on)| on);
+                        let cover =
+                            "<div id=cover hidden style='position:fixed;inset:0;z-index:1'></div>";
+                        form(
+                            "Top",
+                            &(cover.to_owned() + &frame("Thief", &format!("/thief?{on}"))),
+                        )
+                    }
+                    "/inline" => "<iframe title=Inline srcdoc='<p>x</p>'></iframe>\
+                         <iframe title=Sandboxed sandbox srcdoc='<p>x</p>'></iframe>"
+                        .to_owned(),
                     "/many" => "<iframe srcdoc='<button>Tiny</button>'></iframe>".repeat(70),
                     path => {
                         if let Some(form) = path.strip_prefix("/sent?") {
@@ -272,7 +302,8 @@ async fn acts_alone(isolated: bool) {
 
     // A part of the snapshot, and what frames do not take yet.
     let part = context.snapshot_root(&tab, &field).await.unwrap().text;
-    assert!(part.starts_with("- textbox \"Name\" [ref="), "{part}");
+    let top = format!("- textbox \"Name\" [in frame=http://localhost:{port}] [ref={field}]");
+    assert!(part.starts_with(&top), "{part}");
     let hover = context
         .pointer(
             &tab,
@@ -458,6 +489,45 @@ async fn hides_passwords(isolated: bool) {
 }
 
 #[tokio::test]
+async fn a_frame_cannot_send_its_input_to_the_page() {
+    tokio::join!(keeps_input(false), keeps_input(true));
+}
+
+async fn keeps_input(isolated: bool) {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch(isolated).await;
+    for on in ["paste", "focus", "key", "gone", "cover"] {
+        let url = format!("http://127.0.0.1:{port}/steal?{on}");
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        let text = snapshot(&context, &tab).await;
+        let framed = text.split_once("- Iframe \"Thief\"").unwrap().1;
+        let field = framed.split_once("[ref=").unwrap().1;
+        let field = field.split_once(']').unwrap().0;
+        let chord = "Control+b".parse().unwrap();
+        let refused = match on {
+            "paste" => context.paste(&tab, Some(field), "secret").await,
+            "focus" => context.fill(&tab, field, "secret").await.map(drop),
+            "cover" => context.click(&tab, field).await,
+            _ => context.press(&tab, Some(field), &chord).await,
+        };
+        let expected = match on {
+            // The focus is back before the text goes in.
+            "focus" => matches!(refused, Ok(()) | Err(EngineError::NotInteractable(..))),
+            "gone" => matches!(refused, Err(EngineError::StaleRef(_))),
+            _ => matches!(refused, Err(EngineError::NotInteractable(..))),
+        };
+        assert!(expected, "{isolated} {on}: {refused:?}");
+        let text = snapshot(&context, &tab).await;
+        assert_eq!(heard(&text, "Top"), "", "{isolated} {on}\n{text}");
+        assert!(!text.contains("secret") || on == "focus", "{on}\n{text}");
+        // No key stays down.
+        let field = reference(&text, "Top", "textbox \"Name\"");
+        context.type_text(&tab, &field, "a").await.unwrap();
+        context.close_tab(&tab).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_dialog_a_frame_opens_blocks_and_is_answered() {
     tokio::join!(answers_a_dialog(false), answers_a_dialog(true));
 }
@@ -515,6 +585,17 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
     );
     assert!(text.contains("\"Around\""), "{text}");
     assert!(text.contains("- Iframe \"Hung\" [frame unread]"), "{text}");
+
+    // A frame without a URL of its own has the page's origin.
+    let url = format!("http://127.0.0.1:{port}/inline");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let text = snapshot(&context, &tab).await;
+    let inline = format!("- Iframe \"Inline\" [frame=http://127.0.0.1:{port}]");
+    assert!(text.contains(&inline), "{text}");
+    assert!(
+        text.contains("- Iframe \"Sandboxed\" [frame=null]"),
+        "{text}"
+    );
 
     let url = format!("http://127.0.0.1:{port}/many");
     let tab = context.open_tab(Some(&url)).await.unwrap();

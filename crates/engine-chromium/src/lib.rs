@@ -1230,6 +1230,14 @@ impl Refs {
         format!("e{n}")
     }
 
+    /// Drops the refs into frame documents that are gone; they stay stale.
+    fn retire(&mut self, gone: &HashSet<String>) {
+        let kept = |loader: Option<&str>| loader.is_none_or(|l| !gone.contains(l));
+        self.by_ref.retain(|_, element| kept(element.loader()));
+        self.by_node
+            .retain(|(loader, _), _| kept(loader.as_deref()));
+    }
+
     /// Makes every issued ref stale; the counter goes on, so the same
     /// element gets a new number.
     fn forget(&mut self) {
@@ -2415,11 +2423,12 @@ impl Shared {
     /// waits for another document, which would hold them, and the lock,
     /// until its server answers.
     async fn press_keys(
-        &self,
+        self: &Arc<Self>,
         tab: &Tab,
         key: &Chord,
         busy: OwnedMutexGuard<()>,
         driven: bool,
+        within: Option<(Arc<Tab>, String, Element)>,
     ) -> Result<()> {
         let mut shown = tab.revision.dialog();
         // Before anything is sent: a key a blocked page took would act when
@@ -2430,8 +2439,10 @@ impl Shared {
         let events = keys::events(key, cfg!(target_os = "macos"), held);
         let opened = driven.then(|| tab.revision.opened());
         let releases = Deferred::new(&self.cdp, tab);
+        let this = self.clone();
         let task = tokio::spawn(async move {
             let mut busy = Some(busy);
+            let mut first = true;
             let mut failed = None;
             let mut leaving = false;
             let opened = async {
@@ -2447,6 +2458,16 @@ impl Shared {
                 }
                 if leaving {
                     releases.send(vec![("Input.dispatchKeyEvent", event)]);
+                    continue;
+                }
+                // A handler of the key before can have moved the focus to
+                // another document. The caller checked it for the first key.
+                if !std::mem::take(&mut first)
+                    && event["type"] != "keyUp"
+                    && let Some((tab, r, element)) = &within
+                    && let Err(e) = this.focus_reaches(tab, r, element).await
+                {
+                    failed = Some(e);
                     continue;
                 }
                 let sent = cdp.call(Some(&session), "Input.dispatchKeyEvent", event);
@@ -3163,9 +3184,10 @@ impl Shared {
         self.element(tab, r).await.map(drop)
     }
 
-    /// Types `text` where the focus is in `element`'s renderer. A frame with a
-    /// renderer of its own never lets it reach the page around it.
-    async fn insert_text(&self, tab: &Tab, element: &Element, text: &str) -> Result<()> {
+    /// Types `text` where the focus is in the document of `element`: a handler
+    /// can have moved it to another one.
+    async fn insert_text(&self, tab: &Tab, r: &str, element: &Element, text: &str) -> Result<()> {
+        self.focus_reaches(tab, r, element).await?;
         let session = Some(element.session(tab));
         self.frame_call(tab, session, "Input.insertText", json!({ "text": text }))
             .await
@@ -3263,7 +3285,11 @@ impl Shared {
             None => None,
         };
         let url = str_field(&self.main_frame(&tab).await?, "url")?;
-        let (mut documents, frames) = self.documents(&tab, show_revealed_passwords).await?;
+        let (read, gone) = tokio::join!(
+            self.documents(&tab, show_revealed_passwords),
+            self.gone_documents(&tab),
+        );
+        let (mut documents, frames) = read?;
         // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
@@ -3289,6 +3315,7 @@ impl Shared {
         let rendered = {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
+            refs.retire(&gone);
             snapshot::render(&documents, within, |document, node| {
                 refs.assign(Element {
                     node,
@@ -4398,7 +4425,7 @@ impl ChromiumContext {
                 let code = chord.key.code.as_str();
                 let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
                 let armed = self.arm(&tab, popups && opens, false, None).await;
-                let pressed = self.press_keys(&tab, chord, busy, true).await;
+                let pressed = self.press_keys(&tab, chord, busy, true, None).await;
                 return self.taken(&tab, armed, pressed).await;
             }
             DriveInput::Choose { popup, index } => {
@@ -4475,7 +4502,7 @@ impl ChromiumContext {
                 };
                 if *cut && editable && !text.is_empty() {
                     let delete = "Backspace".parse().expect("a named key");
-                    match self.press_keys(&tab, &delete, busy, true).await {
+                    match self.press_keys(&tab, &delete, busy, true, None).await {
                         // The selection is gone: its text must still reach
                         // the clipboard. The dialog shows on the next input.
                         Ok(()) | Err(EngineError::DialogOpened(_)) => {}
@@ -5446,7 +5473,7 @@ impl Context for ChromiumContext {
             .map_err(EngineError::before_input)?;
         tab.mark_input();
         self.focus_for_input(&tab, r, &element).await?;
-        self.insert_text(&tab, &element, text).await
+        self.insert_text(&tab, r, &element, text).await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
@@ -5456,15 +5483,19 @@ impl Context for ChromiumContext {
         // is refused here rather than sent.
         key.check_held(keys::modifiers(&lock_held(&tab)))
             .map_err(EngineError::Engine)?;
+        let mut within = None;
         if let Some(r) = r {
             let element = self
                 .element(&tab, r)
                 .await
                 .map_err(EngineError::before_input)?;
             self.focus_for_input(&tab, r, &element).await?;
+            if element.frame.is_some() {
+                within = Some((tab.0.clone(), r.to_owned(), element));
+            }
         }
         tab.mark_input();
-        self.press_keys(&tab, key, busy, false).await
+        self.press_keys(&tab, key, busy, false, within).await
     }
 
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
@@ -5570,14 +5601,13 @@ impl Context for ChromiumContext {
                 "" => return Err(EngineError::Engine("could not select the field".into())),
                 why => return Err(EngineError::NotInteractable(r.to_owned(), why.into())),
             }
-            self.focus_reaches(&tab, r, &element).await?;
             // Inserting nothing leaves the selection in place; deleting it
             // is the browser's own edit, with its input events.
             if text.is_empty() {
                 self.on_isolated(&tab, &object, FILL_CLEAR, json!([]))
                     .await?;
             } else {
-                self.insert_text(&tab, &element, text).await?;
+                self.insert_text(&tab, r, &element, text).await?;
             }
             // A password field's value never leaves the page, also when the
             // page cancelled the edit and the field still holds the person's
@@ -5634,36 +5664,37 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        // Any node of the page: without a ref the focus says where.
-        let mut element = Element::from(0);
-        if let Some(r) = r {
-            element = self
-                .element(&tab, r)
-                .await
-                .map_err(EngineError::before_input)?;
-            self.focus_for_input(&tab, r, &element).await?;
-        }
-        tab.mark_input();
-        // The payload goes in as a JSON literal, which is valid JavaScript.
-        let payload = serde_json::to_string(text).expect("a string serializes");
-        let context = self.world_of(&tab, &element).await?;
-        let reply = self
-            .frame_call(
-                &tab,
-                Some(element.session(&tab)),
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!("({PASTE_EVENT})({payload})"),
-                    "contextId": context,
-                    "returnByValue": true,
-                }),
-            )
-            .await;
-        if reply.is_err() {
-            self.forget_world(&tab).await;
-        }
-        let reply = reply?;
-        if reply.get("exceptionDetails").is_some() {
+        let (element, answer) = match r {
+            Some(r) => {
+                let element = self
+                    .element(&tab, r)
+                    .await
+                    .map_err(EngineError::before_input)?;
+                self.focus_for_input(&tab, r, &element).await?;
+                tab.mark_input();
+                let group = "clast-paste";
+                // On the element, so that only its document gets the payload.
+                let answer = async {
+                    let object = self.isolated_element(&tab, r, &element, group).await?;
+                    let send = format!("function (text) {{ return ({PASTE_EVENT})(text); }}");
+                    self.on_isolated(&tab, &object, &send, json!([{ "value": text }]))
+                        .await
+                }
+                .await;
+                self.release(&tab, &element, group).await;
+                (element, answer?)
+            }
+            // Any node of the page: the focus says where.
+            None => {
+                tab.mark_input();
+                let answer = self
+                    .in_world(&tab, &format!("({PASTE_EVENT})({})", json!(text)))
+                    .await?;
+                let answer = answer.as_str().unwrap_or_default().to_owned();
+                (Element::from(0), answer)
+            }
+        };
+        if answer.is_empty() {
             return Err(EngineError::Engine("could not send the paste event".into()));
         }
         // A handler that replaced the document gets no text: it would land
@@ -5676,10 +5707,9 @@ impl Context for ChromiumContext {
         }
         // A paste the page handled itself inserts nothing more, as in a
         // browser; neither does one with nothing in it.
-        if reply.pointer("/result/value").and_then(Value::as_str) == Some("insert")
-            && !text.is_empty()
-        {
-            self.insert_text(&tab, &element, text).await?;
+        if answer == "insert" && !text.is_empty() {
+            self.insert_text(&tab, r.unwrap_or_default(), &element, text)
+                .await?;
             // Inserted text commits a composition; a cancelled paste
             // leaves it open.
             tab.composing.store(false, Ordering::Relaxed);

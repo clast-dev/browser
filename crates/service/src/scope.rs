@@ -57,12 +57,21 @@ impl<'a> Line<'a> {
         self.element().is_some()
     }
 
-    /// Whether the element is a frame whose document shows below it.
-    fn is_frame(&self) -> bool {
-        let attrs = self
-            .parts()
-            .and_then(|(.., attrs)| attrs.split(": \"").next());
-        attrs.is_some_and(|attrs| attrs.contains("[frame="))
+    /// The origin of the document that shows below a frame element.
+    fn frame(&self) -> Option<&'a str> {
+        self.origin("[frame=")
+    }
+
+    /// The value of an attribute that holds an origin, whose host can have
+    /// brackets itself.
+    fn origin(&self, attribute: &str) -> Option<&'a str> {
+        let (.., attrs) = self.parts()?;
+        let attrs = attrs.split(": \"").next()?;
+        let (_, tail) = attrs.split_once(attribute)?;
+        Some(tail.split_once("] ").map_or_else(
+            || tail.strip_suffix(']').unwrap_or(tail),
+            |(origin, _)| origin,
+        ))
     }
 
     /// Its role, its name as JSON, and what follows them.
@@ -87,14 +96,38 @@ impl<'a> Line<'a> {
     }
 }
 
-pub(crate) fn refs(text: &str) -> impl Iterator<Item = (&str, Option<String>, &str)> {
-    text.lines().filter_map(|raw| {
-        let (role, name, reference) = Line::parse(raw).element()?;
-        Some((
+#[derive(Debug, PartialEq)]
+pub(crate) struct Ref<'a> {
+    pub(crate) role: &'a str,
+    pub(crate) name: Option<String>,
+    pub(crate) reference: &'a str,
+    /// The origin of the frame document the element is in; none for one in
+    /// the page's own.
+    pub(crate) frame: Option<&'a str>,
+}
+
+pub(crate) fn refs(text: &str) -> impl Iterator<Item = Ref<'_>> {
+    // The frames around the current line: their level and origin.
+    let mut frames: Vec<(usize, &str)> = Vec::new();
+    text.lines().filter_map(move |raw| {
+        let line = Line::parse(raw);
+        while frames.last().is_some_and(|(level, _)| *level >= line.level) {
+            frames.pop();
+        }
+        if let Some(origin) = line.origin("[in frame=") {
+            frames.push((line.level, origin));
+        }
+        let frame = frames.last().map(|(_, origin)| *origin);
+        if let Some(origin) = line.frame() {
+            frames.push((line.level, origin));
+        }
+        let (role, name, reference) = line.element()?;
+        Some(Ref {
             role,
-            name.and_then(|json| serde_json::from_str(json).ok()),
+            name: name.and_then(|json| serde_json::from_str(json).ok()),
             reference,
-        ))
+            frame,
+        })
     })
 }
 
@@ -156,7 +189,7 @@ fn controls_only(lines: Vec<Line<'_>>) -> Vec<Line<'_>> {
                 open.push(std::mem::replace(&mut line.level, open.len()));
                 kept.push(line);
             }
-        } else if line.is_frame() {
+        } else if line.frame().is_some() {
             frames.push(line);
         }
     }

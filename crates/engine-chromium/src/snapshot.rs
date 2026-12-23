@@ -420,6 +420,10 @@ fn walk(
         Some(None) => attrs.push_str(" [frame unread]"),
         None => {}
     }
+    // The top line of a part of a frame: no line above it names the frame.
+    if depth == 0 && document > 0 {
+        attrs.push_str(&format!(" [in frame={}]", page.documents[document].origin));
+    }
     if node.draggable {
         attrs.push_str(" [draggable]");
     }
@@ -546,7 +550,7 @@ mod tests {
         );
         assert_eq!(
             super::render(&documents, Some((1, 2)), assign).unwrap(),
-            "- button \"Send\" [ref=e12]\n"
+            "- button \"Send\" [in frame=https://bank.test] [ref=e12]\n"
         );
 
         // The page shows what was typed into its frame.

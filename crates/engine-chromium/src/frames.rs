@@ -6,7 +6,7 @@
 //! one. A ref in a frame therefore names the frame's document by its loader
 //! id, and is stale once the frame shows another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +77,13 @@ const HEARD: &str = "function (x, y) {
 /// Run on a frame element: whether the focus is in it.
 const FOCUSED: &str = "function () {
     return this.getRootNode().activeElement === this ? 'ok' : 'elsewhere';
+}";
+
+/// Run on an element: whether the focus of its document is not in a frame.
+const FOCUS_STAYS: &str = "function () {
+    let at = document.activeElement;
+    while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+    return ['IFRAME', 'FRAME'].includes(at?.tagName) ? 'elsewhere' : 'ok';
 }";
 
 /// A document a frame shows.
@@ -198,7 +205,10 @@ impl Shared {
         tab: &Tab,
         show_revealed_passwords: bool,
     ) -> Result<(Vec<Document>, Vec<Option<Arc<FrameDocument>>>)> {
-        let mut documents = vec![self.document(tab, None, show_revealed_passwords).await?];
+        let mut documents = vec![
+            self.document(tab, &Element::from(0), show_revealed_passwords)
+                .await?,
+        ];
         let mut frames: Vec<Option<Arc<FrameDocument>>> = vec![None];
         let mut around = vec![0];
         let mut level = 0..1;
@@ -279,38 +289,43 @@ impl Shared {
             .await?;
         let shown = find_frame(&tree["frameTree"], &frame)
             .ok_or_else(|| EngineError::Engine("the frame is gone".into()))?;
-        let origin = match str_field(shown, "securityOrigin")?.as_str() {
-            "" | "://" => "null".to_owned(),
-            origin => origin.to_owned(),
-        };
         let frame = Arc::new(FrameDocument {
             loader: str_field(shown, "loaderId")?,
             frame,
             session,
             element,
         });
-        let mut document = self
-            .document(tab, Some(&frame), show_revealed_passwords)
-            .await?;
-        document.origin = origin;
-        Ok((document, frame))
-    }
-
-    /// The accessibility tree of the page's own document or a frame's.
-    async fn document(
-        &self,
-        tab: &Tab,
-        frame: Option<&Arc<FrameDocument>>,
-        show_revealed_passwords: bool,
-    ) -> Result<Document> {
         // Any node: only its document counts.
         let within = Element {
             node: 0,
-            frame: frame.cloned(),
+            frame: Some(frame.clone()),
         };
+        let mut document = self.document(tab, &within, show_revealed_passwords).await?;
+        // The tree's is that of the URL: a `srcdoc` frame has the page's.
+        let origin = json!({
+            "expression": "origin",
+            "contextId": self.world_of(tab, &within).await?,
+            "returnByValue": true,
+        });
+        let session = Some(within.session(tab));
+        let origin = self
+            .frame_call(tab, session, "Runtime.evaluate", origin)
+            .await?;
+        document.origin = str_field(&origin["result"], "value")?;
+        Ok((document, frame))
+    }
+
+    /// The accessibility tree of the document `within` is in.
+    async fn document(
+        &self,
+        tab: &Tab,
+        within: &Element,
+        show_revealed_passwords: bool,
+    ) -> Result<Document> {
+        let frame = within.frame.as_ref();
         let session = Some(within.session(tab));
         let (mut missing, passwords) = self
-            .snapshot_elements(tab, &within, show_revealed_passwords)
+            .snapshot_elements(tab, within, show_revealed_passwords)
             .await?;
         let params = frame.map_or(json!({}), |f| json!({ "frameId": f.frame }));
         let mut tree = self
@@ -357,18 +372,27 @@ impl Shared {
         })
     }
 
-    /// Waits until the focus is in `element`'s frame, so that a key does not
-    /// go to the document around it.
+    /// Waits until the focus is in the document of `element`'s frame, so that
+    /// a key or text does not go to another one. Where in it is the page's
+    /// choice, as for an element outside a frame.
     pub(crate) async fn focus_reaches(&self, tab: &Tab, r: &str, element: &Element) -> Result<()> {
         let group = "clast-focus";
         let deadline = Instant::now() + REACH_WITHIN;
+        let mut checks = Vec::new();
         let mut inner = element;
         while let Some(frame) = &inner.frame {
+            if checks.is_empty() {
+                checks.push((element, FOCUS_STAYS));
+            }
+            checks.push((&frame.element, FOCUSED));
+            inner = &frame.element;
+        }
+        for (element, check) in checks {
             let holds = async {
-                let object = self.isolated_element(tab, r, &frame.element, group).await?;
-                while self.on_isolated(tab, &object, FOCUSED, json!([])).await? != "ok" {
+                let object = self.isolated_element(tab, r, element, group).await?;
+                while self.on_isolated(tab, &object, check, json!([])).await? != "ok" {
                     if Instant::now() >= deadline {
-                        let why = "its frame did not take the focus";
+                        let why = "the focus is not in its frame";
                         return Err(EngineError::NotInteractable(r.to_owned(), why.into()));
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -376,11 +400,24 @@ impl Shared {
                 Ok(())
             }
             .await;
-            self.release(tab, &frame.element, group).await;
+            self.release(tab, element, group).await;
             holds?;
-            inner = &frame.element;
         }
         Ok(())
+    }
+
+    /// The loader ids of the frame documents refs name that are gone.
+    pub(crate) async fn gone_documents(&self, tab: &Tab) -> HashSet<String> {
+        let known: HashMap<String, Arc<FrameDocument>> = {
+            let refs = tab.refs.lock().await;
+            let framed = refs.by_ref.values().filter_map(|e| e.frame.clone());
+            framed.map(|f| (f.loader.clone(), f)).collect()
+        };
+        let checks = known.values().map(|frame| async {
+            let shows = tokio::time::timeout(READ_WITHIN, self.shows(tab, frame)).await;
+            matches!(shows, Ok(Ok(false))).then(|| frame.loader.clone())
+        });
+        join_all(checks).await.into_iter().flatten().collect()
     }
 
     /// A click on an element inside a frame: as for one in the page, with
@@ -393,13 +430,14 @@ impl Shared {
             through.push(&frame.element);
         }
         let ready = self.point_in_frame(tab, r, &through, group).await;
+        // Not waited for: the press follows the last check at once.
         for element in &through {
-            self.release(tab, element, group).await;
+            let release = json!({ "objectGroup": group });
+            let session = Some(element.session(tab));
+            self.cdp
+                .send_and_forget(session, "Runtime.releaseObjectGroup", release);
         }
-        let at = ready?;
-        // The hover can have replaced the frame's document.
-        self.element(tab, r).await?;
-        self.press_at(tab, at).await
+        self.press_at(tab, ready?).await
     }
 
     /// Scrolls to the element, moves the pointer onto it and checks that it
@@ -455,6 +493,14 @@ impl Shared {
         }
         points.reverse();
 
+        let hits = async || {
+            for (object, [x, y]) in objects.iter().zip(&points) {
+                let at = json!([{ "value": x }, { "value": y }]);
+                let hit = self.on_isolated(tab, object, HIT_CHECK, at).await?;
+                verdict(r, &hit, "ok")?;
+            }
+            Ok::<_, EngineError>(())
+        };
         self.on_isolated(tab, target, LISTEN, json!([])).await?;
         let deadline = Instant::now() + REACH_WITHIN;
         let modifiers = keys::modifiers(&lock_held(tab));
@@ -465,16 +511,16 @@ impl Shared {
                 json!({ "type": "mouseMoved", "x": point[0], "y": point[1], "modifiers": modifiers }),
             )
             .await?;
-            for (object, [x, y]) in objects.iter().zip(&points) {
-                let at = json!([{ "value": x }, { "value": y }]);
-                let hit = self.on_isolated(tab, object, HIT_CHECK, at).await?;
-                verdict(r, &hit, "ok")?;
-            }
+            hits().await?;
             // The browser picks the renderer by the last frame it drew, which
             // a scroll can be ahead of.
             let [x, y] = points[0];
             let at = json!([{ "value": x }, { "value": y }]);
             if self.on_isolated(tab, target, HEARD, at).await? == "ok" {
+                // The hover can have replaced the frame's document or put
+                // something over the element.
+                self.element(tab, r).await?;
+                hits().await?;
                 return Ok(point);
             }
             if Instant::now() >= deadline {
@@ -532,4 +578,37 @@ fn visible([left, top, right, bottom]: [f64; 4], [width, height]: [f64; 2]) -> O
         bottom.min(height),
     ];
     (part[2] - part[0] > 1.0 && part[3] - part[1] > 1.0).then_some(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Refs;
+
+    fn within(loader: &str, node: i64) -> Element {
+        Element {
+            node,
+            frame: Some(Arc::new(FrameDocument {
+                frame: "F".into(),
+                loader: loader.into(),
+                session: "S".into(),
+                element: Element::from(1),
+            })),
+        }
+    }
+
+    #[test]
+    fn refs_tell_documents_apart_and_let_go_of_a_gone_one() {
+        let mut refs = Refs::default();
+        refs.enter(1);
+        assert_eq!(refs.assign(5), "e1");
+        assert_eq!(refs.assign(within("L1", 5)), "e2");
+        assert_eq!(refs.assign(within("L2", 5)), "e3", "the same node id");
+        assert_eq!(refs.assign(within("L1", 5)), "e2");
+        refs.retire(&HashSet::from(["L1".to_owned()]));
+        assert!(matches!(refs.resolve("e2"), Err(EngineError::StaleRef(_))));
+        assert_eq!(refs.resolve("e1").unwrap().node, 5);
+        assert_eq!(refs.resolve("e3").unwrap().loader(), Some("L2"));
+        assert_eq!((refs.by_ref.len(), refs.by_node.len()), (2, 2));
+    }
 }

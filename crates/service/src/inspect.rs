@@ -100,10 +100,10 @@ struct Named {
 /// in a snapshot; a heading or an image is told by a snapshot of it alone.
 async fn named<C: Context>(ws: &C, tab: &TabId, r: &str, known: Option<&Found>) -> Option<Named> {
     let page = ws.snapshot(tab).await.ok()?.text;
-    let with_ref = scope::refs(&page).find(|(.., other)| *other == r);
+    let with_ref = scope::refs(&page).find(|found| found.reference == r);
     let has_ref = with_ref.is_some();
     let (role, name) = match with_ref {
-        Some((role, name, _)) => (role.to_owned(), name?),
+        Some(found) => (found.role.to_owned(), found.name?),
         None if known.is_some_and(|k| plain_role(&k.tree).is_empty()) => return None,
         None => {
             let alone = ws.snapshot_root(tab, r).await.ok()?.text;
