@@ -746,6 +746,7 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         ("e999999", ErrorCode::UnknownRef),
     ] {
         let err = client
+            .notes()
             .create_note(&tab, invalid, revision, "unknown", false)
             .await
             .unwrap_err();
@@ -753,6 +754,7 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     }
 
     let note = client
+        .notes()
         .create_note(&tab, &r#ref, revision, "Check this", false)
         .await
         .unwrap();
@@ -763,20 +765,21 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         r#"div "Project settings" under heading "Projects""#
     );
     let ids = [note.note.clone()];
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
     assert!(markers.missing.is_empty());
 
     // The fake host drops the original anchor without navigating.
     host.ctx.forget_refs(&host.fake_tab(&tab.0)).await.unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.missing, ids);
     assert_eq!(client.tab_info(&tab).await.unwrap().revision, revision);
 
-    let request = client.send_notes().await.unwrap()[0]
+    let request = client.notes().send_notes().await.unwrap()[0]
         .request_revision
         .unwrap();
     client
+        .notes()
         .acknowledge_note_at(&note.note, request)
         .await
         .unwrap();
@@ -785,9 +788,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.hidden, ids);
     let answer = client
+        .notes()
         .answer_note_at(&note.note, request, "Still here")
         .await
         .unwrap();
@@ -796,10 +800,11 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
     // elsewhere and cannot be answered there.
     for page in ["http://fixture.test/b", "http://other.test/a"] {
         client.navigate(&tab, page).await.unwrap();
-        let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+        let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
         assert_eq!(markers.elsewhere, ids, "{page}");
         assert!(markers.missing.is_empty(), "{page}");
         let err = client
+            .notes()
             .answer_note_at(&note.note, request, "Here?")
             .await
             .unwrap_err();
@@ -812,9 +817,10 @@ async fn a_hosted_pick_outside_the_snapshot_can_pin_a_note() {
         .navigate(&tab, "http://fixture.test/a")
         .await
         .unwrap();
-    let markers = client.set_note_markers(&tab, &ids).await.unwrap();
+    let markers = client.notes().set_note_markers(&tab, &ids).await.unwrap();
     assert_eq!(markers.missing, ids);
     let answer = client
+        .notes()
         .answer_note_at(&note.note, request, "Removed it")
         .await
         .unwrap();
@@ -832,6 +838,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     let other_tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -844,6 +851,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .note;
     let other_snap = client.snapshot(&other_tab).await.unwrap();
     let other = client
+        .notes()
         .create_note(
             &other_tab,
             &ref_of(&other_snap.content.text),
@@ -856,6 +864,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .note;
 
     let reply = client
+        .notes()
         .set_note_markers(
             &tab,
             &[note.clone(), other.clone(), "absent".into(), note.clone()],
@@ -876,6 +885,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
 
     host.hide_anchor.store(true, Ordering::SeqCst);
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -889,6 +899,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     let page = client.tab_info(&tab).await.unwrap().url;
     client.navigate(&tab, &page).await.unwrap();
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -900,7 +911,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         HostOp::SetMarkers { markers: vec![] }
     );
 
-    client.set_note_markers(&tab, &[]).await.unwrap();
+    client.notes().set_note_markers(&tab, &[]).await.unwrap();
     assert_eq!(
         host.calls().pop().unwrap(),
         HostOp::SetMarkers { markers: vec![] }
@@ -918,6 +929,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
     let tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -935,6 +947,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
 
     // Opening a note outlines it even when the caller left it out.
     let reply = client
+        .notes()
         .set_note_markers_outlined(
             &tab,
             &[],
@@ -959,6 +972,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
         unreachable!()
     };
     client
+        .notes()
         .set_note_markers_outlined(
             &tab,
             std::slice::from_ref(&note),
@@ -978,6 +992,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
     // A ref the picker never issued, or one from an older page, outlines nothing.
     for (r#ref, revision) in [("e999999".to_owned(), revision), (r#ref, revision + 1)] {
         client
+            .notes()
             .set_note_markers_outlined(
                 &tab,
                 std::slice::from_ref(&note),
@@ -999,6 +1014,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     let tab = client.open_tab(None).await.unwrap();
     let snap = client.snapshot(&tab).await.unwrap();
     let note = client
+        .notes()
         .create_note(
             &tab,
             &ref_of(&snap.content.text),
@@ -1012,6 +1028,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
     let before = host.revision(&tab.0).await;
     *host.race_markers.lock().unwrap() = 1;
     let reply = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap();
@@ -1035,6 +1052,7 @@ async fn note_markers_resolve_again_after_a_stale_host_revision() {
 
     *host.race_markers.lock().unwrap() = 2;
     let error = client
+        .notes()
         .set_note_markers(&tab, std::slice::from_ref(&note))
         .await
         .unwrap_err();
@@ -1288,11 +1306,13 @@ async fn a_hosted_screenshot_the_host_cannot_take_stays_unsupported() {
     let r#ref = ref_of(&snap.content.text);
 
     let err = client
+        .notes()
         .create_note(&tab, &r#ref, snap.revision, "Too big", true)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::Unsupported), "{err}");
     let note = client
+        .notes()
         .create_note(&tab, &r#ref, snap.revision, "Too big", false)
         .await
         .unwrap();
@@ -1361,6 +1381,7 @@ async fn note_markers_are_unsupported_without_the_host_capability() {
         .unwrap();
     let mut client = env.client(&token).await;
     let error = client
+        .notes()
         .set_note_markers(&Tab("t1".into()), &[])
         .await
         .unwrap_err();
@@ -3243,6 +3264,7 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
         (&other, &other_page, "Keep this open"),
     ] {
         agent
+            .notes()
             .create_note(
                 target,
                 &ref_of(&page.content.text),
@@ -3253,8 +3275,8 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
             .await
             .unwrap();
     }
-    let sent = agent.send_notes().await.unwrap();
-    let resolved = agent.resolve_note(&sent[0].note).await.unwrap();
+    let sent = agent.notes().send_notes().await.unwrap();
+    let resolved = agent.notes().resolve_note(&sent[0].note).await.unwrap();
     let expected = [resolved, sent[1].clone()];
 
     host.sender
@@ -3270,11 +3292,11 @@ async fn a_hosted_tab_keeps_its_open_and_resolved_notes_across_sleep() {
         "the tab to sleep",
         agent.usage().await.unwrap().unloaded_tabs == 1
     );
-    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), expected);
     assert!(!host.calls().contains(&HostOp::Wake));
     assert!(agent.snapshot(&tab).await.unwrap().revision > before.revision);
     assert!(host.calls().contains(&HostOp::Wake));
-    assert_eq!(agent.list_notes(true).await.unwrap(), expected);
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), expected);
     host.quit().await;
 }
 

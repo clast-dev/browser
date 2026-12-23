@@ -287,9 +287,13 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     let mut session = Session::connect(&endpoint).await.unwrap();
     assert_eq!(session.frame().notes().items()[0].note, id);
     let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
-    assert!(agent.list_notes(false).await.unwrap().is_empty());
+    assert!(agent.notes().list_notes(false).await.unwrap().is_empty());
     // #822: the shell pins every note with the element's screenshot.
-    let pinned = agent.note_image(&id, NoteImage::Pinned).await.unwrap();
+    let pinned = agent
+        .notes()
+        .note_image(&id, NoteImage::Pinned)
+        .await
+        .unwrap();
     assert!(pinned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(*original, pinned.png);
     session
@@ -297,45 +301,62 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .await
         .unwrap();
     assert_eq!(
-        agent.list_notes(false).await.unwrap()[0].status,
+        agent.notes().list_notes(false).await.unwrap()[0].status,
         NoteStatus::Open
     );
-    let direct = agent.answer_note(&id, "Before pickup").await.unwrap_err();
+    let direct = agent
+        .notes()
+        .answer_note(&id, "Before pickup")
+        .await
+        .unwrap_err();
     assert_eq!(direct.code(), Some(ErrorCode::NoteState));
-    let first = agent.list_notes(false).await.unwrap()[0]
+    let first = agent.notes().list_notes(false).await.unwrap()[0]
         .request_revision
         .unwrap();
     let mut person = Client::connect(&endpoint.socket, endpoint.host_token.as_deref().unwrap())
         .await
         .unwrap();
     let saved = person
+        .notes()
         .edit_note(&id, first, "Check the revised confirmation")
         .await
         .unwrap();
     let current = saved.request_revision.unwrap();
     assert!(current > first);
-    let stale = agent.acknowledge_note_at(&id, first).await.unwrap_err();
+    let stale = agent
+        .notes()
+        .acknowledge_note_at(&id, first)
+        .await
+        .unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::NoteState));
     let stale = agent
+        .notes()
         .answer_note_at(&id, first, "Old request")
         .await
         .unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::NoteState));
     drop(agent);
     let mut agent = Client::connect(&endpoint.socket, token).await.unwrap();
-    assert_eq!(agent.list_notes(false).await.unwrap()[0], saved);
+    assert_eq!(agent.notes().list_notes(false).await.unwrap()[0], saved);
     let direct = agent
+        .notes()
         .answer_note_at(&id, current, "Before pickup")
         .await
         .unwrap_err();
     assert_eq!(direct.code(), Some(ErrorCode::NoteState));
-    agent.acknowledge_note_at(&id, current).await.unwrap();
+    agent
+        .notes()
+        .acknowledge_note_at(&id, current)
+        .await
+        .unwrap();
     let late = person
+        .notes()
         .edit_note(&id, current, "Keep this private")
         .await
         .unwrap_err();
     assert_eq!(late.code(), Some(ErrorCode::NoteState));
     agent
+        .notes()
         .answer_note_at(&id, current, "Confirmed")
         .await
         .unwrap();
@@ -388,12 +409,17 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             .frame()
             .note_elsewhere(&session.frame().notes().items()[0])
     );
-    let reopened = agent.list_notes(false).await.unwrap()[0]
+    let reopened = agent.notes().list_notes(false).await.unwrap()[0]
         .request_revision
         .unwrap();
     assert!(reopened > current);
-    agent.acknowledge_note_at(&id, reopened).await.unwrap();
+    agent
+        .notes()
+        .acknowledge_note_at(&id, reopened)
+        .await
+        .unwrap();
     let err = agent
+        .notes()
         .answer_note_at(&id, reopened, "Here?")
         .await
         .unwrap_err();
@@ -414,6 +440,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     })
     .await;
     agent
+        .notes()
         .answer_note_at(&id, reopened, "Confirmed again")
         .await
         .unwrap();
@@ -434,7 +461,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     );
     assert!(session.frame().notes().unavailable().is_none());
 
-    let answered = agent.list_notes(false).await.unwrap().remove(0);
+    let answered = agent.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(answered.round, Some(2));
     assert_eq!(answered.history.len(), 1);
     assert_eq!(answered.history[0].round, 1);
@@ -444,10 +471,15 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         "Confirmed"
     );
     assert_eq!(
-        agent.note_round_image(&id, 1).await.unwrap().png,
+        agent.notes().note_round_image(&id, 1).await.unwrap().png,
         *first_capture
     );
-    let second_capture = agent.note_image(&id, NoteImage::Answer).await.unwrap().png;
+    let second_capture = agent
+        .notes()
+        .note_image(&id, NoteImage::Answer)
+        .await
+        .unwrap()
+        .png;
 
     let text = String::from("Check the updated confirmation color");
     session
@@ -459,7 +491,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .await
         .unwrap();
 
-    let pending = agent.list_notes(false).await.unwrap();
+    let pending = agent.notes().list_notes(false).await.unwrap();
     assert_eq!(pending.len(), 1);
     let pending = &pending[0];
     assert_eq!(pending.note, id);
@@ -475,7 +507,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     assert_eq!(pending.history[1].answer, answered.answer);
     assert!(pending.history[1].screenshot);
     assert_eq!(
-        agent.note_round_image(&id, 2).await.unwrap().png,
+        agent.notes().note_round_image(&id, 2).await.unwrap().png,
         second_capture
     );
 
@@ -496,10 +528,12 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     let reply_revision = pending.request_revision.unwrap();
     assert!(reply_revision > reopened);
     agent
+        .notes()
         .acknowledge_note_at(&id, reply_revision)
         .await
         .unwrap();
     agent
+        .notes()
         .answer_note_at(&id, reply_revision, "Confirmed the new color")
         .await
         .unwrap();
@@ -519,7 +553,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .act(Action::Notes(NotesAction::Reopen(id.clone())))
         .await
         .unwrap();
-    let continued = agent.list_notes(false).await.unwrap().remove(0);
+    let continued = agent.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(continued.note, id);
     assert_eq!(continued.status, NoteStatus::Open);
     assert_eq!(continued.round, Some(4));
@@ -534,7 +568,12 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     );
     for (round, expected) in [(2, &second_capture), (3, third_capture.as_ref())] {
         assert_eq!(
-            &agent.note_round_image(&id, round).await.unwrap().png,
+            &agent
+                .notes()
+                .note_round_image(&id, round)
+                .await
+                .unwrap()
+                .png,
             expected
         );
         assert!(
@@ -567,6 +606,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     }
 
     let follow = person
+        .notes()
         .follow_up_note(&id, "Keep this private")
         .await
         .unwrap();
@@ -574,23 +614,42 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     assert_eq!(follow.linked_to.as_deref(), Some(id.as_str()));
     assert!(follow.answer.is_none());
     assert_eq!(
-        agent.list_notes(false).await.unwrap(),
+        agent.notes().list_notes(false).await.unwrap(),
         std::slice::from_ref(&continued)
     );
-    assert_eq!(agent.list_notes(true).await.unwrap(), [continued]);
-    assert!(agent.send_notes().await.unwrap().is_empty());
-    assert!(agent.edit_note(&follow.note, 1, "overwrite").await.is_err());
-    assert!(agent.follow_up_note(&follow.note, "copy").await.is_err());
-    assert_eq!(person.list_notes(true).await.unwrap().last(), Some(&follow));
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), [continued]);
+    assert!(agent.notes().send_notes().await.unwrap().is_empty());
+    assert!(
+        agent
+            .notes()
+            .edit_note(&follow.note, 1, "overwrite")
+            .await
+            .is_err()
+    );
+    assert!(
+        agent
+            .notes()
+            .follow_up_note(&follow.note, "copy")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        person.notes().list_notes(true).await.unwrap().last(),
+        Some(&follow)
+    );
     let image = person
+        .notes()
         .note_image(&follow.note, NoteImage::Pinned)
         .await
         .unwrap();
     assert_eq!(image.png, pinned.png);
-    let sent = person.send_notes().await.unwrap();
+    let sent = person.notes().send_notes().await.unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].note, follow.note);
-    assert_eq!(agent.list_notes(false).await.unwrap().last(), sent.first());
+    assert_eq!(
+        agent.notes().list_notes(false).await.unwrap().last(),
+        sent.first()
+    );
 }
 
 #[tokio::test]

@@ -388,7 +388,9 @@ async fn claim_requests_count_as_agent_calls() {
     let id = grant.workspace.as_str();
     let mut agent = env.agent(&grant).await;
     let tab = agent.open_tab(None).await.unwrap();
-    let mut claims = env.agent(&grant).await.note_claims("me").await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(env.agent(&grant).await, "me")
+        .await
+        .unwrap();
     let before = env.session(id).await.unwrap().last_call_ms.unwrap();
 
     tokio::time::sleep(Duration::from_millis(20)).await;

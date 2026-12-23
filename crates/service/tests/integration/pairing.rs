@@ -1654,7 +1654,11 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
             ErrorCode::Forbidden
         );
         assert_eq!(
-            code(connect().await.note_claims("Fixture").await.map(drop)),
+            code(
+                clast_browser_sdk::NoteClaims::open(connect().await, "Fixture")
+                    .await
+                    .map(drop)
+            ),
             ErrorCode::Forbidden
         );
         agent.set_action("fixture-action");

@@ -4520,17 +4520,24 @@ async fn an_answer_flags_an_element_that_is_gone() {
     let snap = ws.snapshot(&tab).await.unwrap();
     let link = ref_of(&snap.content.text, r#"link "Project settings""#);
     let note = ws
+        .notes()
         .create_note(&tab, &link, snap.revision, "rename this", false)
         .await
         .unwrap();
-    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let request = ws.notes().send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
 
     // #950: on another page the note is not missing; it is elsewhere.
     ws.navigate(&tab, &format!("{base}/other.html"))
         .await
         .unwrap();
     let err = ws
+        .notes()
         .answer_note_at(&note.note, request, "here?")
         .await
         .unwrap_err();
@@ -4538,6 +4545,7 @@ async fn an_answer_flags_an_element_that_is_gone() {
     assert!(err.to_string().contains(&page), "{err}");
     ws.back(&tab).await.unwrap();
     let answered = ws
+        .notes()
         .answer_note_at(&note.note, request, "back")
         .await
         .unwrap();
@@ -4547,28 +4555,37 @@ async fn an_answer_flags_an_element_that_is_gone() {
     ws.click(&tab, &ref_of(&snap.content.text, r#"button "Remove it""#))
         .await
         .unwrap();
-    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    let reopened = ws.notes().reopen_note(&note.note).await.unwrap();
     let stale = ws
+        .notes()
         .answer_note_at(&note.note, request, "removed it")
         .await
         .unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::NoteState));
     let request = reopened.request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
     let answered = ws
+        .notes()
         .answer_note_at(&note.note, request, "removed it")
         .await
         .unwrap();
     let answer = answered.answer.expect("answered");
     assert!(answer.element_missing, "{answer:?}");
     assert!(answer.url.ends_with("/picked-div.html"), "{answer:?}");
-    let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    let shot = ws
+        .notes()
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap();
     assert_eq!(shot.revision, answer.revision);
     let (w, h, _) = decode(&shot.png);
     assert!(w > 0 && h > 0, "the viewport instead");
 
     // Reopening keeps the answer, so the flag is not lost.
-    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    let reopened = ws.notes().reopen_note(&note.note).await.unwrap();
     assert_eq!(reopened.status, NoteStatus::Open);
     assert!(reopened.answer.is_some_and(|a| a.element_missing));
 }
@@ -4935,6 +4952,7 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert_eq!(restored.revision, revision);
     assert!(restored.content.text.contains("Count: 0"));
     let note = ws
+        .notes()
         .create_note(&tab, &r#ref, revision, "Check the heading", true)
         .await
         .unwrap();
@@ -4946,15 +4964,22 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert_eq!(note.r#ref, r#ref);
     assert!(note.screenshot);
 
-    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let request = ws.notes().send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
     let answer = ws
+        .notes()
         .answer_note_at(&note.note, request, "Still here")
         .await
         .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
     ws.click(&tab, &remove).await.unwrap();
     let answer = ws
+        .notes()
         .answer_note_at(&note.note, request, "Removed it")
         .await
         .unwrap()
@@ -4987,6 +5012,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
     };
     assert_ne!(r#ref, link);
     let note = ws
+        .notes()
         .create_note(&tab, &r#ref, revision, "Rename this", true)
         .await
         .unwrap();
@@ -4995,6 +5021,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         r#"div "Project settings" under heading "Projects""#
     );
     let before = ws
+        .notes()
         .note_image(&note.note, NoteImage::Pinned)
         .await
         .unwrap()
@@ -5005,12 +5032,18 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
     assert_eq!(&geometry.crop[2..], &[200., 50.]);
     assert!(geometry.viewport[0] > 200. && geometry.viewport[1] > 50.);
     assert_eq!(geometry.scale, 1.);
-    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let request = ws.notes().send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
 
     // The capture is the 200x50 div, not the viewport.
     let answer_is_the_div = async |ws: &mut Client, text: &str| {
         let answer = ws
+            .notes()
             .answer_note_at(&note.note, request, text)
             .await
             .unwrap()
@@ -5018,7 +5051,11 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
             .unwrap();
         assert!(answer.revision > revision, "{answer:?}");
         assert!(!answer.element_missing, "{text}: {answer:?}");
-        let shot = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+        let shot = ws
+            .notes()
+            .note_image(&note.note, NoteImage::Answer)
+            .await
+            .unwrap();
         assert_eq!(shot.note_capture.as_ref(), Some(&before), "{text}");
         let (w, h, _) = decode(&shot.png);
         assert_eq!((w, h), (200, 50), "{text}");
@@ -5037,6 +5074,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         .await
         .unwrap();
     let answer = ws
+        .notes()
         .answer_note_at(&note.note, request, "removed")
         .await
         .unwrap()
@@ -5044,6 +5082,7 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
         .unwrap();
     assert!(answer.element_missing, "{answer:?}");
     let fallback = ws
+        .notes()
         .note_image(&note.note, NoteImage::Answer)
         .await
         .unwrap()
@@ -5079,22 +5118,37 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
         panic!("the click did not pick the div");
     };
     let note = ws
+        .notes()
         .create_note(&tab, &r#ref, revision, "This one", true)
         .await
         .unwrap();
-    let request = ws.send_notes().await.unwrap()[0].request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, request).await.unwrap();
+    let request = ws.notes().send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
 
     ws.reload(&tab).await.unwrap();
     let answer = ws
+        .notes()
         .answer_note_at(&note.note, request, "reloaded")
         .await
         .unwrap();
     assert!(!answer.answer.unwrap().element_missing);
 
     // The ordinal is enough to return a capture, but cannot prove alignment.
-    let before = ws.note_image(&note.note, NoteImage::Pinned).await.unwrap();
-    let after = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    let before = ws
+        .notes()
+        .note_image(&note.note, NoteImage::Pinned)
+        .await
+        .unwrap();
+    let after = ws
+        .notes()
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap();
     assert_ne!(
         before.note_capture.unwrap().target,
         after.note_capture.unwrap().target
@@ -5108,6 +5162,7 @@ async fn a_removed_pick_never_hands_its_note_to_a_lookalike() {
     .await
     .unwrap();
     let answer = ws
+        .notes()
         .answer_note_at(&note.note, request, "removed")
         .await
         .unwrap();

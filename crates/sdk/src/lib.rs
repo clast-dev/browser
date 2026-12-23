@@ -23,6 +23,8 @@ mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
 mod inspect;
+#[cfg(feature = "unstable-notes")]
+mod notes;
 #[cfg(feature = "recording")]
 mod recording;
 #[cfg(feature = "signin")]
@@ -45,6 +47,8 @@ pub use endpoint::{
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
+#[cfg(feature = "unstable-notes")]
+pub use notes::Notes;
 #[cfg(feature = "recording")]
 pub use recording::Recorder;
 #[cfg(feature = "signin")]
@@ -1879,222 +1883,6 @@ impl Client {
         }
     }
 
-    /// Pins a draft note on the element behind `r`, a ref from the tab's
-    /// snapshot or picker at `revision`. With `screenshot`, the service
-    /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
-    /// note only after [`Client::send_notes`].
-    pub async fn create_note(
-        &mut self,
-        tab: &Tab,
-        r: &str,
-        revision: u64,
-        text: &str,
-        screenshot: bool,
-    ) -> Result<Note> {
-        self.note(Op::NoteCreate {
-            tab: tab.0.clone(),
-            r#ref: r.to_owned(),
-            revision,
-            text: text.to_owned(),
-            screenshot,
-        })
-        .await
-    }
-
-    /// Sends every draft note to the workspace's agents; returns them.
-    pub async fn send_notes(&mut self) -> Result<Vec<Note>> {
-        self.notes(Op::NoteSend { tab: None }).await
-    }
-
-    /// Sends only the drafts pinned on `tab`; returns them.
-    pub async fn send_tab_notes(&mut self, tab: &Tab) -> Result<Vec<Note>> {
-        self.notes(Op::NoteSend {
-            tab: Some(tab.0.clone()),
-        })
-        .await
-    }
-
-    /// The workspace's notes, oldest first. Only the host can include
-    /// drafts created by the host, even when `drafts` is true.
-    pub async fn list_notes(&mut self, drafts: bool) -> Result<Vec<Note>> {
-        self.notes(Op::NoteList {
-            drafts,
-            revisions: true,
-        })
-        .await
-    }
-
-    /// Save exactly the draft or waiting request the person read.
-    pub async fn edit_note(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteEdit {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Preserve unsent edits as a separate draft on the original target.
-    pub async fn follow_up_note(&mut self, note: &str, text: &str) -> Result<Note> {
-        self.note(Op::NoteFollowUp {
-            note: note.into(),
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Pick up this revision before acting. Refresh the list on a conflict.
-    pub async fn acknowledge_note_at(&mut self, note: &str, request_revision: u64) -> Result<Note> {
-        self.note(Op::NoteAckAt {
-            note: note.into(),
-            request_revision,
-        })
-        .await
-    }
-
-    /// Answer only the revision picked up by the agent.
-    pub async fn answer_note_at(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteAnswerAt {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Shows this set of notes on the tab. Pass an empty slice to clear it.
-    pub async fn set_note_markers(
-        &mut self,
-        tab: &Tab,
-        note_ids: &[String],
-    ) -> Result<NoteMarkers> {
-        self.set_note_markers_outlined(tab, note_ids, None).await
-    }
-
-    /// Like [`Client::set_note_markers`], and also outlines one element: a
-    /// note's, or the one a pick returned while its note is written.
-    pub async fn set_note_markers_outlined(
-        &mut self,
-        tab: &Tab,
-        note_ids: &[String],
-        outline: Option<MarkerOutline>,
-    ) -> Result<NoteMarkers> {
-        match self
-            .request(Op::SetNoteMarkers {
-                tab: tab.0.clone(),
-                note_ids: note_ids.to_vec(),
-                outline,
-            })
-            .await?
-        {
-            Reply::NoteMarkers(markers) => Ok(markers),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Opens one agent's note claims stream under `holder`,
-    /// the name the person sees. Needs the `events` capability.
-    pub async fn note_claims(mut self, holder: &str) -> Result<NoteClaims> {
-        if let Some(client) = self.stream_client()? {
-            return client.note_claims(holder).await;
-        }
-        let holder = holder.to_owned();
-        self.done(Op::NoteClaims { holder }).await?;
-        Ok(NoteClaims::new(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// Compatibility path for older daemons or a legacy-locked request.
-    pub async fn acknowledge_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteAck { note }).await
-    }
-
-    /// Answers with a capture of the note's element at the tab's current
-    /// revision; [`NoteAnswer::element_missing`] when it is gone.
-    pub async fn answer_note(&mut self, note: &str, text: &str) -> Result<Note> {
-        let (note, text) = (note.to_owned(), text.to_owned());
-        self.note(Op::NoteAnswer { note, text }).await
-    }
-
-    pub async fn resolve_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteResolve { note }).await
-    }
-
-    /// Opens the note again; it keeps its last answer.
-    pub async fn reopen_note(&mut self, note: &str) -> Result<Note> {
-        let note = note.to_owned();
-        self.note(Op::NoteReopen { note }).await
-    }
-
-    /// Publish a reply only if the answered request is still current.
-    pub async fn reply_note(
-        &mut self,
-        note: &str,
-        request_revision: u64,
-        text: &str,
-    ) -> Result<Note> {
-        self.note(Op::NoteReply {
-            note: note.into(),
-            request_revision,
-            text: text.into(),
-        })
-        .await
-    }
-
-    /// Fetch an archived answer by its one-based round number.
-    pub async fn note_round_image(&mut self, note: &str, round: u64) -> Result<Screenshot> {
-        self.note_capture(Op::NoteRoundImage {
-            note: note.into(),
-            round,
-        })
-        .await
-    }
-
-    pub async fn note_image(&mut self, note: &str, image: NoteImage) -> Result<Screenshot> {
-        self.note_capture(Op::NoteImage {
-            note: note.into(),
-            image,
-        })
-        .await
-    }
-
-    async fn note_capture(&mut self, op: Op) -> Result<Screenshot> {
-        match self.request(op).await? {
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    async fn note(&mut self, op: Op) -> Result<Note> {
-        match self.request(op).await? {
-            Reply::Note(note) => Ok(*note),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    async fn notes(&mut self, op: Op) -> Result<Vec<Note>> {
-        match self.request(op).await? {
-            Reply::Notes { notes } => Ok(notes),
-            other => Err(unexpected(other)),
-        }
-    }
-
     async fn done(&mut self, op: Op) -> Result<()> {
         match self.request(op).await? {
             Reply::Done => Ok(()),
@@ -2432,7 +2220,8 @@ impl Watch {
     }
 }
 
-/// One agent's note claims, from [`Client::note_claims`]: claim and release
+/// One agent's note claims, from `NoteClaims::open` (feature
+/// `unstable-notes`) or [`MultiplexClient::note_claims`]: claim and release
 /// tabs, and read what happens to them in order with the replies. The
 /// claims end when this is dropped.
 pub struct NoteClaims {
@@ -3119,6 +2908,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "unstable-notes")]
     #[tokio::test]
     async fn an_older_daemon_does_not_imply_a_request_revision() {
         let dir = tempfile::tempdir().unwrap();
@@ -3155,7 +2945,7 @@ mod tests {
             write.write_all(send(&response).as_bytes()).await.unwrap();
         });
         let mut client = Client::connect(&socket, "t").await.unwrap();
-        let notes = client.list_notes(false).await.unwrap();
+        let notes = client.notes().list_notes(false).await.unwrap();
         server.await.unwrap();
         assert_eq!(notes[0].revision, 7);
         assert_eq!(notes[0].request_revision, None);

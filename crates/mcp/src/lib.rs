@@ -929,7 +929,7 @@ impl Claimed {
                 Some(tx) => tx.clone(),
                 None => {
                     let stream = match Client::connect(&endpoint.socket, token).await {
-                        Ok(client) => client.note_claims(&holder()).await,
+                        Ok(client) => NoteClaims::open(client, &holder()).await,
                         Err(e) => Err(e),
                     };
                     let stream = match stream {
@@ -1849,7 +1849,7 @@ impl Session {
                 }
             }
             "notes" => {
-                let notes = c.list_notes(false).await;
+                let notes = c.notes().list_notes(false).await;
                 main.capture(c);
                 let notes = notes?;
                 let text = if notes.is_empty() {
@@ -1867,10 +1867,14 @@ impl Session {
                 let id = arg("note");
                 let revision = args.get("request_revision").and_then(Value::as_u64);
                 let note = match (name, revision) {
-                    ("note_ack", Some(revision)) => c.acknowledge_note_at(id, revision).await,
-                    ("note_ack", None) => c.acknowledge_note(id).await,
-                    (_, Some(revision)) => c.answer_note_at(id, revision, arg("text")).await,
-                    (_, None) => c.answer_note(id, arg("text")).await,
+                    ("note_ack", Some(revision)) => {
+                        c.notes().acknowledge_note_at(id, revision).await
+                    }
+                    ("note_ack", None) => c.notes().acknowledge_note(id).await,
+                    (_, Some(revision)) => {
+                        c.notes().answer_note_at(id, revision, arg("text")).await
+                    }
+                    (_, None) => c.notes().answer_note(id, arg("text")).await,
                 };
                 main.capture(c);
                 vec![text_item(note_text(&note?))]
@@ -1879,9 +1883,9 @@ impl Session {
                 let id = arg("note");
                 let round = args.get("round").and_then(Value::as_u64);
                 let shot = match (arg("image"), round) {
-                    ("pinned", _) => c.note_image(id, NoteImage::Pinned).await,
-                    (_, Some(round)) => c.note_round_image(id, round).await,
-                    (_, None) => c.note_image(id, NoteImage::Answer).await,
+                    ("pinned", _) => c.notes().note_image(id, NoteImage::Pinned).await,
+                    (_, Some(round)) => c.notes().note_round_image(id, round).await,
+                    (_, None) => c.notes().note_image(id, NoteImage::Answer).await,
                 };
                 main.capture(c);
                 vec![json!({

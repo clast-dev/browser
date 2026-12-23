@@ -24,7 +24,7 @@ clast-browser-cursor.workspace = true
 clast-browser-import.workspace = true
 clast-browser-kit.workspace = true
 clast-browser-os.workspace = true
-clast-browser-sdk.workspace = true
+clast-browser-sdk = { workspace = true, features = ["unstable-notes"] }
 clast-browser-movie.workspace = true
 png.workspace = true
 serde_json.workspace = true

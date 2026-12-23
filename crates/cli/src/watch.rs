@@ -191,6 +191,7 @@ async fn watched(
         .await?;
     let notes = Client::connect(&endpoint.socket, token)
         .await?
+        .notes()
         .list_notes(false)
         .await?;
     for note in notes {

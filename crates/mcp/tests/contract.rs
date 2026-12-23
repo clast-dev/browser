@@ -3467,6 +3467,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     let snap = person.snapshot(&tab).await.unwrap();
     let button = ref_of(&snap.content.text, r#"button "Add one""#);
     let note = person
+        .notes()
         .create_note(
             &tab,
             &button,
@@ -3481,7 +3482,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
         "no notes",
         "a draft stays with the person"
     );
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
 
     let listed = agent.ok("notes", json!({})).await;
     assert!(
@@ -3530,12 +3531,13 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
         .await;
     assert!(!err && png_size(&capture).0 > 0, "{capture:?}");
 
-    let seen = person.list_notes(false).await.unwrap();
+    let seen = person.notes().list_notes(false).await.unwrap();
     let answer = seen[0].answer.clone().expect("answered");
     assert!(answer.revision > note.revision, "{answer:?} after {note:?}");
     assert!(!answer.element_missing);
     assert_eq!(answer.text, "made it bigger");
     let shot = person
+        .notes()
         .note_image(&note.note, NoteImage::Answer)
         .await
         .unwrap();
@@ -3544,7 +3546,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
         person.tab_info(&Tab(tab.0.clone())).await.unwrap().revision,
         answer.revision
     );
-    let resolved = person.resolve_note(&note.note).await.unwrap();
+    let resolved = person.notes().resolve_note(&note.note).await.unwrap();
     assert_eq!(resolved.status, NoteStatus::Resolved);
 
     // The person's stream heard each step the agent took.
@@ -3576,6 +3578,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     assert!(err.starts_with("unknown_note: "), "{err}");
 
     let reply = person
+        .notes()
         .reply_note(
             &note.note,
             resolved.request_revision.unwrap(),
@@ -3647,7 +3650,7 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
             json!({ "note": note.note, "request_revision": revision, "text": "added padding" }),
         )
         .await;
-    person.reopen_note(&note.note).await.unwrap();
+    person.notes().reopen_note(&note.note).await.unwrap();
     let listed = agent.ok("notes", json!({})).await;
     let (current, history) = listed.split_once("earlier rounds (oldest first):").unwrap();
     assert!(current.contains("round: 3"), "{listed}");
@@ -3657,12 +3660,13 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     assert!(second.contains("added padding"), "{listed}");
 
     let draft = person
+        .notes()
         .follow_up_note(&note.note, "try this on narrow screens")
         .await
         .unwrap();
     let listed = agent.ok("notes", json!({})).await;
     assert!(!listed.contains("try this on narrow screens"), "{listed}");
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     let listed = agent.ok("notes", json!({})).await;
     let (_, follow_up) = listed
         .split_once(&format!("note {} (open)", draft.note))
@@ -3706,14 +3710,16 @@ async fn note_tools_require_acknowledgement_of_the_current_request() {
         .unwrap();
     let revision = person.tab_info(&tab).await.unwrap().revision;
     let note = person
+        .notes()
         .create_note(&tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
 
     let listed = agent.ok("notes", json!({})).await;
     assert!(listed.contains("request_revision: 2"), "{listed}");
     person
+        .notes()
         .edit_note(&note.note, 2, "make it green")
         .await
         .unwrap();
@@ -3827,13 +3833,14 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
         let snap = person.snapshot(tab).await.unwrap();
         let button = ref_of(&snap.content.text, r#"button "Add one""#);
         person
+            .notes()
             .create_note(tab, &button, snap.revision, "bigger", false)
             .await
             .unwrap()
     };
     let mine = pin(&claimed).await;
     pin(&unclaimed).await;
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     let line = tokio::time::timeout(Duration::from_secs(1), agent.lines.next_line())
         .await
         .expect("a notification within 1 s")
@@ -3863,6 +3870,7 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
         "{wake}"
     );
     person
+        .notes()
         .edit_note(&mine.note, 2, "make it wider")
         .await
         .unwrap();
@@ -3876,6 +3884,7 @@ async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
     assert_eq!(wake["method"], "notifications/claude/channel");
     assert_eq!(wake["params"]["meta"]["request_revision"], "3");
     person
+        .notes()
         .edit_note(&mine.note, 3, "make it wider")
         .await
         .unwrap();
