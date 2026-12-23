@@ -761,6 +761,13 @@ fn read_loop(
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            // Recorded before any state below changes, so a caller that saw
+            // the change finds the event in the tab's log.
+            if let Some(session) = &session
+                && let Some(tracked) = lock(&revisions).get(session)
+            {
+                lock(&tracked.log).record(&method, &params);
+            }
             if method == "Target.detachedFromTarget"
                 && session.is_none()
                 && let Some(gone) = params.get("sessionId").and_then(Value::as_str)
@@ -802,11 +809,9 @@ fn read_loop(
                 tracked.opening.send_replace(None);
                 tracked.loading.store(false, Ordering::Relaxed);
             }
-            let mut log = None;
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
             {
-                log = Some(tracked.log.clone());
                 let in_main = params["frameId"] == tracked.main.as_str();
                 match method.as_str() {
                     "Page.frameStartedNavigating" if in_main => {
@@ -860,9 +865,6 @@ fn read_loop(
                 None => Some(params),
             };
             if let Some(params) = params {
-                if let Some(log) = log {
-                    lock(&log).record(&method, &params);
-                }
                 let _ = events.send(Event {
                     session,
                     method,
@@ -1351,14 +1353,14 @@ mod tests {
                 json!({"requestId": "R", "type": "Document", "request": {"url": url}}),
             ),
             (
-                "S2",
-                "Network.responseReceived",
-                json!({"requestId": "R", "response": {"status": 500}}),
-            ),
-            (
                 "S1",
                 "Network.responseReceived",
                 json!({"requestId": "R", "response": {"status": 200}}),
+            ),
+            (
+                "S2",
+                "Network.responseReceived",
+                json!({"requestId": "R", "response": {"status": 500}}),
             ),
             ("S1", "Page.frameStoppedLoading", json!({"frameId": "T"})),
         ] {
@@ -1372,7 +1374,8 @@ mod tests {
                 cdp.routes.clone(),
                 cdp.revisions.clone(),
             );
-            let events = events.clone();
+            // The reader holds the only sender: if it ends early, the
+            // receive below fails instead of waiting forever.
             std::thread::spawn(move || {
                 read_loop(
                     std::io::Cursor::new(wire),
