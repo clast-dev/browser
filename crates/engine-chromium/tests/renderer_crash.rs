@@ -1,10 +1,10 @@
-//! A tab whose renderer process died (#641).
+//! A tab whose renderer process died (#641, #660).
 #![cfg(unix)]
 
 use std::process::Command;
 use std::time::Duration;
 
-use clast_browser_engine::{Context, Engine, EngineError, TabId};
+use clast_browser_engine::{Area, Context, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -15,6 +15,7 @@ async fn launch() -> Chromium {
         .unwrap();
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        adopt_popups: true,
         ..LaunchOptions::default()
     };
     Chromium::launch(&exe, &opts).await.unwrap()
@@ -32,7 +33,8 @@ async fn serve() -> u16 {
                 if head[..n].starts_with(b"GET /slow") {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                let body = "<title>here</title><h1>still</h1>";
+                let body =
+                    "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>";
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -145,6 +147,60 @@ async fn a_load_of_another_site_outlives_the_crash_of_the_page_before() {
         .await
         .unwrap();
     assert_eq!(context.tab_info(&tab).await.unwrap().url, other);
+    assert!(!context.crashed(&tab).await.unwrap());
+    context.snapshot(&tab).await.unwrap();
+}
+
+/// Nothing answers for the page any more. A popup and its opener share a
+/// renderer, so both say so, each until it loads a page.
+#[tokio::test]
+async fn a_crashed_tab_and_its_popup_say_so_until_they_load_a_page() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let opener = context.open_tab(Some(&url)).await.unwrap();
+    let text = context.snapshot(&opener).await.unwrap().text;
+    let link = text.split_once("[ref=").unwrap().1;
+    let link = link.split_once(']').unwrap().0;
+    context.click(&opener, link).await.unwrap();
+    let popup = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tabs = context.list_tabs().await.unwrap();
+            if let Some((tab, _)) = tabs.into_iter().find(|(_, t)| t.opener.is_some()) {
+                break tab;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no popup");
+    context.snapshot(&popup).await.unwrap();
+
+    kill_renderers(&chromium);
+    let crashed = |reply: Result<(), EngineError>| {
+        assert!(matches!(reply, Err(EngineError::PageCrashed)), "{reply:?}");
+    };
+    for tab in [&opener, &popup] {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            crashed(context.snapshot(tab).await.map(drop));
+            assert!(context.crashed(tab).await.unwrap());
+            crashed(context.screenshot(tab, &Area::Viewport).await.map(drop));
+            crashed(context.press(tab, None, &"a".parse().unwrap()).await);
+            assert_eq!(context.tab_info(tab).await.unwrap().url, url);
+        })
+        .await
+        .expect("a call on a crashed tab waits");
+    }
+    crashed(context.click(&opener, link).await);
+
+    past_the_crash(async || context.navigate(&opener, &url).await).await;
+    assert!(!context.crashed(&opener).await.unwrap());
+    assert!(context.crashed(&popup).await.unwrap());
+    context.snapshot(&opener).await.unwrap();
+    context.screenshot(&opener, &Area::Viewport).await.unwrap();
+    past_the_crash(async || context.reload(&popup).await).await;
+    assert!(!context.crashed(&popup).await.unwrap());
+    context.snapshot(&popup).await.unwrap();
 }
 
 #[tokio::test]

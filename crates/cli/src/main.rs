@@ -995,7 +995,8 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 for t in c.list_tabs().await? {
                     let incarnation = t.incarnation.unwrap_or_default();
                     let (tab, url, title) = (t.tab.0, t.url, t.title.marked());
-                    println!("{tab}\t{incarnation}\t{url}\t{title}");
+                    let crashed = if t.crashed { "\tcrashed" } else { "" };
+                    println!("{tab}\t{incarnation}\t{url}\t{title}{crashed}");
                 }
             }
             ["viewport", t, choice] => {
@@ -1189,10 +1190,11 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         ["sessions", "tabs", id] => {
             for t in endpoint.session_tabs(id).await? {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}{}",
                     t.tab.0,
                     t.url.escape_debug(),
-                    t.title.marked().escape_debug()
+                    t.title.marked().escape_debug(),
+                    if t.crashed { "\tcrashed" } else { "" }
                 );
             }
         }

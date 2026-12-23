@@ -5925,6 +5925,14 @@ impl Context for ChromiumContext {
         .await
     }
 
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        self.slot(tab, |slot| match slot {
+            Slot::Live(t) => self.cdp.crashed(&t.session),
+            Slot::Unloaded(_) => false,
+        })
+        .await
+    }
+
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
         // An unloaded tab has no page, so no dialog.
         self.slot(tab, |slot| match slot {
@@ -6199,7 +6207,7 @@ impl Context for ChromiumContext {
                 sent.await.map_err(|e| {
                     if e.message.contains("No resource with given identifier") {
                         unknown()
-                    } else if e.timed_out || e.exited {
+                    } else if e.timed_out || e.exited || e.crashed {
                         engine(e)
                     } else {
                         // Recorded, but still loading, too large to keep, or
@@ -7004,7 +7012,7 @@ fn in_page(r: &str, element: Element) -> Result<Element> {
 
 /// A node removed from its document is a stale ref, not an engine fault.
 fn element_error(r: &str, e: CdpError) -> EngineError {
-    if e.timed_out || e.exited {
+    if e.timed_out || e.exited || e.crashed {
         engine(e)
     } else if e.message.contains("No node") || e.message.contains("node with given id") {
         EngineError::StaleRef(r.to_owned())
@@ -7018,6 +7026,8 @@ fn element_error(r: &str, e: CdpError) -> EngineError {
 fn engine(e: CdpError) -> EngineError {
     if e.exited {
         EngineError::Crashed(e.message)
+    } else if e.crashed {
+        EngineError::PageCrashed
     } else if e.timed_out {
         EngineError::Timeout(e.message)
     } else {

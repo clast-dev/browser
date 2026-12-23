@@ -3,7 +3,7 @@
 //! On Windows `--remote-debugging-io-pipes` names the two handles instead.
 //! The service holds the only connection; no debugging port is opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -36,6 +36,9 @@ pub struct CdpError {
     /// another client took the session over. Chromium may drop the reply
     /// then, so the call fails at once instead of at its deadline (#705).
     pub detached: bool,
+    /// The renderer behind the call's session died and no load has started
+    /// another, so nothing answers for the page (#660).
+    pub crashed: bool,
 }
 
 impl CdpError {
@@ -45,6 +48,14 @@ impl CdpError {
             timed_out: false,
             exited: false,
             detached: false,
+            crashed: false,
+        }
+    }
+
+    fn crashed() -> Self {
+        Self {
+            crashed: true,
+            ..Self::new("the page crashed")
         }
     }
 
@@ -70,14 +81,64 @@ enum Waiter {
 /// A call waiting for its reply, with the session it was sent on.
 struct Entry {
     session: Option<String>,
+    /// Only the page's renderer can answer it ([`needs_renderer`]).
+    in_renderer: bool,
     waiter: Waiter,
+}
+
+#[derive(Default)]
+struct Calls {
+    waiting: HashMap<u64, Entry>,
+    /// The sessions whose renderer died and is not replaced yet.
+    crashed: HashSet<String>,
+}
+
+impl Calls {
+    /// Ends the calls `ended` picks with `error`.
+    fn fail(&mut self, error: &CdpError, ended: impl Fn(&Entry) -> bool) {
+        for (_, entry) in self.waiting.extract_if(|_, e| ended(e)) {
+            if let Waiter::Caller(tx) = entry.waiter {
+                let _ = tx.send(Err(error.clone()));
+            }
+        }
+    }
+}
+
+/// Whether only a page's renderer can answer `method`. Once that died,
+/// Chromium holds such a call until the tab loads a page again and then fails
+/// it, and claims that a key press worked. The rest is what the browser
+/// process answers without one, checked on Chromium 157.
+fn needs_renderer(method: &str) -> bool {
+    let (domain, command) = method.split_once('.').unwrap_or((method, ""));
+    match domain {
+        "Browser" | "IO" | "Storage" | "Target" => false,
+        "Page" => !matches!(
+            command,
+            "getNavigationHistory"
+                | "handleJavaScriptDialog"
+                | "navigate"
+                | "navigateToHistoryEntry"
+                | "reload"
+                | "resetNavigationHistory"
+                | "screencastFrameAck"
+                | "setWebLifecycleState"
+                | "startScreencast"
+                | "stopLoading"
+                | "stopScreencast"
+        ),
+        "Emulation" => !matches!(
+            command,
+            "clearDeviceMetricsOverride" | "setDeviceMetricsOverride"
+        ),
+        _ => method != "Tracing.end",
+    }
 }
 
 /// In-flight calls by id; `None` once the browser is gone, so a late call
 /// fails at once instead of waiting for a reply that never comes. The reader
 /// delivers a reply while holding this lock, so a caller that times out can
 /// tell "no reply yet" from "reply already delivered".
-type Pending = Arc<Mutex<Option<HashMap<u64, Entry>>>>;
+type Pending = Arc<Mutex<Option<Calls>>>;
 
 /// Events of one method in one session that go to their own receiver
 /// instead of the broadcast (see [`Cdp::route`]).
@@ -214,13 +275,18 @@ impl Cdp {
         bytes.push(0);
         let (tx, rx) = oneshot::channel();
         match lock(&self.pending).as_mut() {
-            Some(pending) => pending.insert(
-                id,
-                Entry {
+            Some(calls) => {
+                let in_renderer = session.is_some() && needs_renderer(method);
+                if in_renderer && session.is_some_and(|s| calls.crashed.contains(s)) {
+                    return Err(CdpError::crashed());
+                }
+                let entry = Entry {
                     session: session.map(str::to_owned),
+                    in_renderer,
                     waiter: Waiter::Caller(tx),
-                },
-            ),
+                };
+                calls.waiting.insert(id, entry);
+            }
             None => {
                 let why = self.launch_failure.get();
                 return Err(CdpError::exited(
@@ -265,6 +331,13 @@ impl Cdp {
     /// The browser's pipe has closed: no call can succeed any more.
     pub fn exited(&self) -> bool {
         lock(&self.pending).is_none()
+    }
+
+    /// The renderer behind `session` died, and no load has started another.
+    pub fn crashed(&self, session: &str) -> bool {
+        lock(&self.pending)
+            .as_ref()
+            .is_some_and(|calls| calls.crashed.contains(session))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -441,11 +514,11 @@ impl Waiting<'_> {
     fn settle(&mut self) -> Option<Reply> {
         self.settled = true;
         let mut guard = lock(self.pending);
-        match guard.as_mut().map(|p| p.remove(&self.id)) {
-            Some(Some(Entry { session, .. })) => {
-                if let (Some(pending), Some(on_late)) = (guard.as_mut(), self.on_late.take()) {
+        match guard.as_mut().map(|calls| calls.waiting.remove(&self.id)) {
+            Some(Some(entry)) => {
+                if let (Some(calls), Some(on_late)) = (guard.as_mut(), self.on_late.take()) {
                     let waiter = Waiter::Abandoned(on_late);
-                    pending.insert(self.id, Entry { session, waiter });
+                    calls.waiting.insert(self.id, Entry { waiter, ..entry });
                 }
                 None
             }
@@ -581,7 +654,7 @@ impl Browser {
 
         let mut child = spawn_with_pipes(cmd, to_chrome_r, from_chrome_w)?;
 
-        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let pending: Pending = Arc::new(Mutex::new(Some(Calls::default())));
         let (events, _) = broadcast::channel(1024);
         let routes: Routes = Arc::default();
         let revisions: Revisions = Arc::default();
@@ -731,7 +804,8 @@ fn reply_id(json: &[u8]) -> Option<u64> {
 fn deliver(pending: &Pending, id: u64, result: Reply) {
     let late = {
         let mut guard = lock(pending);
-        match guard.as_mut().and_then(|p| p.remove(&id)).map(|e| e.waiter) {
+        let entry = guard.as_mut().and_then(|calls| calls.waiting.remove(&id));
+        match entry.map(|e| e.waiter) {
             Some(Waiter::Caller(tx)) => {
                 let _ = tx.send(result);
                 None
@@ -819,6 +893,17 @@ fn read_loop(
                 && let Some(gone) = params.get("sessionId").and_then(Value::as_str)
             {
                 fail_session(&pending, gone);
+            }
+            if let Some(session) = &session {
+                match method.as_str() {
+                    "Inspector.targetCrashed" => fail_crashed(&pending, session),
+                    "Inspector.targetReloadedAfterCrash" => {
+                        if let Some(calls) = lock(&pending).as_mut() {
+                            calls.crashed.remove(session);
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let Some(page) = &session
                 && frame_event(&revisions, &commands, page, &method, &params)
@@ -990,7 +1075,7 @@ fn frame_event(
 /// Browser gone: fail every in-flight call instead of hanging it.
 fn fail_pending(pending: &Pending, why: &str) {
     let gone = lock(pending).take().unwrap_or_default();
-    for (_, entry) in gone {
+    for (_, entry) in gone.waiting {
         if let Waiter::Caller(tx) = entry.waiter {
             let _ = tx.send(Err(CdpError::exited(why)));
         }
@@ -1034,20 +1119,25 @@ fn shown_of(id: u64, params: &Value) -> Option<Shown> {
 /// Fails every call still waiting on `session`, which has detached: no
 /// reply to it can come any more. A late handler is dropped with its call.
 fn fail_session(pending: &Pending, session: &str) {
-    let mut guard = lock(pending);
-    let Some(calls) = guard.as_mut() else { return };
-    let ids: Vec<u64> = calls
-        .iter()
-        .filter(|(_, e)| e.session.as_deref() == Some(session))
-        .map(|(id, _)| *id)
-        .collect();
-    for id in ids {
-        if let Some(Waiter::Caller(tx)) = calls.remove(&id).map(|e| e.waiter) {
-            let _ = tx.send(Err(CdpError {
-                detached: true,
-                ..CdpError::new("session detached before the reply")
-            }));
-        }
+    if let Some(calls) = lock(pending).as_mut() {
+        calls.crashed.remove(session);
+        let error = CdpError {
+            detached: true,
+            ..CdpError::new("session detached before the reply")
+        };
+        calls.fail(&error, |e| e.session.as_deref() == Some(session));
+    }
+}
+
+/// Fails every call on `session` that waits for its renderer, which died, and
+/// those sent before a load starts another. A load goes on: it can have
+/// started that one already.
+fn fail_crashed(pending: &Pending, session: &str) {
+    if let Some(calls) = lock(pending).as_mut() {
+        calls.crashed.insert(session.to_owned());
+        calls.fail(&CdpError::crashed(), |e| {
+            e.in_renderer && e.session.as_deref() == Some(session)
+        });
     }
 }
 
@@ -1089,7 +1179,7 @@ mod tests {
             }),
             launch_failure: Arc::default(),
             timeout,
-            pending: Arc::new(Mutex::new(Some(HashMap::new()))),
+            pending: Arc::new(Mutex::new(Some(Calls::default()))),
             events: events.downgrade(),
             routes: Arc::default(),
             revisions: Arc::default(),
@@ -1297,20 +1387,43 @@ mod tests {
         assert!(err.exited && !err.detached, "{err:?}");
     }
 
+    /// #660: a call that waits for the page's renderer fails when that dies,
+    /// and so does the next one, unsent. A load goes on, and other sessions'
+    /// calls wait on.
+    #[tokio::test]
+    async fn a_crash_fails_the_calls_only_the_page_can_answer() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(30));
+        let mut click = Box::pin(cdp.call(Some("S1"), "Input.dispatchMouseEvent", json!({})));
+        let mut load = Box::pin(cdp.call(Some("S1"), "Page.navigate", json!({})));
+        let mut other = Box::pin(cdp.call(Some("S2"), "Runtime.evaluate", json!({})));
+        assert!(futures_poll(&mut click).is_none());
+        assert!(futures_poll(&mut load).is_none());
+        assert!(futures_poll(&mut other).is_none());
+        fail_crashed(&cdp.pending, "S1");
+        assert!(cdp.crashed("S1") && !cdp.crashed("S2"));
+        assert!(click.await.unwrap_err().crashed);
+        assert!(futures_poll(&mut load).is_none());
+        assert!(futures_poll(&mut other).is_none());
+        while sent.try_recv().is_ok() {}
+        let next = cdp.call(Some("S1"), "Runtime.evaluate", json!({}));
+        assert!(next.await.unwrap_err().crashed);
+        assert!(sent.try_recv().is_err(), "sent to a page that is gone");
+    }
+
     #[tokio::test]
     async fn a_dropped_plain_call_leaves_no_pending_entry() {
         let (cdp, _sent, _events) = detached_cdp(Duration::from_secs(30));
         let mut call = Box::pin(cdp.call(None, "X", json!({})));
         assert!(futures_poll(&mut call).is_none());
         drop(call);
-        assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
+        assert!(lock(&cdp.pending).as_ref().unwrap().waiting.is_empty());
     }
 
     #[tokio::test]
     async fn a_plain_call_drops_a_late_reply() {
         let (cdp, _sent, _events) = detached_cdp(Duration::from_millis(20));
         assert!(cdp.call(None, "X", json!({})).await.unwrap_err().timed_out);
-        assert!(lock(&cdp.pending).as_ref().unwrap().is_empty());
+        assert!(lock(&cdp.pending).as_ref().unwrap().waiting.is_empty());
     }
 
     #[test]
@@ -1336,7 +1449,7 @@ mod tests {
                 Weak::new(),
             );
             // `read_loop` ends by failing pending calls; reopen for the next.
-            *lock(&cdp.pending) = Some(HashMap::new());
+            *lock(&cdp.pending) = Some(Calls::default());
         };
         read(frame("S1") + &frame("S2"));
         assert_eq!(routed.rx.try_recv().unwrap()["n"], 1);

@@ -1275,6 +1275,10 @@ pub enum EngineError {
     /// the context is gone.
     #[error("the browser crashed: {0}")]
     Crashed(String),
+    /// The tab's page crashed, before the call or while it ran. The tab stays
+    /// and shows no page until it loads one.
+    #[error("the page crashed; navigate or reload the tab to load a page")]
+    PageCrashed,
     /// A hosted context has no live host, or the call never reached it.
     /// The call did not run.
     #[error("host unavailable: {0}")]
@@ -1786,6 +1790,14 @@ pub trait Context: Send + Sync + 'static {
     /// know says what [`Context::opening`] says.
     fn loading(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
         self.opening(tab)
+    }
+
+    /// Whether the tab's page crashed and the tab has loaded none since: calls
+    /// that need the page then fail with [`EngineError::PageCrashed`]. An
+    /// engine that does not know says it did not.
+    fn crashed(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = tab;
+        async { Ok(false) }
     }
 
     /// The open dialog and its identity for a watched-tab driver.

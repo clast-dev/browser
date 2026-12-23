@@ -228,6 +228,11 @@ Limits:
   context, so its tabs, cookies and storage are gone. Tabs in the new
   browser get ids like `t1@1`, which never repeat an old one. Other
   sessions' browsers are not affected.
+- If only a Chromium tab's page crashes, the tab stays. Calls that need the
+  page, also one running at the crash, fail at once with `page_crashed`, and
+  the tab's info and the tab list say `crashed` until a navigation or a
+  reload gives the tab a page again. A popup and its opener can share a
+  process and then crash together.
 
 ### Settings
 
@@ -629,7 +634,8 @@ The SDK exposes response metadata through `Client::last_identity` and
 (`clast.dev/identity`, `clast.dev/close_reason`), not in
 `structuredContent`, which Claude Code shows instead of the text;
 the CLI prints it on stderr, and `tabs` lists each tab's incarnation as
-its second column. The last 64 closed tabs in a workspace
+its second column and ends the line of a tab whose page crashed with
+`crashed`, as `sessions tabs` does. The last 64 closed tabs in a workspace
 answer `tab_closed` with a `close_reason` of `client`, `page`, `person`,
 `browser_exit` or `unknown`. The service keeps reasons in closure order
 for the life of the workspace, including across Chromium restarts. Older
