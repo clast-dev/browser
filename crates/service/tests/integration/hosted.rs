@@ -744,9 +744,9 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
 
     let share = host.browser().share_tab(&tab).await.unwrap();
     let mut scoped = Client::claim_tab(&env.socket, &share.code).await.unwrap();
-    let anchor = scoped.picked_anchor(&tab, &r#ref).await.unwrap();
+    let anchor = scoped.anchors().picked(&tab, &r#ref).await.unwrap();
     assert_eq!(
-        scoped.lookup_anchor(&tab, &anchor).await.unwrap(),
+        scoped.anchors().lookup(&tab, &anchor).await.unwrap(),
         AnchorLookup::Found {
             r#ref: r#ref.clone(),
             revision
@@ -754,7 +754,8 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
     );
     assert_eq!(
         scoped
-            .lookup_anchor(&other, &anchor)
+            .anchors()
+            .lookup(&other, &anchor)
             .await
             .unwrap_err()
             .code(),
@@ -762,7 +763,8 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
     );
     assert_eq!(
         scoped
-            .picked_anchor(&other, &r#ref)
+            .anchors()
+            .picked(&other, &r#ref)
             .await
             .unwrap_err()
             .code(),
@@ -800,7 +802,8 @@ async fn an_old_host_cannot_receive_an_anchor_lookup() {
     );
     assert_eq!(
         client
-            .lookup_anchor(&tab, &anchor)
+            .anchors()
+            .lookup(&tab, &anchor)
             .await
             .unwrap_err()
             .code(),

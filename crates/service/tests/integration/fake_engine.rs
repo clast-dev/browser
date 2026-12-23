@@ -960,7 +960,7 @@ async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
     let tab = ws.open_tab(Some("http://FIXTURE.test:80")).await.unwrap();
     let snap = ws.snapshot(&tab).await.unwrap();
     assert_eq!(
-        ws.picked_anchor(&tab, "e1").await.unwrap_err().code(),
+        ws.anchors().picked(&tab, "e1").await.unwrap_err().code(),
         Some(ErrorCode::UnknownRef)
     );
     for _ in 0..7 {
@@ -970,23 +970,23 @@ async fn a_saved_anchor_finds_a_current_ref_only_on_its_page() {
     let Event::Picked { r#ref, .. } = next(&mut events).await else {
         panic!("expected a pick");
     };
-    let anchor = ws.picked_anchor(&tab, &r#ref).await.unwrap();
+    let anchor = ws.anchors().picked(&tab, &r#ref).await.unwrap();
 
     let other = "http://fixture.test/?utm_source=other";
     ws.navigate(&tab, other).await.unwrap();
     assert_eq!(
-        ws.lookup_anchor(&tab, &anchor).await.unwrap(),
+        ws.anchors().lookup(&tab, &anchor).await.unwrap(),
         AnchorLookup::OtherPage { url: other.into() }
     );
     assert_eq!(
-        ws.picked_anchor(&tab, &r#ref).await.unwrap_err().code(),
+        ws.anchors().picked(&tab, &r#ref).await.unwrap_err().code(),
         Some(ErrorCode::UnknownRef)
     );
 
     ws.navigate(&tab, "http://fixture.test/#choices")
         .await
         .unwrap();
-    let found = ws.lookup_anchor(&tab, &anchor).await.unwrap();
+    let found = ws.anchors().lookup(&tab, &anchor).await.unwrap();
     let AnchorLookup::Found {
         r#ref: found_ref,
         revision,

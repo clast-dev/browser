@@ -15,6 +15,8 @@
 
 use std::path::Path;
 
+#[cfg(feature = "anchors")]
+mod anchors;
 #[cfg(feature = "automation")]
 mod automation;
 #[cfg(feature = "browser")]
@@ -33,6 +35,8 @@ mod site_brief;
 mod start;
 mod unit;
 mod v4;
+#[cfg(feature = "anchors")]
+pub use anchors::Anchors;
 #[cfg(feature = "automation")]
 pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
@@ -1280,36 +1284,6 @@ impl Client {
     /// Ends the tab's pick; does nothing when none runs.
     pub async fn pick_cancel(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::PickCancel { tab: tab.0.clone() }).await
-    }
-
-    /// Saves the anchor of a picked ref at the tab's current revision.
-    /// The anchor may embed untrusted page text.
-    pub async fn picked_anchor(&mut self, tab: &Tab, reference: &str) -> Result<ElementAnchor> {
-        let op = Op::PickedAnchor {
-            tab: tab.0.clone(),
-            r#ref: reference.to_owned(),
-        };
-        match self.request(op).await? {
-            Reply::Anchor { anchor } => Ok(anchor),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Finds an anchor saved by [`Client::picked_anchor`]. A found ref is
-    /// valid at the revision in the answer.
-    pub async fn lookup_anchor(
-        &mut self,
-        tab: &Tab,
-        anchor: &ElementAnchor,
-    ) -> Result<AnchorLookup> {
-        let op = Op::LookupAnchor {
-            tab: tab.0.clone(),
-            anchor: anchor.clone(),
-        };
-        match self.request(op).await? {
-            Reply::AnchorLookup { outcome } => Ok(outcome),
-            other => Err(unexpected(other)),
-        }
     }
 
     /// Stops a pending load. Use a second connection to interrupt an

@@ -1888,12 +1888,12 @@ from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
 
 With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
-`Client::picked_anchor`) saves an opaque anchor for a ref from the picker at
+`client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
 opaque when storing or passing it on.
 
-`lookup_anchor {tab, anchor}` (SDK `Client::lookup_anchor`) returns one of
+`lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.
 
 - `found {ref, revision}` when exactly one element matches the saved tag,
