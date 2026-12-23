@@ -330,7 +330,7 @@ async fn a_stopped_daemon_exits_promptly_during_a_download() {
     // Windows has no such signal: end the session and ask over the socket.
     #[cfg(windows)]
     {
-        owner.end_session(&grant.workspace).await.unwrap();
+        owner.browser().end_session(&grant.workspace).await.unwrap();
         let endpoint = clast_browser_sdk::Endpoint {
             socket: daemon.socket(),
             state_dir: Some(daemon.dir.path().join("state")),
