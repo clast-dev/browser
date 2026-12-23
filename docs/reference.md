@@ -1326,6 +1326,25 @@ request and stops at the first that fails, unless that step has
 ]
 ```
 
+Save the array as `steps.json` and submit it to a tab in your CLI workspace.
+Use `clast-browser open` to get a tab ID if you need one.
+
+```sh
+clast-browser workflow --file steps.json --tab t1
+clast-browser workflow - --tab t1 < steps.json
+```
+
+The CLI also accepts `--file -` for standard input. To supply secrets, pass an
+object with the `steps` array and a `secrets` object, for example
+`{"steps":[{"step":"fill","selector":"#who","secret":"name"}],"secrets":{"name":"example"}}`.
+Use a private file or pipe for real secret values.
+
+The CLI prints a JSON workflow report with the passed count, extracts,
+final tab state and evidence handles. A failed required step exits with status
+1 and still prints the report, including `failed` and any `not_executed`
+steps. Invalid input exits before any step runs. The separate `run NAME`
+command replays a [saved workflow](#saved-workflows).
+
 - `click`, `type`, `fill`, `press`, `paste`, `select_option` (with `option`,
   a value or label), `pointer` and `extract` take a `ref` from the tab's latest
   snapshot or a CSS `selector`, which must match exactly one element when
@@ -1572,6 +1591,11 @@ calls with their level, uncaught exceptions and unhandled promise rejections.
 An error the page handles with `preventDefault` is left out. A tab keeps its
 newest 1000 messages, each cut to 8 KiB, across navigations and while it is
 unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
+
+From a shell, read the tab's log with `clast-browser console --tab t1`.
+Use `--min-level debug|info|warning|error` to set the minimum level and
+`--json` to get the message objects in order. The command can read the tab
+after a workflow fails.
 
 On hosted WebKit, what the tab's password fields held (the last 256 values) reads
 `[secret]`. The Mac app hides it, so it never reaches the service.

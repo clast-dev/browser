@@ -1,0 +1,429 @@
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use clast_browser_sdk::{
+    Client, ConsoleLog, Endpoint, Evidence, EvidenceKind, Tab, WorkflowReport, WorkspaceEngine,
+    WorkspaceGrant, WorkspaceOptions,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+
+#[path = "../../../../tests/support/processes.rs"]
+mod processes;
+
+struct Browser {
+    daemon: Child,
+    state: tempfile::TempDir,
+    grant: WorkspaceGrant,
+    client: Client,
+}
+
+impl Browser {
+    async fn start() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let socket = state.path().join("browser.sock");
+        let endpoint = Endpoint {
+            socket: socket.clone(),
+            state_dir: Some(state.path().to_owned()),
+            token: None,
+            host_token: None,
+        };
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+            .arg("serve")
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(state.path())
+            .args(["--scan-ports", "off"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut owner = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(owner) = endpoint.journal().await {
+                    break owner;
+                }
+                assert!(daemon.try_wait().unwrap().is_none(), "test daemon exited");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("test daemon did not start");
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
+        let client = Client::connect(&socket, &grant.token).await.unwrap();
+        Self {
+            daemon,
+            state,
+            grant,
+            client,
+        }
+    }
+
+    async fn stop(mut self) {
+        processes::terminate(self.daemon.id().expect("daemon is running"));
+        let status = tokio::time::timeout(Duration::from_secs(10), self.daemon.wait())
+            .await
+            .expect("test daemon did not stop")
+            .unwrap();
+        assert!(cfg!(windows) || status.success(), "{status}");
+    }
+
+    fn command(&self, token: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser"));
+        cmd.args(args)
+            .env_clear()
+            .env("CLAST_BROWSER_STATE_DIR", self.state.path())
+            .env("CLAST_BROWSER_AUTOSTART", "off")
+            .env("CLAST_BROWSER_TOKEN", token)
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn run(&self, args: &[&str], input: Option<&Value>) -> Output {
+        let input = input.map(Value::to_string);
+        run(self.command(&self.grant.token, args), input.as_deref()).await
+    }
+
+    async fn mcp(&self, name: &str, arguments: Value) -> Value {
+        let messages = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "cli-test", "version": "0"}
+            }}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+        ];
+        let mut input = String::new();
+        for message in messages {
+            input.push_str(&message.to_string());
+            input.push('\n');
+        }
+        let out = run(self.command(&self.grant.token, &["mcp"]), Some(&input)).await;
+        stdout(&out)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == 2)
+            .unwrap_or_else(|| panic!("no MCP tool reply: {out:?}"))["result"]
+            .clone()
+    }
+
+    async fn evidence_matches(&mut self, kind: EvidenceKind, handle: &str) {
+        match (
+            kind,
+            self.client.automation().evidence(handle).await.unwrap(),
+        ) {
+            (EvidenceKind::Snapshot, Evidence::Snapshot(snapshot)) => {
+                assert!(snapshot.content.text.contains("Saved Ada"));
+            }
+            (EvidenceKind::Screenshot, Evidence::Screenshot(screenshot)) => {
+                assert!(screenshot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            _ => panic!("wrong evidence kind for {handle}"),
+        }
+    }
+}
+
+async fn run(mut cmd: Command, input: Option<&str>) -> Output {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let Some(input) = input else {
+            return cmd.output().await.unwrap();
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("CLI command did not finish")
+}
+
+fn stdout(out: &Output) -> &str {
+    assert!(out.status.success(), "{out:?}");
+    std::str::from_utf8(&out.stdout).unwrap()
+}
+
+async fn fixtures() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let body = match request.split_whitespace().nth(1) {
+                    Some("/workflow.html") => include_str!("../../../../fixtures/workflow.html"),
+                    Some("/cli-console.html") => include_str!("../fixtures/cli-console.html"),
+                    _ => "",
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn inline_workflow_file_and_stdin_match_mcp_and_keep_partial_results() {
+    let mut browser = Browser::start().await;
+    let tab = browser.client.open_tab(None).await.unwrap().0;
+    let base = fixtures().await;
+    let url = format!("{base}/workflow.html");
+    let steps = json!([
+        {"step": "navigate", "url": url},
+        {"step": "fill", "selector": "#who", "text": "Ada"},
+        {"step": "click", "selector": "#save"},
+        {"step": "wait", "text": "Saved Ada"},
+        {"step": "extract", "selector": "#done"}
+    ]);
+    let path = browser.state.path().join("steps.json");
+    std::fs::write(&path, steps.to_string()).unwrap();
+
+    let mcp = browser
+        .mcp("workflow", json!({"tab": tab, "steps": steps}))
+        .await;
+    let text = mcp["content"][0]["text"].as_str().unwrap();
+    assert_ne!(mcp["isError"], true, "{mcp}");
+    assert!(
+        text.contains("all 5 steps passed") && text.contains("extracted by step 5:"),
+        "{text}"
+    );
+    assert!(text.contains(&url) && text.contains("Saved Ada"), "{text}");
+    for (name, kind) in [
+        ("snapshot", EvidenceKind::Snapshot),
+        ("screenshot", EvidenceKind::Screenshot),
+    ] {
+        let handle = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        browser.evidence_matches(kind, handle).await;
+    }
+
+    for out in [
+        browser
+            .run(
+                &["workflow", "--file", path.to_str().unwrap(), "--tab", &tab],
+                None,
+            )
+            .await,
+        browser
+            .run(&["workflow", "-", "--tab", &tab], Some(&steps))
+            .await,
+    ] {
+        let report: WorkflowReport = serde_json::from_str(stdout(&out)).unwrap();
+        assert_eq!(report.passed, 5);
+        assert!(report.failed.is_none());
+        assert_eq!(report.url.as_deref(), Some(url.as_str()));
+        assert_eq!(report.extracted[0].step, 5);
+        assert!(report.extracted[0].text.text.contains("Saved Ada"));
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|e| e.kind == EvidenceKind::Snapshot)
+        );
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|e| e.kind == EvidenceKind::Screenshot)
+        );
+        for evidence in report.evidence {
+            browser
+                .evidence_matches(evidence.kind, &evidence.handle)
+                .await;
+        }
+    }
+
+    let mut broken = steps;
+    broken[0]["url"] = json!(format!("{base}/cli-console.html"));
+    broken[2] = json!({"step": "assert", "text": "Missing"});
+    broken[3] = json!({"step": "click", "selector": "#save"});
+    let out = browser
+        .run(&["workflow", "-", "--tab", &tab], Some(&broken))
+        .await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: WorkflowReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.passed, 2);
+    let failed = report.failed.unwrap();
+    assert_eq!(failed.step, 3);
+    assert_eq!(
+        failed.error.code,
+        clast_browser_sdk::ErrorCode::AssertionFailed
+    );
+    assert_eq!(report.not_executed, [4, 5]);
+
+    for malformed in [
+        json!([{"step": "click", "selector": "#save"}, {"step": "fill", "selector": "#who"}]),
+        json!([{"step": "click", "selector": "#save"}, {"step": "fill", "selector": "#who", "secret": "missing"}]),
+    ] {
+        let out = browser
+            .run(&["workflow", "-", "--tab", &tab], Some(&malformed))
+            .await;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+    let check = json!([{"step": "assert", "gone": {"selector": "#done:not([hidden])"}}]);
+    stdout(
+        &browser
+            .run(&["workflow", "-", "--tab", &tab], Some(&check))
+            .await,
+    );
+    let console = browser.run(&["console", "--tab", &tab], None).await;
+    assert!(stdout(&console).contains("console info"), "{console:?}");
+    assert!(!stdout(&console).contains("Saved Ada"), "{console:?}");
+    browser.stop().await;
+}
+
+#[tokio::test]
+async fn tab_console_orders_filters_and_redacts_messages_for_that_tab() {
+    let mut browser = Browser::start().await;
+    let tab = browser.client.open_tab(None).await.unwrap();
+    let other = browser.client.open_tab(None).await.unwrap();
+    let args = ["console", "--tab", &tab.0];
+    assert_eq!(
+        stdout(&browser.run(&args, None).await).trim(),
+        "no console messages"
+    );
+
+    let url = format!("{}/cli-console.html", fixtures().await);
+    let workflow = json!({
+        "steps": [
+            {"step":"navigate", "url":url},
+            {"step":"fill", "selector":"#who", "secret":"who"},
+            {"step":"click", "selector":"#save"},
+            {"step":"wait", "visible":{"selector":"#done"}},
+            {"step":"extract", "selector":"#done"}
+        ],
+        "secrets": {"who":"fixture-private-value"}
+    });
+    let out = browser
+        .run(
+            &["workflow", "--file", "-", "--tab", &tab.0],
+            Some(&workflow),
+        )
+        .await;
+    let report: WorkflowReport = serde_json::from_str(stdout(&out)).unwrap();
+    assert!(report.extracted[0].text.text.contains("Saved [secret]"));
+    assert_eq!(report.evidence.len(), 1);
+    assert_eq!(report.evidence[0].kind, EvidenceKind::Snapshot);
+    assert!(!format!("{out:?}").contains("fixture-private-value"));
+    let invalid =
+        json!({"steps": workflow["steps"], "secrets": {"who": ["fixture-private-value"]}});
+    let out = browser
+        .run(&["workflow", "-", "--tab", &tab.0], Some(&invalid))
+        .await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!format!("{out:?}").contains("fixture-private-value"));
+
+    wait_for_logs(&mut browser.client, &tab).await;
+    let out = browser.run(&args, None).await;
+    let text = stdout(&out);
+    let mut cursor = text;
+    for message in [
+        "console debug",
+        "console info",
+        "console warning",
+        "console error",
+        "console exception",
+        "console rejection",
+    ] {
+        cursor = cursor
+            .split_once(message)
+            .unwrap_or_else(|| panic!("missing or out of order: {message}: {text}"))
+            .1;
+    }
+    assert!(
+        text.contains(r"\u{1b}[2J\u{9b}2J") && !text.contains(['\x1b', '\u{9b}']),
+        "{text:?}"
+    );
+    assert!(text.contains("Saved [secret]") && !text.contains("fixture-private-value"));
+
+    let out = browser
+        .run(
+            &[
+                "console",
+                "--tab",
+                &tab.0,
+                "--min-level",
+                "warning",
+                "--json",
+            ],
+            None,
+        )
+        .await;
+    let log: ConsoleLog = serde_json::from_str(stdout(&out)).unwrap();
+    assert_eq!(
+        log.messages
+            .iter()
+            .map(|message| message.level)
+            .collect::<Vec<_>>(),
+        [
+            clast_browser_sdk::Level::Warning,
+            clast_browser_sdk::Level::Error,
+            clast_browser_sdk::Level::Error,
+            clast_browser_sdk::Level::Error,
+        ]
+    );
+    let out = browser
+        .run(&["console", "--tab", &tab.0, "--json"], None)
+        .await;
+    let raw = stdout(&out);
+    assert!(!raw.contains(['\x1b', '\u{9b}']), "{raw:?}");
+    let log: ConsoleLog = serde_json::from_str(raw).unwrap();
+    assert!(
+        log.messages
+            .iter()
+            .any(|message| message.text.text.contains("\x1b[2J\u{9b}2J"))
+    );
+    assert!(!raw.contains("fixture-private-value"));
+    assert_eq!(
+        stdout(&browser.run(&["console", "--tab", &other.0], None).await).trim(),
+        "no console messages"
+    );
+
+    browser.stop().await;
+}
+
+async fn wait_for_logs(client: &mut Client, tab: &Tab) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let log = client.inspect().console(tab, None).await.unwrap();
+            if ["console rejection", "Saved [secret]"].iter().all(|text| {
+                log.messages
+                    .iter()
+                    .any(|message| message.text.text.contains(text))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("console did not receive the rejection and redacted message");
+}

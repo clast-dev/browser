@@ -14,3 +14,4 @@ mod replay;
 mod sessions;
 mod site_signin;
 mod usage;
+mod workflow;

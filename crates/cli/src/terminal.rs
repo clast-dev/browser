@@ -1,8 +1,23 @@
 //! What the CLI prints, safe for a terminal (#221). A page chooses much of
 //! it, and a raw control sequence could clear the screen and with it the
 //! untrusted-content marker. The macros here take the place of the standard
-//! ones in the whole crate, so a new command is covered as well. JSON for
-//! programs is printed with `std::println!`, unchanged.
+//! ones in the whole crate, so a new command is covered as well.
+
+use std::fmt::Write as _;
+
+/// Keep the serialized values intact while escaping terminal controls that
+/// JSON permits unescaped, such as the one-character CSI (U+009B).
+pub(crate) fn print_json(json: &str) {
+    let mut safe = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() {
+            write!(safe, "\\u{:04x}", u32::from(c)).expect("writing to a string");
+        } else {
+            safe.push(c);
+        }
+    }
+    std::println!("{safe}");
+}
 
 /// `text` with each control character but tabs and line breaks (`\n`,
 /// `\r\n`) as its escape, such as `\u{1b}`.

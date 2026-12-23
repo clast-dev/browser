@@ -45,6 +45,13 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Watch and drive as an app | Issue an app grant for a headless workspace | The app watches the agent's tab, gets `busy` while another client drives, and loses its stream and control on revoke. The agent can navigate again. | `an_app_watches_and_drives_only_its_workspace_until_revoked` | On a disposable service, issue the grant with the CLI. Use its token to watch and drive the agent's tab. Try a second workspace and revoke the grant while it is driving. | `crates/cli/src/main.rs`, `crates/protocol/src/lib.rs`, `crates/service/`, `crates/sdk/` |
 
+## CLI workflows and console
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Submit an inline workflow | Serve `fixtures/` on loopback and open a Chromium tab in a CLI workspace | File and standard input produce equivalent reports and evidence. A failed assertion leaves the later click unrun. Malformed input runs no steps. | `inline_workflow_file_and_stdin_match_mcp_and_keep_partial_results` | Run navigation, fill, click, wait and extract against `workflow.html`. Run again with a failing assertion before the click and check stdout and the exit status. | `crates/cli/src/workflow.rs`, `crates/cli/src/main.rs` |
+| Read a tab's console independently | Open two tabs and load `crates/cli/tests/fixtures/cli-console.html` in one | The log includes exceptions and rejections in order. Filtering applies to that tab, terminal controls are escaped, secrets are redacted and a restricted tab grant is refused. | `tab_console_orders_filters_and_redacts_messages_for_that_tab`, `claim_prints_a_token_for_the_shared_tab_only` | Check `console --tab TAB` and `--min-level warning --json` after the workflow, then read the empty tab. | `crates/cli/src/main.rs`, `crates/cli/src/terminal.rs`, `crates/cli/tests/fixtures/cli-console.html` |
+
 ## Service on Windows
 
 CI runs `scripts/windows-smoke.ps1` on a Windows runner. It needs an
