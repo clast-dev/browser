@@ -16,6 +16,9 @@ impl Client {
 
 /// Works with the workspace's notes; from [`Client::notes`]. Each call uses
 /// the handle up: `client.notes().list_notes(..)`.
+///
+/// Unstable (feature `unstable-notes`): this changes without notice until
+/// notes leave the SDK.
 pub struct Notes<'a>(&'a mut Client);
 
 impl NoteClaims {

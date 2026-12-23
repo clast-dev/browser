@@ -2237,6 +2237,7 @@ pub struct NoteClaims {
 }
 
 impl NoteClaims {
+    #[cfg(feature = "unstable-notes")]
     fn new(transport: StreamTransport) -> Self {
         Self {
             transport,
@@ -2247,6 +2248,7 @@ impl NoteClaims {
         }
     }
 
+    #[cfg(feature = "unstable-notes")]
     fn multiplexed(stream: MuxStream) -> Self {
         Self::new(StreamTransport::V4(stream))
     }
