@@ -1,17 +1,44 @@
-//! Client for the clast browser service (0.x). An app that shows a workspace's
-//! tabs itself serves them through [`host`].
+//! Client for the clast browser service (0.x).
+//!
+//! The core is always there: finding and starting the service
+//! ([`Endpoint`]), workspaces and joining one, capabilities, tabs,
+//! navigation, input, dialogs, snapshots, screenshots, the viewport, events
+//! and the element picker. With the default features:
 //!
 //! ```no_run
-//! # async fn demo(owner_token: &str) -> Result<(), clast_browser_sdk::Error> {
-//! use clast_browser_sdk::Client;
-//! let socket = "/run/user/1000/clast-browser.sock";
-//! let grant = Client::connect(socket, owner_token).await?.create_workspace().await?;
-//! let mut ws = Client::connect(socket, &grant.token).await?;
+//! # async fn demo() -> Result<(), clast_browser_sdk::Error> {
+//! use clast_browser_sdk::{Client, Endpoint};
+//! let endpoint = Endpoint::from_env()?;
+//! endpoint.ensure_service().await?;
+//! let token = endpoint.workspace_token().await?;
+//! let mut ws = Client::connect(&endpoint.socket, &token).await?;
 //! let tab = ws.open_tab(Some("https://example.com")).await?;
 //! let snap = ws.snapshot(&tab).await?;
 //! println!("{}", snap.content.marked());
-//! # Ok(()) }
+//! let png = ws.screenshot(&tab).await?.png;
+//! # let _ = png; Ok(()) }
 //! ```
+//!
+//! `examples/sdk-outside` in the repository builds this as a project of its
+//! own and clicks a button too; CI runs it.
+//!
+//! Everything else is an optional module: a Cargo feature, off by default,
+//! reached through its own handle on [`Client`].
+//!
+//! | Feature          | Handle                  | What it holds                                                     |
+//! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
+//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open` |
+//! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
+//! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
+//! | `automation`     | `client.automation()`   | Workflows, saved workflows, the journal and action receipts       |
+//! | `signin`         | `client.signin()`       | Site sign-in and saved-login fill                                 |
+//! | `anchors`        | `client.anchors()`      | Saving a picked element and finding it again                      |
+//! | `unstable-notes` | `client.notes()`        | Notes; changes without notice until notes leave the SDK           |
+//!
+//! A new method enters the core only if it needs the engine or the service
+//! and more than one module needs it (`tests/surface.rs` enforces the
+//! split). An app that shows a workspace's tabs itself serves them through
+//! [`host`].
 
 use std::path::Path;
 

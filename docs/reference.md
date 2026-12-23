@@ -55,7 +55,7 @@ commands in this reference from the repository root.
 | `crates/kit`             | A browser UI's logic without its widgets: page input and popups, address-bar search, saved logins.        |
 | `crates/import`          | Reads cookies and saved logins from a Chrome, Arc, Brave or Edge profile, never writing it.                |
 | `crates/service`         | `clast-browser serve`: the socket, token grants, one workspace (engine context) per token.                 |
-| `crates/sdk`             | The only client of the protocol. The MCP adapter and the CLI build on it.                                  |
+| `crates/sdk`             | The only client of the protocol: a small core plus optional modules, one Cargo feature each (crate docs). |
 | `crates/mcp`             | `clast-browser mcp`: MCP server on stdio. Each tool is one SDK call.                                       |
 | `crates/cli`             | `clast-browser`: the one binary; runs `serve`, `mcp`, and the same verbs for a shell.                      |
 
