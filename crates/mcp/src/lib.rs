@@ -1328,7 +1328,7 @@ impl Session {
             })
         })?;
         // The project is where the harness started this server.
-        let project = Client::working_project();
+        let project = clast_browser_sdk::working_project();
         let window = &workspace.workspace;
         let joined = if self.workspace_choice == WorkspaceChoice::OwnSpace {
             let project = project.unwrap_or_default();
@@ -1951,7 +1951,7 @@ impl Session {
                 let site = arg("site");
                 // The project is where the harness started this server, as
                 // for a join.
-                let project = Client::working_project();
+                let project = clast_browser_sdk::working_project();
                 let done = c
                     .signin()
                     .request_site_signin(site, project.as_deref())

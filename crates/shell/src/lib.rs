@@ -530,7 +530,7 @@ impl Session {
             Action::Reload(tab) => self.start_load(tab, Navigation::Reload).await?,
             Action::Stop(tab) => self.stop_load(&tab).await?,
             Action::TakeControl(tab) => {
-                self.requests.take_over(&tab).await?;
+                self.requests.browser().take_over(&tab).await?;
                 if let Some(tab) = self.frame.tab_mut(&tab.0) {
                     tab.held_by_you = true;
                 }
@@ -539,7 +539,7 @@ impl Session {
                 if self.load_handles.contains_key(&tab.0) {
                     self.stop_load(&tab).await?;
                 }
-                self.requests.hand_back(&tab).await?;
+                self.requests.browser().hand_back(&tab).await?;
                 if let Some(tab) = self.frame.tab_mut(&tab.0) {
                     tab.held_by_you = false;
                 }
@@ -568,6 +568,7 @@ impl Session {
         self.dev_server_scan.spawn(async move {
             Client::connect(socket, &token)
                 .await?
+                .browser()
                 .list_dev_servers()
                 .await
         });

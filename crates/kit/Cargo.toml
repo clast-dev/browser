@@ -10,7 +10,7 @@ publish.workspace = true
 # `tests/dependencies.rs` keeps windowing and native UI crates out of here.
 [dependencies]
 clast-browser-import.workspace = true
-clast-browser-sdk.workspace = true
+clast-browser-sdk = { workspace = true, features = ["browser"] }
 roxmltree = "=0.21.3"
 serde_json.workspace = true
 thiserror.workspace = true

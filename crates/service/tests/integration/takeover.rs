@@ -91,8 +91,8 @@ async fn a_takeover_blocks_other_clients_mutations_but_not_reads() {
         ..
     } = shared().await;
 
-    person.take_over(&tab).await.unwrap();
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     let taken = Event::TakenOver { tab: tab.0.clone() };
     assert_eq!(lease_event(&mut events).await, taken);
 
@@ -102,9 +102,9 @@ async fn a_takeover_blocks_other_clients_mutations_but_not_reads() {
     under_control(agent.reload(&tab).await);
     under_control(agent.stop(&tab).await);
     under_control(agent.close_tab(&tab).await);
-    let refused = agent.take_over(&tab).await.unwrap_err();
+    let refused = agent.browser().take_over(&tab).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::Forbidden), "{refused}");
-    under_control(agent.hand_back(&tab).await);
+    under_control(agent.browser().hand_back(&tab).await);
 
     // The fake engine has no input, so clicks and types are checked as
     // workflow steps; the lease comes before the step's capability.
@@ -162,7 +162,7 @@ async fn a_running_workflow_stops_at_its_next_step_and_names_it() {
         }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
 
     let report = workflow.await.unwrap();
     let failed = report.failed.expect("the workflow stopped");
@@ -189,16 +189,16 @@ async fn a_hand_back_frees_the_tab_and_stales_earlier_refs() {
     let snapshot = agent.snapshot(&tab).await.unwrap();
     assert!(snapshot.content.text.contains("[ref=e1]"));
 
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     lease_event(&mut events).await;
-    person.hand_back(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
     let back = Event::HandedBack {
         tab: tab.0.clone(),
         disconnected: false,
     };
     assert_eq!(lease_event(&mut events).await, back);
     // A tab nobody holds hands back as a no-op.
-    person.hand_back(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
 
     let stale = steps(json!([{ "step": "assert", "visible": { "ref": "e1" } }]));
     let report = agent.automation().workflow(&tab, stale).await.unwrap();
@@ -222,8 +222,8 @@ async fn a_holder_that_disconnects_hands_its_tabs_back() {
         ..
     } = shared().await;
     let other = agent.open_tab(None).await.unwrap();
-    person.take_over(&tab).await.unwrap();
-    person.take_over(&other).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
+    person.browser().take_over(&other).await.unwrap();
     lease_event(&mut events).await;
     lease_event(&mut events).await;
 
@@ -250,7 +250,7 @@ async fn a_holder_closing_its_tab_ends_the_lease() {
         tab,
         ..
     } = shared().await;
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     person.close_tab(&tab).await.unwrap();
     let err = agent
         .navigate(&tab, "http://fixture.test/b")
@@ -316,7 +316,7 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         let before = person.tab_info(&tab).await.unwrap();
-        person.take_over(&tab).await.unwrap();
+        person.browser().take_over(&tab).await.unwrap();
         assert!(!call.is_finished(), "{change} was over before the takeover");
         running.push((change, call, before));
     }
@@ -343,7 +343,7 @@ async fn a_takeover_does_not_wait_for_a_load_the_agent_started() {
     let loaded = tab.clone();
     let load = tokio::spawn(async move { agent.navigate(&loaded, FAKE_BLOCKING_URL).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    tokio::time::timeout(Duration::from_secs(2), person.take_over(&tab))
+    tokio::time::timeout(Duration::from_secs(2), person.browser().take_over(&tab))
         .await
         .expect("the takeover waited for the load")
         .unwrap();
@@ -374,8 +374,8 @@ async fn a_takeover_that_ended_during_a_step_still_stops_the_workflow() {
     // inside its wait whenever it started; it waits 10 s otherwise.
     let cycles = async {
         while !workflow.is_finished() {
-            person.take_over(&tab).await.unwrap();
-            person.hand_back(&tab).await.unwrap();
+            person.browser().take_over(&tab).await.unwrap();
+            person.browser().hand_back(&tab).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
@@ -400,7 +400,7 @@ async fn a_lease_ends_with_its_browser() {
         tab,
         ..
     } = shared().await;
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
 
     let err = agent
@@ -408,7 +408,7 @@ async fn a_lease_ends_with_its_browser() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
-    let err = person.hand_back(&tab).await.unwrap_err();
+    let err = person.browser().hand_back(&tab).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::TabClosed), "{err}");
 }
 
@@ -421,7 +421,7 @@ async fn an_alias_of_the_tab_id_is_blocked_too() {
         tab,
         ..
     } = shared().await;
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     let alias = Tab(format!("{}@0", tab.0));
     under_control(agent.navigate(&alias, "http://fixture.test/b").await);
     under_control(agent.close_tab(&alias).await);

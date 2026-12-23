@@ -19,7 +19,7 @@ async fn the_owner_reads_processes_sessions_and_tabs() {
     agent.open_tab(None).await.unwrap();
     agent.open_tab(None).await.unwrap();
 
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     let wire = serde_json::to_value(&stats).unwrap();
     assert_eq!(wire["service"]["pid"], std::process::id());
     assert!(wire["sessions"][0]["tabs"][0]["process_cost_unavailable"].is_string());
@@ -47,13 +47,13 @@ async fn the_owner_reads_processes_sessions_and_tabs() {
     // A loaded tab whose heap was not read leaves the total unknown
     // rather than understated.
     agent.open_tab(Some("https://noheap.test")).await.unwrap();
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     assert_eq!(
         stats.sessions[0].tabs.as_ref().unwrap()[2].js_heap_used_bytes,
         None
     );
     assert_eq!(stats.sessions[0].js_heap_used_bytes, None);
 
-    let refused = agent.stats().await.unwrap_err().code().unwrap();
+    let refused = agent.browser().stats().await.unwrap_err().code().unwrap();
     assert_eq!(refused, ErrorCode::Forbidden);
 }

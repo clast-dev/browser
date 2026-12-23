@@ -249,7 +249,12 @@ async fn sdk_cancel_preserves_tab_order_and_service_hangup_reaches_pending_work(
             Reply::Tabs { .. }
         ));
         env._service.set_end_grace(std::time::Duration::ZERO);
-        env.owner().await.end_session(&env.session).await.unwrap();
+        env.owner()
+            .await
+            .browser()
+            .end_session(&env.session)
+            .await
+            .unwrap();
         for reply in [pending.await, queued.await] {
             assert_connection_lost(reply.unwrap_err());
         }

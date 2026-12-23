@@ -54,7 +54,7 @@ async fn an_own_space_grant_is_kept_for_its_project() {
 
     let first = tabs(&one);
     let asked = request(&mut requests).await.expect("the first run asks");
-    person.answer_join(asked, true).await.unwrap();
+    person.browser().answer_join(asked, true).await.unwrap();
     let (_, _, err) = finished(first).await;
     assert!(err.contains("app"), "only the app is missing: {err}");
     let again = tabs(&one);
@@ -64,6 +64,7 @@ async fn an_own_space_grant_is_kept_for_its_project() {
     let asked = request(&mut requests).await.expect("another project asks");
     // The person lets that one into the window: the grant is its own too.
     person
+        .browser()
         .allow_join_in(asked, None, false, JoinRole::Agent)
         .await
         .unwrap();
@@ -74,10 +75,10 @@ async fn an_own_space_grant_is_kept_for_its_project() {
     assert_eq!(finished(again).await.0, 0);
     let first = tabs(&one);
     let asked = request(&mut requests).await.expect("not the other's grant");
-    person.answer_join(asked, false).await.unwrap();
+    person.browser().answer_join(asked, false).await.unwrap();
     finished(first).await;
 
-    let sessions = owner.list_sessions().await.unwrap();
+    let sessions = owner.browser().list_sessions().await.unwrap();
     let space = sessions.iter().find(|s| s.space.is_some()).unwrap();
     let (code, _, err) = finished(run(state, &["sessions", "end", &space.id]).await).await;
     assert_eq!(code, 1);
@@ -134,7 +135,7 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     };
     assert!(err.contains(hint), "{err}");
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    assert!(owner.list_sessions().await.unwrap().is_empty());
+    assert!(owner.browser().list_sessions().await.unwrap().is_empty());
 
     // The shell: a connected host whose workspace takes agents.
     let shell = owner
@@ -151,11 +152,11 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
         .await
         .unwrap();
     let mut person = Client::connect(&socket, &shell.host_token).await.unwrap();
-    person.set_joinable(Some("Shell")).await.unwrap();
+    person.browser().set_joinable(Some("Shell")).await.unwrap();
 
     let first = run(state, &["tabs"]).await;
     let asked = request(&mut requests).await.expect("the first run asks");
-    person.answer_join(asked, true).await.unwrap();
+    person.browser().answer_join(asked, true).await.unwrap();
     let (code, _, err) = finished(first).await;
     assert_eq!(code, 0, "{err}");
     let kept = state.join("cli-grant");
@@ -174,12 +175,16 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     assert_eq!(request(&mut requests).await, None, "no second request");
 
     // Revoked in Manage Approved Agents: the next run asks again.
-    for grant in person.list_grants().await.unwrap() {
-        person.revoke_grant(&grant.grant).await.unwrap();
+    for grant in person.browser().grants(None).await.unwrap() {
+        person
+            .browser()
+            .revoke_grant(None, &grant.grant)
+            .await
+            .unwrap();
     }
     let again = run(state, &["tabs"]).await;
     let asked = request(&mut requests).await.expect("asks after a revoke");
-    person.answer_join(asked, false).await.unwrap();
+    person.browser().answer_join(asked, false).await.unwrap();
     let (code, _, err) = finished(again).await;
     assert_eq!(code, 1);
     assert!(err.contains("the person denied the request"), "{err}");
@@ -206,7 +211,7 @@ async fn open_window(
         .await
         .unwrap();
     let mut person = Client::connect(socket, &shell.host_token).await.unwrap();
-    person.set_joinable(Some("Shell")).await.unwrap();
+    person.browser().set_joinable(Some("Shell")).await.unwrap();
     (host, requests, person)
 }
 
@@ -224,7 +229,7 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     let (host, mut requests, mut person) = open_window(&socket, &mut owner).await;
     let first = run(state, &["tabs"]).await;
     let asked = request(&mut requests).await.expect("the first run asks");
-    person.answer_join(asked, true).await.unwrap();
+    person.browser().answer_join(asked, true).await.unwrap();
     assert_eq!(finished(first).await.0, 0);
 
     // The window quits while the service keeps running, and a new one
@@ -233,7 +238,7 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     let (_host, mut requests, mut person) = open_window(&socket, &mut owner).await;
     let again = run(state, &["tabs"]).await;
     let asked = request(&mut requests).await.expect("asks the new window");
-    person.answer_join(asked, true).await.unwrap();
+    person.browser().answer_join(asked, true).await.unwrap();
     let (code, _, err) = finished(again).await;
     assert_eq!(code, 0, "{err}");
 }

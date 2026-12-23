@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Area, DriveInput, Endpoint, ErrorCode, Gesture, Origin, Screenshot, Unit, WorkspaceEngine,
-    WorkspaceOptions,
+    Area, DriveInput, Endpoint, ErrorCode, Gesture, Origin, Screenshot, Unit, Watch,
+    WorkspaceEngine, WorkspaceOptions,
 };
 
 use super::{Service, decode, frame_as, ref_of};
@@ -106,12 +106,12 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
 
     let mut sampler = endpoint.driver().await.unwrap();
     let watcher = endpoint.driver().await.unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let viewport = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png)
         .await
         .css_size
         .unwrap();
-    let pick = sampler.pick_clip(&session, &tab);
+    let pick = sampler.browser().pick_clip(&session, &tab);
     let click_when_ready = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             while agent.tab_info(&tab).await.unwrap().title.text != "picker ready" {
@@ -120,7 +120,11 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         })
         .await
         .expect("the picker mounted before input");
-        driver.drive(&session, &tab, click(80., 90.)).await.unwrap();
+        driver
+            .browser()
+            .drive(&session, &tab, click(80., 90.))
+            .await
+            .unwrap();
     };
     let (picked, ()) = tokio::join!(pick, click_when_ready);
     let (reference, revision) = picked.unwrap();
@@ -131,6 +135,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(rejected.code(), Some(ErrorCode::Forbidden), "{rejected}");
 
     let first = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -139,10 +144,12 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(clip_pointer(&first), None);
 
     driver
+        .browser()
         .drive_hover(&session, &tab, [87., 100.])
         .await
         .unwrap();
     let hover = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -150,10 +157,12 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(clip_pointer(&hover), Some([17., 20., 0.]));
 
     driver
+        .browser()
         .drive(&session, &tab, click(105., 101.))
         .await
         .unwrap();
     let clicked = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -168,6 +177,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(pixels[0], [222, 23, 73], "crop leaked into the viewport");
     assert!(width > 260);
     driver
+        .browser()
         .drive(
             &session,
             &tab,
@@ -183,6 +193,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(super::jpeg_size(&before_drag.image), viewport);
     for x in [130., 160., 190.] {
         driver
+            .browser()
             .drive(
                 &session,
                 &tab,
@@ -194,7 +205,10 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
             )
             .await
             .unwrap();
-        let held = sampler.clip_frame(&session, &tab, &reference).await;
+        let held = sampler
+            .browser()
+            .clip_frame(&session, &tab, &reference)
+            .await;
         assert_eq!(
             held.err().and_then(|e| e.code()),
             Some(ErrorCode::NotInteractable)
@@ -205,6 +219,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(super::jpeg_size(&feedback.image), viewport);
     assert_ne!(feedback.image, before_drag.image, "drag feedback froze");
     driver
+        .browser()
         .drive(
             &session,
             &tab,
@@ -220,16 +235,19 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     let resumed = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
     assert_eq!(resumed.css_size, Some(viewport));
     sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
     drop(watch);
 
     driver
+        .browser()
         .drive(&session, &tab, click(260., 20.))
         .await
         .unwrap();
     let offscreen = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap_err();
@@ -239,10 +257,12 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         "{offscreen}"
     );
     driver
+        .browser()
         .drive(&session, &tab, click(260., 60.))
         .await
         .unwrap();
     let returned = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -250,18 +270,22 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(clip_pointer(&returned), None, "outside the element");
 
     driver
+        .browser()
         .drive(&session, &tab, DriveInput::Scale { scale: 2. })
         .await
         .unwrap();
     driver
+        .browser()
         .drive(&session, &tab, click(260., 100.))
         .await
         .unwrap();
     driver
+        .browser()
         .drive_hover(&session, &tab, [98., 54.])
         .await
         .unwrap();
     let large = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -272,7 +296,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         Some([28., 14.])
     );
 
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     let snapshot = agent.snapshot(&tab).await.unwrap();
     let fresh = ref_of(&snapshot.content.text, "Capture");
     assert_ne!(fresh, reference, "ordinary refs are retired at hand back");
@@ -287,6 +311,7 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         .await
         .unwrap();
     let agent_hover = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
@@ -306,7 +331,10 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         )
         .await
         .unwrap();
-    let held = sampler.clip_frame(&session, &tab, &reference).await;
+    let held = sampler
+        .browser()
+        .clip_frame(&session, &tab, &reference)
+        .await;
     agent
         .pointer(
             &tab,
@@ -322,12 +350,14 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         Some(ErrorCode::NotInteractable)
     );
     sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap();
 
     agent.navigate(&tab, "about:blank").await.unwrap();
     let stale = sampler
+        .browser()
         .clip_frame(&session, &tab, &reference)
         .await
         .unwrap_err();

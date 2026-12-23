@@ -84,11 +84,11 @@ impl Env {
             .await
             .unwrap();
         let mut host = self.client(&grant.host_token).await;
-        host.set_profile_joinable("Clast Browser").await.unwrap();
-        let profile = self
-            .client(&self.owner)
+        host.browser()
+            .set_profile_joinable("Clast Browser")
             .await
-            .attach_profile()
+            .unwrap();
+        let profile = ProfileHost::attach(self.client(&self.owner).await)
             .await
             .unwrap();
         Window {
@@ -129,7 +129,11 @@ impl Window {
                 break request;
             }
         };
-        self.host.allow_join(request, scope).await.unwrap();
+        self.host
+            .browser()
+            .allow_join(request, scope)
+            .await
+            .unwrap();
         let joined = joining.await.unwrap();
         let mut client = env.client(&joined.token).await;
         let tab = client.open_tab(Some(PAGE)).await.unwrap();
@@ -644,7 +648,7 @@ async fn only_a_grant_in_a_profile_window_fills_and_only_the_profile_host_answer
         .await
         .unwrap();
     let mut host = env.client(&other.host_token).await;
-    host.set_joinable(Some("Other")).await.unwrap();
+    host.browser().set_joinable(Some("Other")).await.unwrap();
     let joined = Client::pair(&env.socket)
         .await
         .unwrap()
@@ -818,7 +822,12 @@ async fn a_revoked_grant_or_approval_while_the_prompt_is_open_fills_nothing() {
     // The grant ends while the person decides.
     let filling = fill(agent.client, &agent.tab, &agent.field);
     let ask = asked(&mut window.profile).await;
-    window.host.revoke_grant(&agent.grant).await.unwrap();
+    window
+        .host
+        .browser()
+        .revoke_grant(None, &agent.grant)
+        .await
+        .unwrap();
     assert_eq!(ended(&mut window.profile).await, JoinEnd::RequesterGone);
     let _ = window
         .profile
@@ -866,7 +875,12 @@ async fn a_revoked_approval_asks_again_and_a_revoked_grant_takes_its_approvals()
     let (agent, _) = allowed(&mut window, agent, SigninScope::Site, None).await;
     assert_eq!(env.approvals().await.len(), 1);
 
-    window.host.revoke_grant(&agent.grant).await.unwrap();
+    window
+        .host
+        .browser()
+        .revoke_grant(None, &agent.grant)
+        .await
+        .unwrap();
     assert!(env.approvals().await.is_empty());
 }
 

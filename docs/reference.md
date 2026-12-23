@@ -430,7 +430,7 @@ protocol names the project in `space`.
   the service under it.
 - `revive_session` also hands it to the app when the app that hosted it quit.
 - Only a delete removes it: `end_session{id, delete_space: true}` (SDK:
-  `Client::delete_space`, CLI: `clast-browser sessions end ID --delete-space`),
+  `Browser::delete_space`, CLI: `clast-browser sessions end ID --delete-space`),
   which a client sends after the person agreed. Without `delete_space` the
   call is `bad_request` and says what would be lost. `cancel_end` still works
   for 10 s. The app then removes the store; with no app running, the next one
@@ -438,7 +438,7 @@ protocol names the project in `space`.
 
 ### Watching a tab
 
-`watch` (`Client::watch`) lets the owner or the session's app grant open a live view of
+`watch` (`Watch::open`) lets the owner or the session's app grant open a live view of
 one tab of a headless session: the same tab, nothing copied, and the agent
 keeps working in it. After the reply the service sends the tab's viewport as
 `frame` messages (a PNG, its page revision, the viewport's size in CSS
@@ -518,7 +518,7 @@ The service keeps each top-level document a tab commits in
 token reads it, and MCP never exposes it: `history_list` (newest first, with
 an optional `text` matched against URL and title, ignoring case, and a
 `limit`), `history_delete` by entry id, and `history_clear`, all of it or
-the entries since a time (SDK `Client::history`, `history_delete`,
+the entries since a time (SDK `Browser::history`, `history_delete`,
 `history_clear`). A workspace token answers `forbidden`.
 
 Each commit belongs to the person or to a session's agent, first match wins:
@@ -1939,7 +1939,7 @@ If there are none, the bar reports the failure. See the [engine limits](recordin
 
 ## Takeover
 
-A person takes a tab from the agents with `takeover` (SDK: `Client::take_over`)
+A person takes a tab from the agents with `takeover` (SDK: `Browser::take_over`)
 and gives it back with `hand_back`. Only a connection with the workspace's
 host token may take a tab; an agent token or grant gets `forbidden`, so an
 agent never marks a tab as under human control. The lease belongs to the
@@ -1966,7 +1966,7 @@ may have changed the page; take a new snapshot. An engine without the
 ### Driving a watched tab
 
 The owner connection drives a headless tab of any session from its
-[watch](#watching-a-tab) with `drive` (SDK: `Client::drive`, on a connection
+[watch](#watching-a-tab) with `drive` (SDK: `Browser::drive`, on a connection
 from `Endpoint::driver`) and hands it back with `drive_end`. Each `drive`
 sends one input at viewport CSS pixels: `click` at `x`, `y` (`count` 2 for
 the second click of a double-click), `wheel` at `x`, `y` by `delta_x`,
@@ -1980,7 +1980,7 @@ moves and a release reach the page as one gesture: sliders, selections, HTML5
 drag and drop. The service releases a button still down when the tab is handed
 back or the driving connection closes. A `move` without `pressed` is a hover
 (`:hover`, `mouseenter`) and answers `cursor` with the CSS cursor under the
-pointer (SDK: `Client::drive_hover`): `pointer` over a link, `text` over a field
+pointer (SDK: `Browser::drive_hover`): `pointer` over a link, `text` over a field
 or text, `default`, or the page's own keyword. `scale` (1 to 4) is the pixels
 per CSS pixel of the person's display: until the hand-back the page's
 `devicePixelRatio` and the frames follow it while its CSS viewport does not;
@@ -2030,11 +2030,11 @@ already deleted its selection. Otherwise `copy`
 answers `copied` with the page's selected text (the focused field's
 selection, else the document's; a password field copies nothing), and with
 `cut` deletes a selection in an editable field. Clipboard shortcuts are never a `key`: the
-client reads and writes its own clipboard (SDK: `Client::drive_copy`).
+client reads and writes its own clipboard (SDK: `Browser::drive_copy`).
 
 Chromium draws a `<select>`'s menu in no frame, and a date or color picker in
 no screencast frame. A client that shows these popups itself sends `drive`
-with `popups: true` (SDK: `Client::drive_popups`); then the popups of its
+with `popups: true` (SDK: `Browser::drive_popups`); then the popups of its
 input stay closed. Without the flag, and for agents' input, they open in the
 page as before, and a service older than the flag ignores it.
 
@@ -2291,7 +2291,7 @@ use the workspace token or a grant. One host per workspace: a second gets
 The person's windows share one persistent WebKit data store, the profile, which
 the service names: 32 hex digits kept in `profile-store` in the state directory,
 the same after a restart. The app registers as the **profile host** with the
-owner token (`attach_profile`, SDK `Client::attach_profile`, which answers
+owner token (`attach_profile`, SDK `ProfileHost::attach`, which answers
 `profile` with the store name) and keeps that connection open: the role lasts
 as long as the connection, with or without a window, so the menu-bar-only app
 holds it too. One profile host at a time: a second `attach_profile` answers
@@ -2501,7 +2501,7 @@ The person's app holds the host token. It makes the workspace joinable with
 events on its subscription (agents' subscriptions never do), and answers
 with `answer_join{request, allow, scope?, own_space?}`. `own_space` puts the
 agent in its project's own space or in this window, whatever it asked for
-(SDK: `Client::allow_join_in`); absent, it gets what it asked for. A request
+(SDK: `Browser::allow_join_in`); absent, it gets what it asked for. A request
 ends `host_gone` when no host subscription is left or the advertising
 connection closes, and ends when its asker hangs up. `list_grants` and
 `revoke_grant` manage approved agents; revoking closes the grant's connections
@@ -2539,7 +2539,7 @@ space. The window's prompt and the menu bar name it "The feature …", and
 **Manage Approved Agents** lists it with "Feature". `join_requested` and
 `list_grants` carry `role: "feature"`; the field is absent for an agent. The
 host approves a feature with `answer_join{request, allow: true, role:
-"feature"}` (SDK: `Client::allow_join_in` with `JoinRole::Feature`): an approval that does not
+"feature"}` (SDK: `Browser::allow_join_in` with `JoinRole::Feature`): an approval that does not
 name the request's role is `bad_request`, so an older app that shows every
 request as an agent's cannot let a feature in. A service that knows features
 says `features: true` in `list_joinable`; an older one would admit a feature
@@ -2645,7 +2645,7 @@ approved grant. A pairing connection lists joinable workspaces, opens
 the browser, asks to join or claims a tab.
 
 A window on the person's profile advertises with
-`set_joinable{title, profile: true}` (SDK: `Client::set_profile_joinable`).
+`set_joinable{title, profile: true}` (SDK: `Browser::set_profile_joinable`).
 Every join there asks, whatever `sessions.auto_allow_join` says, an approval
 with no scope lasts `this_time`, and grants not approved under that rule end
 when the window advertises. A workspace token the person copies by hand keeps

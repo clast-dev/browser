@@ -74,7 +74,7 @@ impl Daemon {
 
     async fn sessions(&self) -> Vec<SessionInfo> {
         let mut owner = self.client(&self.owner).await;
-        owner.list_sessions().await.unwrap()
+        owner.browser().list_sessions().await.unwrap()
     }
 
     /// The project's space as the session list shows it.
@@ -102,9 +102,9 @@ impl Daemon {
         let requests = host.subscribe().await.unwrap();
         let mut host = self.client(&grant.host_token).await;
         if profile {
-            host.set_profile_joinable("Window").await.unwrap();
+            host.browser().set_profile_joinable("Window").await.unwrap();
         } else {
-            host.set_joinable(Some("Window")).await.unwrap();
+            host.browser().set_joinable(Some("Window")).await.unwrap();
         }
         Window {
             id: grant.workspace,
@@ -140,7 +140,12 @@ impl Daemon {
         let asked = self.ask(window, project, true);
         let (request, own) = window.requested().await;
         assert!(own, "the prompt says what is asked for");
-        window.host.answer_join(request, true).await.unwrap();
+        window
+            .host
+            .browser()
+            .answer_join(request, true)
+            .await
+            .unwrap();
         asked.await.unwrap().unwrap()
     }
 }
@@ -415,11 +420,16 @@ async fn spaces_are_apart_from_each_other_and_from_the_window() {
     assert_ne!(stores[0], stores[1]);
 
     // The window lists both grants, and revoking one leaves the space.
-    let grants = window.host.list_grants().await.unwrap();
+    let grants = window.host.browser().grants(None).await.unwrap();
     assert!(grants.len() == 2 && grants.iter().all(|g| g.own_space));
     let of_a = grants.iter().find(|g| g.project.as_deref() == Some("/a"));
     let of_a = of_a.unwrap().grant.clone();
-    window.host.revoke_grant(&of_a).await.unwrap();
+    window
+        .host
+        .browser()
+        .revoke_grant(None, &of_a)
+        .await
+        .unwrap();
     eventually("the revoked agent is cut off", async || {
         a.list_tabs().await.is_err()
     })
@@ -436,7 +446,12 @@ async fn a_plain_join_still_reaches_the_window() {
     let asked = daemon.ask(&window, "/a", false);
     let (request, own) = window.requested().await;
     assert!(!own);
-    window.host.answer_join(request, true).await.unwrap();
+    window
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     assert_eq!(asked.await.unwrap().unwrap().workspace, window.id);
     assert!(daemon.space("/a").await.is_none());
     assert!(!dir.path().join("files/spaces.json").exists());
@@ -455,6 +470,7 @@ async fn the_person_can_choose_the_space_for_a_project() {
     let always = Some(JoinScope::Project);
     window
         .host
+        .browser()
         .allow_join_in(request, always, true, JoinRole::Agent)
         .await
         .unwrap();
@@ -474,7 +490,12 @@ async fn the_person_can_choose_the_space_for_a_project() {
     let other = daemon.ask(&window, "/a", true);
     let (request, own) = window.requested().await;
     assert!(own);
-    window.host.answer_join(request, false).await.unwrap();
+    window
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(other.await.unwrap()), ErrorCode::JoinDenied);
 }
 
@@ -492,7 +513,12 @@ async fn a_space_needs_the_same_approval_as_the_window() {
     let mut profile = daemon.window(true).await;
     let asked = daemon.ask(&profile, "/a", true);
     let (request, _) = profile.requested().await;
-    profile.host.answer_join(request, true).await.unwrap();
+    profile
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     assert_eq!(asked.await.unwrap().unwrap().workspace, joined.workspace);
 
     // From then on the space asks in every window, also in the next service.
@@ -502,7 +528,12 @@ async fn a_space_needs_the_same_approval_as_the_window() {
     let mut plain = daemon.window(false).await;
     let asked = daemon.ask(&plain, "/a", true);
     let (request, _) = plain.requested().await;
-    plain.host.answer_join(request, false).await.unwrap();
+    plain
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     assert_eq!(code(asked.await.unwrap()), ErrorCode::JoinDenied);
     daemon.ask(&plain, "/b", true).await.unwrap().unwrap();
 }
@@ -578,7 +609,7 @@ async fn a_space_survives_the_service() {
 
     // The person looks at it with no agent around.
     let mut owner = daemon.client(&daemon.owner).await;
-    owner.revive_session(&after.id).await.unwrap();
+    owner.browser().revive_session(&after.id).await.unwrap();
     assert_eq!(app.handed(), [store]);
 
     let mut window = daemon.window(true).await;
@@ -602,7 +633,7 @@ async fn only_a_space_in_use_keeps_the_service_running() {
         window
     };
     let mut owner = daemon.client(&daemon.owner).await;
-    owner.end_session(&window.id).await.unwrap();
+    owner.browser().end_session(&window.id).await.unwrap();
     eventually("the window's session ended", || async {
         daemon.sessions().await.len() == 1
     })
@@ -635,7 +666,11 @@ async fn deleting_a_space_takes_a_confirmation_and_removes_its_store() {
     let store = app.handed().remove(0);
 
     let mut owner = daemon.client(&daemon.owner).await;
-    let refused = owner.end_session(&joined.workspace).await.unwrap_err();
+    let refused = owner
+        .browser()
+        .end_session(&joined.workspace)
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::BadRequest));
     let text = refused.to_string();
     assert!(text.contains("logins") && text.contains("/a"), "{text}");
@@ -644,7 +679,11 @@ async fn deleting_a_space_takes_a_confirmation_and_removes_its_store() {
         SessionState::Active
     );
 
-    owner.delete_space(&joined.workspace).await.unwrap();
+    owner
+        .browser()
+        .delete_space(&joined.workspace)
+        .await
+        .unwrap();
     eventually("the app removed the store", || async {
         app.forgot() == [store.clone()]
     })
@@ -673,7 +712,11 @@ async fn a_store_deleted_with_no_app_running_is_removed_by_the_next_app() {
     let mut window = daemon.window(true).await;
     let joined = daemon.join(&mut window, "/a").await;
     let mut owner = daemon.client(&daemon.owner).await;
-    owner.delete_space(&joined.workspace).await.unwrap();
+    owner
+        .browser()
+        .delete_space(&joined.workspace)
+        .await
+        .unwrap();
     eventually("the space is gone", || async {
         daemon.space("/a").await.is_none()
     })
@@ -683,10 +726,7 @@ async fn a_store_deleted_with_no_app_running_is_removed_by_the_next_app() {
     let daemon = start(dir.path()).await;
     assert!(daemon.sessions().await.is_empty());
     let app = App::start(dir.path());
-    let _profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let _profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     eventually("the app removed the store", || async {
@@ -720,7 +760,7 @@ async fn the_next_app_removes_the_stores_workspaces_left_behind() {
     let [_space, ended_store, left_store] = app.handed().try_into().unwrap();
 
     drop(app);
-    owner.end_session(&ended.workspace).await.unwrap();
+    owner.browser().end_session(&ended.workspace).await.unwrap();
     eventually("its store is up for removal", || async {
         let file = spaces_file(dir.path());
         let (deleted, running) = file.split_once("\"workspaces\"").unwrap();
@@ -731,7 +771,7 @@ async fn the_next_app_removes_the_stores_workspaces_left_behind() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let app = App::start(dir.path());
     let profile = daemon.client(&daemon.owner).await;
-    let profile = profile.attach_profile().await.unwrap();
+    let profile = ProfileHost::attach(profile).await.unwrap();
     eventually("the next app removed the ended one's store", || async {
         !app.forgot().is_empty()
     })
@@ -746,7 +786,7 @@ async fn the_next_app_removes_the_stores_workspaces_left_behind() {
     let daemon = start(dir.path()).await;
     let app = App::start(dir.path());
     let profile = daemon.client(&daemon.owner).await;
-    let _profile = profile.attach_profile().await.unwrap();
+    let _profile = ProfileHost::attach(profile).await.unwrap();
     eventually("the next app removed the left one's store", || async {
         app.forgot().contains(&left_store)
     })
@@ -771,7 +811,7 @@ async fn a_workspace_that_cannot_be_written_down_still_loses_its_store() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap();
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     eventually("the app removed the store", || async {
         app.forgot() == app.handed()
     })
@@ -792,7 +832,7 @@ async fn a_store_stays_listed_until_an_app_removed_it() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap();
-    owner.end_session(&kept.workspace).await.unwrap();
+    owner.browser().end_session(&kept.workspace).await.unwrap();
     let [kept_store] = app.handed().try_into().unwrap();
     eventually("the app was told", || async { !app.forgot().is_empty() }).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -806,7 +846,7 @@ async fn a_store_stays_listed_until_an_app_removed_it() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
         .await
         .unwrap();
-    owner.end_session(&gone.workspace).await.unwrap();
+    owner.browser().end_session(&gone.workspace).await.unwrap();
     let gone_store = app.handed().pop().unwrap();
     eventually("a removed store leaves the list", || async {
         !spaces_file(dir.path()).contains(&gone_store)
@@ -822,7 +862,7 @@ async fn a_store_stays_listed_until_an_app_removed_it() {
     drop(app);
     let app = App::start(dir.path());
     let profile = daemon.client(&daemon.owner).await;
-    let _profile = profile.attach_profile().await.unwrap();
+    let _profile = ProfileHost::attach(profile).await.unwrap();
     eventually("the next app removed the kept one", || async {
         !spaces_file(dir.path()).contains(&kept_store)
     })
@@ -845,7 +885,7 @@ async fn a_slow_removal_holds_up_no_session_end() {
         .unwrap();
     let [store] = app.handed().try_into().unwrap();
     let ending = std::time::Instant::now();
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     assert!(
         ending.elapsed() < Duration::from_secs(2),
         "the end waited {:?}",
@@ -877,11 +917,20 @@ async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
     let mut profile = daemon.window(true).await;
     let asked = daemon.ask(&profile, "/a", true);
     let (request, _) = profile.requested().await;
-    profile.host.answer_join(request, true).await.unwrap();
+    profile
+        .host
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     assert_eq!(code(asked.await.unwrap()), ErrorCode::Engine);
 
     let mut owner = daemon.client(&daemon.owner).await;
-    owner.delete_space(&joined.workspace).await.unwrap();
+    owner
+        .browser()
+        .delete_space(&joined.workspace)
+        .await
+        .unwrap();
     eventually("the space is gone", || async {
         daemon.space("/a").await.is_none()
     })
@@ -895,7 +944,7 @@ async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
     let daemon = start(dir.path()).await;
     assert!(daemon.space("/a").await.is_none());
     let owner = daemon.client(&daemon.owner).await;
-    let _profile = owner.attach_profile().await.unwrap();
+    let _profile = ProfileHost::attach(owner).await.unwrap();
     eventually("the app removed the store", || async {
         app.forgot().len() == 1
     })
@@ -1002,10 +1051,7 @@ async fn a_site_sign_in_is_copied_into_the_space_until_revoked() {
     let daemon = start(dir.path()).await;
     let stores = Stores::default();
     let app = App::on(dir.path(), stores.clone());
-    let mut profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let mut profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     let mut window = daemon.window(true).await;
@@ -1053,10 +1099,7 @@ async fn a_sign_in_revoked_while_the_app_is_gone_is_deleted_before_any_tab_loads
     let daemon = start(dir.path()).await;
     let stores = Stores::default();
     let app = App::on(dir.path(), stores.clone());
-    let mut profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let mut profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     let mut window = daemon.window(true).await;
@@ -1102,10 +1145,7 @@ async fn a_sign_in_does_not_outlive_the_service_that_approved_it() {
     let daemon = start(dir.path()).await;
     let stores = Stores::default();
     let app = App::on(dir.path(), stores.clone());
-    let mut profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let mut profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     let mut window = daemon.window(true).await;
@@ -1123,7 +1163,7 @@ async fn a_sign_in_does_not_outlive_the_service_that_approved_it() {
         let _app = App::on(dir.path(), stores.clone());
         let space = daemon.space("/a").await.unwrap();
         let mut owner = daemon.client(&daemon.owner).await;
-        owner.revive_session(&space.id).await.unwrap();
+        owner.browser().revive_session(&space.id).await.unwrap();
         assert_eq!(sent(&stores, &store, url, loads).await, expected);
         eventually("the file no longer names it", || async {
             !spaces_file(dir.path()).contains("\"sid\"")
@@ -1143,10 +1183,7 @@ async fn a_copy_that_never_ran_leaves_the_spaces_own_cookie() {
     let daemon = start(dir.path()).await;
     let stores = Stores::default();
     let app = App::on(dir.path(), stores.clone());
-    let mut profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let mut profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     let mut window = daemon.window(true).await;
@@ -1190,10 +1227,7 @@ async fn a_copy_that_never_ran_leaves_the_spaces_own_cookie() {
 async fn a_window_takes_no_site_sign_in_whatever_its_host_declares() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = start(dir.path()).await;
-    let _profile = daemon
-        .client(&daemon.owner)
-        .await
-        .attach_profile()
+    let _profile = ProfileHost::attach(daemon.client(&daemon.owner).await)
         .await
         .unwrap();
     let window = daemon.window(true).await;

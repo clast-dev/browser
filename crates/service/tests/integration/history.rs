@@ -63,7 +63,7 @@ fn visits(entries: &[HistoryEntry]) -> Vec<(&str, Option<&str>)> {
 async fn history_with(owner: &mut Client, url: &str) -> Vec<HistoryEntry> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let entries = owner.history(None, None).await.unwrap();
+        let entries = owner.browser().history(None, None).await.unwrap();
         if entries.iter().any(|e| e.url == url) {
             return entries;
         }
@@ -106,17 +106,36 @@ async fn the_persons_browsing_is_kept_and_an_agents_only_when_recorded() {
         assert_eq!(visits(&entries), expected, "{toml:?}");
         assert_eq!(entries[0].title, "Fake page");
 
-        let found = service.owner.history(Some("PERSON"), None).await.unwrap();
+        let found = service
+            .owner
+            .browser()
+            .history(Some("PERSON"), None)
+            .await
+            .unwrap();
         assert_eq!(visits(&found), [("http://person.test/c", None)]);
         service
             .owner
+            .browser()
             .history_delete(&[entries[0].id.clone()])
             .await
             .unwrap();
-        let left = service.owner.history(None, None).await.unwrap();
+        let left = service.owner.browser().history(None, None).await.unwrap();
         assert_eq!(left.len(), expected.len() - 1);
-        service.owner.history_clear(Some(0)).await.unwrap();
-        assert!(service.owner.history(None, None).await.unwrap().is_empty());
+        service
+            .owner
+            .browser()
+            .history_clear(Some(0))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .owner
+                .browser()
+                .history(None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -129,16 +148,21 @@ async fn workspace_tokens_cannot_read_or_clear_the_history() {
         let mut client = Client::connect(&service.socket, token).await.unwrap();
         let code = |r: clast_browser_sdk::Result<()>| r.unwrap_err().code();
         assert_eq!(
-            client.history(None, None).await.unwrap_err().code(),
+            client
+                .browser()
+                .history(None, None)
+                .await
+                .unwrap_err()
+                .code(),
             Some(ErrorCode::Forbidden)
         );
         let ids = ["h1".to_owned()];
         assert_eq!(
-            code(client.history_delete(&ids).await),
+            code(client.browser().history_delete(&ids).await),
             Some(ErrorCode::Forbidden)
         );
         assert_eq!(
-            code(client.history_clear(None).await),
+            code(client.browser().history_clear(None).await),
             Some(ErrorCode::Forbidden)
         );
     }
@@ -168,7 +192,7 @@ async fn entries_older_than_the_retention_are_removed() {
         let file = state.path().join("history.jsonl");
         std::fs::write(&file, &kept).unwrap();
         let mut service = start(state.path(), toml).await;
-        let entries = service.owner.history(None, None).await.unwrap();
+        let entries = service.owner.browser().history(None, None).await.unwrap();
         let urls: Vec<_> = entries.iter().map(|e| e.url.as_str()).collect();
         assert_eq!(urls, expected, "{toml:?}");
         let on_disk = std::fs::read_to_string(&file).unwrap();

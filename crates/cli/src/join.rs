@@ -25,7 +25,7 @@ const SPACE_GRANT_FILE: &str = "cli-space-grant";
 /// connected. A refusal is [`ErrorCode::JoinDenied`].
 pub(crate) async fn shell_token(endpoint: &Endpoint, name: &str) -> Result<Option<String>, Error> {
     let own_space = std::env::var_os("CLAST_BROWSER_MODE").is_some_and(|mode| mode == "own-space");
-    let project = Client::working_project();
+    let project = clast_browser_sdk::working_project();
     let file = endpoint.state_dir.as_deref().map(|dir| {
         dir.join(if own_space {
             SPACE_GRANT_FILE

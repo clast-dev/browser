@@ -46,9 +46,7 @@ impl Env {
     }
 
     async fn host(&self) -> ProfileHost {
-        self.client(&self.owner)
-            .await
-            .attach_profile()
+        ProfileHost::attach(self.client(&self.owner).await)
             .await
             .unwrap()
     }
@@ -406,7 +404,7 @@ async fn until<F: std::future::Future<Output = bool>>(mut done: impl FnMut() -> 
 impl Env {
     async fn agents(&self, workspace: &str) -> u64 {
         let mut owner = self.client(&self.owner).await;
-        let sessions = owner.list_sessions().await.unwrap();
+        let sessions = owner.browser().list_sessions().await.unwrap();
         sessions
             .iter()
             .find(|s| s.id == workspace)
@@ -419,7 +417,7 @@ impl Env {
         drop(host);
         timeout(Duration::from_secs(5), async {
             loop {
-                if let Ok(next) = self.client(&self.owner).await.attach_profile().await {
+                if let Ok(next) = ProfileHost::attach(self.client(&self.owner).await).await {
                     return next;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

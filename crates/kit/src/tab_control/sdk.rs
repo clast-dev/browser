@@ -90,12 +90,13 @@ async fn sent(
             x,
             y,
             pressed: false,
-        } => Sent::Cursor(client.drive_hover(session, tab, [x, y]).await?),
+        } => Sent::Cursor(client.browser().drive_hover(session, tab, [x, y]).await?),
         pick @ (DriveInput::Choose { .. } | DriveInput::Color { .. }) => {
-            client.drive(session, tab, pick).await?;
+            client.browser().drive(session, tab, pick).await?;
             Sent::Done
         }
         input => client
+            .browser()
             .drive_popups(session, tab, input)
             .await?
             .map_or(Sent::Done, Sent::Popup),
@@ -152,6 +153,7 @@ impl Drive for Driver {
         };
         // A copy that fails loses the tab, whatever the reason.
         client
+            .browser()
             .drive_copy(&self.session, &self.tab, cut)
             .await
             .map_err(|error| DriveError::Failed(drive_failed(&error)))
@@ -163,6 +165,7 @@ impl Drive for Driver {
         };
         let paste = DriveInput::Paste { text };
         client
+            .browser()
             .drive(&self.session, &self.tab, paste)
             .await
             .map_err(refused)
@@ -171,21 +174,28 @@ impl Drive for Driver {
     async fn cancel_composition(&mut self) {
         if let Some(client) = &mut self.client {
             let cancel = cancel_composition();
-            let _ = client.drive(&self.session, &self.tab, cancel).await;
+            let _ = client
+                .browser()
+                .drive(&self.session, &self.tab, cancel)
+                .await;
         }
     }
 
     async fn set_density(&mut self, scale: f64) -> bool {
         let change = DriveInput::Scale { scale };
         match &mut self.client {
-            Some(client) => client.drive(&self.session, &self.tab, change).await.is_ok(),
+            Some(client) => client
+                .browser()
+                .drive(&self.session, &self.tab, change)
+                .await
+                .is_ok(),
             None => false,
         }
     }
 
     async fn hand_back(&mut self) -> Result<(), DriveError> {
         if let Some(mut client) = self.client.take() {
-            let _ = client.drive_end(&self.session, &self.tab).await;
+            let _ = client.browser().drive_end(&self.session, &self.tab).await;
         }
         Ok(())
     }
@@ -321,7 +331,10 @@ impl Drive for DialogDriver {
             let client = self.connect().await?;
             // The browser treats a cancel with no composition as a no-op.
             // The first drive takes the tab without a page click or key.
-            client.drive(&session, &tab, cancel_composition()).await
+            client
+                .browser()
+                .drive(&session, &tab, cancel_composition())
+                .await
         };
         match timeout(Duration::from_secs(30), taken).await {
             Ok(Ok(())) => {}
@@ -351,7 +364,10 @@ impl Drive for DialogDriver {
         let Some(client) = &mut self.client else {
             return Ok(());
         };
-        let loaded = client.drive(&self.session, &self.tab, input.clone()).await;
+        let loaded = client
+            .browser()
+            .drive(&self.session, &self.tab, input.clone())
+            .await;
         loaded.map_err(|error| match &error {
             error if error.code() == Some(ErrorCode::NavigationFailed) => {
                 DriveError::NavigationFailed(load_failure(&input, error))
@@ -368,7 +384,10 @@ impl Drive for DialogDriver {
         let Some(client) = &mut self.client else {
             return Ok(String::new());
         };
-        let copied = client.drive_copy(&self.session, &self.tab, cut).await;
+        let copied = client
+            .browser()
+            .drive_copy(&self.session, &self.tab, cut)
+            .await;
         copied.map_err(|error| self.refused(error))
     }
 
@@ -377,14 +396,20 @@ impl Drive for DialogDriver {
             return Ok(());
         };
         let paste = DriveInput::Paste { text };
-        let pasted = client.drive(&self.session, &self.tab, paste).await;
+        let pasted = client
+            .browser()
+            .drive(&self.session, &self.tab, paste)
+            .await;
         pasted.map_err(|error| self.refused(error))
     }
 
     async fn cancel_composition(&mut self) {
         if let Some(client) = &mut self.client {
             let cancel = cancel_composition();
-            let _ = client.drive(&self.session, &self.tab, cancel).await;
+            let _ = client
+                .browser()
+                .drive(&self.session, &self.tab, cancel)
+                .await;
         }
     }
 
@@ -404,7 +429,7 @@ impl Drive for DialogDriver {
             };
             let read = timeout(
                 Duration::from_secs(3),
-                client.watched_dialog(&session, &tab),
+                client.browser().watched_dialog(&session, &tab),
             );
             return match read.await {
                 Ok(Ok(watched)) => Ok(Some(self.see(watched))),
@@ -413,7 +438,7 @@ impl Drive for DialogDriver {
         }
         let read = async {
             let client = self.connect().await?;
-            client.watched_dialog(&session, &tab).await
+            client.browser().watched_dialog(&session, &tab).await
         };
         match timeout(Duration::from_secs(3), read).await {
             Ok(Ok(watched)) => Ok(Some(self.see(watched))),
@@ -441,7 +466,10 @@ impl Drive for DialogDriver {
         let Some(client) = &mut self.client else {
             return Ok(None);
         };
-        let answered = client.answer_watched_dialog(&self.session, &self.tab, id, accept, text);
+        let answered =
+            client
+                .browser()
+                .answer_watched_dialog(&self.session, &self.tab, id, accept, text);
         let answered = timeout(Duration::from_secs(10), answered).await;
         match answered {
             Ok(Ok(watched)) => Ok(Some(self.see(watched))),
@@ -467,7 +495,7 @@ impl Drive for DialogDriver {
         if let Some(client) = self.client.as_mut().filter(|_| self.driving) {
             let ended = timeout(
                 Duration::from_secs(10),
-                client.drive_end(&self.session, &self.tab),
+                client.browser().drive_end(&self.session, &self.tab),
             );
             match ended.await {
                 Ok(Ok(())) => {}

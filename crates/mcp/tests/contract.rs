@@ -12,7 +12,8 @@ use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use clast_browser_sdk::host::{Host, HostCalls, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    Client, Event, JoinEnd, Subscription, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Client, Event, JoinEnd, ProfileHost, Subscription, WorkspaceEngine, WorkspaceGrant,
+    WorkspaceOptions,
 };
 use clast_browser_service::{Config, Service};
 use serde_json::{Value, json};
@@ -323,7 +324,7 @@ impl PairingFixture {
         let mut requests = Client::connect(&self.socket, &grant.host_token)
             .await
             .unwrap();
-        requests.set_joinable(title).await.unwrap();
+        requests.browser().set_joinable(title).await.unwrap();
         ShownWorkspace {
             grant,
             requests,
@@ -476,7 +477,7 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
     let mut fixture = PairingFixture::start().await;
     let mut focused = fixture.hosted(Some("Focused")).await;
     let mut other = fixture.hosted(Some("Other")).await;
-    focused.requests.focused().await.unwrap();
+    focused.requests.browser().focused().await.unwrap();
     // The agent can join without access to the owner credential, also
     // when a harness started it and it cannot resume (codex review on
     // d943b04a).
@@ -486,7 +487,12 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
     let open = start_tool(&mut mcp, "open").await;
     let request = focused.request().await;
     assert!(focused.requests.list_tabs().await.unwrap().is_empty());
-    focused.requests.answer_join(request, true).await.unwrap();
+    focused
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let call = focused.next_open().await;
     focused
         .sender
@@ -515,7 +521,10 @@ async fn mcp_joins_the_focused_host_and_reuses_its_grant_on_reconnect() {
         result.contains(&format!("tab {} at ", tabs[0].tab.0)),
         "{result}"
     );
-    assert_eq!(focused.requests.list_grants().await.unwrap().len(), 1);
+    assert_eq!(
+        focused.requests.browser().grants(None).await.unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -530,7 +539,7 @@ async fn with_auto_allow_join_mcp_joins_the_shell_with_no_click() {
         panic!("expected a join notice, not a prompt");
     };
     assert_eq!(name, "test", "the notice names the agent");
-    let grants = shown.requests.list_grants().await.unwrap();
+    let grants = shown.requests.browser().grants(None).await.unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grant, grants[0].grant);
     let call = shown.next_open().await;
@@ -552,11 +561,21 @@ async fn mcp_asks_again_after_its_grant_is_revoked() {
 
     let tabs = start_tool(&mut mcp, "tabs").await;
     let request = shown.request().await;
-    shown.requests.answer_join(request, true).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let reply = mcp.recv("tabs in the approved workspace").await;
     assert_eq!(reply["id"], tabs);
-    let grant = &shown.requests.list_grants().await.unwrap()[0];
-    shown.requests.revoke_grant(&grant.grant).await.unwrap();
+    let grant = &shown.requests.browser().grants(None).await.unwrap()[0];
+    shown
+        .requests
+        .browser()
+        .revoke_grant(None, &grant.grant)
+        .await
+        .unwrap();
 
     // The revoked grant fails until it is forgotten; then the agent asks
     // the person again instead of failing forever.
@@ -571,7 +590,12 @@ async fn mcp_asks_again_after_its_grant_is_revoked() {
         mcp.recv("a refused call").await;
     }
     let (call, request) = asked.expect("the agent asks to join again");
-    shown.requests.answer_join(request, true).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let reply = mcp.recv("tabs after joining again").await;
     assert_eq!(reply["id"], call);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
@@ -597,13 +621,26 @@ async fn mcp_falls_back_to_its_headless_workspace_on_denial() {
     let mut mcp = Mcp::start(fixture.state.path()).await;
     let open = start_tool(&mut mcp, "open").await;
     let request = shown.request().await;
-    shown.requests.answer_join(request, false).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     let reply = mcp.recv("open in a headless workspace").await;
     assert_eq!(reply["id"], open);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert!(mcp.ok("tabs", json!({})).await.contains("tab t1 at "));
     assert!(shown.requests.list_tabs().await.unwrap().is_empty());
-    assert!(shown.requests.list_grants().await.unwrap().is_empty());
+    assert!(
+        shown
+            .requests
+            .browser()
+            .grants(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -645,7 +682,12 @@ async fn mcp_saved_engine_applies_to_a_new_workspace_after_resume_and_join() {
     let mut new = Mcp::start(fixture.state.path()).await;
     let call = start_tool(&mut new, "tabs").await;
     let request = shown.request().await;
-    shown.requests.answer_join(request, false).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     let reply = new.recv("error for saved engine after join denial").await;
     assert_eq!(reply["id"], call);
     assert_eq!(reply["result"]["isError"], true, "{reply}");
@@ -662,7 +704,12 @@ async fn mcp_visible_reports_denial_and_prompt_timeout_once() {
     let mut denied = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
     let tabs = start_tool(&mut denied, "tabs").await;
     let request = shown.request().await;
-    shown.requests.answer_join(request, false).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
     let reply = denied.recv("headless tabs after denial").await;
     assert_eq!(reply["id"], tabs);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
@@ -679,7 +726,15 @@ async fn mcp_visible_reports_denial_and_prompt_timeout_once() {
         "The request for a visible Clast Browser session timed out; working in a headless workspace.\nno open tabs"
     );
     assert_eq!(timed_out.ok("tabs", json!({})).await, "no open tabs");
-    assert!(shown.requests.list_grants().await.unwrap().is_empty());
+    assert!(
+        shown
+            .requests
+            .browser()
+            .grants(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -689,14 +744,27 @@ async fn mcp_visible_waits_for_a_connected_host_to_advertise_its_window() {
     let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
     let tabs = start_tool(&mut visible, "tabs").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    shown.requests.set_joinable(Some("Shell")).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .set_joinable(Some("Shell"))
+        .await
+        .unwrap();
     let request = shown.request().await;
-    shown.requests.answer_join(request, true).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let reply = visible.recv("tabs once the window advertises").await;
     assert_eq!(reply["id"], tabs);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
-    assert_eq!(shown.requests.list_grants().await.unwrap().len(), 1);
+    assert_eq!(
+        shown.requests.browser().grants(None).await.unwrap().len(),
+        1
+    );
 }
 
 /// #21: `own-space` mode asks for the project's own space, and the agent
@@ -715,7 +783,12 @@ async fn mcp_own_space_mode_works_in_the_projects_space() {
     let mut own = Mcp::start_configured(fixture.state.path(), None, Some("own-space")).await;
     let tabs = start_tool(&mut own, "tabs").await;
     let request = shown.request_for(true).await;
-    shown.requests.answer_join(request, true).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
 
     // The first call hands the space to the app.
     let (stream, _) = tokio::time::timeout(PAIRING_WAIT, instance.accept())
@@ -734,7 +807,7 @@ async fn mcp_own_space_mode_works_in_the_projects_space() {
     assert_eq!(reply["id"], tabs);
     assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
     assert_ne!(views.workspace(), Some(shown.grant.workspace.as_str()));
-    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let sessions = fixture.owner.browser().list_sessions().await.unwrap();
     let space = sessions.iter().find(|s| s.space.is_some()).unwrap();
     assert_eq!((views.workspace(), space.agents), (Some(&*space.id), 1));
 }
@@ -777,14 +850,27 @@ async fn mcp_visible_opens_the_shell_and_waits_for_its_join_prompt() {
 
     // The engine can be connected before the window advertises itself.
     let mut shown = fixture.hosted(None).await;
-    shown.requests.set_joinable(Some("Shell")).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .set_joinable(Some("Shell"))
+        .await
+        .unwrap();
     let request = shown.request().await;
-    shown.requests.answer_join(request, true).await.unwrap();
+    shown
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let reply = visible.recv("tabs in the newly opened shell").await;
     assert_eq!(reply["id"], tabs);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(reply["result"]["content"][0]["text"], "no open tabs");
-    assert_eq!(shown.requests.list_grants().await.unwrap().len(), 1);
+    assert_eq!(
+        shown.requests.browser().grants(None).await.unwrap().len(),
+        1
+    );
 }
 
 /// #926: an MCP server restarted in the same harness session gets its tabs
@@ -814,13 +900,13 @@ async fn a_restarted_mcp_server_keeps_its_harness_session() {
     assert!(refused.starts_with("unknown_tab: "), "{refused}");
     assert!(restarted.ok("tabs", json!({})).await.contains("tab t2 at "));
 
-    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let sessions = fixture.owner.browser().list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     let ended = &sessions.iter().find(|s| s.tabs == 2).unwrap().id;
-    fixture.owner.end_session(ended).await.unwrap();
+    fixture.owner.browser().end_session(ended).await.unwrap();
     drop(restarted);
     for _ in 0..200 {
-        let live = fixture.owner.list_sessions().await.unwrap();
+        let live = fixture.owner.browser().list_sessions().await.unwrap();
         if live.iter().all(|s| &s.id != ended) {
             break;
         }
@@ -829,7 +915,7 @@ async fn a_restarted_mcp_server_keeps_its_harness_session() {
 
     let mut fresh = Mcp::start_keyed(&state, Some("thread-a")).await;
     assert_eq!(fresh.ok("tabs", json!({})).await, "no open tabs");
-    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let sessions = fixture.owner.browser().list_sessions().await.unwrap();
     assert!(sessions.iter().all(|s| &s.id != ended), "{sessions:?}");
     assert_eq!(sessions.len(), 2, "{sessions:?}");
 }
@@ -888,7 +974,15 @@ async fn mcp_cancels_a_pending_join_and_respects_manual_tokens() {
     let reply = manual.recv("open with the manually copied token").await;
     assert_eq!(reply["id"], open);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
-    assert!(shown.requests.list_grants().await.unwrap().is_empty());
+    assert!(
+        shown
+            .requests
+            .browser()
+            .grants(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn fixture_dir() -> &'static Path {
@@ -1543,10 +1637,7 @@ async fn request_site_signin_copies_through_the_profile_host() {
         "{unavailable}"
     );
 
-    let mut host = Client::connect(&socket, &owner)
-        .await
-        .unwrap()
-        .attach_profile()
+    let mut host = ProfileHost::attach(Client::connect(&socket, &owner).await.unwrap())
         .await
         .unwrap();
     let answering = tokio::spawn(async move {
@@ -1618,11 +1709,11 @@ async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
         .await
         .unwrap();
     let mut host = Client::connect(&socket, &grant.host_token).await.unwrap();
-    host.set_profile_joinable("Clast Browser").await.unwrap();
-    let mut profile = Client::connect(&socket, &owner)
+    host.browser()
+        .set_profile_joinable("Clast Browser")
         .await
-        .unwrap()
-        .attach_profile()
+        .unwrap();
+    let mut profile = ProfileHost::attach(Client::connect(&socket, &owner).await.unwrap())
         .await
         .unwrap();
     let joining = {
@@ -1637,7 +1728,10 @@ async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
             break request;
         }
     };
-    host.allow_join(request, JoinScope::ThisTime).await.unwrap();
+    host.browser()
+        .allow_join(request, JoinScope::ThisTime)
+        .await
+        .unwrap();
     let joined = joining.await.unwrap();
 
     let start = |token: String| {
@@ -1756,7 +1850,7 @@ async fn request_human_asks_for_the_person_and_resolves() {
     assert!(first.contains("request h1"), "{first}");
     let again = mcp.ok("request_human", ask).await;
     assert!(again.contains("request h1"), "{again}");
-    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let sessions = fixture.owner.browser().list_sessions().await.unwrap();
     let open = &sessions[0].human_requests;
     assert_eq!(open.len(), 1, "{sessions:?}");
     assert_eq!(open[0].detail.as_deref(), Some("solve the puzzle"));
@@ -1765,7 +1859,7 @@ async fn request_human_asks_for_the_person_and_resolves() {
         .ok("request_human", json!({ "tab": "t1", "resolved": true }))
         .await;
     assert!(done.contains("resolved"), "{done}");
-    let sessions = fixture.owner.list_sessions().await.unwrap();
+    let sessions = fixture.owner.browser().list_sessions().await.unwrap();
     assert!(sessions[0].human_requests.is_empty());
 
     let err = mcp.err("request_human", json!({ "tab": "t1" })).await;
@@ -2023,7 +2117,10 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         .open_tab(Some(&shop.url("/hostprivate")))
         .await
         .unwrap();
-    host.set_joinable(Some("Fixture shop")).await.unwrap();
+    host.browser()
+        .set_joinable(Some("Fixture shop"))
+        .await
+        .unwrap();
     let mut host_events = Client::connect(&socket, &grant.host_token)
         .await
         .unwrap()
@@ -2035,7 +2132,7 @@ async fn site_brief_explains_the_shop_api_and_a_script_gets_the_same_results() {
         while let Some(event) = host_events.next().await.unwrap() {
             match event {
                 Event::JoinRequested { request, .. } => {
-                    host.answer_join(request, true).await.unwrap()
+                    host.browser().answer_join(request, true).await.unwrap()
                 }
                 Event::Joined { .. } => return,
                 _ => {}
@@ -2698,7 +2795,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
         .open_tab(Some(&shop.url("/redaction-fixture")))
         .await
         .unwrap();
-    host.take_over(&shared).await.unwrap();
+    host.browser().take_over(&shared).await.unwrap();
     let report = host
         .automation()
         .workflow_with_secrets(
@@ -2712,7 +2809,7 @@ async fn site_brief_review_uses_own_workflow_secrets_after_hand_back_until_close
         .await
         .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
-    host.hand_back(&shared).await.unwrap();
+    host.browser().hand_back(&shared).await.unwrap();
 
     let report = sdk
         .automation()
@@ -4003,7 +4100,14 @@ async fn save_smoke(fixture: &mut PairingFixture, mcp: &mut Mcp) -> String {
         .await;
     assert!(out.starts_with("all 2 steps passed"), "{out}");
     fixture.service.flush_journal().await;
-    let session = fixture.owner.list_sessions().await.unwrap().remove(0).id;
+    let session = fixture
+        .owner
+        .browser()
+        .list_sessions()
+        .await
+        .unwrap()
+        .remove(0)
+        .id;
     let (events, _) = fixture
         .owner
         .automation()
@@ -4087,11 +4191,16 @@ async fn run_saved_is_refused_for_a_workspace_token() {
 async fn run_saved_is_refused_for_a_paired_agent() {
     let mut fixture = PairingFixture::start().await;
     let mut focused = fixture.hosted(Some("Focused")).await;
-    focused.requests.focused().await.unwrap();
+    focused.requests.browser().focused().await.unwrap();
     let mut mcp = Mcp::start(fixture.state.path()).await;
     let open = start_tool(&mut mcp, "open").await;
     let request = focused.request().await;
-    focused.requests.answer_join(request, true).await.unwrap();
+    focused
+        .requests
+        .browser()
+        .answer_join(request, true)
+        .await
+        .unwrap();
     let call = focused.next_open().await;
     focused
         .sender

@@ -231,6 +231,7 @@ async fn poll_tabs(
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
+                .browser()
                 .session_tabs(&session)
                 .await
         })

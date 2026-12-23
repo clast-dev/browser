@@ -141,6 +141,7 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
+                .browser()
                 .list_sessions()
                 .await
         })
