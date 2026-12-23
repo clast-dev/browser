@@ -1339,6 +1339,18 @@ impl Context for WebKitContext {
         .await
     }
 
+    async fn lookup_anchor(
+        &self,
+        tab: &TabId,
+        anchor: &str,
+    ) -> Result<clast_browser_engine::AnchorMatch> {
+        let anchor = anchor.to_owned();
+        self.on_page(tab, "look up anchor", move |view, delegate, reply| {
+            page::lookup_anchor(view, delegate.clone(), &anchor, reply);
+        })
+        .await
+    }
+
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
         let records = lifecycle::records(self.id, tab).await?;
         Ok(Recorded {

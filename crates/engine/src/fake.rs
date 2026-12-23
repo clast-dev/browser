@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::{
-    Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie, CookieCopy, CookieKey,
-    Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine, EngineError,
-    FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot, PointFrame,
-    Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption, StreamFrame,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    UploadFile,
+    AnchorMatch, Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie,
+    CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
+    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot,
+    PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption,
+    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -23,6 +23,7 @@ pub const FAKE_TITLE: &str = "Fake page";
 /// check that others still make progress.
 pub const FAKE_BLOCKING_URL: &str = "fake:block";
 pub const FAKE_SNAPSHOT: &str = "- document \"Fake page\"\n  - button \"Fake button\" [ref=e1]\n";
+const BUTTON_ANCHOR: &str = r#"{"root":null,"path":[["body",0],["button",0]],"tag":"button","text":"Fake button","context":null,"lookalikes":1}"#;
 /// What a [`LoginEngine`] tab's snapshot shows: one password field, whose
 /// value a snapshot reports as `[secret]`.
 pub const FAKE_LOGIN_SNAPSHOT: &str =
@@ -53,6 +54,7 @@ impl Engine for LoggingEngine {
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
+            Capability::Anchor,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -119,6 +121,7 @@ impl Engine for DrivingEngine {
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
+            Capability::Anchor,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -156,6 +159,7 @@ impl Engine for FakeEngine {
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
+            Capability::Anchor,
             Capability::Takeover,
             Capability::KeyHold,
         ]
@@ -447,6 +451,7 @@ struct Page {
     revision: u64,
     next_ref: u64,
     current_ref: Option<u64>,
+    picked_ref: Option<String>,
     picking: bool,
     /// Key codes held down, in press order.
     held: Vec<String>,
@@ -472,6 +477,7 @@ impl Page {
     fn commit(&mut self) {
         self.revision += 1;
         self.current_ref = None;
+        self.picked_ref = None;
         self.dialog = None;
     }
 
@@ -743,6 +749,7 @@ impl Context for FakeContext {
                     revision: 1,
                     next_ref: 0,
                     current_ref: None,
+                    picked_ref: None,
                     picking: false,
                     held: Vec::new(),
                     dialog: None,
@@ -1081,7 +1088,11 @@ impl Context for FakeContext {
             }
             let hold = page.history[page.index].0.contains("pending");
             page.picking = hold;
-            Some((page.button_ref(), page.revision, hold))
+            let reference = page.button_ref();
+            if !hold {
+                page.picked_ref = Some(reference.clone());
+            }
+            Some((reference, page.revision, hold))
         })?;
         let Some((r#ref, revision, hold)) = started else {
             return Err(EngineError::Busy("a pick is already running".into()));
@@ -1113,6 +1124,30 @@ impl Context for FakeContext {
 
     async fn picking(&self, tab: &TabId) -> Result<bool> {
         self.with_page(tab, |page| page.picking)
+    }
+
+    async fn picked_anchor(
+        &self,
+        tab: &TabId,
+        reference: &str,
+        revision: u64,
+    ) -> Result<Option<String>> {
+        self.with_page(tab, |page| {
+            (page.revision == revision && page.picked_ref.as_deref() == Some(reference))
+                .then(|| BUTTON_ANCHOR.to_owned())
+        })
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        self.with_page(tab, |page| {
+            if anchor == BUTTON_ANCHOR {
+                AnchorMatch::Found {
+                    r#ref: page.button_ref(),
+                }
+            } else {
+                AnchorMatch::Missing
+            }
+        })
     }
 
     /// A tab whose URL contains `stall` takes its time to press a key, until
@@ -1316,7 +1351,10 @@ impl Context for FakeContext {
     }
 
     async fn forget_refs(&self, tab: &TabId) -> Result<()> {
-        self.with_page(tab, |page| page.current_ref = None)
+        self.with_page(tab, |page| {
+            page.current_ref = None;
+            page.picked_ref = None;
+        })
     }
 
     async fn click(&self, _: &TabId, _: &str) -> Result<()> {

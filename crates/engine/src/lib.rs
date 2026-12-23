@@ -21,7 +21,7 @@ mod page_json;
 pub mod passwords;
 pub mod popup;
 
-pub use clast_browser_protocol::{Capability, Viewport};
+pub use clast_browser_protocol::{AnchorMatch, Capability, Viewport};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
 
@@ -159,7 +159,8 @@ pub fn picker_expression() -> &'static str {
 /// engine-neutral JavaScript function expression, `(operation, argument)`.
 /// `describe` takes an element and returns its anchor (a JSON string, or
 /// null); `find` takes an anchor and returns the one element it names, or
-/// null. See the script's header for what an anchor holds.
+/// null. `lookup` returns the strict match status and only includes an
+/// element when the recorded and current match counts are both one.
 const ANCHOR_JS: &str = include_str!("anchor.js");
 
 /// [`ANCHOR_JS`] as one expression to evaluate.
@@ -1992,6 +1993,17 @@ pub trait Context: Send + Sync + 'static {
         tab: &TabId,
         anchor: &str,
     ) -> impl Future<Output = Result<Option<String>>> + Send {
+        let _ = (tab, anchor);
+        async { Err(EngineError::Unsupported(Capability::Anchor)) }
+    }
+
+    /// Resolves an anchor only if its tag, text and context matched exactly
+    /// one element at pick time and match exactly one now.
+    fn lookup_anchor(
+        &self,
+        tab: &TabId,
+        anchor: &str,
+    ) -> impl Future<Output = Result<AnchorMatch>> + Send {
         let _ = (tab, anchor);
         async { Err(EngineError::Unsupported(Capability::Anchor)) }
     }

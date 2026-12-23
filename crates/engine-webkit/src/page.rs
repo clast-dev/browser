@@ -10,9 +10,9 @@ use std::ptr;
 use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
-    ALT, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions, InspectTarget,
-    Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink, SelectedOption,
-    describe_expression, inspect_expression, parse_inspected,
+    ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
+    InspectTarget, Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink,
+    SelectedOption, describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
@@ -970,6 +970,50 @@ pub(crate) fn find_anchor(
                 remember(&view, candidate..candidate + 1);
             }
             Ok(Some(format!("e{number}")))
+        });
+        let _ = reply.send(result);
+    });
+}
+
+pub(crate) fn lookup_anchor(
+    view: &WKWebView,
+    delegate: Retained<NavigationDelegate>,
+    anchor: &str,
+    reply: Sender<Result<AnchorMatch>>,
+) {
+    let revision = delegate.revision();
+    let candidate = match reserve_refs(1) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let dom = DOM.trim_end().trim_end_matches(';');
+    let anchor = serde_json::Value::from(anchor);
+    let script = format!(
+        "((dom, anchor) => {{ const match = anchor('lookup', {anchor}); \
+         if (match.status !== 'found') return JSON.stringify(match); \
+         const ref = dom('pick', [{candidate}, match.element]); \
+         return JSON.stringify({{ status: 'found', ref: ref === null ? null : 'e' + ref }}); }})\
+         (({dom}), ({}))",
+        clast_browser_engine::anchor_expression(),
+    );
+    let weak_view = Weak::new(view);
+    evaluate_script(view, &script, move |result| {
+        let result = result.and_then(|json| {
+            if delegate.revision() != revision {
+                return Err(EngineError::StaleRevision(
+                    "page changed while looking up the anchor".into(),
+                ));
+            }
+            let outcome = parse::<AnchorMatch>(&json)?;
+            if matches!(&outcome, AnchorMatch::Found { r#ref } if *r#ref == format!("e{candidate}"))
+            {
+                let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
+                remember(&view, candidate..candidate + 1);
+            }
+            Ok(outcome)
         });
         let _ = reply.send(result);
     });

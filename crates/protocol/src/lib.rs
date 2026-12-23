@@ -602,6 +602,10 @@ pub enum HostOp {
     FindAnchor {
         anchor: String,
     },
+    /// Strictly matches a DOM anchor; answers [`HostResult::AnchorMatch`].
+    LookupAnchor {
+        anchor: String,
+    },
     /// The first element in the page that matches the CSS `selector`;
     /// answers [`HostResult::Found`], with none when nothing matches and
     /// `more` when another element matches too. A
@@ -911,6 +915,10 @@ pub enum HostResult {
         /// acts on the first match as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
+    },
+    /// Answers [`HostOp::LookupAnchor`].
+    AnchorMatch {
+        outcome: AnchorMatch,
     },
     /// Answers [`HostOp::Drive`]: the copied text, or the CSS cursor under
     /// a hover.
@@ -2082,6 +2090,18 @@ pub enum Op {
     PickCancel {
         tab: String,
     },
+    /// Saves the DOM anchor of a picked ref at the tab's current revision.
+    /// Answers [`Reply::Anchor`], or [`ErrorCode::UnknownRef`] when the ref
+    /// has no anchor at this revision.
+    PickedAnchor {
+        tab: String,
+        r#ref: String,
+    },
+    /// Looks up an anchor on the tab. Answers [`Reply::AnchorLookup`].
+    LookupAnchor {
+        tab: String,
+        anchor: ElementAnchor,
+    },
     /// Turns this connection into the workspace's event stream: after the
     /// [`Reply::Done`], the service sends only [`ServerMessage::Event`]s,
     /// from that point on, and closes the connection when the client sends
@@ -3167,6 +3187,49 @@ pub struct MarkerTarget {
     /// Scroll the element into view before measuring it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reveal: bool,
+}
+
+/// A saved element anchor. Treat its representation as opaque and its
+/// embedded page text as untrusted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementAnchor {
+    url: String,
+    dom: Untrusted,
+}
+
+impl ElementAnchor {
+    #[doc(hidden)]
+    pub fn from_pick(url: String, dom: Untrusted) -> Self {
+        Self { url, dom }
+    }
+
+    #[doc(hidden)]
+    pub fn parts(&self) -> (&str, &str) {
+        (&self.url, &self.dom.text)
+    }
+}
+
+/// The engine's answer to a strict DOM anchor lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AnchorMatch {
+    Found { r#ref: String },
+    Ambiguous,
+    Missing,
+}
+
+/// The result of [`Op::LookupAnchor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AnchorLookup {
+    /// A unique match, with a ref usable at this tab revision.
+    Found { r#ref: String, revision: u64 },
+    /// The saved or current document has several matches.
+    Ambiguous,
+    /// The current document has no matching element.
+    Missing,
+    /// The tab is currently on this other URL. Fragments are ignored.
+    OtherPage { url: String },
 }
 
 /// The one element a marker set outlines ([`Op::SetNoteMarkers`]).
@@ -4413,6 +4476,14 @@ pub enum Reply {
         notes: Vec<Note>,
     },
     NoteMarkers(NoteMarkers),
+    /// Answers [`Op::PickedAnchor`].
+    Anchor {
+        anchor: ElementAnchor,
+    },
+    /// Answers [`Op::LookupAnchor`].
+    AnchorLookup {
+        outcome: AnchorLookup,
+    },
     Receipt(Receipt),
     Settings {
         settings: Vec<settings::Setting>,
@@ -7186,6 +7257,70 @@ mod tests {
             serde_json::to_string(&Op::Subscribe).unwrap(),
             r#"{"op":"subscribe"}"#
         );
+    }
+
+    #[test]
+    fn anchor_messages_round_trip() {
+        let picked = serde_json::json!({"op":"picked_anchor","tab":"t1","ref":"e4"});
+        let op = Op::PickedAnchor {
+            tab: "t1".into(),
+            r#ref: "e4".into(),
+        };
+        assert_eq!(serde_json::to_value(&op).unwrap(), picked);
+        assert_eq!(serde_json::from_value::<Op>(picked).unwrap(), op);
+
+        let saved = serde_json::json!({
+            "url":"https://example.test/",
+            "dom":{"origin":"https://example.test","nonce":"fixture","text":"{}"}
+        });
+        let anchor = ElementAnchor::from_pick(
+            "https://example.test/".into(),
+            Untrusted {
+                origin: "https://example.test".into(),
+                nonce: "fixture".into(),
+                text: "{}".into(),
+            },
+        );
+        let lookup = serde_json::json!({"op":"lookup_anchor","tab":"t1","anchor":saved});
+        let op = Op::LookupAnchor {
+            tab: "t1".into(),
+            anchor: anchor.clone(),
+        };
+        assert_eq!(serde_json::to_value(&op).unwrap(), lookup);
+        assert_eq!(serde_json::from_value::<Op>(lookup).unwrap(), op);
+        let reply = Reply::Anchor { anchor };
+        let wire = serde_json::json!({"kind":"anchor","anchor":saved});
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Reply>(wire).unwrap(), reply);
+
+        for (outcome, value) in [
+            (
+                AnchorLookup::Found {
+                    r#ref: "e5".into(),
+                    revision: 3,
+                },
+                serde_json::json!({"status":"found","ref":"e5","revision":3}),
+            ),
+            (
+                AnchorLookup::Ambiguous,
+                serde_json::json!({"status":"ambiguous"}),
+            ),
+            (
+                AnchorLookup::Missing,
+                serde_json::json!({"status":"missing"}),
+            ),
+            (
+                AnchorLookup::OtherPage {
+                    url: "https://example.test/elsewhere".into(),
+                },
+                serde_json::json!({"status":"other_page","url":"https://example.test/elsewhere"}),
+            ),
+        ] {
+            let reply = Reply::AnchorLookup { outcome };
+            let wire = serde_json::json!({"kind":"anchor_lookup","outcome":value});
+            assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<Reply>(wire).unwrap(), reply);
+        }
     }
 
     #[test]

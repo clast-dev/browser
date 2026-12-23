@@ -8,12 +8,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
-    Area, Carried, Changes, Chord, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey,
-    Described, Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions, InspectTarget,
-    Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages, NetworkRequest,
-    PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId, TabInfo,
-    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    AnchorMatch, Area, Carried, Changes, Chord, ConsoleMessage, Context, Cookie, CookieCopy,
+    CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions,
+    InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages,
+    NetworkRequest, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
+    RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId,
+    TabInfo, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
+    Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -102,6 +103,7 @@ impl<C: Context> Context for Ctx<C> {
         has_picked_ref(tab: &TabId, reference: &str, revision: u64) -> bool;
         picked_anchor(tab: &TabId, reference: &str, revision: u64) -> Option<String>;
         find_anchor(tab: &TabId, anchor: &str) -> Option<String>;
+        lookup_anchor(tab: &TabId, anchor: &str) -> AnchorMatch;
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
         tab_stats() -> Vec<(TabId, TabStats)>;

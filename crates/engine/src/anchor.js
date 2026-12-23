@@ -7,6 +7,8 @@
 // - `find`, with an anchor JSON string: the one element it names in the
 //   current document, or null when nothing matches or several elements
 //   match and cannot be told apart.
+// - `lookup`, with an anchor JSON string: a status, with the element only
+//   when it had and still has exactly one match by tag, text and context.
 //
 // An anchor is the element's tag, a short slice of its text, the nearest
 // heading or labelled ancestor (its context, also a label a person can
@@ -145,11 +147,20 @@
 		return anchor.lookalikes === 1 && alike.length === 1 ? alike[0] : null;
 	};
 
+	const lookup = (json) => {
+		const anchor = JSON.parse(json);
+		const alike = lookalikes(anchor);
+		if (!alike?.length) return { status: 'missing' };
+		if (alike.length !== 1 || anchor.lookalikes !== 1) return { status: 'ambiguous' };
+		return { status: 'found', element: alike[0] };
+	};
+
 	try {
 		if (operation === 'describe') return describe(argument);
 		if (operation === 'find') return find(argument);
+		if (operation === 'lookup') return lookup(argument);
 	} catch {
 		// A page that broke a DOM read: no anchor, or nothing found.
 	}
-	return null;
+	return operation === 'lookup' ? { status: 'missing' } : null;
 };

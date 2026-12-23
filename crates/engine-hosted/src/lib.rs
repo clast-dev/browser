@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
-    Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord, CloseReason,
-    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey, InspectOptions,
-    InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField, NetworkRequest,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal, RequestDetails, RequestStep,
-    ResponseBody, Result, Screenshot, SelectedOption, SentBody, TabEvent, TabEventKind, TabId,
-    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint,
-    UploadFile, Usage, from_page_json,
+    AnchorMatch, Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord,
+    CloseReason, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog,
+    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey,
+    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
+    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
+    RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -1414,7 +1414,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
         O::PickStart | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
-        O::FindAnchor { .. } => Capability::Anchor,
+        O::FindAnchor { .. } | O::LookupAnchor { .. } => Capability::Anchor,
         O::Locate { .. } | O::IsVisible { .. } => Capability::Locate,
         O::Describe { .. } => Capability::Describe,
         O::Inspect { .. } => Capability::Inspect,
@@ -2692,6 +2692,23 @@ impl Context for HostedContext {
         match answer.result {
             wire::HostResult::Found { r#ref, .. } => {
                 Ok(r#ref.map(|r| format!("{r}{}", ref_suffix(answer.epoch, answer.revision))))
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        self.lacks(Capability::Anchor)?;
+        let op = wire::HostOp::LookupAnchor {
+            anchor: anchor.to_owned(),
+        };
+        let answer = self.page_call(tab, op).await?;
+        match answer.result {
+            wire::HostResult::AnchorMatch { mut outcome } => {
+                if let AnchorMatch::Found { r#ref } = &mut outcome {
+                    r#ref.push_str(&ref_suffix(answer.epoch, answer.revision));
+                }
+                Ok(outcome)
             }
             other => Err(unexpected(&other)),
         }

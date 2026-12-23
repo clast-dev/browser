@@ -63,6 +63,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub use clast_browser_protocol::WatchedDialog;
 pub use clast_browser_protocol::{AgentMark, TabAgent};
+pub use clast_browser_protocol::{AnchorLookup, ElementAnchor};
 pub use clast_browser_protocol::{
     Area, Bounds, CaptureGeometry, Condition, ConsoleLog, ConsoleMessage, Contributor, Dialog,
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
@@ -1279,6 +1280,36 @@ impl Client {
     /// Ends the tab's pick; does nothing when none runs.
     pub async fn pick_cancel(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::PickCancel { tab: tab.0.clone() }).await
+    }
+
+    /// Saves the anchor of a picked ref at the tab's current revision.
+    /// The anchor may embed untrusted page text.
+    pub async fn picked_anchor(&mut self, tab: &Tab, reference: &str) -> Result<ElementAnchor> {
+        let op = Op::PickedAnchor {
+            tab: tab.0.clone(),
+            r#ref: reference.to_owned(),
+        };
+        match self.request(op).await? {
+            Reply::Anchor { anchor } => Ok(anchor),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Finds an anchor saved by [`Client::picked_anchor`]. A found ref is
+    /// valid at the revision in the answer.
+    pub async fn lookup_anchor(
+        &mut self,
+        tab: &Tab,
+        anchor: &ElementAnchor,
+    ) -> Result<AnchorLookup> {
+        let op = Op::LookupAnchor {
+            tab: tab.0.clone(),
+            anchor: anchor.clone(),
+        };
+        match self.request(op).await? {
+            Reply::AnchorLookup { outcome } => Ok(outcome),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Stops a pending load. Use a second connection to interrupt an

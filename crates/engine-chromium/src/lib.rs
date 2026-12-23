@@ -29,15 +29,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{
-    Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ConsoleMessage, Context,
-    Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot,
-    Engine, EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located,
-    Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
-    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink,
-    SelectedOption, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile,
-    Usage, Viewport, anchor_expression, describe_expression, from_page_json, inspect_expression,
-    parse_inspected,
+    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
+    DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
+    InspectTarget, Inspected, Located, Messages, NetworkRequest, PageScripts, PageSnapshot,
+    PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result,
+    Screenshot, ScriptQuery, SearchLink, SelectedOption, SiteData, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression,
+    describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -48,6 +48,21 @@ pub use download::{
     CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
     hold_chrome_at, hold_chrome_reporting, update_chrome,
 };
+
+enum LocateMatch<T> {
+    Found(T),
+    Ambiguous,
+    Missing,
+}
+
+impl LocateMatch<Located> {
+    fn located(self) -> Option<Located> {
+        match self {
+            Self::Found(located) => Some(located),
+            Self::Ambiguous | Self::Missing => None,
+        }
+    }
+}
 
 /// What [`Engine::name`] reports for Chromium, before one runs.
 pub const NAME: &str = "chromium";
@@ -2957,7 +2972,8 @@ impl Shared {
     }
 
     /// The element `expression` evaluates to in the isolated world, as a
-    /// ref; `None` when it evaluates to no element. Once it found one, the
+    /// ref, or a status when it evaluates to no element. A boolean true
+    /// signals an ambiguous anchor. Once it found an element, the
     /// boolean expression `more`, evaluated in the same world, says whether
     /// another element matches too. A thrown expression fails with
     /// `thrown()`.
@@ -2967,12 +2983,12 @@ impl Shared {
         expression: &str,
         more: Option<&str>,
         thrown: impl FnOnce() -> EngineError,
-    ) -> Result<Option<Located>> {
+    ) -> Result<LocateMatch<Located>> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let group = "clast-locate";
-        let node = async {
+        let found = async {
             let context = self.isolated_world(&tab).await?;
             let found = self
                 .call(
@@ -2993,7 +3009,13 @@ impl Shared {
                 return Err(thrown());
             }
             let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
-                return Ok(None);
+                return Ok(
+                    if found.pointer("/result/value").and_then(Value::as_bool) == Some(true) {
+                        LocateMatch::Ambiguous
+                    } else {
+                        LocateMatch::Missing
+                    },
+                );
             };
             let node = self
                 .call(&tab, "DOM.describeNode", json!({ "objectId": object }))
@@ -3003,7 +3025,7 @@ impl Shared {
                 .and_then(Value::as_i64)
                 .ok_or_else(|| EngineError::Engine("node without a backend id".into()))?;
             let Some(more) = more else {
-                return Ok(Some((node, false)));
+                return Ok(LocateMatch::Found((node, false)));
             };
             let counted = self
                 .call(
@@ -3013,7 +3035,7 @@ impl Shared {
                 )
                 .await?;
             let more = counted.pointer("/result/value").and_then(Value::as_bool);
-            more.map(|more| Some((node, more)))
+            more.map(|more| LocateMatch::Found((node, more)))
                 .ok_or_else(|| EngineError::Engine("could not count the matches".into()))
         }
         .await;
@@ -3027,17 +3049,20 @@ impl Shared {
         // As for a snapshot: a navigation meanwhile would pair the ref with
         // the wrong document, and a commit can destroy the isolated world or
         // the found object mid-call, failing it.
-        if tab.revision.get() != revision && !matches!(node, Err(EngineError::InvalidSelector(_))) {
+        if tab.revision.get() != revision && !matches!(found, Err(EngineError::InvalidSelector(_)))
+        {
             return Err(EngineError::StaleRevision(
                 "page navigated while locating; retry".into(),
             ));
         }
-        let Some((node, more)) = node? else {
-            return Ok(None);
+        let (node, more) = match found? {
+            LocateMatch::Found(node) => node,
+            LocateMatch::Ambiguous => return Ok(LocateMatch::Ambiguous),
+            LocateMatch::Missing => return Ok(LocateMatch::Missing),
         };
         let mut refs = tab.refs.lock().await;
         refs.enter(revision);
-        Ok(Some(Located {
+        Ok(LocateMatch::Found(Located {
             r#ref: refs.assign(node),
             more,
         }))
@@ -4944,7 +4969,7 @@ impl Context for ChromiumContext {
         });
         match found.await {
             Err(EngineError::StaleRevision(message)) => Err(EngineError::Engine(message)),
-            found => found,
+            found => found.map(LocateMatch::located),
         }
     }
 
@@ -4967,7 +4992,24 @@ impl Context for ChromiumContext {
         let found = self.locate_by(tab, &expression, None, || {
             EngineError::Engine("the anchor script failed".into())
         });
-        Ok(found.await?.map(|found| found.r#ref))
+        Ok(found.await?.located().map(|found| found.r#ref))
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        let expression = format!(
+            "(() => {{ const match = ({})('lookup', {}); \
+             return match.element ?? (match.status === 'ambiguous'); }})()",
+            anchor_expression(),
+            json!(anchor),
+        );
+        let found = self.locate_by(tab, &expression, None, || {
+            EngineError::Engine("the anchor script failed".into())
+        });
+        Ok(match found.await? {
+            LocateMatch::Found(found) => AnchorMatch::Found { r#ref: found.r#ref },
+            LocateMatch::Ambiguous => AnchorMatch::Ambiguous,
+            LocateMatch::Missing => AnchorMatch::Missing,
+        })
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -6545,6 +6587,62 @@ mod file_url;
 mod tests {
     use super::*;
     use clast_browser_engine::Script;
+
+    #[tokio::test]
+    async fn an_anchor_lookup_requires_a_unique_match_in_the_same_context() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<section aria-label='Choices'><button>Keep</button>\
+                 <button>Swap</button><button>Repeat</button><button>Repeat</button></section>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: &str| {
+            let reply = context
+                .call(
+                    &page,
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true }),
+                )
+                .await
+                .unwrap();
+            assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+            reply["result"]["value"].clone()
+        };
+        let anchor_at = async |index: usize| {
+            let expression = format!(
+                "({})('describe', document.querySelectorAll('button')[{index}])",
+                anchor_expression()
+            );
+            eval(&expression).await.as_str().unwrap().to_owned()
+        };
+        let lookup = async |anchor: &str| context.lookup_anchor(&tab, anchor).await.unwrap();
+        let keep = anchor_at(0).await;
+        let repeated = anchor_at(2).await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Ambiguous);
+
+        eval("const buttons = document.querySelectorAll('button'); buttons[0].before(buttons[1])")
+            .await;
+        let found = lookup(&keep).await;
+        let AnchorMatch::Found { r#ref } = found else {
+            panic!("expected the moved button, got {found:?}");
+        };
+        let named = context.describe(&tab, &r#ref).await.unwrap();
+        assert_eq!(named.text.as_deref(), Some("Keep"));
+
+        eval("buttons[2].remove()").await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Ambiguous);
+        eval("buttons[3].remove()").await;
+        assert_eq!(lookup(&repeated).await, AnchorMatch::Missing);
+
+        eval("buttons[0].after(buttons[0].cloneNode(true))").await;
+        assert_eq!(lookup(&keep).await, AnchorMatch::Ambiguous);
+        eval("buttons[0].nextElementSibling.remove(); buttons[0].parentElement.setAttribute('aria-label', 'Other choices')")
+            .await;
+        assert_eq!(lookup(&keep).await, AnchorMatch::Missing);
+    }
 
     /// #660: an installed engine far past its update window, with every
     /// network fetch failing, still starts: the start path hands back a
