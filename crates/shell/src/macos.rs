@@ -36,7 +36,7 @@ mod viewer;
 mod watch;
 mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,8 +98,8 @@ use crate::sleep::IdleTabs;
 use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
-    PickerState, Session, SessionEvent, interface_size, share_text, sidebar_collapsed,
-    sidebar_width,
+    PickerState, SHARE_COPIED, SHARE_WARNING, Session, SessionEvent, interface_size, share_text,
+    sidebar_collapsed, sidebar_width,
 };
 
 actions!(
@@ -248,6 +248,10 @@ enum Update {
     },
     /// A Copy for Agent code to put on the clipboard (#565).
     TabShared(String),
+    /// Why a share call failed.
+    ShareFailed(String),
+    /// Stop Sharing ended a share: its "paste it" notice no longer holds.
+    SharingStopped,
 }
 
 /// Copy for Agent (#565), run on the window's host connection.
@@ -261,28 +265,32 @@ enum ShareCommand {
     Stop(Tab),
 }
 
-async fn share(session: &mut Session, command: ShareCommand) -> clast_browser_sdk::Result<Update> {
-    let done = match command {
-        ShareCommand::Menu { tab, at } => session
-            .is_shared(&tab)
-            .await
-            .map(|shared| Update::TabMenu { tab, at, shared }),
-        ShareCommand::Copy(tab) => session.share_tab(&tab).await.map(Update::TabShared),
-        ShareCommand::Stop(tab) => session
-            .stop_sharing(&tab)
-            .await
-            .map(|()| Update::Finished(session.frame().clone(), None)),
+/// Runs `command` on a connection of its own, so Stop Sharing never waits
+/// behind the window's queued actions; `None` when nothing is to show.
+async fn share(socket: &Path, token: &str, command: ShareCommand) -> Option<Update> {
+    let run = async {
+        let mut host = Client::connect(socket, token).await?;
+        Ok::<_, Error>(match command {
+            ShareCommand::Menu { tab, at } => {
+                let shared = crate::shares_tab(&host.browser().grants(None).await?, &tab);
+                Some(Update::TabMenu { tab, at, shared })
+            }
+            ShareCommand::Copy(tab) => Some(Update::TabShared(
+                host.browser().share_tab(&tab).await?.code,
+            )),
+            ShareCommand::Stop(tab) => {
+                host.browser().stop_sharing(&tab).await?;
+                Some(Update::SharingStopped)
+            }
+        })
     };
-    match done {
-        Err(Error::Service(error)) => {
-            let message = if error.code == ErrorCode::Busy {
-                "An agent already has this tab. Choose Stop Sharing first.".to_owned()
-            } else {
-                error.message
-            };
-            Ok(Update::Finished(session.frame().clone(), Some(message)))
-        }
-        done => done,
+    match run.await {
+        Ok(update) => update,
+        Err(Error::Service(error)) if error.code == ErrorCode::Busy => Some(Update::ShareFailed(
+            "An agent already has this tab. Choose Stop Sharing first.".into(),
+        )),
+        Err(Error::Service(error)) => Some(Update::ShareFailed(error.message)),
+        Err(error) => Some(Update::ShareFailed(error.to_string())),
     }
 }
 
@@ -591,10 +599,13 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Share(command)) => {
-                            let update = share(&mut session, command).await?;
-                            if updates.send(update).await.is_err() {
-                                return Ok(None);
-                            }
+                            let (socket, token) = session.host_access();
+                            let updates = updates.clone();
+                            tokio::spawn(async move {
+                                if let Some(update) = share(&socket, &token, command).await {
+                                    let _ = updates.send(update).await;
+                                }
+                            });
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
@@ -652,6 +663,10 @@ async fn drive(
                         // The agents' pointer is not the person's: it goes
                         // when they take the tab. The host does not hear of it.
                         if let Event::TakenOver { tab } = event {
+                            host.clear_agent_cursor(&Tab(tab.clone()));
+                        }
+                        // Nor once the agent's grant ended, as on Stop Sharing.
+                        if let Event::TabAgent { tab, agent: None } = event {
                             host.clear_agent_cursor(&Tab(tab.clone()));
                         }
                         if matches!(event, Event::Lagged { .. }) {
@@ -1944,6 +1959,22 @@ impl Shell {
             }
             Update::TabMenu { tab, at, shared } => {
                 self.show_tab_menu(tab, at, shared, window, cx);
+                return;
+            }
+            Update::ShareFailed(message) => {
+                self.error = Some(message);
+                cx.notify();
+                return;
+            }
+            Update::SharingStopped => {
+                if self
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice))
+                {
+                    self.notice = None;
+                    cx.notify();
+                }
                 return;
             }
             Update::TabShared(code) => {

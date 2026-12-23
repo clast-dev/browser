@@ -461,22 +461,10 @@ impl Session {
         &self.frame
     }
 
-    /// Whether an agent holds a grant to `tab` from Copy for Agent (#565).
-    pub async fn is_shared(&mut self, tab: &Tab) -> Result<bool> {
-        let grants = self.requests.browser().grants(None).await?;
-        Ok(grants
-            .iter()
-            .any(|grant| grant.tab.as_deref() == Some(tab.0.as_str())))
-    }
-
-    /// A one-time code for an agent to claim `tab`, replacing an unused one.
-    pub async fn share_tab(&mut self, tab: &Tab) -> Result<String> {
-        Ok(self.requests.browser().share_tab(tab).await?.code)
-    }
-
-    /// Cancels `tab`'s code and cuts off the agent that claimed it.
-    pub async fn stop_sharing(&mut self, tab: &Tab) -> Result<()> {
-        self.requests.browser().stop_sharing(tab).await
+    /// The window's host connection, for a call that must not wait behind
+    /// this session's queued actions.
+    pub fn host_access(&self) -> (std::path::PathBuf, String) {
+        (self.endpoint.socket.clone(), self.token.clone())
     }
 
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
@@ -905,8 +893,17 @@ pub fn share_text(code: &str) -> String {
 /// Shown the first time someone uses Copy for Agent, and kept short after.
 pub const SHARE_WARNING: &str = "Copied for an agent. Paste it into the agent within 10 minutes. \
     The agent can use this tab and the tabs it opens, with your sign-ins: it could open another \
-    site there and act as you. Right-click the tab and choose Stop Sharing to end it.";
+    site there and act as you. Once it has claimed the code, right-click the tab and choose Stop \
+    Sharing to end it.";
 pub const SHARE_COPIED: &str = "Copied for an agent. Paste it into the agent within 10 minutes.";
+
+/// Whether an agent holds a grant to the window's `tab` from Copy for Agent
+/// (#565). Grants to project spaces name tabs of other workspaces.
+pub fn shares_tab(grants: &[clast_browser_sdk::GrantEntry], tab: &Tab) -> bool {
+    grants
+        .iter()
+        .any(|grant| !grant.own_space && grant.tab.as_deref() == Some(tab.0.as_str()))
+}
 
 const SHARE_WARNED_FILE: &str = "shell-share-warned";
 
@@ -982,8 +979,8 @@ mod tests {
     use super::{
         Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, Tab, TabAgent, Usage,
         finish_load, interface_size, navigation_url, save_interface_size, save_share_warned,
-        save_sidebar_collapsed, save_sidebar_width, share_text, share_warned, sidebar_collapsed,
-        sidebar_width, usage_label,
+        save_sidebar_collapsed, save_sidebar_width, share_text, share_warned, shares_tab,
+        sidebar_collapsed, sidebar_width, usage_label,
     };
 
     #[test]
@@ -1254,6 +1251,30 @@ mod tests {
             "agents without the command get the code too"
         );
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn only_a_grant_to_the_windows_tab_counts_as_shared() {
+        let grant = |tab: Option<&str>, own_space: bool| clast_browser_sdk::GrantEntry {
+            grant: "g".into(),
+            name: "agent".into(),
+            project: None,
+            scope: None,
+            own_space,
+            mark: None,
+            role: Default::default(),
+            tab: tab.map(str::to_owned),
+        };
+        let tab = Tab("t1".into());
+        assert!(shares_tab(&[grant(Some("t1"), false)], &tab));
+        assert!(
+            !shares_tab(&[grant(Some("t1"), true)], &tab),
+            "a project space's tab"
+        );
+        assert!(!shares_tab(
+            &[grant(Some("t2"), false), grant(None, false)],
+            &tab
+        ));
     }
 
     #[test]

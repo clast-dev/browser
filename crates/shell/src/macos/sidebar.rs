@@ -503,17 +503,15 @@ impl Shell {
         };
         row.on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |shell, press: &gpui::MouseDownEvent, _, cx| {
+            cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                // The menu waits for whether an agent holds the tab (#565).
-                let at = press.position;
-                shell.send(
-                    ShareCommand::Menu {
-                        tab: target.clone(),
-                        at,
-                    },
-                    cx,
-                );
+                let (tab, at) = (target.clone(), press.position);
+                if shell.can_act() {
+                    // The menu waits for whether an agent holds the tab (#565).
+                    shell.send(ShareCommand::Menu { tab, at }, cx);
+                } else {
+                    shell.show_tab_menu(tab, at, false, window, cx);
+                }
             }),
         )
     }
@@ -562,6 +560,10 @@ impl Shell {
         };
         let items = vec![(label.to_owned(), enabled), (share.to_owned(), enabled)];
         self.show_menu(items, at, window, cx, move |shell, index, cx| {
+            // The tab may have closed while the menu was open.
+            if !shell.frame.tabs().iter().any(|row| row.tab == tab) {
+                return;
+            }
             match index {
                 0 => shell.send(action(tab), cx),
                 _ if shared => shell.send(ShareCommand::Stop(tab), cx),

@@ -450,13 +450,18 @@ impl<W> Grant<W> {
 struct ShareHost<'a, E: Engine> {
     service: &'a Service<E>,
     pairing: Arc<pairing::Pairing>,
+    events: Arc<Stream>,
     id: u64,
 }
 
 impl<E: Engine> Drop for ShareHost<'_, E> {
     fn drop(&mut self) {
-        self.service
-            .forget_tab_tokens(self.pairing.tab_share_host_gone(self.id));
+        let ended = self.pairing.tab_share_host_gone(self.id);
+        if !ended.is_empty() {
+            let events = &self.events;
+            events.marks.drop_ended(&self.pairing, |e| events.send(e));
+        }
+        self.service.forget_tab_tokens(ended);
     }
 }
 
@@ -2479,6 +2484,7 @@ impl<E: Engine> Service<E> {
             ShareHost {
                 service: self,
                 pairing: ws.pairing.clone(),
+                events: ws.events.clone(),
                 id,
             }
         });
@@ -6278,12 +6284,19 @@ impl<E: Engine> Service<E> {
         let pairing = Arc::new(pairing::Pairing::default());
         let weak = self.me.clone();
         let shares = pairing.clone();
+        let stream = events.clone();
         lock(&tabs).on_close(Box::new(move |tab| {
             let ended = shares.stop_sharing(tab);
             if !ended.is_empty()
                 && let Some(service) = weak.upgrade()
             {
                 service.forget_tab_tokens(ended);
+                // The shared tab's descendants lose the agent's mark too.
+                // Marks lock before the tab lifecycle lock held here.
+                let (stream, shares) = (stream.clone(), shares.clone());
+                tokio::spawn(async move {
+                    stream.marks.drop_ended(&shares, |e| stream.send(e));
+                });
             }
         }));
         WorkspaceEntry {
@@ -7709,8 +7722,9 @@ impl<E: Engine> Service<E> {
             digest,
         } = approval;
         let workspace = w.id.clone();
-        // The window marks the shared tab with its agent from the claim on.
-        mark_tab(&w, &share.root, &grant, marks::Use::Opened);
+        // The window marks the shared tab with its agent from the claim on,
+        // in place of whichever agent acted there before.
+        mark_tab(&w, &share.root, &grant, marks::Use::Acted);
         grants.insert(
             digest,
             Grant::Workspace(
