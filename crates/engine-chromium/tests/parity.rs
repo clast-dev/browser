@@ -15,6 +15,23 @@ fn fixture_url(name: &str) -> String {
     file_url(fixtures.join(name))
 }
 
+/// The fixture, or a copy in `dir` whose frames are empty: the parity
+/// expectations stop at the main frame, as WebKit does. `frame_refs.rs` checks
+/// what Chromium shows of frames.
+fn main_frame_url(dir: &std::path::Path, name: &str) -> String {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let page = std::fs::read_to_string(fixtures.join(name)).unwrap();
+    if !page.contains(" srcdoc=") {
+        return fixture_url(name);
+    }
+    let copy = dir.join(name);
+    let parity = copy.parent().unwrap();
+    std::fs::create_dir_all(parity).unwrap();
+    std::fs::copy(fixtures.join("parity/hit.js"), parity.join("hit.js")).unwrap();
+    std::fs::write(&copy, page.replace(" srcdoc=", " data-srcdoc=")).unwrap();
+    file_url(copy)
+}
+
 #[tokio::test]
 async fn snapshots_read_and_act_like_every_other_engine() {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
@@ -27,7 +44,9 @@ async fn snapshots_read_and_act_like_every_other_engine() {
     };
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
     let context = chromium.create_context().await.unwrap();
-    parity::assert_parity("chromium", &context, fixture_url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let url_of = |name: &str| main_frame_url(dir.path(), name);
+    parity::assert_parity("chromium", &context, url_of).await;
 
     let tab = context
         .open_tab(Some(&fixture_url("parity/draggable.html")))

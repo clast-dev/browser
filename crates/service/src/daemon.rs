@@ -493,6 +493,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
             .map_or(CALL_TIMEOUT, Duration::from_millis),
         window_size: args.window_size.map(|viewport| viewport.size),
         scale: args.window_size.map(|viewport| viewport.scale),
+        isolate_sites: false,
         profile: None,
         adopt_popups: true,
     };

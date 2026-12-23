@@ -687,6 +687,11 @@ impl Builder {
                 .ok_or(format!("its {what} was not recorded"))
         };
         let found = match parts.target {
+            Some(t) if t.frame.is_some() => {
+                return Err(
+                    "its target is inside a frame, where a saved step finds nothing".into(),
+                );
+            }
             Some(t) => {
                 let found = candidates(t);
                 if found.is_empty() {

@@ -57,6 +57,23 @@ impl<'a> Line<'a> {
         self.element().is_some()
     }
 
+    /// The origin of the document that shows below a frame element.
+    fn frame(&self) -> Option<&'a str> {
+        self.origin("[frame=")
+    }
+
+    /// The value of an attribute that holds an origin, whose host can have
+    /// brackets itself.
+    fn origin(&self, attribute: &str) -> Option<&'a str> {
+        let (.., attrs) = self.parts()?;
+        let attrs = attrs.split(": \"").next()?;
+        let (_, tail) = attrs.split_once(attribute)?;
+        Some(tail.split_once("] ").map_or_else(
+            || tail.strip_suffix(']').unwrap_or(tail),
+            |(origin, _)| origin,
+        ))
+    }
+
     /// Its role, its name as JSON, and what follows them.
     fn parts(&self) -> Option<(&'a str, Option<&'a str>, &'a str)> {
         let rest = self.body.strip_prefix("- ").unwrap_or(self.body);
@@ -79,15 +96,58 @@ impl<'a> Line<'a> {
     }
 }
 
-pub(crate) fn refs(text: &str) -> impl Iterator<Item = (&str, Option<String>, &str)> {
-    text.lines().filter_map(|raw| {
-        let (role, name, reference) = Line::parse(raw).element()?;
-        Some((
+#[derive(Debug, PartialEq)]
+pub(crate) struct Ref<'a> {
+    pub(crate) role: &'a str,
+    pub(crate) name: Option<String>,
+    pub(crate) reference: &'a str,
+    /// The origin of the frame document the element is in; none for one in
+    /// the page's own.
+    pub(crate) frame: Option<&'a str>,
+}
+
+pub(crate) fn refs(text: &str) -> impl Iterator<Item = Ref<'_>> {
+    // The frames around the current line: their level and origin.
+    let mut frames: Vec<(usize, &str)> = Vec::new();
+    text.lines().filter_map(move |raw| {
+        let line = Line::parse(raw);
+        while frames.last().is_some_and(|(level, _)| *level >= line.level) {
+            frames.pop();
+        }
+        if let Some(origin) = line.origin("[in frame=") {
+            frames.push((line.level, origin));
+        }
+        let frame = frames.last().map(|(_, origin)| *origin);
+        if let Some(origin) = line.frame() {
+            frames.push((line.level, origin));
+        }
+        let (role, name, reference) = line.element()?;
+        Some(Ref {
             role,
-            name.and_then(|json| serde_json::from_str(json).ok()),
+            name: name.and_then(|json| serde_json::from_str(json).ok()),
             reference,
-        ))
+            frame,
+        })
     })
+}
+
+/// The part of a snapshot below one element without what the frames in it
+/// show, and the origin of the frame the element itself is in.
+pub(crate) fn own_text(text: &str) -> (Option<&str>, String) {
+    let mut origin = None;
+    let mut frame = usize::MAX;
+    let mut own = String::new();
+    for raw in text.lines() {
+        let line = Line::parse(raw);
+        if line.level > frame {
+            continue;
+        }
+        frame = line.frame().map_or(usize::MAX, |_| line.level);
+        origin = origin.or_else(|| line.origin("[in frame="));
+        own.push_str(raw);
+        own.push('\n');
+    }
+    (origin, own)
 }
 
 /// The role and name of every line that has a name, with or without a ref.
@@ -127,20 +187,29 @@ fn cut_depth(lines: Vec<Line<'_>>, depth: usize) -> Vec<Line<'_>> {
     kept
 }
 
+/// The controls, and the frames that hold one: a control in a frame can
+/// look just like one of the page.
 fn controls_only(lines: Vec<Line<'_>>) -> Vec<Line<'_>> {
-    // Original levels of the kept controls that contain the current line.
+    // Original levels of the kept lines that contain the current one.
     let mut open: Vec<usize> = Vec::new();
+    // Frames that contain the current line and no control so far.
+    let mut frames: Vec<Line> = Vec::new();
     let mut kept = Vec::new();
-    for mut line in lines {
+    for line in lines {
         while open.last().is_some_and(|&l| l >= line.level) {
             open.pop();
         }
+        while frames.last().is_some_and(|f| f.level >= line.level) {
+            frames.pop();
+        }
         if line.has_ref() {
-            let level = line.level;
-            // A depth cut under a kept control still shows on it.
-            line.level = open.len();
-            open.push(level);
-            kept.push(line);
+            for mut line in frames.drain(..).chain([line]) {
+                // A depth cut under a kept control still shows on it.
+                open.push(std::mem::replace(&mut line.level, open.len()));
+                kept.push(line);
+            }
+        } else if line.frame().is_some() {
+            frames.push(line);
         }
     }
     kept
@@ -198,6 +267,58 @@ mod tests {
             "- link \"Two\" [ref=e2]\n- textbox \"Name\" [ref=e3]: \"[ref=e98]\"\n- listbox \"Size\" [ref=e4]\n  - option \"S\" [ref=e5]\n- button \"Send\" [ref=e6]\n"
         );
         assert_eq!(omitted, 7);
+    }
+
+    #[test]
+    fn own_text_leaves_out_what_frames_inside_show() {
+        let page = "- main\n  - heading \"Cart\" [level=1]\n  \
+                    - Iframe \"Pay\" [frame=https://pay.test]\n    - button \"Buy\" [ref=e1]\n  \
+                    - text \"Total\"\n";
+        let (origin, own) = own_text(page);
+        assert_eq!(origin, None);
+        assert_eq!(
+            own,
+            "- main\n  - heading \"Cart\" [level=1]\n  \
+             - Iframe \"Pay\" [frame=https://pay.test]\n  - text \"Total\"\n"
+        );
+        let part = "- form [in frame=https://[secret].test]\n  - textbox \"[frame=x]\" [ref=e2]\n";
+        assert_eq!(
+            own_text(part),
+            (Some("https://[secret].test"), part.to_owned())
+        );
+    }
+
+    #[test]
+    fn interactive_names_the_frames_that_hold_a_control() {
+        let page = "- document \"Shop\"
+  - button \"Pay\" [ref=e1]
+  - Iframe \"Ad [frame=x]\" [frame=https://ads.test]
+    - document \"Ad\"
+  - text \"[frame=y]\"
+  - Iframe \"Card\" [frame=https://pay.test]
+    - document \"Card\"
+      - Iframe [frame=https://bank.test]
+        - document
+          - button \"Pay\" [ref=e2]
+      - button \"Pay\" [ref=e3]
+  - button \"Pay\" [ref=e4]
+";
+        let scope = SnapshotScope {
+            interactive: true,
+            ..Default::default()
+        };
+        let (text, omitted) = apply(page, &scope);
+        assert_eq!(
+            text,
+            "- button \"Pay\" [ref=e1]
+- Iframe \"Card\" [frame=https://pay.test]
+  - Iframe [frame=https://bank.test]
+    - button \"Pay\" [ref=e2]
+  - button \"Pay\" [ref=e3]
+- button \"Pay\" [ref=e4]
+"
+        );
+        assert_eq!(omitted, 6);
     }
 
     #[test]
