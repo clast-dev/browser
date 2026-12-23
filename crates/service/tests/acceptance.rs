@@ -6233,21 +6233,36 @@ async fn save_all(
     session: &str,
     name: &str,
 ) -> clast_browser_sdk::SavedWorkflow {
-    // A read flushes the journal's writer, so the last action is in it.
-    let mut ids: Vec<String> = Vec::new();
-    let mut cursor = None;
-    loop {
-        let (events, next) = owner
-            .automation()
-            .journal_show(session, cursor)
-            .await
-            .unwrap();
-        ids.extend(events.into_iter().map(|e| e.id));
-        match next {
-            Some(next) => cursor = Some(next),
-            None => break,
+    // A read waits up to 1 s for the journal's writer to save what is
+    // queued, then shows what is saved. On a loaded runner that wait can
+    // run out before the last action is written (#606), so read again
+    // until every page came back sooner, after the writer caught up.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let ids = 'read: loop {
+        assert!(
+            Instant::now() < deadline,
+            "the journal writer never caught up"
+        );
+        let mut ids: Vec<String> = Vec::new();
+        let mut cursor = None;
+        loop {
+            let started = Instant::now();
+            let (events, next) = owner
+                .automation()
+                .journal_show(session, cursor)
+                .await
+                .unwrap();
+            if started.elapsed() >= Duration::from_secs(1) {
+                eprintln!("journal read took {:?}; reading again", started.elapsed());
+                continue 'read;
+            }
+            ids.extend(events.into_iter().map(|e| e.id));
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break 'read ids,
+            }
         }
-    }
+    };
     let (first, last) = (ids.first().unwrap(), ids.last().unwrap());
     owner
         .automation()
@@ -6461,7 +6476,7 @@ async fn a_replay_stops_without_clicking_when_the_page_made_the_target_ambiguous
     let mut file: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&saved.path).unwrap()).unwrap();
     let click = file["steps"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(click["step"], "click");
+    assert_eq!(click["step"], "click", "saved steps: {}", file["steps"]);
     file["steps"] = serde_json::json!([click]);
     file["variables"] = serde_json::json!([]);
     std::fs::write(
