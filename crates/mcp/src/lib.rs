@@ -564,6 +564,7 @@ const HUMAN_REASONS: &[&str] = &["login", "captcha", "confirm", "other"];
 const CHANGE_TOOLS: &[&str] = &[
     "open",
     "navigate",
+    "set_viewport",
     "click",
     "type",
     "press",
@@ -665,6 +666,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         ],
         "site_brief" => &[TAB],
         "tabs" => &[],
+        "set_viewport" => &[TAB, ("viewport", Kind::Str, true)],
         "workflow" => &[
             TAB,
             ("steps", Kind::Steps, true),
@@ -1596,6 +1598,18 @@ impl Session {
         if name == "claim_shared_tab" {
             return self.claim_shared_tab(arg("code")).await;
         }
+        // Refused before connecting, so its action id stays unset.
+        let viewport = match name {
+            "set_viewport" => {
+                clast_browser_sdk::parse_viewport(arg("viewport")).map_err(|message| {
+                    Error::Service(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message,
+                    })
+                })?
+            }
+            _ => None,
+        };
         let tab = Tab(arg("tab").to_owned());
         let (claimed, endpoint, token) = (
             Arc::clone(&self.claimed),
@@ -1823,6 +1837,20 @@ impl Session {
                     Some(e) => vec![image, text_item(element_shot_text(&e))],
                     None => vec![image],
                 }
+            }
+            "set_viewport" => {
+                let done = c.set_viewport(&tab, viewport).await;
+                main.capture(c);
+                done?;
+                let what = match viewport {
+                    Some(v) => format!("{} x {} CSS px at {}x", v.width, v.height, v.scale),
+                    None => "automatic sizing".to_owned(),
+                };
+                vec![text_item(format!(
+                    "tab {} viewport: {what}\n{}",
+                    tab.0,
+                    state(c, &tab, &mut broken).await
+                ))]
             }
             "tabs" => {
                 let tabs = c.list_tabs().await;
@@ -2620,16 +2648,18 @@ fn initialize(params: &Value) -> Value {
 
 /// Topics of `browser_help`: the long reference text that used to sit in
 /// tool descriptions, which every agent paid for in each `tools/list` (#927).
-const HELP_TOPICS: &[&str] = &["workflow", "saved", "pointer", "keys", "notes", "actions"];
+const HELP_TOPICS: &[&str] = &[
+    "workflow", "saved", "pointer", "keys", "notes", "actions", "viewport",
+];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
 /// `tools_list_stays_within_its_budget` holds it there. 12.5 KiB since
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
-/// since `site_brief` (#204).
+/// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 16 * 1024;
+const TOOLS_BUDGET: usize = 16 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2638,7 +2668,7 @@ fn help(topic: &str) -> Option<String> {
             "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
         "workflow" => format!(
-            "workflow runs steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). It returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms and at most 64 steps.\n\nSteps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match.\n\nSecrets: secrets is an object of at most {MAX_SECRETS} values by name. A type, fill or paste step sends \"secret\":name in place of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot. {UNTRUSTED_NOTE}"
+            "workflow runs steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). It returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms and at most 64 steps.\n\nSteps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"set_viewport\",\"preset\":P}} or {{\"step\":\"set_viewport\",\"width\":W,\"height\":H,\"scale\":S}} or {{\"step\":\"set_viewport\",\"reset\":true}} (see browser_help viewport), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match.\n\nSecrets: secrets is an object of at most {MAX_SECRETS} values by name. A type, fill or paste step sends \"secret\":name in place of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot. {UNTRUSTED_NOTE}"
         ),
         "pointer" => format!(
             "Gestures: {{\"kind\":\"click\",\"x\":X,\"y\":Y}}, and the same with kind hover, down, move or up; {{\"kind\":\"drag\",\"path\":[[x,y],...]}} with 2 to 256 points (press at the first, move through the rest, release at the last); {{\"kind\":\"wheel\",\"x\":X,\"y\":Y,\"delta_x\":DX,\"delta_y\":DY}} (positive delta_y scrolls down); {{\"kind\":\"scroll_into_view\"}}.\n\norigin: content (default; a canvas's drawing area) or border (the border box, what an element screenshot shows). unit: px (CSS pixels, default) or frac (fractions 0 to 1 of the box). observation: the observation an element screenshot of this ref returned, when the points come from that image; if the element was resized or changed since, the call fails with geometry_changed and sends nothing. On Chromium an element screenshot is at CSS scale and comes with its scale and its content box inside the image.\n\n{POINT_NOTE}"
@@ -2648,6 +2678,10 @@ fn help(topic: &str) -> Option<String> {
         ),
         "notes" => format!(
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
+        ),
+        "viewport" => format!(
+            "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
+            viewport_presets()
         ),
         "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),
         _ => return None,
@@ -2710,6 +2744,11 @@ fn tools() -> Value {
         { "name": "answer_dialog", "description": "Accept or dismiss the tab's open JavaScript dialog; text answers a prompt. While one is open, changes answer dialog_open.", "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean" }, "text": string }), &["tab", "accept"]) },
         { "name": "screenshot", "description": "PNG of the viewport, the full page, or one element by ref. A Chromium element shot carries an observation for pointer.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" } }), &["tab"]) },
         { "name": "tabs", "description": "This session's tabs with URL and title.", "inputSchema": schema(json!({}), &[]) },
+        {
+            "name": "set_viewport",
+            "description": "Set a tab's CSS size and pixel ratio: viewport is a preset, WxH[@ratio] or reset. See browser_help viewport.",
+            "inputSchema": schema(json!({ "tab": tab, "viewport": string }), &["tab", "viewport"])
+        },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },
@@ -2886,4 +2925,19 @@ fn unattended_takes_chromium_or_the_named_engine_and_no_mode() {
     assert!(unattended_workspace(None, None, Some("visible"), None).is_err());
     assert!(unattended_workspace(None, None, None, Some("own-space")).is_err());
     assert!(unattended_workspace(Some("gecko"), None, None, None).is_err());
+}
+
+/// One line per viewport preset (#612): name, kind, CSS size and ratio.
+fn viewport_presets() -> String {
+    clast_browser_sdk::VIEWPORT_PRESETS
+        .iter()
+        .map(|p| {
+            let v = p.viewport;
+            format!(
+                "{} ({}): {} x {} at {}x",
+                p.name, p.kind, v.width, v.height, v.scale
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

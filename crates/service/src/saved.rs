@@ -245,7 +245,7 @@ pub(crate) fn target_mut(step: &mut Step) -> Option<&mut Target> {
             Condition::Visible(target) | Condition::Gone(target) => Some(target),
             _ => None,
         },
-        Step::Navigate { .. } | Step::Sleep { .. } => None,
+        Step::Navigate { .. } | Step::SetViewport { .. } | Step::Sleep { .. } => None,
     }
 }
 
@@ -564,6 +564,7 @@ struct Parts<'a> {
     ms: Option<u64>,
     timeout_ms: Option<u64>,
     until: Option<&'a JournalCondition>,
+    viewport: Option<&'a str>,
     /// The page the event acted on, from the event's own URL.
     page: Option<&'a str>,
     /// The element it acted on: its document revision and ref.
@@ -589,6 +590,7 @@ impl<'a> Parts<'a> {
             ms: None,
             timeout_ms: None,
             until: None,
+            viewport: e.viewport.as_deref(),
             page: e.url.as_deref().filter(|_| acts),
             element: e
                 .revision
@@ -615,6 +617,7 @@ impl<'a> Parts<'a> {
             ms: s.ms,
             timeout_ms: s.timeout_ms,
             until: s.until.as_ref(),
+            viewport: s.viewport.as_deref(),
             page: None,
             element: revision.zip(s.target.as_ref().and_then(|t| t.r#ref.as_deref())),
         }
@@ -805,6 +808,19 @@ impl Builder {
                 },
                 true,
             )?,
+            "set_viewport" => {
+                let size = parts.viewport.ok_or("its viewport was not recorded")?;
+                let size = clast_browser_protocol::parse_viewport(size)?;
+                Draft {
+                    planned: Step::SetViewport {
+                        reset: size.is_none(),
+                        size,
+                    }
+                    .into(),
+                    page: None,
+                    waitable: false,
+                }
+            }
             "sleep" => Draft {
                 planned: Step::Sleep {
                     ms: parts.ms.ok_or("its ms was not recorded")?,
@@ -1323,6 +1339,35 @@ mod tests {
         );
         let back: Planned = serde_json::from_value(file).unwrap();
         assert_eq!(back, saved.steps[0]);
+    }
+
+    /// #612: a viewport set by a call or a workflow step saves as a
+    /// set_viewport step of the size it had, and a reset as a reset.
+    #[test]
+    fn a_recorded_viewport_saves_as_its_size_or_a_reset() {
+        let events: Vec<JournalEvent> = serde_json::from_value(json!([
+            {"id":"e1","at":0,"session":"w1","tab":"t1","op":"set_viewport","viewport":"412x915@2.625","outcome":"done","duration_ms":0},
+            {"id":"e2","at":1,"session":"w1","tab":"t1","op":"workflow","steps":[{"step":"set_viewport","viewport":"reset"}],"outcome":"done","duration_ms":0},
+        ]))
+        .unwrap();
+        let saved = convert(&events, &[], "sizes", "w1").unwrap();
+        let steps: Vec<_> = saved.steps.iter().map(|s| s.action.clone()).collect();
+        let step = |size, reset| Action::Step(Step::SetViewport { size, reset }.into());
+        assert_eq!(
+            steps,
+            [
+                step(
+                    Some(clast_browser_protocol::Viewport::new(412, 915, 2.625)),
+                    false
+                ),
+                step(None, true)
+            ]
+        );
+        let unrecorded: Vec<JournalEvent> = serde_json::from_value(json!([
+            {"id":"e1","at":0,"session":"w1","tab":"t1","op":"set_viewport","outcome":"done","duration_ms":0},
+        ]))
+        .unwrap();
+        assert!(convert(&unrecorded, &[], "old", "w1").is_err());
     }
 
     #[test]

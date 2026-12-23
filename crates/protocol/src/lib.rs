@@ -49,6 +49,129 @@ impl Viewport {
             })
     }
 }
+
+/// A named viewport size and density for testing a layout (#612): what
+/// MCP's `viewport_presets`, the CLI's `viewport-presets` and a workflow's
+/// `set_viewport` step offer. Touch and the user agent stay as they are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportPreset {
+    pub name: &'static str,
+    /// `phone`, `tablet` or `desktop`.
+    pub kind: &'static str,
+    pub viewport: Viewport,
+}
+
+const fn preset(
+    name: &'static str,
+    kind: &'static str,
+    w: u32,
+    h: u32,
+    scale: f64,
+) -> ViewportPreset {
+    ViewportPreset {
+        name,
+        kind,
+        viewport: Viewport {
+            width: w,
+            height: h,
+            scale,
+        },
+    }
+}
+
+/// Every preset, phones first, in CSS pixels at the device's pixel ratio.
+pub const VIEWPORT_PRESETS: &[ViewportPreset] = &[
+    preset("phone", "phone", 393, 852, 3.0),
+    preset("phone-small", "phone", 375, 667, 2.0),
+    preset("phone-android", "phone", 412, 915, 2.625),
+    preset("tablet", "tablet", 820, 1180, 2.0),
+    preset("tablet-landscape", "tablet", 1180, 820, 2.0),
+    preset("tablet-small", "tablet", 744, 1133, 2.0),
+    preset("laptop", "desktop", 1440, 900, 2.0),
+    preset("desktop", "desktop", 1920, 1080, 1.0),
+];
+
+/// What a `set_viewport` step or client call asks for (#612): exactly one of
+/// a `preset`, a `width` and `height` with an optional `scale` (default 1),
+/// or `reset` (`None`: automatic sizing). The size must pass
+/// [`Viewport::is_valid`].
+pub fn viewport_choice(
+    preset: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    scale: Option<f64>,
+    reset: Option<bool>,
+) -> Result<Option<Viewport>, String> {
+    let sized = width.is_some() || height.is_some() || scale.is_some();
+    let size = match (preset, sized, reset) {
+        (Some(name), false, None) => viewport_preset(name).ok_or_else(|| {
+            let names: Vec<_> = VIEWPORT_PRESETS.iter().map(|p| p.name).collect();
+            format!(
+                "unknown viewport preset {name:?}; use one of {}",
+                names.join(", ")
+            )
+        })?,
+        (None, true, None) => match (width, height) {
+            (Some(width), Some(height)) => Viewport {
+                width,
+                height,
+                scale: scale.unwrap_or(1.0),
+            },
+            _ => return Err("a viewport size needs both width and height".into()),
+        },
+        (None, false, Some(true)) => return Ok(None),
+        (None, false, Some(false)) => return Err("reset takes only true".into()),
+        (None, false, None) => {
+            return Err("give a preset, a width and height, or reset".into());
+        }
+        _ => return Err("give only one of a preset, a width and height, and reset".into()),
+    };
+    if !size.is_valid() {
+        return Err(
+            "viewport sides must be 1 to 8192 CSS pixels, with scale above 0 and at most 4 and 1 to 8192 device pixels per side"
+                .into(),
+        );
+    }
+    Ok(Some(size))
+}
+
+/// A viewport as the CLI's `viewport` and MCP's `set_viewport` take it
+/// (#612): `reset` (`None`), `WIDTHxHEIGHT` with an optional `@SCALE`, or a
+/// preset name, checked by [`viewport_choice`].
+pub fn parse_viewport(arg: &str) -> Result<Option<Viewport>, String> {
+    if arg == "reset" {
+        return viewport_choice(None, None, None, None, Some(true));
+    }
+    let Some((width, rest)) = arg.split_once('x') else {
+        return viewport_choice(Some(arg), None, None, None, None);
+    };
+    let (height, scale) = match rest.split_once('@') {
+        Some((height, scale)) => (height, Some(scale)),
+        None => (rest, None),
+    };
+    let bad = || format!("{arg:?} is not WIDTHxHEIGHT[@SCALE], a preset or reset");
+    let width = width.parse().map_err(|_| bad())?;
+    let height = height.parse().map_err(|_| bad())?;
+    let scale = scale.map(str::parse).transpose().map_err(|_| bad())?;
+    viewport_choice(None, Some(width), Some(height), scale, None)
+}
+
+/// `viewport` as [`parse_viewport`] reads it: `WIDTHxHEIGHT@RATIO`, or
+/// `reset` for `None`.
+pub fn viewport_text(viewport: Option<Viewport>) -> String {
+    match viewport {
+        Some(v) => format!("{}x{}@{}", v.width, v.height, v.scale),
+        None => "reset".into(),
+    }
+}
+
+/// The preset named `name`, if any.
+pub fn viewport_preset(name: &str) -> Option<Viewport> {
+    VIEWPORT_PRESETS
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.viewport)
+}
 /// Bumped on any incompatible change to the messages below. Version 3 adds
 /// required revision fields to page replies. Version 2 added the
 /// `restarted` notice, which a version 1 client cannot decode. Since 2,
@@ -2777,6 +2900,9 @@ pub struct JournalEvent {
     pub accept: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<JournalStep>>,
+    /// A `set_viewport`'s viewport as [`viewport_text`] writes it (#612).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<String>,
     /// The saved workflow a `run_saved` event ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -2832,6 +2958,9 @@ pub struct JournalStep {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<JournalCondition>,
+    /// A `set_viewport` step's viewport as [`viewport_text`] writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<String>,
 }
 
 /// The condition of a workflow `wait` or `assert` step. A `visible` or
@@ -3354,6 +3483,18 @@ pub struct NoteMarkers {
 pub enum Step {
     /// Loads the URL and waits for it, like [`Op::Navigate`].
     Navigate { url: String },
+    /// Sets the tab's CSS size and pixel ratio, like [`Op::SetViewport`]
+    /// (#612). It takes a `preset` from [`VIEWPORT_PRESETS`], or `width`
+    /// and `height` with an optional `scale` (default 1), or `reset: true`
+    /// for automatic sizing. A preset is resolved when the workflow is
+    /// read, so this records its size. Unknown presets, a mix of these and
+    /// sizes outside [`Viewport::is_valid`] are refused before any step.
+    SetViewport {
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        size: Option<Viewport>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+    },
     Click {
         #[serde(flatten)]
         target: Target,
@@ -3546,6 +3687,15 @@ impl TryFrom<RawStep> for WorkflowStep {
     }
 }
 
+/// A field that is there: an explicit `null` is an error, not an omission.
+fn present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(de).map(Some)
+}
+
 /// Every field any step takes, for strict decoding into [`Step`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3565,6 +3715,16 @@ struct RawStep {
     option: Option<String>,
     ms: Option<u64>,
     timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    preset: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    width: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    height: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    scale: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
+    reset: Option<bool>,
     /// Taken by [`WorkflowStep`]; a bare [`Step`] refuses it.
     optional: Option<bool>,
 }
@@ -3573,6 +3733,7 @@ struct RawStep {
 #[serde(rename_all = "snake_case")]
 enum StepKind {
     Navigate,
+    SetViewport,
     Click,
     Type,
     Press,
@@ -3606,10 +3767,16 @@ impl TryFrom<RawStep> for Step {
             option,
             ms,
             timeout_ms,
+            preset,
+            width,
+            height,
+            scale,
+            reset,
             optional,
         } = raw;
         let name = match step {
             StepKind::Navigate => "navigate",
+            StepKind::SetViewport => "set_viewport",
             StepKind::Click => "click",
             StepKind::Type => "type",
             StepKind::Press => "press",
@@ -3691,6 +3858,11 @@ impl TryFrom<RawStep> for Step {
             ("visible", visible.is_some() && !checks),
             ("gone", gone.is_some() && !checks),
             ("timeout_ms", timeout_ms.is_some() && step != StepKind::Wait),
+            ("preset", preset.is_some() && step != StepKind::SetViewport),
+            ("width", width.is_some() && step != StepKind::SetViewport),
+            ("height", height.is_some() && step != StepKind::SetViewport),
+            ("scale", scale.is_some() && step != StepKind::SetViewport),
+            ("reset", reset.is_some() && step != StepKind::SetViewport),
             (
                 "optional (only a workflow step takes it)",
                 optional.is_some(),
@@ -3706,6 +3878,13 @@ impl TryFrom<RawStep> for Step {
             StepKind::Navigate => Step::Navigate {
                 url: url.ok_or("a navigate step needs url")?,
             },
+            StepKind::SetViewport => {
+                let size = viewport_choice(preset.as_deref(), width, height, scale, reset)?;
+                Step::SetViewport {
+                    reset: size.is_none(),
+                    size,
+                }
+            }
             StepKind::Click => Step::Click {
                 target: target(r#ref, selector)?,
             },
@@ -6128,6 +6307,70 @@ mod tests {
         assert_eq!(refused, r#""dialog_open""#);
         let none = serde_json::to_string(&ErrorCode::NoDialog).unwrap();
         assert_eq!(none, r#""no_dialog""#);
+    }
+
+    /// #612: a set_viewport step resolves a preset when read, takes a size
+    /// with scale 1 by default or a reset, writes what it resolved to, and
+    /// refuses an unknown preset, a mix, half a size or one out of range.
+    #[test]
+    fn a_set_viewport_step_reads_a_preset_a_size_or_a_reset() {
+        let step = |json: &str| serde_json::from_str::<Step>(json);
+        let phone = step(r#"{"step":"set_viewport","preset":"phone"}"#).unwrap();
+        assert_eq!(
+            phone,
+            Step::SetViewport {
+                size: Some(Viewport::new(393, 852, 3.0)),
+                reset: false,
+            }
+        );
+        let line = serde_json::to_string(&phone).unwrap();
+        assert_eq!(
+            line,
+            r#"{"step":"set_viewport","width":393,"height":852,"scale":3.0}"#
+        );
+        assert_eq!(step(&line).unwrap(), phone);
+        assert_eq!(
+            step(r#"{"step":"set_viewport","width":500,"height":400}"#).unwrap(),
+            Step::SetViewport {
+                size: Some(Viewport::new(500, 400, 1.0)),
+                reset: false,
+            }
+        );
+        let reset = step(r#"{"step":"set_viewport","reset":true}"#).unwrap();
+        assert_eq!(
+            reset,
+            Step::SetViewport {
+                size: None,
+                reset: true
+            }
+        );
+        assert_eq!(
+            step(&serde_json::to_string(&reset).unwrap()).unwrap(),
+            reset
+        );
+        for bad in [
+            r#"{"step":"set_viewport","preset":"watch"}"#,
+            r#"{"step":"set_viewport","preset":"phone","width":10,"height":10}"#,
+            r#"{"step":"set_viewport","preset":"phone","reset":true}"#,
+            r#"{"step":"set_viewport","width":300}"#,
+            r#"{"step":"set_viewport","width":9000,"height":10}"#,
+            r#"{"step":"set_viewport","width":10,"height":10,"scale":0}"#,
+            r#"{"step":"set_viewport","reset":false}"#,
+            r#"{"step":"set_viewport"}"#,
+            r#"{"step":"set_viewport","preset":"phone","width":null}"#,
+            r#"{"step":"set_viewport","preset":null,"reset":true}"#,
+            r#"{"step":"navigate","url":"u","preset":"phone"}"#,
+        ] {
+            assert!(step(bad).is_err(), "{bad}");
+        }
+        for p in VIEWPORT_PRESETS {
+            assert!(p.viewport.is_valid(), "{}", p.name);
+            assert!(
+                ["phone", "tablet", "desktop"].contains(&p.kind),
+                "{}",
+                p.name
+            );
+        }
     }
 
     /// #659: history operations name only the tab, and every reply that

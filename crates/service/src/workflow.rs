@@ -426,6 +426,11 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Navigate)?;
                 self.ctx.navigate(self.tab, &url).await.map_err(crate::fail)
             }
+            Step::SetViewport { size, .. } => {
+                self.needs(Capability::SetViewport)?;
+                let set = self.ctx.set_viewport(self.tab, size);
+                set.await.map_err(crate::fail)
+            }
             Step::Click { target } => {
                 self.needs(Capability::Input)?;
                 let r = self.element(&target).await?;
