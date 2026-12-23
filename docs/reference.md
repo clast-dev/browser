@@ -984,13 +984,13 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   broken `__Host-` prefix, `same_site` `none` without `secure`, `secure` without
   `https` or a loopback host), over 256 KiB in one item and more than 32 waiting
   items.
-- **Errors in the page:** a script that throws while it starts shows `failed: TypeError at line 2`
-  in the list, until it next runs well, and its message in `console`; the page and
-  the other items go on. A script that replaces the events of `window` can keep a
-  later one from reporting, which then shows as `failed: unknown`. What it throws later, from a callback, is in `console`
-  only.
-  Storage that does not fit shows `failed: QuotaExceededError` and is not tried
-  again.
+- **Errors in the page:** a script that throws while it starts shows
+  `failed: TypeError at line 2` in the list, until it next runs well, and its
+  message in `console`; the page and the other items go on. What it throws later,
+  from a callback, is in `console` only. A script that replaces the events of
+  `window` can keep a later one from reporting, which then shows
+  `failed: unknown`. Storage that does not fit shows `failed: QuotaExceededError`
+  and is not tried again.
 
 Replies about setup show origins, storage keys and source sizes, never a value or
 a source; an error names only its kind and line. The journal records only that
