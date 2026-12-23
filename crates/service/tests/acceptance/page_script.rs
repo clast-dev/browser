@@ -169,15 +169,17 @@ async fn page_script_timeout_applies_to_the_run_and_rejects_bad_values_before_ev
     )
     .await;
     assert_eq!(reply["err"]["code"], "timeout", "{reply}");
-    let reply = raw_script_with(
-        &service,
-        &grant.token,
-        &tab,
-        "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})",
-        Some(json!(100)),
-    )
-    .await;
+    // Chromium cannot stop this getter: it runs while the error is formatted.
+    // Only this tab's page goes, and it loads again.
+    let other = agent.open_tab(None).await.unwrap();
+    let source = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    let reply = raw_script_with(&service, &grant.token, &tab, source, Some(json!(100))).await;
     assert_eq!(reply["err"]["code"], "timeout", "{reply}");
+    let message = reply["err"]["message"].as_str().unwrap();
+    assert!(message.contains("navigate to load it again"), "{reply}");
+    let reply = raw_script_with(&service, &grant.token, &other, "6", None).await;
+    assert_eq!(reply["ok"]["text"], "6", "{reply}");
+    agent.navigate(&tab, "about:blank").await.unwrap();
 
     // This outlasts the previous two-second default.
     let delayed = "new Promise(resolve => setTimeout(() => resolve(7), 2200))";

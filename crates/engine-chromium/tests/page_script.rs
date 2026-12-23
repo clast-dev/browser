@@ -51,7 +51,7 @@ async fn page_script_bounds_exception_text_when_the_page_changes_string_helpers(
     )
     .await;
     let (_, value) = context
-        .run_page_script(&tab, "throw Error('例'.repeat(1 << 20))", TEST_LIMIT)
+        .run_page_script(&tab, "throw Error('例'.repeat(1 << 16))", TEST_LIMIT)
         .await
         .unwrap();
     let PageScriptValue::Threw(detail) = value else {

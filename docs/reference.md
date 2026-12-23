@@ -970,9 +970,9 @@ The service also limits the final JSON to 64 KiB after redaction. Navigation or 
 control ends the call. Changes already made and work independently
 started by the script, such as timers and network requests, can outlive
 the call. The tab can take another call after cleanup.
-On the pinned Chromium build, a non-returning error accessor can stall
-Chromium while it formats debugger metadata. The call times out and the tab
-can remain unresponsive.
+Chromium cannot stop every script: a thrown error whose `name` getter never
+returns is one. The call then times out, the service closes the tab's page,
+and the message says to navigate, which loads a page again.
 
 The page's Content Security Policy and Trusted Types enforcement stay in
 effect, including for `eval` and `Function` calls made by the script or page callbacks.

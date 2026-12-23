@@ -70,11 +70,9 @@ pub(super) async fn run(
             Some(done)
         }
     };
-    if tab.revision.get() == revision && tab.revision.dialog().borrow().is_none() {
-        stop_busy_renderer(&engine, &tab, revision).await;
-    }
+    let crashed = stop_busy_renderer(&engine, &tab, revision).await;
     if let Some(result) = result {
-        let _ = reply.send(result);
+        let _ = reply.send(if crashed { Err(unstoppable()) } else { result });
     }
 }
 
@@ -310,36 +308,60 @@ fn call_error(error: cdp::CdpError) -> EngineError {
     }
 }
 
-async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) {
-    // Terminating an idle isolate can interrupt its next evaluation. A
-    // pending promise alone leaves the renderer able to answer this probe.
+/// Ends a script that keeps the page's renderer busy. True if only a crash of
+/// that renderer could: the tab then has no page until it loads one.
+async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
-    let probe = json!({
-        "expression": "0",
-        "silent": true,
-        "allowUnsafeEvalBlockedByCSP": false,
-    });
-    if cdp
-        .call_within(session, "Runtime.evaluate", probe, PROBE_TIME)
-        .await
-        .is_err_and(|error| error.timed_out)
-        && tab.revision.get() == revision
-        && tab.revision.dialog().borrow().is_none()
-    {
-        let _ = cdp
-            .call_within(
-                session,
-                "Runtime.terminateExecution",
-                json!({}),
-                CLEANUP_TIME,
-            )
-            .await;
+    // A pending promise alone leaves the renderer able to answer this probe.
+    let busy = async |within| {
+        let probe = json!({
+            "expression": "0",
+            "silent": true,
+            "allowUnsafeEvalBlockedByCSP": false,
+        });
+        tab.revision.get() == revision
+            && tab.revision.dialog().borrow().is_none()
+            && cdp
+                .call_within(session, "Runtime.evaluate", probe, within)
+                .await
+                .is_err_and(|error| error.timed_out)
+            && tab.revision.get() == revision
+            && tab.revision.dialog().borrow().is_none()
+    };
+    // Terminating an idle isolate can interrupt its next evaluation.
+    if !busy(PROBE_TIME).await {
+        return false;
     }
+    let _ = cdp
+        .call_within(
+            session,
+            "Runtime.terminateExecution",
+            json!({}),
+            CLEANUP_TIME,
+        )
+        .await;
+    // Chromium ignores a termination while it formats a thrown error, which
+    // can run a getter of that error that never returns.
+    if !busy(CLEANUP_TIME).await {
+        return false;
+    }
+    // The answer is the crash itself, which ends the session's calls.
+    let _ = cdp
+        .call_within(session, "Page.crash", json!({}), CLEANUP_TIME)
+        .await;
+    true
 }
 
 fn timed_out() -> EngineError {
     EngineError::Timeout("page script".into())
+}
+
+fn unstoppable() -> EngineError {
+    EngineError::Timeout(
+        "page script; the page could not be stopped and was closed, navigate to load it again"
+            .into(),
+    )
 }
 
 fn navigated() -> EngineError {
