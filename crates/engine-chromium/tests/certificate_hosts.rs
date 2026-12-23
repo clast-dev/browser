@@ -1,0 +1,182 @@
+//! Self-signed certificates of chosen local hosts (#621), against real HTTPS
+//! servers.
+
+use std::time::Duration;
+
+use clast_browser_engine::certificate_hosts::CertificateHostChange::{self, Add, List, Remove};
+use clast_browser_engine::{Context, Engine, EngineError, TabId};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
+};
+
+#[path = "../../../tests/support/https.rs"]
+mod https;
+
+const REFUSED: &str = "net::ERR_CERT_AUTHORITY_INVALID";
+
+async fn launched() -> Chromium {
+    let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        adopt_popups: true,
+        ..LaunchOptions::default()
+    };
+    Chromium::launch(&exe, &opts).await.unwrap()
+}
+
+async fn change(context: &ChromiumContext, change: CertificateHostChange) -> Vec<String> {
+    let changed = context.change_certificate_hosts(change).await.unwrap();
+    changed.unwrap().hosts
+}
+
+async fn refused(context: &ChromiumContext, tab: &TabId, url: &str) {
+    match context.navigate(tab, url).await {
+        Err(EngineError::NavigationFailed(why)) => assert!(why.contains(REFUSED), "{url}: {why}"),
+        other => panic!("{url}: {other:?}"),
+    }
+}
+
+async fn titled(context: &ChromiumContext, tab: &TabId, title: &str) {
+    let shown = async {
+        while context.tab_info(tab).await.unwrap().title != title {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let shown = tokio::time::timeout(Duration::from_secs(20), shown).await;
+    shown.unwrap_or_else(|_| panic!("the title never was {title:?}"));
+}
+
+#[tokio::test]
+async fn only_the_accepted_host_of_one_context_loads() {
+    let (chromium, port, other_port) =
+        (launched().await, https::serve().await, https::serve().await);
+    let ours = format!("https://localhost:{port}/");
+    let other = format!("https://127.0.0.1:{other_port}/");
+    let context = chromium.create_context().await.unwrap();
+    let neighbour = chromium.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let beside = neighbour.open_tab(None).await.unwrap();
+    refused(&context, &tab, &ours).await;
+    refused(&context, &tab, &other).await;
+
+    assert_eq!(
+        change(&context, Add("LOCALHOST".into())).await,
+        ["localhost"]
+    );
+    // In a tab that was open and in a new one.
+    context.navigate(&tab, &ours).await.unwrap();
+    titled(&context, &tab, "Secure").await;
+    let fresh = context.open_tab(Some(&ours)).await.unwrap();
+    titled(&context, &fresh, "Secure").await;
+
+    refused(&context, &tab, &other).await;
+    refused(&context, &tab, &format!("{ours}to?{other}")).await;
+    context
+        .navigate(&tab, &format!("{ours}uses?{other}"))
+        .await
+        .unwrap();
+    titled(&context, &tab, "blocked").await;
+    let failures: Vec<_> = (context.network(&tab).await.unwrap().entries.into_iter())
+        .filter(|r| r.url == other)
+        .map(|r| (r.resource_type, r.failure))
+        .collect();
+    assert!(failures.iter().any(|(kind, _)| kind == "Fetch"));
+    for (kind, failure) in failures {
+        assert_eq!(failure.as_deref(), Some(REFUSED), "{kind}");
+    }
+    refused(&neighbour, &beside, &ours).await;
+
+    for (given, why) in [
+        ("*.localhost", "exact"),
+        ("192.168.1.4", "not this machine"),
+        ("0.0.0.0", "not this machine"),
+    ] {
+        let refusal = context.change_certificate_hosts(Add(given.into())).await;
+        let refusal = refusal.unwrap().unwrap_err();
+        assert!(refusal.contains(why), "{given}: {refusal}");
+    }
+    assert_eq!(change(&context, List).await, ["localhost"]);
+
+    assert!(change(&context, Remove(None)).await.is_empty());
+    refused(&context, &tab, &ours).await;
+    refused(&context, &fresh, &ours).await;
+    let later = chromium.create_context().await.unwrap();
+    let tab = later.open_tab(None).await.unwrap();
+    refused(&later, &tab, &ours).await;
+}
+
+/// Chromium shows no error page for a certificate it asked about: a reload
+/// or a step through the history has only the failed request to end it.
+#[tokio::test]
+async fn a_reload_ends_when_its_certificate_is_refused() {
+    let (chromium, port) = (launched().await, https::serve().await);
+    let context = chromium.create_context().await.unwrap();
+    change(&context, Add("localhost".into())).await;
+    change(&context, Add("127.0.0.1".into())).await;
+    let url = format!("https://127.0.0.1:{port}/");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    context
+        .navigate(&tab, &format!("https://localhost:{port}/"))
+        .await
+        .unwrap();
+    let left = change(&context, Remove(Some("127.1".into()))).await;
+    assert_eq!(left, ["localhost"]);
+    let ends = Duration::from_secs(10);
+    let back = tokio::time::timeout(ends, context.back(&tab)).await;
+    let why = back
+        .expect("the step back went on")
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains(REFUSED), "{why}");
+
+    context.reload(&tab).await.unwrap();
+    change(&context, Add("127.0.0.1".into())).await;
+    change(&context, Remove(Some("localhost".into()))).await;
+    let reload = tokio::time::timeout(ends, context.reload(&tab)).await;
+    let why = reload.expect("the reload went on").unwrap_err().to_string();
+    assert!(why.contains(REFUSED), "{why}");
+}
+
+#[tokio::test]
+async fn popups_and_restored_tabs_keep_the_accepted_hosts() {
+    let (chromium, port) = (launched().await, https::serve().await);
+    let ours = format!("https://localhost:{port}/");
+    let context = chromium.create_context().await.unwrap();
+    change(&context, Add("localhost".into())).await;
+    let tab = context
+        .open_tab(Some(&format!("{ours}link?{ours}")))
+        .await
+        .unwrap();
+    let link = context.locate(&tab, "a").await.unwrap().unwrap().r#ref;
+    context.click(&tab, &link).await.unwrap();
+    let opened = async {
+        loop {
+            let tabs = context.list_tabs().await.unwrap();
+            if let Some((popup, _)) = tabs.into_iter().find(|(id, _)| *id != tab) {
+                return popup;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let popup = tokio::time::timeout(Duration::from_secs(20), opened).await;
+    let popup = popup.expect("no popup opened");
+    titled(&context, &popup, "Secure").await;
+    context.close_tab(&popup).await.unwrap();
+
+    context.navigate(&tab, &ours).await.unwrap();
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    context.close_tab(&other).await.unwrap();
+    context.reload(&tab).await.unwrap();
+    titled(&context, &tab, "Secure").await;
+
+    let carried = context.carry().await.unwrap();
+    let replacement = chromium.create_context().await.unwrap();
+    replacement.adopt_unloaded(carried).await.unwrap();
+    assert_eq!(change(&replacement, List).await, ["localhost"]);
+    replacement.reload(&tab).await.unwrap();
+    titled(&replacement, &tab, "Secure").await;
+}

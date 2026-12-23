@@ -73,6 +73,8 @@ struct Entry {
     stream: Option<Stream>,
     document_url: Option<String>,
     frame: Option<String>,
+    /// Why its certificate was refused ([`Log::refuse_certificate`]).
+    refused: Option<String>,
 }
 
 /// The messages of a WebSocket or an event stream, each with its number
@@ -231,6 +233,7 @@ impl Log {
             stream,
             document_url,
             frame,
+            refused: None,
         });
     }
 
@@ -331,7 +334,46 @@ impl Log {
         }
     }
 
+    /// Notes that what waits for `url` ends because of its certificate:
+    /// Chromium then reports it as aborted, like one the page gave up. All of
+    /// it, as Chromium does not say which request it asks about.
+    pub fn refuse_certificate(&mut self, url: &str, error: &str) {
+        let url = bounded(url.split('#').next().unwrap_or_default());
+        for e in &mut self.requests {
+            let r = &e.request;
+            if r.url == url && r.status.is_none() && r.failure.is_none() {
+                e.refused = Some(format!("net::{error}"));
+            }
+        }
+    }
+
+    /// The certificate error that ended this request, if one did.
+    pub fn refused_certificate(&self, id: &str) -> Option<&str> {
+        let latest = self.requests.iter().rev().find(|e| e.request.id == id)?;
+        latest.refused.as_deref()
+    }
+
+    /// The URL and certificate error of this request, if one ended it while
+    /// it loaded a document for `frame`.
+    pub fn refused_document(&self, id: &str, frame: &str) -> Option<(String, String)> {
+        let latest = self.requests.iter().rev().find(|e| e.request.id == id)?;
+        let document = latest.request.resource_type == "Document";
+        (document && latest.frame.as_deref() == Some(frame))
+            .then(|| Some((latest.request.url.clone(), latest.refused.clone()?)))
+            .flatten()
+    }
+
     pub fn record(&mut self, method: &str, p: &Value) {
+        let refused = (method == "Network.loadingFailed"
+            && str_at(p, "/errorText") == Some("net::ERR_ABORTED"))
+        .then(|| self.refused_certificate(str_at(p, "/requestId")?))
+        .flatten();
+        let named = refused.map(|error| {
+            let mut p = p.clone();
+            p["errorText"] = error.into();
+            p
+        });
+        let p = named.as_ref().unwrap_or(p);
         // Data chunks and messages are the frequent ones, and say nothing
         // kept in the details.
         let frequent = matches!(
@@ -890,6 +932,46 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Chromium says only "aborted" for a certificate the engine refused.
+    #[test]
+    fn a_refused_certificate_is_told_from_an_abort() {
+        const URL: &str = "https://localhost:8443/a";
+        let mut log = Log::default();
+        for id in ["1", "2", "3"] {
+            let url = if id == "3" {
+                "https://localhost:8443/b"
+            } else {
+                URL
+            };
+            let sent = json!({"requestId": id, "type": "Document", "frameId": "F", "request": {"url": url}});
+            log.record("Network.requestWillBeSent", &sent);
+        }
+        // The page gives this one up before.
+        let given_up = json!({"requestId": "1", "errorText": "net::ERR_ABORTED"});
+        log.record("Network.loadingFailed", &given_up);
+        log.refuse_certificate(&format!("{URL}#top"), "ERR_CERT_AUTHORITY_INVALID");
+        for id in ["2", "3"] {
+            let failed = json!({"requestId": id, "errorText": "net::ERR_ABORTED"});
+            log.record("Network.loadingFailed", &failed);
+        }
+        let error = "net::ERR_CERT_AUTHORITY_INVALID";
+        for (id, failure) in [
+            ("1", "net::ERR_ABORTED"),
+            ("2", error),
+            ("3", "net::ERR_ABORTED"),
+        ] {
+            let listed = log.requests.iter().find(|e| e.request.id == id).unwrap();
+            assert_eq!(listed.request.failure.as_deref(), Some(failure), "{id}");
+            assert_eq!(log.details(id).unwrap().failure.as_deref(), Some(failure));
+        }
+        assert_eq!(
+            log.refused_document("2", "F"),
+            Some((URL.into(), error.into()))
+        );
+        assert_eq!(log.refused_document("2", "G"), None, "another frame's");
+        assert_eq!(log.refused_document("3", "F"), None);
+    }
 
     #[test]
     fn console_calls_and_exceptions_become_messages() {

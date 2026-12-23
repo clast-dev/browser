@@ -31,7 +31,7 @@ use clast_browser_sdk::{
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
-use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
+use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
@@ -508,6 +508,19 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("give color_scheme or reduced_motion".to_owned())
         }
+        _ if name == "certificate_hosts"
+            && [
+                rest.get("add").is_some(),
+                rest.get("remove").is_some(),
+                rest.get("clear") == Some(&Value::Bool(true)),
+            ]
+            .iter()
+            .filter(|given| **given)
+            .count()
+                > 1 =>
+        {
+            Err("add, remove and clear exclude each other".to_owned())
+        }
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
@@ -574,6 +587,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "navigate",
     "set_viewport",
     "emulate_media",
+    "certificate_hosts",
     "click",
     "type",
     "press",
@@ -675,6 +689,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         ],
         "site_brief" => &[TAB],
         "tabs" => &[],
+        "certificate_hosts" => &[
+            ("add", Kind::Str, false),
+            ("remove", Kind::Str, false),
+            ("clear", Kind::Bool, false),
+        ],
         "set_viewport" => &[TAB, ("viewport", Kind::Str, true)],
         "emulate_media" => &[
             TAB,
@@ -1877,6 +1896,18 @@ impl Session {
                     tab.0
                 ))]
             }
+            "certificate_hosts" => {
+                let automation = c.automation();
+                let [add, remove] = ["add", "remove"].map(|key| args[key].as_str());
+                let removes = remove.is_some() || args["clear"] == true;
+                let hosts = match add {
+                    Some(host) => automation.add_certificate_host(host).await,
+                    None if removes => automation.remove_certificate_hosts(remove).await,
+                    None => automation.list_certificate_hosts().await,
+                };
+                main.capture(c);
+                vec![text_item(describe_certificate_hosts(&hosts?, removes))]
+            }
             "tabs" => {
                 let tabs = c.list_tabs().await;
                 main.capture(c);
@@ -2674,7 +2705,14 @@ fn initialize(params: &Value) -> Value {
 /// Topics of `browser_help`: the long reference text that used to sit in
 /// tool descriptions, which every agent paid for in each `tools/list` (#927).
 const HELP_TOPICS: &[&str] = &[
-    "workflow", "saved", "pointer", "keys", "notes", "actions", "viewport",
+    "workflow",
+    "saved",
+    "pointer",
+    "keys",
+    "notes",
+    "actions",
+    "viewport",
+    "certificate_hosts",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
@@ -2683,9 +2721,10 @@ const HELP_TOPICS: &[&str] = &[
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
-/// 17 KiB since `emulate_media` (#613).
+/// 17 KiB since `emulate_media` (#613), 17.5 KiB since `certificate_hosts`
+/// (#621).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 17 * 1024;
+const TOOLS_BUDGET: usize = 17 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2705,6 +2744,7 @@ fn help(topic: &str) -> Option<String> {
         "notes" => format!(
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
+        "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "viewport" => format!(
             "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
             viewport_presets()
@@ -2789,6 +2829,7 @@ fn tools() -> Value {
             "description": "Set a Chromium tab's color scheme or reduced motion. Give at least one. Use default to clear an override.",
             "inputSchema": media
         },
+        { "name": "certificate_hosts", "description": "Accept self-signed certificates of one local host (add), in a private test workspace. Without add, remove or clear: list the hosts. browser_help certificate_hosts.", "inputSchema": schema(json!({ "add": string, "remove": string, "clear": { "type": "boolean" } }), &[]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },

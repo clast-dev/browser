@@ -2,6 +2,7 @@
 //! `chrome-headless-shell` over a CDP pipe, one browser context per workspace.
 
 mod cdp;
+mod certificates;
 mod download;
 mod events;
 mod evidence;
@@ -27,13 +28,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{
-    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
-    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, Located, MediaFeatures, Messages, NetworkRequest, PageScripts,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
+    AnchorMatch, Area, BodyContent, Capability, Carried, CertificateHosts, Changes, Chord,
+    CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
+    Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
+    InspectOptions, InspectTarget, Inspected, Located, MediaFeatures, Messages, NetworkRequest,
+    PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
     RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
     SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
@@ -106,6 +108,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Stats,
     Capability::Drive,
     Capability::SiteCookies,
+    Capability::LocalCertificates,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -605,6 +608,7 @@ impl Chromium {
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
             attached: std::sync::Mutex::default(),
+            certificates: Arc::default(),
         }))
     }
 }
@@ -657,6 +661,7 @@ mod shared {
         /// a popup and closes before a scan still names it. Never locked
         /// across an await.
         pub(crate) attached: std::sync::Mutex<Option<Vec<(String, TabId, String)>>>,
+        pub(crate) certificates: Arc<certificates::Certificates>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -967,6 +972,7 @@ struct Tab {
     log: Arc<std::sync::Mutex<evidence::Log>>,
     /// Sends the tab's events ([`events::watch`]).
     watcher: tokio::task::AbortHandle,
+    _certificates: certificates::Answering,
     /// False once closed; the watcher sends only under this lock while true.
     open: Arc<std::sync::Mutex<bool>>,
     closing: AtomicBool,
@@ -2113,11 +2119,14 @@ impl Shared {
             }
         })
         .abort_handle();
+        let (answering, ask) =
+            certificates::Answering::start(&self.cdp, &self.certificates, &session, &log);
         let tab = Tab {
             target: target.to_owned(),
             open,
             closing: AtomicBool::default(),
             watcher,
+            _certificates: answering,
             session,
             revision,
             refs: Mutex::default(),
@@ -2158,7 +2167,7 @@ impl Shared {
         {
             attached.push((target.to_owned(), id.clone(), tab.session.clone()));
         }
-        let setup = [
+        let mut setup = vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             // Title changes for the watcher, from every later document.
@@ -2200,6 +2209,9 @@ impl Shared {
             ),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
         ];
+        if ask {
+            setup.extend(certificates::ask());
+        }
         if paused.is_some() {
             // A page held before its first script answers nothing until it
             // runs, and runs once told to: send everything, resume last,
@@ -4642,6 +4654,7 @@ impl Context for ChromiumContext {
             tabs,
             viewports,
             media,
+            certificate_hosts: self.certificates.hosts(),
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -4658,6 +4671,7 @@ impl Context for ChromiumContext {
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
         // Before any tab can load: its page finds its logins in place.
         site_data::restore(&self.cdp, &self.context, &carried.site_data).await?;
+        self.certificates.restore(carried.certificate_hosts);
         let mut session_storage: HashMap<TabId, SessionStorage> =
             (carried.site_data.session_storage)
                 .into_iter()
@@ -4976,6 +4990,18 @@ impl Context for ChromiumContext {
         })
         .await
         .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
+    async fn change_certificate_hosts(
+        &self,
+        change: CertificateHostChange,
+    ) -> Result<std::result::Result<CertificateHosts, String>> {
+        let (certificates, cdp) = (self.certificates.clone(), self.cdp.clone());
+        // Goes on if the caller leaves, so no tab misses it.
+        tokio::spawn(async move { certificates.change(&cdp, change).await })
+            .await
+            .map_err(|error| EngineError::Engine(error.to_string()))?
+            .map_err(engine)
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {

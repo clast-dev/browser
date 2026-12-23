@@ -104,6 +104,25 @@ enum Navigation<'a> {
     Reload,
 }
 
+/// Why `Page.navigate` loaded no page, from its `reply`. One stopped for its
+/// certificate reads as aborted there.
+fn load_error(tab: &Tab, reply: &Value) -> Option<String> {
+    let error = reply.get("errorText")?.as_str()?;
+    let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
+    let refused = reply["loaderId"]
+        .as_str()
+        .filter(|_| error == "net::ERR_ABORTED")
+        .and_then(|loader| log.refused_certificate(loader));
+    Some(refused.unwrap_or(error).to_owned())
+}
+
+/// The URL and certificate error of the tab's document whose
+/// `Network.loadingFailed` has `params`, if that is what ended it.
+fn refused_document(tab: &Tab, params: &Value) -> Option<(String, String)> {
+    let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
+    log.refused_document(params["requestId"].as_str()?, &tab.target)
+}
+
 impl Shared {
     pub(super) async fn history(&self, tab: &Tab) -> Result<History> {
         // While a navigation swaps the page's renderer, Chromium answers
@@ -173,7 +192,7 @@ impl Shared {
         let Ok(reply) = tokio::time::timeout(QUICK_FAILURE, go).await else {
             return Ok(());
         };
-        match reply?.get("errorText").and_then(Value::as_str) {
+        match load_error(tab, &reply?).as_deref() {
             // No page to show (a 204, a download): the page stays, as in a
             // browser.
             None | Some("net::ERR_ABORTED") => Ok(()),
@@ -281,7 +300,7 @@ impl Shared {
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
-                if let Some(err) = reply.get("errorText").and_then(Value::as_str) {
+                if let Some(err) = load_error(tab, &reply) {
                     return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
                 }
                 loader = reply
@@ -326,6 +345,10 @@ impl Shared {
                 };
                 let p = &event.params;
                 match event.method.as_str() {
+                    // It commits no error page, so nothing else ends the load.
+                    "Network.loadingFailed" if let Some((url, err)) = refused_document(tab, p) => {
+                        return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
+                    }
                     "Page.frameStartedLoading"
                         if frame.is_some()
                             && p.get("frameId").and_then(Value::as_str) == frame.as_deref() =>

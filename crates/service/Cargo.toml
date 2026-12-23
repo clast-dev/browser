@@ -34,10 +34,12 @@ url.workspace = true
 clast-browser-engine = { workspace = true, features = ["fake"] }
 clast-browser-sdk = { workspace = true, features = ["anchors", "automation", "browser", "inspect", "overlay", "recording", "signin", "unstable-notes"] }
 png.workspace = true
+rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

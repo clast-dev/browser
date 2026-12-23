@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod certificate_hosts;
 pub mod drive_script;
 #[cfg(feature = "fake")]
 pub mod fake;
@@ -22,8 +23,8 @@ pub mod passwords;
 pub mod popup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, ColorScheme, MediaFeatures, OverlayItem, OverlayPlacement,
-    ReducedMotion, Viewport,
+    AnchorMatch, Capability, CertificateHosts, ColorScheme, MAX_CERTIFICATE_HOSTS, MediaFeatures,
+    OverlayItem, OverlayPlacement, ReducedMotion, Viewport,
 };
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -794,6 +795,8 @@ pub struct Carried {
     pub viewports: Vec<(TabId, Viewport)>,
     /// Media overrides to restore before their tabs load.
     pub media: Vec<(TabId, MediaFeatures)>,
+    /// Hosts whose self-signed certificates the context accepts.
+    pub certificate_hosts: Vec<String>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -1486,6 +1489,17 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, features);
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
+    }
+
+    /// Changes or lists the local hosts whose self-signed certificates the
+    /// context accepts; the inner error is why a change was refused. They
+    /// go with the context, and with what [`Context::carry`] takes from it.
+    fn change_certificate_hosts(
+        &self,
+        change: certificate_hosts::CertificateHostChange,
+    ) -> impl Future<Output = Result<std::result::Result<CertificateHosts, String>>> + Send {
+        let _ = change;
+        async { Err(EngineError::Unsupported(Capability::LocalCertificates)) }
     }
 
     /// Goes to the previous history entry and waits for the page.

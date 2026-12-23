@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Client, JournalCursor, JournalDay, JournalEvent, Op, Receipt, Reply, Result, Screenshot,
-    SecretValue, Snapshot, Tab, WorkflowReport, WorkflowStep, unexpected,
+    CertificateHosts, Client, JournalCursor, JournalDay, JournalEvent, Op, Receipt, Reply, Result,
+    Screenshot, SecretValue, Snapshot, Tab, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -42,6 +42,39 @@ pub enum Evidence {
 }
 
 impl Automation<'_> {
+    /// Accepts self-signed certificates of `host`, on any port, in this
+    /// workspace. Only this machine's own, over loopback, each named exactly:
+    /// `localhost`, a name under it, a loopback address or a name that
+    /// resolves to loopback alone. It reaches no other workspace and ends
+    /// with this one. Only in a private test workspace
+    /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
+    /// Chromium only.
+    pub async fn add_certificate_host(self, host: &str) -> Result<CertificateHosts> {
+        let host = host.to_owned();
+        self.certificate_hosts(Op::AddCertificateHost { host })
+            .await
+    }
+
+    /// Stops accepting them for `host`, or with `None` for every host. A
+    /// connection that is still open stays usable until it closes.
+    pub async fn remove_certificate_hosts(self, host: Option<&str>) -> Result<CertificateHosts> {
+        let host = host.map(str::to_owned);
+        self.certificate_hosts(Op::RemoveCertificateHosts { host })
+            .await
+    }
+
+    /// The hosts whose self-signed certificates this workspace accepts.
+    pub async fn list_certificate_hosts(self) -> Result<CertificateHosts> {
+        self.certificate_hosts(Op::ListCertificateHosts).await
+    }
+
+    async fn certificate_hosts(self, op: Op) -> Result<CertificateHosts> {
+        match self.0.request(op).await? {
+            Reply::CertificateHosts(hosts) => Ok(hosts),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Runs `steps` on the tab in one request, stopping at the first that
     /// fails and is not optional. A failed step, also one naming an unknown
     /// tab, is part of the report; an error means no step ran (malformed

@@ -3,6 +3,7 @@
 //! `app_link.rs` stays separate as the macOS-only install-script suite.
 //! `socket_activation.rs` stays separate for inherited sockets and real service-manager units.
 
+mod certificate_hosts;
 mod config;
 mod control_characters;
 mod fill_login;

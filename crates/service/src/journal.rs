@@ -551,6 +551,8 @@ impl Pending {
                 "set_viewport"
             }
             Op::EmulateMedia { .. } => "emulate_media",
+            Op::AddCertificateHost { .. } => "add_certificate_host",
+            Op::RemoveCertificateHosts { .. } => "remove_certificate_hosts",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps

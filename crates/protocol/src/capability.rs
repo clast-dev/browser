@@ -110,6 +110,9 @@ pub enum Capability {
     /// Copy a site's cookies into a context and delete them again
     /// (`Context::copy_cookies`, `Context::delete_cookies`).
     SiteCookies,
+    /// Accept self-signed certificates of chosen local hosts
+    /// (`Context::change_certificate_hosts`).
+    LocalCertificates,
     /// A capability this version of the protocol does not recognize.
     #[serde(other)]
     Unknown,
@@ -160,6 +163,7 @@ impl Capability {
             Capability::Stats => "stats",
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",
+            Capability::LocalCertificates => "local_certificates",
             Capability::Unknown => "unknown",
         }
     }

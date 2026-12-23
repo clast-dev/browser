@@ -14,10 +14,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod capability;
+mod certificate_hosts;
 pub mod settings;
 mod site_brief;
 pub mod v4;
 pub use capability::Capability;
+pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use site_brief::*;
 
 /// Updates the tab's media preferences. An omitted feature keeps its
@@ -1912,6 +1914,21 @@ pub enum Op {
         #[serde(flatten)]
         features: MediaFeatures,
     },
+    /// Accepts self-signed certificates of `host`, on any port, in this
+    /// workspace: this machine's own, named exactly, over loopback. Only in
+    /// a private test workspace: elsewhere [`ErrorCode::Forbidden`]. The
+    /// reply is [`Reply::CertificateHosts`].
+    AddCertificateHost {
+        host: String,
+    },
+    /// Stops accepting them for `host`, or for every host. A connection
+    /// that is still open stays usable until it closes.
+    RemoveCertificateHosts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// The hosts whose self-signed certificates this workspace accepts.
+    ListCertificateHosts,
     Back {
         tab: String,
     },
@@ -4772,6 +4789,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    CertificateHosts(CertificateHosts),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
     Trace(TraceSummary),

@@ -12,7 +12,7 @@ use tokio::process::{Child, Command};
 #[path = "../../../../tests/support/processes.rs"]
 mod processes;
 
-struct Browser {
+pub(crate) struct Browser {
     daemon: Child,
     state: tempfile::TempDir,
     grant: WorkspaceGrant,
@@ -21,6 +21,15 @@ struct Browser {
 
 impl Browser {
     async fn start() -> Self {
+        Self::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium)).await
+    }
+
+    pub(crate) async fn start_private() -> Self {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+        Self::start_on(options.private_test()).await
+    }
+
+    async fn start_on(options: WorkspaceOptions) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let endpoint = Endpoint {
@@ -50,10 +59,7 @@ impl Browser {
         })
         .await
         .expect("test daemon did not start");
-        let grant = owner
-            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
-            .await
-            .unwrap();
+        let grant = owner.create_workspace_on(options).await.unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
         Self {
             daemon,
@@ -83,7 +89,7 @@ impl Browser {
         cmd
     }
 
-    async fn run(&self, args: &[&str], input: Option<&Value>) -> Output {
+    pub(crate) async fn run(&self, args: &[&str], input: Option<&Value>) -> Output {
         let input = input.map(Value::to_string);
         run(self.command(&self.grant.token, args), input.as_deref()).await
     }
@@ -152,7 +158,7 @@ async fn run(mut cmd: Command, input: Option<&str>) -> Output {
     .expect("CLI command did not finish")
 }
 
-fn stdout(out: &Output) -> &str {
+pub(crate) fn stdout(out: &Output) -> &str {
     assert!(out.status.success(), "{out:?}");
     std::str::from_utf8(&out.stdout).unwrap()
 }

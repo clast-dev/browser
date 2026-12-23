@@ -1,0 +1,266 @@
+//! Self-signed certificates of the local hosts a context accepts (#621).
+//!
+//! While there are hosts, Chromium asks about every certificate error of the
+//! context's pages, each hop of a redirect, frames and dedicated workers
+//! included, instead of failing the request itself. Only an unknown issuer
+//! on an accepted host goes on; nothing else in the browser changes.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use clast_browser_engine::certificate_hosts::{CertificateHostChange, canonical, is_local};
+use clast_browser_engine::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
+use futures_util::future::join_all;
+use serde_json::{Value, json};
+
+use super::cdp::{Cdp, CdpError};
+use super::evidence::Log;
+
+/// What a session is sent so that Chromium asks about its certificate
+/// errors.
+pub(super) fn ask() -> [(&'static str, Value); 2] {
+    [
+        ("Security.enable", json!({})),
+        (
+            "Security.setOverrideCertificateErrors",
+            json!({ "override": true }),
+        ),
+    ]
+}
+
+/// Sends one command to `session`, again while a navigation swaps the page's
+/// renderer: Chromium answers "Not attached to an active page" meanwhile.
+async fn tell(cdp: &Cdp, session: &str, method: &str, params: &Value) -> Result<(), CdpError> {
+    let mut tries = 0;
+    loop {
+        match cdp.call(Some(session), method, params.clone()).await {
+            Err(e) if e.message.contains("Not attached") && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            reply => return reply.map(drop),
+        }
+    }
+}
+
+/// A context's accepted hosts and the sessions of its loaded tabs.
+#[derive(Default)]
+pub struct Certificates {
+    state: Mutex<State>,
+    /// Changes take turns, so every tab hears them in the same order.
+    turn: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct State {
+    hosts: Vec<String>,
+    sessions: Vec<String>,
+}
+
+impl Certificates {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn hosts(&self) -> Vec<String> {
+        self.state().hosts.clone()
+    }
+
+    pub(super) fn restore(&self, hosts: Vec<String>) {
+        self.state().hosts = hosts;
+    }
+
+    /// Whether Chromium may go on with the request to `url` that failed
+    /// with `error`.
+    async fn accepts(&self, url: &str, error: &str) -> bool {
+        // An expired, revoked or misissued certificate of a known issuer,
+        // and one Chromium cannot read, stay errors.
+        if error != "ERR_CERT_AUTHORITY_INVALID" {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let accepted = || self.state().hosts.iter().any(|h| h == host);
+        // Looked up again each time: a name can move. It can also have been
+        // removed during the lookup.
+        accepted() && is_local(host).await && accepted()
+    }
+
+    /// Makes `change` in the context and its loaded tabs. A refused change
+    /// changes nothing: the error says why. Not to be dropped half done:
+    /// some tabs would not hear of it.
+    pub(super) async fn change(
+        &self,
+        cdp: &Cdp,
+        change: CertificateHostChange,
+    ) -> Result<Result<CertificateHosts, String>, CdpError> {
+        let _turn = self.turn.lock().await;
+        if change == CertificateHostChange::List {
+            return Ok(Ok(self.listed()));
+        }
+        if let Err(why) = self.set(change).await {
+            return Ok(Err(why));
+        }
+        let commands = if self.hosts().is_empty() {
+            vec![("Security.disable", json!({}))]
+        } else {
+            ask().to_vec()
+        };
+        // Every tab each time, so a change that failed can be sent again.
+        let sessions = self.state().sessions.clone();
+        let told = sessions.iter().map(async |session| {
+            for (method, params) in &commands {
+                if let Err(e) = tell(cdp, session, method, params).await {
+                    // A tab that closed meanwhile has nothing to hear.
+                    let open = !e.detached && self.state().sessions.contains(session);
+                    return if open { Err(e) } else { Ok(()) };
+                }
+            }
+            Ok(())
+        });
+        let told: Result<Vec<()>, _> = join_all(told).await.into_iter().collect();
+        // The hosts already hold: a tab that missed this refuses more
+        // certificates, never fewer.
+        told.map(|_| Ok(self.listed()))
+    }
+
+    /// Makes `change` to the hosts alone.
+    async fn set(&self, change: CertificateHostChange) -> Result<(), String> {
+        match change {
+            CertificateHostChange::List => {}
+            CertificateHostChange::Remove(None) => self.state().hosts.clear(),
+            CertificateHostChange::Remove(Some(given)) => {
+                let host = canonical(&given)?;
+                let mut state = self.state();
+                let at = state.hosts.iter().position(|h| *h == host);
+                let at = at.ok_or_else(|| format!("{host} is not one of the certificate hosts"))?;
+                state.hosts.remove(at);
+            }
+            CertificateHostChange::Add(given) => {
+                let host = canonical(&given)?;
+                if !is_local(&host).await {
+                    return Err(format!(
+                        "{host} is not this machine: only loopback addresses, localhost and names that resolve to loopback alone can be added"
+                    ));
+                }
+                let mut state = self.state();
+                if state.hosts.contains(&host) {
+                    return Ok(());
+                }
+                if state.hosts.len() == MAX_CERTIFICATE_HOSTS {
+                    return Err(format!(
+                        "a workspace has at most {MAX_CERTIFICATE_HOSTS} certificate hosts"
+                    ));
+                }
+                state.hosts.push(host);
+            }
+        }
+        Ok(())
+    }
+
+    fn listed(&self) -> CertificateHosts {
+        CertificateHosts {
+            hosts: self.hosts(),
+        }
+    }
+}
+
+/// Answers a session's certificate errors until it is dropped.
+pub(super) struct Answering {
+    certificates: Arc<Certificates>,
+    session: String,
+    task: tokio::task::AbortHandle,
+}
+
+impl Answering {
+    /// Also says whether the session must be sent [`ask`] now. A later
+    /// change tells it, however it falls between this and that.
+    pub(super) fn start(
+        cdp: &Arc<Cdp>,
+        certificates: &Arc<Certificates>,
+        session: &str,
+        log: &Arc<Mutex<Log>>,
+    ) -> (Self, bool) {
+        let mut errors = cdp.route(session, "Security.certificateError");
+        let (cdp, log) = (cdp.clone(), log.clone());
+        let (hosts, to) = (certificates.clone(), session.to_owned());
+        let task = tokio::spawn(async move {
+            while let Some(error) = errors.rx.recv().await {
+                // On its own: a name that is slow to look up holds back no
+                // other request.
+                let (cdp, log) = (cdp.clone(), log.clone());
+                let (hosts, to) = (hosts.clone(), to.clone());
+                tokio::spawn(async move {
+                    let text = |key: &str| error[key].as_str().unwrap_or_default();
+                    let (url, kind) = (text("requestURL"), text("errorType"));
+                    let accepted = hosts.accepts(url, kind).await;
+                    if !accepted {
+                        // Before Chromium hears it, so the failure that
+                        // follows finds its reason.
+                        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                        log.refuse_certificate(url, kind);
+                    }
+                    let action = if accepted { "continue" } else { "cancel" };
+                    let answer = json!({ "eventId": error["eventId"], "action": action });
+                    cdp.send_and_forget(Some(&to), "Security.handleCertificateError", answer);
+                });
+            }
+        })
+        .abort_handle();
+        let mut state = certificates.state();
+        state.sessions.push(session.to_owned());
+        let ask = !state.hosts.is_empty();
+        drop(state);
+        let answering = Self {
+            certificates: certificates.clone(),
+            session: session.to_owned(),
+            task,
+        };
+        (answering, ask)
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.task.abort();
+        let mut state = self.certificates.state();
+        state.sessions.retain(|s| *s != self.session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_unknown_issuer_on_an_accepted_host_goes_on() {
+        const UNKNOWN: &str = "ERR_CERT_AUTHORITY_INVALID";
+        let certificates = Certificates::default();
+        assert!(!certificates.accepts("https://localhost/", UNKNOWN).await);
+        // A LAN address cannot be added; were it here, it is still refused.
+        certificates.restore(vec!["localhost".into(), "[::1]".into(), "10.0.0.5".into()]);
+        for (url, error, accepted) in [
+            ("https://localhost:8443/a?b=c", UNKNOWN, true),
+            ("wss://localhost/", UNKNOWN, true),
+            ("https://[::1]:8443/", UNKNOWN, true),
+            ("https://127.0.0.1/", UNKNOWN, false),
+            ("https://app.localhost/", UNKNOWN, false),
+            ("https://localhost./", UNKNOWN, false),
+            ("https://localhost@evil.example/", UNKNOWN, false),
+            ("https://10.0.0.5/", UNKNOWN, false),
+            ("https://localhost/", "ERR_CERT_COMMON_NAME_INVALID", false),
+            ("https://localhost/", "ERR_CERT_DATE_INVALID", false),
+            ("https://localhost/", "ERR_CERT_REVOKED", false),
+            ("https://localhost/", "", false),
+            ("localhost", UNKNOWN, false),
+            ("", UNKNOWN, false),
+        ] {
+            let got = certificates.accepts(url, error).await;
+            assert_eq!(got, accepted, "{url} {error}");
+        }
+    }
+}
