@@ -1,0 +1,9 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>metrics</title>
+<p id="metrics"></p>
+<script>
+  const metrics = `${innerWidth}x${innerHeight}@${devicePixelRatio}`;
+  document.title = metrics;
+  document.getElementById("metrics").textContent = metrics;
+</script>

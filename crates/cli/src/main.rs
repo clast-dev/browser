@@ -11,6 +11,8 @@
 //! eval "$(clast-browser workspace --unattended)"  # a private test workspace, never a prompt
 //! clast-browser claim [CODE]            # export line for a tab shared with Copy for Agent; CODE or stdin
 //! clast-browser open [URL]               # prints the tab id
+//! clast-browser viewport TAB PRESET|WIDTHxHEIGHT[@RATIO]|reset  # one tab's CSS size and ratio
+//! clast-browser viewport-presets         # name, kind, WIDTHxHEIGHT@RATIO
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
@@ -157,7 +159,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -309,6 +311,8 @@ fn valid(args: &[&str]) -> bool {
             | ["claim", _]
             | ["fill-login", _, _]
             | ["select", _]
+            | ["viewport", _, _]
+            | ["viewport-presets"]
             | ["receipt", _]
             | ["config", "list"]
             | ["config", "get", _]
@@ -441,6 +445,7 @@ fn takes_action(args: &[&str]) -> bool {
         Some(
             &("open"
                 | "navigate"
+                | "viewport"
                 | "click"
                 | "type"
                 | "press"
@@ -627,6 +632,21 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     } else {
         None
     };
+    // A fixed list: no service needed (#612).
+    if args == ["viewport-presets"] {
+        for p in clast_browser_sdk::VIEWPORT_PRESETS {
+            let v = p.viewport;
+            println!(
+                "{}\t{}\t{}x{}@{}",
+                p.name, p.kind, v.width, v.height, v.scale
+            );
+        }
+        return Ok(());
+    }
+    // Refused before anything starts the service or asks to join.
+    if let ["viewport", _, choice] = args {
+        clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
+    }
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
@@ -935,6 +955,11 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     let (tab, url, title) = (t.tab.0, t.url, t.title.marked());
                     println!("{tab}\t{incarnation}\t{url}\t{title}");
                 }
+            }
+            ["viewport", t, choice] => {
+                let viewport =
+                    clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
+                c.set_viewport(&tab(t), viewport).await?;
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
             ["request-human", t, "--resolved"] => c.resolve_human(&tab(t)).await?,
@@ -1496,6 +1521,28 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_sdk::Viewport;
+
+    /// #612: `viewport` takes a preset, `WxH[@S]` or `reset`.
+    #[test]
+    fn viewport_takes_a_preset_a_size_or_reset() {
+        assert_eq!(
+            clast_browser_sdk::parse_viewport("phone"),
+            Ok(Some(Viewport::new(393, 852, 3.0)))
+        );
+        assert_eq!(
+            clast_browser_sdk::parse_viewport("500x400"),
+            Ok(Some(Viewport::new(500, 400, 1.0)))
+        );
+        assert_eq!(
+            clast_browser_sdk::parse_viewport("412x915@2.625"),
+            Ok(Some(Viewport::new(412, 915, 2.625)))
+        );
+        assert_eq!(clast_browser_sdk::parse_viewport("reset"), Ok(None));
+        for bad in ["watch", "500x", "x400", "500x400@", "500x400@5", "0x10"] {
+            assert!(clast_browser_sdk::parse_viewport(bad).is_err(), "{bad}");
+        }
+    }
 
     /// #610: `--unattended` takes an engine, never revealed passwords.
     #[test]

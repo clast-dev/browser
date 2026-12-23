@@ -1,0 +1,25 @@
+# A feature built outside the workspace, on the public SDK only (#529): its
+# own lock file, and the SDK by path until it is published (#530). CI runs
+# its test against the service.
+[package]
+name = "bug-reporter"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+base64 = "=0.23.1"
+clast-browser-sdk = { path = "../../crates/sdk", features = ["anchors", "overlay"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.54.1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
+
+# The test plays the owner, who lets the feature in.
+[dev-dependencies]
+clast-browser-sdk = { path = "../../crates/sdk", features = ["browser"] }
+tokio = { version = "=1.54.1", features = ["process"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace]

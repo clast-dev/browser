@@ -1188,6 +1188,7 @@ async fn lists_the_tools() {
             "answer_dialog",
             "screenshot",
             "tabs",
+            "set_viewport",
             "close",
             "console",
             "network",

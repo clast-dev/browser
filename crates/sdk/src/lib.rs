@@ -20,7 +20,9 @@
 //! ```
 //!
 //! `examples/sdk-outside` in the repository builds this as a project of its
-//! own and clicks a button too; CI runs it.
+//! own and clicks a button too; CI runs it. `examples/bug-reporter` is a
+//! whole feature: a pick, a badge that survives a reload, and its own MCP
+//! server.
 //!
 //! Everything else is an optional module: a Cargo feature, off by default,
 //! reached through its own handle on [`Client`].
@@ -33,6 +35,7 @@
 //! | `automation`     | `client.automation()`   | Workflows, saved workflows, the journal and action receipts       |
 //! | `signin`         | `client.signin()`       | Site sign-in and saved-login fill                                 |
 //! | `anchors`        | `client.anchors()`      | Saving a picked element and finding it again                      |
+//! | `overlay`        | `client.overlay()`      | A feature's own badges and outlines on elements                   |
 //! | `unstable-notes` | `client.notes()`        | Notes; changes without notice until notes leave the SDK           |
 //!
 //! A new method enters the core only if it needs the engine or the service
@@ -139,6 +142,9 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
+pub use clast_browser_protocol::{
+    VIEWPORT_PRESETS, ViewportPreset, parse_viewport, viewport_choice, viewport_preset,
+};
 pub use clast_browser_protocol::{exe_build, older_build};
 use v4::MuxStream;
 

@@ -30,6 +30,63 @@ async fn chromium_sets_and_resets_only_the_requested_tabs_viewport() {
     viewport::exercise(&mut service.workspace().await).await;
 }
 
+/// #612: a workflow sets a preset before it reads the page, which sees
+/// the preset's CSS size and ratio; another tab keeps its size; a reset
+/// step restores it; an unknown preset is refused before any step runs.
+#[tokio::test]
+async fn a_workflow_sets_a_viewport_preset_before_it_reads_the_page() {
+    let (service, base) = (
+        Service::launch_sized(Some("800x600@2"), |_| {}).await,
+        fixtures().await,
+    );
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    let other = ws.open_tab(None).await.unwrap();
+    let other_size = viewport::pixels(&mut ws, &other).await;
+    let page = format!("{base}/viewport-metrics.html");
+    let run = |steps: serde_json::Value| serde_json::from_value::<Vec<Step>>(steps);
+
+    let steps = run(serde_json::json!([
+        { "step": "set_viewport", "preset": "phone" },
+        { "step": "navigate", "url": page },
+        { "step": "assert", "text": "393x852@3" },
+    ]))
+    .unwrap();
+    let report = ws.automation().workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.passed, 3, "{report:?}");
+    assert_eq!(viewport::pixels(&mut ws, &tab).await, (1179, 2556));
+    assert_eq!(viewport::pixels(&mut ws, &other).await, other_size);
+
+    let custom = run(serde_json::json!([
+        { "step": "set_viewport", "width": 500, "height": 400, "scale": 1.5 },
+        { "step": "navigate", "url": page },
+        { "step": "assert", "text": "500x400@1.5" },
+    ]))
+    .unwrap();
+    let report = ws.automation().workflow(&tab, custom).await.unwrap();
+    assert_eq!(report.passed, 3, "{report:?}");
+    assert_eq!(viewport::pixels(&mut ws, &tab).await, (750, 600));
+
+    let reset = run(serde_json::json!([
+        { "step": "set_viewport", "reset": true },
+        { "step": "navigate", "url": page },
+    ]))
+    .unwrap();
+    let report = ws.automation().workflow(&tab, reset).await.unwrap();
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(viewport::pixels(&mut ws, &tab).await, (1600, 1200));
+
+    for bad in [
+        serde_json::json!([{ "step": "set_viewport", "preset": "watch" }]),
+        serde_json::json!([{ "step": "set_viewport", "preset": "phone", "width": 10 }]),
+        serde_json::json!([{ "step": "set_viewport", "width": 9000, "height": 10 }]),
+        serde_json::json!([{ "step": "set_viewport", "width": 300 }]),
+    ] {
+        assert!(run(bad.clone()).is_err(), "{bad}");
+    }
+    assert_eq!(viewport::pixels(&mut ws, &tab).await, (1600, 1200));
+}
+
 #[tokio::test]
 async fn invalid_viewport_values_are_bad_requests() {
     use clast_browser_sdk::Viewport;

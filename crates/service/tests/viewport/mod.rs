@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use clast_browser_sdk::{Capability, Client, ReceiptState, Tab, Viewport};
 
-async fn pixels(client: &mut Client, tab: &Tab) -> (u32, u32) {
+pub async fn pixels(client: &mut Client, tab: &Tab) -> (u32, u32) {
     let screenshot = client.screenshot(tab).await.unwrap();
     let decoder = png::Decoder::new(Cursor::new(screenshot.png));
     decoder.read_info().unwrap().info().size()
