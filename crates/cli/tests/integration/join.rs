@@ -297,6 +297,12 @@ async fn claim_prints_a_token_for_the_shared_tab_only() {
     assert!(out.contains("fixture-shared"), "{out}");
     assert!(!out.contains("fixture-private"), "{out}");
 
+    let mut console = command(state, &["console", "--tab", &shared.0]);
+    console.env("CLAST_BROWSER_TOKEN", &token);
+    let (status, out, err) = finished(console.spawn().unwrap()).await;
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty() && err.contains("Forbidden"), "{out}\n{err}");
+
     // The code may also come on stdin, kept out of the process list.
     let private = Tab("fixture-private".into());
     let code_two = person.browser().share_tab(&private).await.unwrap().code;

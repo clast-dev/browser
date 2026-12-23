@@ -1,0 +1,22 @@
+<!doctype html>
+<title>Console fixture</title>
+<input id="who" aria-label="Name">
+<button id="save">Save</button>
+<p id="done" hidden></p>
+<script>
+	console.debug('console debug');
+	console.log('console info \u001b[2J\u009b2J');
+	console.warn('console warning');
+	console.error('console error');
+	setTimeout(() => {
+		setTimeout(() => Promise.reject(new Error('console rejection')), 0);
+		throw new Error('console exception');
+	}, 0);
+	document.querySelector('#save').addEventListener('click', () => {
+		const name = document.querySelector('#who').value;
+		console.log('Saved ' + name);
+		const done = document.querySelector('#done');
+		done.textContent = 'Saved ' + name;
+		done.hidden = false;
+	});
+</script>

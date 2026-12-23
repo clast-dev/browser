@@ -135,6 +135,7 @@
 mod terminal;
 mod join;
 mod watch;
+mod workflow;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -148,15 +149,15 @@ use clast_browser_sdk::{
     settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
-    MessageFilter, NetworkFilter, describe_inspected, describe_messages, describe_network,
-    describe_request,
+    Level, MISSED_EVENTS, MessageFilter, NetworkFilter, describe_inspected, describe_messages,
+    describe_network, describe_request,
 };
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -219,9 +220,14 @@ async fn verbs() -> ExitCode {
         }
         _ => None,
     };
-    // The screenshot destination is a path and may be any bytes; every other
-    // argument must be text, or the command is malformed.
-    let file = (raw.len() >= 3 && raw[0] == "screenshot").then(|| PathBuf::from(&raw[2]));
+    // These arguments are native paths and need not be UTF-8.
+    let file = match raw.as_slice() {
+        [verb, _, path, ..] if verb == "screenshot" => Some(PathBuf::from(path)),
+        [verb, flag, path, ..] if verb == "workflow" && flag == "--file" => {
+            Some(PathBuf::from(path))
+        }
+        _ => None,
+    };
     let args: Option<Vec<&str>> = raw
         .iter()
         .enumerate()
@@ -248,7 +254,7 @@ async fn verbs() -> ExitCode {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
         }
-        Err(Failure::Config(e) | Failure::Replay(e)) => {
+        Err(Failure::Config(e) | Failure::Replay(e) | Failure::Workflow(e)) => {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
         }
@@ -259,6 +265,7 @@ enum Failure {
     Usage,
     /// A replay's step failed; its receipt is already printed.
     Replay(String),
+    Workflow(String),
     Sdk(Error),
     /// A bad setting (`config_invalid: KEY: ...`) or settings file.
     Config(String),
@@ -292,6 +299,8 @@ fn valid(args: &[&str]) -> bool {
             | ["screenshot", _, _]
             | ["screenshot", _, _, "--ref", _]
             | ["request", _, _]
+            | ["workflow", "--file", _, "--tab", _]
+            | ["workflow", "-", "--tab", _]
             | ["tabs"]
             | ["close", _]
             | ["request-human", _, "--resolved"]
@@ -326,6 +335,7 @@ fn valid(args: &[&str]) -> bool {
         || matches!(args, ["request-human", _, reason] | ["request-human", _, reason, _] if human_reason(reason).is_some())
         || matches!(args, ["pointer", _, _, gesture, options @ ..] if point(gesture, options).is_some())
         || matches!(args, ["network", _, options @ ..] if network_filter(options).is_some())
+        || matches!(args, ["console", "--tab", t, options @ ..] if !t.starts_with('-') && console_options(options).is_some())
         || matches!(args, ["network-messages", _, _, options @ ..] if message_filter(options).is_some())
         || matches!(args, ["request", _, _, "--max-bytes", n] if n.parse::<u64>().is_ok())
         || matches!(args, ["scripts", _, options @ ..] if scripts_query(options).is_some())
@@ -589,10 +599,34 @@ fn workspace_options<'a>(args: &[&'a str]) -> Option<WorkspaceArgs<'a>> {
     Some(out)
 }
 
+fn console_options(options: &[&str]) -> Option<(Option<Level>, bool)> {
+    let (level, json) = match options {
+        [] => (None, false),
+        ["--json"] => (None, true),
+        ["--min-level", level] => (Some(*level), false),
+        ["--min-level", level, "--json"] | ["--json", "--min-level", level] => (Some(*level), true),
+        _ => return None,
+    };
+    let level = match level {
+        None => None,
+        Some("debug") => Some(Level::Debug),
+        Some("info") => Some(Level::Info),
+        Some("warning") => Some(Level::Warning),
+        Some("error") => Some(Level::Error),
+        Some(_) => return None,
+    };
+    Some((level, json))
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
     }
+    let workflow = if args.first() == Some(&"workflow") {
+        Some(workflow::Input::read(file).await?)
+    } else {
+        None
+    };
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
@@ -785,10 +819,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     let tab = |t: &str| Tab(t.to_owned());
     // One SDK call per command; its notice is printed whether it succeeded.
-    let result: Result<(), Error> = async {
+    let result: Result<(), Failure> = async {
         match args {
             ["open"] | ["open", _] => println!("{}", c.open_tab(args.get(1).copied()).await?.0),
             ["navigate", t, url] => c.navigate(&tab(t), url).await?,
+            ["workflow", .., "--tab", t] => {
+                workflow
+                    .expect("read before connecting")
+                    .run(&mut c, &tab(t))
+                    .await?;
+            }
             ["snapshot", t, options @ ..] => {
                 let scope = scope(options).expect("checked by valid()");
                 let snap = c.snapshot_scoped(&tab(t), scope).await?;
@@ -844,6 +884,17 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     println!("observation: {}", e.observation);
                     println!("scale: {}", e.scale);
                     println!("content: {} {} {} {}", b.x, b.y, b.width, b.height);
+                }
+            }
+            ["console", "--tab", t, options @ ..] => {
+                let (min_level, json) = console_options(options).expect("checked by valid()");
+                let log = c.inspect().console(&tab(t), min_level).await?;
+                if json {
+                    terminal::print_json(
+                        &serde_json::to_string(&log).expect("console log serializes"),
+                    );
+                } else {
+                    print_console(&log);
                 }
             }
             ["network", t, options @ ..] => {
@@ -929,7 +980,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         eprintln!("clast-browser: close reason {reason}");
     }
     // The action ran and opened a dialog: a result, not a failure.
-    if let Err(Error::DialogOpened(dialog)) = &result {
+    if let Err(Failure::Sdk(Error::DialogOpened(dialog))) = &result {
         let kind = format!("{:?}", dialog.kind).to_lowercase();
         println!("dialog_open: {kind}\n{}", dialog.message.marked());
         if let Some(prompt) = &dialog.default_prompt {
@@ -939,6 +990,29 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     }
     result?;
     Ok(())
+}
+
+fn print_console(log: &clast_browser_sdk::ConsoleLog) {
+    if log.messages.is_empty() {
+        println!("no console messages");
+    }
+    for message in &log.messages {
+        let level = match message.level {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warning => "warning",
+            Level::Error => "error",
+        };
+        if let Some(url) = &message.url {
+            println!("{level} from {url}");
+        } else {
+            println!("{level}");
+        }
+        println!("{}", message.text.marked());
+    }
+    if log.missed_events {
+        println!("{MISSED_EVENTS}");
+    }
 }
 
 /// `run`, with the owner token: replays a saved workflow in a workspace.
