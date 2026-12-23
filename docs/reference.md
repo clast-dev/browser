@@ -987,7 +987,7 @@ again. A recording, trace, live view or other call on the tab can keep the
 page loaded and stuck. The error says so: end that and run a script again, or
 close the tab. A page that shares the process, such as a popup or its
 opener, can hang or crash: navigate that tab to load a page again, or close it.
-If the script opens a [dialog](#page-dialogs), the reply is `dialog_open`
+If the script opens a [dialog](#dialogs), the reply is `dialog_open`
 without the script's value.
 
 The page's Content Security Policy and Trusted Types enforcement stay in
