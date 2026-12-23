@@ -15,6 +15,7 @@ use objc2_foundation::NSPoint;
 use tokio::sync::oneshot;
 
 use super::page_slot::chrome_view;
+use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, sessions::agent_chip, theme};
 use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
@@ -502,7 +503,13 @@ impl Shell {
             MouseButton::Right,
             cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                shell.show_tab_menu(target.clone(), press.position, window, cx);
+                let (tab, at) = (target.clone(), press.position);
+                if shell.share_conn().is_some() {
+                    // The menu waits for whether an agent holds the tab (#565).
+                    shell.send_share(ShareCommand::Menu { tab, at }, cx);
+                } else {
+                    shell.show_tab_menu(tab, at, false, window, cx);
+                }
             }),
         )
     }
@@ -531,18 +538,41 @@ impl Shell {
         .detach();
     }
 
-    fn show_tab_menu(
+    /// Take control or Hand back, then Copy for Agent, or Stop Sharing while
+    /// an agent holds the tab (`shared`).
+    pub(super) fn show_tab_menu(
         &self,
         tab: Tab,
         at: Point<Pixels>,
+        shared: bool,
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
         let row = self.frame.tabs().iter().find(|row| row.tab == tab);
         let (label, action) = control_action(row.is_some_and(|row| row.held_by_you));
-        let items = vec![(label.to_owned(), row.is_some() && self.can_act())];
-        self.show_menu(items, at, window, cx, move |shell, _, cx| {
-            shell.send(action(tab), cx);
+        let enabled = row.is_some() && self.can_act();
+        let conn = self.share_conn();
+        let share = if shared {
+            "Stop Sharing"
+        } else {
+            "Copy for Agent"
+        };
+        let items = vec![
+            (label.to_owned(), enabled),
+            (share.to_owned(), enabled && conn.is_some()),
+        ];
+        self.show_menu(items, at, window, cx, move |shell, index, cx| {
+            // The tab may have closed, or the window reconnected to a
+            // workspace that reuses its id, while the menu was open.
+            if !shell.frame.tabs().iter().any(|row| row.tab == tab) {
+                return;
+            }
+            match index {
+                0 => drop(shell.send(action(tab), cx)),
+                _ if shell.share_conn() != conn => {}
+                _ if shared => shell.send_share(ShareCommand::Stop(tab), cx),
+                _ => shell.send_share(ShareCommand::Copy(tab), cx),
+            }
         });
     }
 

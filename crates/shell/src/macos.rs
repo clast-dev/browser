@@ -25,6 +25,7 @@ mod save_offer;
 mod search_link;
 mod sessions;
 mod settings;
+mod share;
 mod show;
 mod sidebar;
 mod sidebar_hint;
@@ -239,6 +240,10 @@ enum Update {
     PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
     /// The description a personal Chromium tab's page links to.
     SearchLink(Tab, clast_browser_view::personal::SearchLink),
+    /// The connection's Copy for Agent worker (#565).
+    ShareReady(share::Sharing),
+    /// A Copy for Agent reply, from the worker of connection `.0`.
+    Share(u64, share::ShareReply),
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -419,6 +424,12 @@ async fn drive(
         let mut usage_stale = false;
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
+        // Copy for Agent's worker, which ends with this connection too.
+        let (socket, share_token) = session.host_access();
+        let (sharing, _share_worker) = share::start(socket, share_token, updates.clone());
+        if updates.send(Update::ShareReady(sharing)).await.is_err() {
+            return Ok(None);
+        }
         // The requests the profile host holds for the person, shown now and
         // again whenever they change.
         let mut signins = site_signin::requests();
@@ -593,6 +604,10 @@ async fn drive(
                         // The agents' pointer is not the person's: it goes
                         // when they take the tab. The host does not hear of it.
                         if let Event::TakenOver { tab } = event {
+                            host.clear_agent_cursor(&Tab(tab.clone()));
+                        }
+                        // Nor once the agent's grant ended, as on Stop Sharing.
+                        if let Event::TabAgent { tab, agent: None } = event {
                             host.clear_agent_cursor(&Tab(tab.clone()));
                         }
                         if matches!(event, Event::Lagged { .. }) {
@@ -821,6 +836,10 @@ pub struct Shell {
     restarting: bool,
     error: Option<String>,
     notice: Option<String>,
+    /// Copy for Agent's worker on the current connection (#565).
+    sharing: Option<share::Sharing>,
+    /// The tab whose code the share notice tells the person to paste.
+    share_notice_tab: Option<Tab>,
     menus_show_inspectable: bool,
     retry_workspace: Option<oneshot::Sender<()>>,
     /// Where the sidebar setting is saved; `None` keeps it for this launch.
@@ -1044,6 +1063,8 @@ impl Shell {
             restarting: false,
             error: None,
             notice: None,
+            sharing: None,
+            share_notice_tab: None,
             menus_show_inspectable: false,
             retry_workspace: None,
             sidebar_collapsed: preferences.as_deref().is_some_and(sidebar_collapsed),
@@ -1335,6 +1356,9 @@ impl Shell {
     /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.stop();
+        // A restart or a lost connection ends every share and its code.
+        self.sharing = None;
+        self.drop_share_notice(None);
         if error.is_some() {
             self.restarting = false;
             if let Some(ui) = &mut self.settings {
@@ -1883,6 +1907,11 @@ impl Shell {
                 self.set_history(entries, cx);
                 return;
             }
+            Update::ShareReady(sharing) => {
+                self.sharing = Some(sharing);
+                return;
+            }
+            Update::Share(conn, reply) => return self.share_reply(conn, reply, window, cx),
             Update::Settings(running) => {
                 self.show_running_settings(running, window, cx);
                 return;
@@ -1998,6 +2027,12 @@ impl Shell {
         }
         self.drop_save_offer_of_closed_tab();
         self.drop_fill_offers_of_closed_tabs(&before);
+        // Closing a tab revokes its code: the paste notice goes with it.
+        if let Some(tab) = self.share_notice_tab.clone()
+            && !self.frame.tabs().iter().any(|row| row.tab == tab)
+        {
+            self.drop_share_notice(Some(&tab));
+        }
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }

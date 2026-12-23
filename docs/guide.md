@@ -126,6 +126,17 @@ console and **Evidence done** in the tab.
   The local OS account can access the service's owner token, so the join
   prompt governs sharing with agents and isn't an OS security boundary.
   [Joining by approval](reference.md#joining-by-approval)
+- **One tab** hands a single tab to an agent that never joined your window.
+  Right-click a WebKit tab in the Mac app's sidebar and choose **Copy for
+  Agent**, then paste into the agent. Your own Chromium tabs don't offer it
+  yet. The text holds `/clast-browser claim <code>` and a
+  sentence for agents without that command. The code works once, expires
+  after 10 minutes, and copying again replaces an unused one. The agent
+  sees and controls that tab and the tabs it opens from then on, never your
+  other tabs. The tab keeps your sign-ins, so the agent could open another
+  site there and act as you. Once the agent has claimed the code, the same
+  menu shows **Stop Sharing**, which cuts it off at once; closing the tab or quitting the app ends it too.
+  [An agent in a shared tab](reference.md#an-agent-in-a-shared-tab)
 - **Its own space** gives a project separate WebKit tabs and site storage on
   macOS 14 or later. Pick it in the join prompt when you want a project to
   keep its own tabs and logins across sessions.

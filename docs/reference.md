@@ -2660,7 +2660,10 @@ The grant reaches the shared tab and tabs opened from it after you copy it,
 including further descendants of those tabs. The tab keeps the person's
 sign-ins. An agent can visit another site in the tab and act there as the
 person if they are signed in.
-The host and owner see the shared tab in the grant listing. The journal
+The host and owner see the shared tab in the grant listing, and the host
+gets `tab_agent` with the grant when the code is claimed and without it when
+sharing stops. The Mac app's tab menu reads the listing to offer **Copy for
+Agent** or **Stop Sharing**. The journal
 attributes actions to the grant ID and role.
 
 `stop_sharing { tab }` cancels any unused code and ends the tab's grant.
