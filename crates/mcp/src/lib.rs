@@ -1247,13 +1247,27 @@ impl Session {
                 if e.code().is_none() {
                     self.client = None;
                     // Stop Sharing ends a tab grant by closing its connection
-                    // (#600): reconnect now so this call already says so.
-                    let shared = self.token.lock().await.as_ref().is_some_and(|t| t.shared);
-                    if shared
-                        && let Err(ended) = self.client().await
-                        && ended.code() == Some(ErrorCode::Unauthorized)
-                    {
-                        e = ended;
+                    // (#600): ask the running service at once so this call
+                    // already says so. Never starts a service: a new one
+                    // would not know the grant either way.
+                    let grant = self
+                        .token
+                        .lock()
+                        .await
+                        .as_ref()
+                        .filter(|t| t.shared)
+                        .map(|t| t.value.clone());
+                    if let Some(grant) = grant {
+                        let context = clast_browser_sdk::agent_context("clast-browser-mcp");
+                        match Client::connect_reporting(&self.endpoint.socket, &grant, context)
+                            .await
+                        {
+                            Ok(client) => self.client = Some(client),
+                            Err(ended) if ended.code() == Some(ErrorCode::Unauthorized) => {
+                                e = sharing_stopped();
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 let mut detail = describe(&e);
@@ -1293,16 +1307,15 @@ impl Session {
                 Ok(client) => self.client = Some(client),
                 // A token this process got itself (a grant the person since
                 // revoked) is forgotten, so the next call asks again.
-                Err(e)
-                    if self.endpoint.token.is_none()
-                        && e.code() == Some(ErrorCode::Unauthorized) =>
-                {
+                // A tab grant replaces a configured token too, so it is
+                // checked first.
+                Err(e) if e.code() == Some(ErrorCode::Unauthorized) => {
                     let mut slot = self.token.lock().await;
                     if slot.as_ref().is_some_and(|t| t.shared) {
-                        return Err(Error::Service(ErrorBody {
-                            code: ErrorCode::Unauthorized,
-                            message: "the person stopped sharing this tab or closed it; ask them to copy it for you again".into(),
-                        }));
+                        return Err(sharing_stopped());
+                    }
+                    if self.endpoint.token.is_some() {
+                        return Err(e);
                     }
                     slot.take();
                     self.minted.store(false, Ordering::Relaxed);
@@ -2117,6 +2130,16 @@ fn dialog_text(dialog: &Dialog) -> String {
         text.push_str(&format!("\ndefault prompt text:\n{}", prompt.marked()));
     }
     text
+}
+
+/// The person ended the tab grant from `claim_shared_tab` (#565, #600).
+fn sharing_stopped() -> Error {
+    Error::Service(ErrorBody {
+        code: ErrorCode::Unauthorized,
+        message:
+            "the person stopped sharing this tab or closed it; ask them to copy it for you again"
+                .into(),
+    })
 }
 
 /// `code: message`, with the service's typed code, or `connection` for a

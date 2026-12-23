@@ -675,6 +675,51 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
     );
 }
 
+/// #600: an MCP server started with a configured token also says why after
+/// Stop Sharing, since the tab grant replaced that token.
+#[tokio::test]
+async fn mcp_with_a_configured_token_says_stop_sharing_on_the_first_call() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shown")).await;
+    shown
+        .sender
+        .event("fixture-shared", HostEvent::Opened { opener: None })
+        .await
+        .unwrap();
+    assert!(matches!(shown.next_event().await, Event::TabOpened { .. }));
+    let owner = std::fs::read_to_string(fixture.state.path().join("owner-token")).unwrap();
+    let state = fixture.state.path().to_owned();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_remove("CLAST_BROWSER_SOCKET")
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CLAST_BROWSER_TOKEN", owner.trim())
+            .env("CLAST_BROWSER_STATE_DIR", &state);
+    })
+    .await;
+
+    let shared = Tab("fixture-shared".into());
+    let code = shown
+        .requests
+        .browser()
+        .share_tab(&shared)
+        .await
+        .unwrap()
+        .code;
+    mcp.ok("claim_shared_tab", json!({ "code": code })).await;
+    shown
+        .requests
+        .browser()
+        .stop_sharing(&shared)
+        .await
+        .unwrap();
+    let first = mcp.err("tabs", json!({})).await;
+    assert!(first.contains("stopped sharing"), "{first}");
+    let next = mcp.err("tabs", json!({})).await;
+    assert!(next.contains("stopped sharing"), "{next}");
+}
+
 #[tokio::test]
 async fn mcp_reports_when_a_host_is_connected_but_no_workspace_is_joinable() {
     let mut fixture = PairingFixture::start().await;
