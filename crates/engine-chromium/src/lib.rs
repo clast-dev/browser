@@ -5297,6 +5297,7 @@ impl Context for ChromiumContext {
             let listed = self.slot(tab, list).await?;
             clast_browser_engine::may_start()?;
             let (cdp, context, cookie) = (self.cdp.clone(), self.context.clone(), cookie.clone());
+            let check = clast_browser_engine::StartCheck::current();
             // Its own task: a caller that goes away leaves no context behind.
             let set = tokio::spawn(async move {
                 let parent = cookie.domain.as_deref().filter(|d| *d != cookie.host());
@@ -5305,6 +5306,8 @@ impl Context for ChromiumContext {
                 {
                     return Ok(false);
                 }
+                // The person can have taken the tab over meanwhile.
+                check.run()?;
                 let param = test_setup::cookie_param(&cookie);
                 site_data::set_cookie(&cdp, &context, param).await
             });
@@ -7934,6 +7937,27 @@ mod tests {
         let replacement = chromium.create_context().await.unwrap();
         replacement.adopt_unloaded(carried).await.unwrap();
         assert_eq!(replacement.viewport(&tab).await.unwrap(), [400.0, 500.0]);
+    }
+
+    /// #618: a takeover while a cookie's domain is looked at stops it.
+    #[tokio::test]
+    async fn a_test_cookie_is_not_set_once_the_tab_is_taken_over() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let cookie =
+            json!({ "origin": "http://a.b.test", "domain": "b.test", "name": "n", "value": "1" });
+        let item: SetupItem = serde_json::from_value(json!({ "cookie": cookie })).unwrap();
+        let checks = AtomicU64::new(0);
+        let taken = move || match checks.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(()),
+            _ => Err(EngineError::Engine("taken over".into())),
+        };
+        let change = context.change_setup(&tab, SetupChange::Add(item));
+        let refused = clast_browser_engine::checking_start(taken, change).await;
+        assert!(refused.unwrap_err().to_string().contains("taken over"));
+        let params = json!({ "browserContextId": context.context });
+        let held = context.cdp.call(None, "Storage.getCookies", params).await;
+        assert_eq!(held.unwrap()["cookies"], json!([]));
     }
 
     /// #618: the browser, not only the item, keeps a secure cookie from http.

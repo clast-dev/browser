@@ -266,9 +266,11 @@ fn canonical_host(host: &str) -> Option<String> {
     {
         return None;
     }
-    // A last label that starts as a number makes it an IPv4 address.
+    // Browsers read a host whose last label is a number as an IPv4 address.
     let last = host.rsplit('.').next()?;
-    match last.starts_with(|c: char| c.is_ascii_digit()) {
+    let hex = |digits: &str| digits.bytes().all(|b| b.is_ascii_hexdigit());
+    let number = last.bytes().all(|b| b.is_ascii_digit());
+    match number || last.strip_prefix("0x").is_some_and(hex) {
         true => host.parse::<Ipv4Addr>().ok().map(|a| a.to_string()),
         false => Some(host.to_owned()),
     }
@@ -321,6 +323,9 @@ mod tests {
             ("http://127.0.0.1:+1", None),
             ("http://127.0.0.1:65536", None),
             ("http://127.1", None),
+            ("http://a.0x7f", None),
+            ("http://3d-renderer:8080", Some("http://3d-renderer:8080")),
+            ("http://service.3test", Some("http://service.3test")),
             ("http://0x7f.0.0.1", None),
             ("http://a..test", None),
             ("http://a:1:2", None),

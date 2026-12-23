@@ -248,13 +248,14 @@ struct Values {
     workflow_values: HashSet<String>,
     workflow_bytes: usize,
     workflow_redactor: Option<Arc<secrets::Redactor>>,
-    /// What test setup gave the session's pages, which may show it.
-    setup_values: HashSet<String>,
+    /// What test setup gave the session's pages, which may show it, with how
+    /// many items hold each: one that is refused takes back only its own.
+    setup_values: HashMap<String, usize>,
     setup_bytes: usize,
     setup_redactor: Option<Arc<secrets::Redactor>>,
-    /// Some were not kept: as [`Values::overflowed`], for as long as the
-    /// session lives.
-    setup_lost: bool,
+    /// How many items had one that was not kept: as [`Values::overflowed`],
+    /// for as long as the session lives.
+    setup_lost: usize,
     /// An input or secret was not kept, so fields that could show it are dropped.
     overflowed: bool,
 }
@@ -298,32 +299,37 @@ impl Values {
             SetupItem::LocalStorage(s) | SetupItem::SessionStorage(s) => s.items.values().collect(),
             SetupItem::Script(_) => return kept,
         };
-        for value in values {
-            if self.setup_lost || value.is_empty() || self.setup_values.contains(value) {
-                continue;
-            }
-            if self.setup_values.len() == MAX_SECRETS
-                || self.setup_bytes + value.len() > MAX_SECRET_BYTES
+        for value in values.into_iter().filter(|v| !v.is_empty()) {
+            if let Some(items) = self.setup_values.get_mut(value) {
+                *items += 1;
+            } else if self.setup_values.len() < MAX_SECRETS
+                && self.setup_bytes + value.len() <= MAX_SECRET_BYTES
             {
-                (self.setup_lost, kept.lost) = (true, true);
+                self.setup_bytes += value.len();
+                self.setup_values.insert(value.clone(), 1);
+            } else {
+                self.setup_lost += 1;
+                kept.lost = true;
                 break;
             }
-            self.setup_bytes += value.len();
-            self.setup_values.insert(value.clone());
             kept.values.push(value.clone());
         }
-        self.setup_redactor = secrets::Redactor::setup(self.setup_values.iter());
+        self.setup_redactor = secrets::Redactor::setup(self.setup_values.keys());
         kept
     }
 
     fn forget_setup(&mut self, kept: Kept) {
         for value in kept.values {
-            if self.setup_values.remove(&value) {
-                self.setup_bytes -= value.len();
+            if let Some(items) = self.setup_values.get_mut(&value) {
+                *items -= 1;
+                if *items == 0 {
+                    self.setup_values.remove(&value);
+                    self.setup_bytes -= value.len();
+                }
             }
         }
-        self.setup_lost &= !kept.lost;
-        self.setup_redactor = secrets::Redactor::setup(self.setup_values.iter());
+        self.setup_lost -= usize::from(kept.lost);
+        self.setup_redactor = secrets::Redactor::setup(self.setup_values.keys());
     }
 
     fn variable(&mut self, text: &str) -> String {
@@ -341,7 +347,7 @@ impl Values {
     }
 
     fn lost(&self) -> bool {
-        self.overflowed || self.setup_lost
+        self.overflowed || self.setup_lost > 0
     }
 
     fn locator_contains_value(&self, text: &str) -> bool {
@@ -504,7 +510,7 @@ impl Session {
     /// setup, or not at all when some are not known any more.
     pub(crate) fn for_history<'a>(&self, event: &'a Event) -> Option<Cow<'a, Event>> {
         let values = lock(&self.values);
-        if values.setup_lost {
+        if values.setup_lost > 0 {
             return None;
         }
         let Some(redactor) = &values.setup_redactor else {
@@ -1681,10 +1687,15 @@ mod tests {
         assert_eq!(kept("anything"), None, "some values are not known");
         session.forget_setup(refused);
         assert_eq!(kept("anything"), Some(true));
+        // Another item with the same value keeps it hidden.
+        let refused = session.remember_setup(&storage(vec!["second-value".into()]));
+        session.remember_setup(&storage(vec!["second-value".into()]));
+        session.forget_setup(refused);
+        assert_eq!(kept("second-value"), Some(false));
         assert_eq!(kept("first-value"), Some(false));
         let values = lock(&session.values);
         assert!(!values.lost());
-        assert_eq!(values.setup_bytes, "first-value".len());
+        assert_eq!(values.setup_bytes, "first-valuesecond-value".len());
     }
 
     #[test]
