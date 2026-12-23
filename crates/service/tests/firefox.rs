@@ -804,6 +804,48 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener() {
     }
 }
 
+/// #534: a page opens no tab without a click or key press, and one input
+/// opens one, as in Chromium and WebKit.
+#[tokio::test]
+async fn a_page_opens_one_tab_per_input_and_none_on_load() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let opener = ws
+        .open_tab(Some(&format!("{base}/popup-on-load.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&opener).await.unwrap();
+    let button = ref_of(&page.content.text, "Open two");
+    ws.click(&opener, &button).await.unwrap();
+    wait_for_tab(&mut ws, "popup-target.html?one").await;
+    // The second open and the one on load would have come by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_click = page_names(&mut ws).await;
+    assert_eq!(after_click, ["popup-on-load.html", "popup-target.html?one"]);
+
+    ws.press(&opener, Some(&button), "Enter").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ws.list_tabs().await.unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "the key press's tab opens");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_press = page_names(&mut ws).await;
+    let expected = [
+        "popup-on-load.html",
+        "popup-target.html?one",
+        "popup-target.html?one",
+    ];
+    assert_eq!(after_press, expected);
+}
+
+/// The last path segment of each listed tab's URL, in list order.
+async fn page_names(ws: &mut Client) -> Vec<String> {
+    let tabs = ws.list_tabs().await.unwrap();
+    let name = |t: &clast_browser_sdk::TabSummary| t.url.rsplit('/').next().unwrap().to_owned();
+    tabs.iter().map(name).collect()
+}
+
 /// #534: a popup that opens a tab and closes itself in the same click is
 /// still named as that tab's opener.
 #[tokio::test]

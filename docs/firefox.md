@@ -94,7 +94,12 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
   looks for new and vanished tabs every 500 ms and after each click or key
   press, announces a popup with the `opened` host event (id `p<n>`) and so the
   service emits `tab_opened`. A context counts as a popup only when Firefox reports
-  an `originalOpener` for it, so one opened with `noopener` may not be listed.
+  an `originalOpener` for it, which it does for `noopener` links too.
+- A page opens a popup only from a click or key press, and one per input:
+  the profile turns Firefox's popup blocker back on, which its remote agent
+  turns off. An agent's click gives the page the user activation a person's
+  click does. The popup opens behind its opener, which keeps the focus.
+  Firefox refuses the others without telling the service.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start

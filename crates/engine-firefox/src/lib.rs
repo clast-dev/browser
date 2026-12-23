@@ -369,6 +369,11 @@ fn sweep_profiles(dir: &Path) {
 /// By default Firefox gives a person's press and scroll to the page's own
 /// process, where they end at the frame of another site they are over. Sent
 /// from the parent process they reach what is in the frame.
+///
+/// The remote agent turns the popup blocker off; a user value masks that, so
+/// a page opens a tab only from a click or key press, one per input
+/// (`dom.block_multiple_popups`, on by default). That tab opens behind its
+/// opener, which keeps the focus, so the agent's next key press reaches it.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -379,6 +384,8 @@ user_pref("network.http.network-changed.timeout", 600);
 user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
+user_pref("dom.disable_open_during_load", true);
+user_pref("browser.tabs.loadDivertedInBackground", true);
 "#;
 
 const EVENTS: &[&str] = &[
@@ -832,11 +839,23 @@ impl FirefoxContext {
 
     /// Evaluates `expression` in the tab's sandbox; its string result.
     async fn evaluate(&self, context: &str, expression: String) -> Result<String> {
+        self.evaluate_as(context, expression, false).await
+    }
+
+    /// [`Self::evaluate`]; with `activated`, the page first gets the user
+    /// activation a person's click gives it, which lets it open one tab.
+    async fn evaluate_as(
+        &self,
+        context: &str,
+        expression: String,
+        activated: bool,
+    ) -> Result<String> {
         let params = json!({
             "expression": expression,
             "target": { "context": context, "sandbox": SANDBOX },
             "awaitPromise": false,
             "resultOwnership": "none",
+            "userActivation": activated,
         });
         let result = self.call("script.evaluate", params, CALL).await?;
         match result["type"].as_str() {
@@ -861,8 +880,9 @@ impl FirefoxContext {
         argument: Value,
     ) -> Result<T> {
         let function = dom_function();
+        let call = format!("({function})({operation:?}, {argument})");
         let json = self
-            .evaluate(context, format!("({function})({operation:?}, {argument})"))
+            .evaluate_as(context, call, operation == "click")
             .await?;
         from_page_json(&json).map_err(|e| engine(format!("invalid page script result: {e}")))
     }
