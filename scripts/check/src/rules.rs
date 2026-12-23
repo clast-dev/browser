@@ -289,7 +289,7 @@ pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
     if plan.mac && host.os != "macos" {
         checks.push(check(
             "macos",
-            Some("a Mac; CI runs it"),
+            Some("a Mac, or with the macOS tests workflow"),
             &[CLIPPY, CLIPPY_TESTS, TEST],
         ));
     }
@@ -563,13 +563,16 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
-        // CI's `macos` job runs it, and does not stand in for `window`.
+        // The workflow stands in for `macos`, never for `window`.
         let place = |plan: &Plan| {
             checks(plan, host(LINUX.0, LINUX.1))
                 .into_iter()
                 .find_map(|c| c.elsewhere)
         };
-        assert_eq!(place(&plan), Some("a Mac; CI runs it"));
+        assert_eq!(
+            place(&plan),
+            Some("a Mac, or with the macOS tests workflow")
+        );
         assert_eq!(place(&plan_for(&["fixtures/drag.html"])), Some("a Mac"));
     }
 

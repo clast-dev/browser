@@ -2905,8 +2905,7 @@ service with real Chromium against the pages in `fixtures/`, served from the
 test. `crates/engine/tests/dependency_direction.rs` keeps the crate graph to
 `sdk → protocol ← engine ← engine-chromium`, with the service depending on
 both `engine` and `protocol`. The engine uses the protocol's `Capability`
-type. CI runs lint and these tests on Linux, Windows and macOS for every pull
-request.
+type. CI runs format, lint and these tests on Linux for every pull request.
 
 ## Licences and advisories
 

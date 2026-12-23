@@ -1,0 +1,64 @@
+name: macOS tests
+
+# What `scripts/check` lists as `macos`, for a change made without a Mac:
+#   gh workflow run macos-tests.yml --ref <branch>
+# It runs on demand and not on every pull request, because GitHub often has no
+# hosted Mac free and cancels the job after 15 minutes. That run tested
+# nothing: rerun it. Window programs have their own workflow
+# (window-tests.yml).
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/macos-tests.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macos
+    # The image window-tests.yml uses, for the same reason.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      # The daily window run on `main` saves this cache. Saving another here
+      # would push the CI jobs' caches over the repository's limit.
+      - name: Restore Cargo registry, build outputs and Chromium
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            .browser-cache
+          key: window-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
+
+      - name: Lint
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --locked --test '*' -- -D warnings
+
+      # A test that needs Chromium fails while the service still downloads it.
+      - name: Pinned Chromium
+        timeout-minutes: 20
+        run: cargo run -q --locked --bin clast-browser -- serve --install
+
+      - name: Build and test
+        run: cargo test --locked --no-fail-fast
