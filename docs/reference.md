@@ -1821,6 +1821,10 @@ requests. Events come in order, from the subscribe on:
   leaves `opener` out for now. In Chromium and WebKit a page opens a tab only
   from a click or key press, one per input; others are closed unlisted
   (Chromium) or never open (WebKit).
+- `popup_refused`: the page in this tab tried to open a tab that was refused
+  (no click or key press allowed it, the input already opened one, or there
+  was no room) and closed. Only Chromium sends it; Firefox and WebKit do not
+  yet.
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either

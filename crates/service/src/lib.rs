@@ -7848,6 +7848,7 @@ impl EventView<'_> {
                 | Event::HandedBack { tab, .. }
                 | Event::DialogOpened { tab, .. }
                 | Event::DialogClosed { tab }
+                | Event::PopupRefused { tab }
                 | Event::Notice {
                     notice: Notice::Reloaded { tab, .. },
                 } => tab,
@@ -9314,6 +9315,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             dialog: wire_dialog(dialog, nonce),
         },
         K::DialogClosed => Event::DialogClosed { tab },
+        K::PopupRefused => Event::PopupRefused { tab },
         K::Missed => Event::Lagged { missed: None },
     }
 }

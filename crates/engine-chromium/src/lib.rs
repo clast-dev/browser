@@ -3461,6 +3461,9 @@ struct Opens {
     /// Kept until the scan's decision holds or the browser stops listing
     /// it, since the browser may list it with no opener by then.
     created: Vec<Created>,
+    /// Each refused popup not yet reported, by target: the tab that made
+    /// it. Kept until the popup is known to be gone.
+    refused: HashMap<String, TabId>,
     /// Tabs seen live, by target: their id and session.
     known: HashMap<String, (TabId, String, Instant)>,
     /// The context whose pages [`Opens::paused`] and [`Opens::unwanted`]
@@ -3508,6 +3511,9 @@ impl Opens {
                 }
                 true
             }
+            // A refused popup is gone: a scan reports it.
+            ("Target.targetDestroyed", None) => (e.params["targetId"].as_str())
+                .is_some_and(|target| self.refused.contains_key(target)),
             ("Page.windowOpen", Some(session)) => {
                 let allowed = e.params["userGesture"] == true;
                 (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
@@ -3613,6 +3619,35 @@ impl Opens {
         let decided = self.pair(self.created[i].0, &self.created[i].2.clone());
         self.created[i].4 = Some(decided.clone());
         decided
+    }
+
+    /// Notes that popup `target` is refused, for the tab that made it: the
+    /// opener heard with it, or for one not heard (after a lag) the one the
+    /// `Target.getTargets` `reply` names. An opener never seen live gets no
+    /// report. The first one found holds: later the browser may name the
+    /// opener's opener.
+    fn refuse(&mut self, target: &str, reply: &Value) {
+        let opener = match (self.created.iter()).find(|(_, t, ..)| t == target) {
+            Some((_, _, opener, _, _)) => Some(opener.as_str()),
+            None => (reply["targetInfos"].as_array().into_iter().flatten())
+                .find(|info| info["targetId"] == target)
+                .and_then(|info| info["openerId"].as_str()),
+        };
+        if let Some((id, ..)) = opener.and_then(|opener| self.known.get(opener)) {
+            (self.refused.entry(target.to_owned())).or_insert_with(|| id.clone());
+        }
+    }
+
+    /// The tabs to report to for the refused popups a `Target.getTargets`
+    /// `reply` no longer lists, each once.
+    fn refused_gone(&mut self, reply: &Value) -> Vec<TabId> {
+        let listed: HashSet<&str> = (reply["targetInfos"].as_array().into_iter().flatten())
+            .filter_map(|info| info["targetId"].as_str())
+            .collect();
+        (self.refused)
+            .extract_if(|target, _| !listed.contains(target.as_str()))
+            .map(|(_, opener)| opener)
+            .collect()
     }
 
     /// The opener `opener` of a popup heard as event `n`, if the open
@@ -3753,7 +3788,8 @@ impl ChromiumContext {
     /// window on the opener's session (`Page.windowOpen`) right before the
     /// popup exists, saying whether a click or key allowed it. Blink takes
     /// that allowance with the first popup, so one input opens at most one.
-    /// Every other popup is closed.
+    /// Every other popup is closed and reported on its opener
+    /// ([`TabEventKind::PopupRefused`]).
     async fn adopt_popups(&self) -> Result<()> {
         let mut discovery = self.discover_pages().await?;
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
@@ -3819,6 +3855,10 @@ impl ChromiumContext {
         self.let_go(opens).await;
         let seen = &mut discovery.seen;
         let mut popups = opens.undecided(&reply, &self.context, seen)?;
+        // A close that timed out, or a failed open's own, may have run.
+        for opener in opens.refused_gone(&reply) {
+            self.report_refused(&opener).await;
+        }
         let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
             .as_mut()
             .map(std::mem::take)
@@ -3836,6 +3876,7 @@ impl ChromiumContext {
         popups.sort_by_key(|target| opens.order(target));
         for target in popups {
             if self.tab_of_target(&target).await.is_some() {
+                opens.refused.remove(&target);
                 opens.settle(&target);
                 seen.insert(target);
                 continue;
@@ -3875,6 +3916,7 @@ impl ChromiumContext {
             // A page held before its first script is let go first, or its
             // opener may wait for it.
             if !registered {
+                opens.refuse(&target, &reply);
                 opens.unwanted.extend(paused);
                 self.let_go(opens).await;
             }
@@ -3884,6 +3926,12 @@ impl ChromiumContext {
                     .await
                     .is_ok();
             if closed {
+                // A retry that registered it took the refusal back.
+                if let Some(opener) = opens.refused.remove(&target)
+                    && !registered
+                {
+                    self.report_refused(&opener).await;
+                }
                 opens.settle(&target);
                 seen.insert(target);
             } else {
@@ -3893,6 +3941,14 @@ impl ChromiumContext {
         opens.forget_old();
         self.let_go(opens).await;
         Ok(again)
+    }
+
+    async fn report_refused(&self, opener: &TabId) {
+        // Under the lock: nothing follows the opener's `Closed`.
+        let registry = self.tabs.lock().await;
+        if registry.contains_key(&opener.0) {
+            self.emit(opener, TabEventKind::PopupRefused);
+        }
     }
 
     /// Resumes the pages the browser holds before their first script that
@@ -7969,6 +8025,84 @@ mod tests {
         opens.created[0].3 -= POPUP_HEARD_FOR * 2;
         opens.undecided(&reply, "c", &mut seen).unwrap();
         assert!(!opens.heard("brief"));
+    }
+
+    /// #534: a refused popup is reported once, also when only a later scan
+    /// shows that its close ran.
+    #[test]
+    fn a_refused_popup_is_reported_once_it_is_gone() {
+        let mut opens = Opens::default();
+        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "popup", "openerId": "page-a" } }),
+        });
+        let listed = json!({ "targetInfos": [{ "targetId": "popup" }] });
+        let gone = json!({ "targetInfos": [] });
+        opens.refuse("popup", &listed);
+        assert!(opens.refused_gone(&listed).is_empty(), "still open");
+        // Its end wakes a scan, should the close's own have failed.
+        let destroyed = |target: &str| cdp::Event {
+            session: None,
+            method: "Target.targetDestroyed".into(),
+            params: json!({ "targetId": target }),
+        };
+        assert!(!opens.hear(&destroyed("other")));
+        assert!(opens.hear(&destroyed("popup")));
+        assert_eq!(opens.refused_gone(&gone), [TabId("t1".into())]);
+        assert!(opens.refused_gone(&gone).is_empty(), "reported once");
+    }
+
+    /// #534: a popup not heard, as after a lag, is reported to the opener
+    /// the browser lists for it; a heard one only to the opener heard.
+    #[test]
+    fn a_refused_popup_is_reported_to_a_certain_opener_only() {
+        let mut opens = Opens::default();
+        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.hear(&cdp::Event {
+            session: None,
+            method: "Target.targetCreated".into(),
+            params: json!({ "targetInfo": { "targetId": "heard", "openerId": "never-live" } }),
+        });
+        let reply = json!({ "targetInfos": [
+            { "targetId": "missed", "openerId": "page-a" },
+            { "targetId": "stranger", "openerId": "never-live" },
+            { "targetId": "heard", "openerId": "page-a" },
+        ] });
+        for target in ["missed", "stranger", "heard"] {
+            opens.refuse(target, &reply);
+        }
+        // A retry after its opener closed lists another; the first holds.
+        opens.live("page-b", TabId("t2".into()), "b".into());
+        let later = json!({ "targetInfos": [{ "targetId": "missed", "openerId": "page-b" }] });
+        opens.refuse("missed", &later);
+        let gone = json!({ "targetInfos": [] });
+        assert_eq!(opens.refused_gone(&gone), [TabId("t1".into())]);
+    }
+
+    /// #534: a refusal reaches an opener that was unloaded to make room,
+    /// and none that closed.
+    #[tokio::test]
+    async fn an_unloaded_opener_hears_of_its_refusal() {
+        let (_chromium, context) = capped_context(1).await;
+        let opener = context.open_tab(None).await.unwrap();
+        context.open_tab(None).await.unwrap();
+        assert!(matches!(
+            context.tabs.lock().await[&opener.0],
+            Slot::Unloaded(_)
+        ));
+        let mut events = context.events().unwrap();
+        context.report_refused(&opener).await;
+        let event = events.try_recv().unwrap();
+        assert_eq!(
+            (event.tab, event.kind),
+            (opener.clone(), TabEventKind::PopupRefused)
+        );
+        context.close_tab(&opener).await.unwrap();
+        while events.try_recv().is_ok() {}
+        context.report_refused(&opener).await;
+        assert!(events.try_recv().is_err());
     }
 
     /// #546: a popup of the context that the browser holds before its first

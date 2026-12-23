@@ -410,6 +410,9 @@ pub enum TabEventKind {
     DialogOpened(Dialog),
     /// The tab's dialog ended: answered by anyone, or closed by the browser.
     DialogClosed,
+    /// The tab's page tried to open a tab that was refused (no click or key
+    /// press allowed it, the input already opened one, or no room) and closed.
+    PopupRefused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
