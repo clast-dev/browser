@@ -1486,7 +1486,9 @@ impl Context for FakeContext {
     }
 
     /// Only a driving context: one [`FAKE_JPEG`] frame. Logs
-    /// `frames_start t1`, and `frames_end t1` once the stream is dropped.
+    /// `frames_start t1`, and `frames_end t1` once the stream is dropped. On
+    /// a tab whose URL contains `slowstream` it starts only once the tab
+    /// navigates away, so tests can drop a start midway.
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {
         let (Some(log), true) = (self.log.clone(), self.shows) else {
             return Err(EngineError::Unsupported(Capability::Drive));
@@ -1503,6 +1505,9 @@ impl Context for FakeContext {
             frames.closed().await;
             log.lock().unwrap_or_else(|e| e.into_inner()).push(end);
         });
+        while self.with_page(tab, |p| p.history[p.index].0.contains("slowstream"))? {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         Ok(stream)
     }
 

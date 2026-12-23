@@ -118,6 +118,10 @@ const MAX_KEPT_BODY: u64 = 8 << 20;
 /// Default deadline for one CDP reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a screencast waits to start while a navigation swaps the page's
+/// renderer. A stalled machine takes seconds for that swap (#608).
+const SCREENCAST_WAIT: Duration = Duration::from_secs(5);
+
 /// How long `stats` waits for one tab's heap; past it the heap is unknown.
 const HEAP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1062,6 +1066,25 @@ async fn blocked(shown: &mut tokio::sync::watch::Receiver<Option<cdp::Shown>>) -
     std::future::pending().await
 }
 
+/// Runs `send` again for up to `within` while a navigation swaps the page's
+/// renderer: Chromium then answers "Not attached to an active page".
+async fn past_swap<F: Future<Output = Result<Value>>>(
+    within: Duration,
+    send: impl Fn() -> F,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match send().await {
+            Err(EngineError::Engine(m))
+                if m.contains("Not attached") && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            reply => return reply,
+        }
+    }
+}
+
 /// Sets a flag back to false when dropped.
 struct ClearOnDrop<'a>(&'a AtomicBool);
 
@@ -1982,18 +2005,8 @@ impl Shared {
             "maxWidth": max_side,
             "maxHeight": max_side,
         });
-        let mut tries = 0;
-        loop {
-            let start = self.call(tab, "Page.startScreencast", params.clone());
-            match start.await {
-                // The page is swapping its renderer, as in `history`.
-                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                reply => return reply.map(drop),
-            }
-        }
+        let start = || self.call(tab, "Page.startScreencast", params.clone());
+        past_swap(SCREENCAST_WAIT, start).await.map(drop)
     }
 
     /// A call on the element behind ref `r`; CDP errors become element errors.
@@ -6746,6 +6759,31 @@ mod file_url;
 mod tests {
     use super::*;
     use clast_browser_engine::{OverlayItem, Script};
+
+    /// #608: renderers of a stalled machine swap late.
+    #[tokio::test(start_paused = true)]
+    async fn a_screencast_start_waits_out_a_slow_renderer_swap() {
+        let start = async |swap: Duration, end: &str| {
+            let began = tokio::time::Instant::now();
+            let sent = || async {
+                Err(EngineError::Engine(if began.elapsed() < swap {
+                    "Not attached to an active page".into()
+                } else {
+                    end.to_owned()
+                }))
+            };
+            let reply = past_swap(SCREENCAST_WAIT, sent).await.unwrap_err();
+            (reply.to_string(), began.elapsed())
+        };
+        let slow = Duration::from_secs(3);
+        let (reply, took) = start(slow, "swapped").await;
+        assert_eq!(reply, "engine: swapped", "another answer ends the wait");
+        assert!(took >= slow && took < slow + Duration::from_millis(50));
+
+        let (reply, took) = start(Duration::MAX, "").await;
+        assert_eq!(reply, "engine: Not attached to an active page");
+        assert!(took >= SCREENCAST_WAIT && took < SCREENCAST_WAIT + Duration::from_millis(50));
+    }
 
     #[tokio::test]
     async fn feature_overlays_follow_positioned_targets_outside_a_static_clipper() {

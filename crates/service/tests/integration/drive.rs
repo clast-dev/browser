@@ -368,6 +368,29 @@ async fn the_first_click_lands_once_after_the_agents_call_in_flight() {
     assert_eq!(env.lines("drive_"), ["drive_click t1 400.5,300.25 1"]);
 }
 
+/// #608: a stream can wait seconds for its page to start.
+#[tokio::test]
+async fn a_hand_back_ends_a_stream_that_still_starts() {
+    let env = start().await;
+    let slow = Some("http://fixture.test/slowstream");
+    let slow = env.agent().await.open_tab(slow).await.unwrap();
+    let mut watch = env.watch(&slow).await;
+    assert_eq!(frame(&mut watch).await.format, FrameFormat::Png);
+    let mut driver = env.owner().await;
+    driver
+        .browser()
+        .drive(&env.session, &slow, click(1.0, 2.0))
+        .await
+        .unwrap();
+    until(&env, |log| log.iter().any(|l| l == "frames_start t2")).await;
+    driver
+        .browser()
+        .drive_end(&env.session, &slow)
+        .await
+        .unwrap();
+    until(&env, |log| log.iter().any(|l| l == "frames_end t2")).await;
+}
+
 #[tokio::test]
 async fn a_second_drive_ends_the_first_and_only_one_stream_runs() {
     let env = start().await;
