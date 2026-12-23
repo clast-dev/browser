@@ -146,12 +146,22 @@ impl Mcp {
         cmd.env_remove("CLAST_BROWSER_MODE")
             .env_remove("CLAST_BROWSER_ENGINE");
         configure(&mut cmd);
-        let mut child = cmd
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        // #588: a file this binary just copied can still be open for writing
+        // in another test's forked child until that child execs, and Linux
+        // refuses to run it meanwhile (rust-lang/rust#114554).
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         let mut mcp = Self {
             stdin: child.stdin.take().unwrap(),
             lines: BufReader::new(child.stdout.take().unwrap()).lines(),
