@@ -563,17 +563,22 @@ mod tests {
             split(&plan, MAC_HOST),
             (vec!["fmt", "lint", "test"], vec![])
         );
-        // The workflow stands in for `macos`, never for `window`.
-        let place = |plan: &Plan| {
-            checks(plan, host(LINUX.0, LINUX.1))
-                .into_iter()
-                .find_map(|c| c.elsewhere)
-        };
+    }
+
+    #[test]
+    fn the_macos_tests_workflow_stands_in_for_macos_and_never_for_window() {
+        let plan = plan_for(&["crates/shell/src/macos/show.rs"]);
+        let away: Vec<_> = checks(&plan, host(LINUX.0, LINUX.1))
+            .into_iter()
+            .filter_map(|c| Some((c.id, c.elsewhere?)))
+            .collect();
         assert_eq!(
-            place(&plan),
-            Some("a Mac, or with the macOS tests workflow")
+            away,
+            [
+                ("macos", "a Mac, or with the macOS tests workflow"),
+                ("window", "a Mac"),
+            ]
         );
-        assert_eq!(place(&plan_for(&["fixtures/drag.html"])), Some("a Mac"));
     }
 
     #[test]

@@ -55,7 +55,8 @@ and runs what this host can. A changed file with Linux-only code also lists
   merge before. Without a Mac, start the macOS tests workflow for `macos`:
   `gh workflow run macos-tests.yml --ref <branch>`. Its job must pass on that
   head. GitHub cancels it when no hosted Mac is free; rerun it then. It does
-  not cover `window` or trying the change.
+  not cover `window` or trying the change: try macOS behaviour on a Mac, even
+  when the `manual` line says Linux is fine.
 
 New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
 (`deny.toml`).
@@ -157,7 +158,7 @@ rules. Beyond those defaults:
   routing category includes the Linux and Windows watch window.
   macOS work needs a session on a Mac: every change for which the check
   command (see Gates) lists `window` on Linux or asks to try it on macOS, and
-  every change to behaviour Linux never runs. That includes code behind a
+  every change to macOS behaviour Linux never runs. That includes code behind a
   macOS `cfg` or `cfg!`, code in a shared crate that only the Mac app calls
   (`kit`'s `address_prefix`, `suggest`, `search_engines` and `logins`), and a
   new version of a library the Mac app draws or hosts pages with (`objc2*`,
