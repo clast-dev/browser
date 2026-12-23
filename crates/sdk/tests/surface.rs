@@ -26,6 +26,7 @@ const CORE: &[&str] = &[
     "resume_session",
     "request_join",
     "claim_tab",
+    "claim_tab_grant",
     "request_join_from",
     "request_feature_join",
     "report_context",

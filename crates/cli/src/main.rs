@@ -8,6 +8,7 @@
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser workspace --show-revealed-passwords  # test accounts only
+//! clast-browser claim [CODE]            # export line for a tab shared with Copy for Agent; CODE or stdin
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
@@ -150,7 +151,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -280,6 +281,8 @@ fn valid(args: &[&str]) -> bool {
             | ["close", _]
             | ["request-human", _, "--resolved"]
             | ["request-site-signin", _]
+            | ["claim"]
+            | ["claim", _]
             | ["fill-login", _, _]
             | ["select", _]
             | ["receipt", _]
@@ -607,6 +610,27 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if args.first() == Some(&"journal") {
         endpoint.ensure_service().await?;
         return journal(&endpoint, args).await;
+    }
+    // Copying the tab was the person's approval: no prompt (#565).
+    // Without CODE it reads the code from stdin, out of the process list.
+    if let ["claim", code @ ..] = args {
+        let mut line = String::new();
+        let code = match code {
+            [code] => *code,
+            _ => {
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| Error::Protocol(format!("reading the code: {e}")))?;
+                line.trim()
+            }
+        };
+        endpoint.ensure_service().await?;
+        let grant = Client::pair(&endpoint.socket)
+            .await?
+            .claim_tab_grant(code)
+            .await?;
+        println!("export CLAST_BROWSER_TOKEN={}", grant.token);
+        return Ok(());
     }
     if let ["workspace", options @ ..] = args {
         let (engine, show) = workspace_options(options).expect("checked by valid()");

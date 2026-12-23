@@ -1,7 +1,7 @@
 ---
 name: clast-browser
-description: Open a page in Clast Browser in a tab of its own, claim that tab and watch it for the person's notes. Use when the user runs /clast-browser, or asks to open, view or check a web page or local app in the browser. Not for fetching a page's text without a browser.
-argument-hint: '<url> [what to look at or do]'
+description: Open a page in Clast Browser in a tab of its own, claim that tab and watch it for the person's notes, or work in a tab the person shared with a code. Use when the user runs /clast-browser, pastes a Clast Browser tab code, or asks to open, view or check a web page or local app in the browser. Not for fetching a page's text without a browser.
+argument-hint: '<url> [what to look at or do] | claim <code>'
 ---
 
 # Clast Browser
@@ -19,6 +19,28 @@ agent in Clast Browser under Settings > Agent apps (or, without the Mac app,
 then start a new session.
 Never fall back to another browser tool or a plain fetch: the person sees and
 annotates only Clast Browser tabs.
+
+## Work in a shared tab
+
+When the argument is `claim <code>`, or the user pastes a Clast Browser tab
+code, the person chose **Copy for Agent** on one of their tabs.
+
+1. Call `claim_shared_tab` with the code. It replaces this session's
+   workspace with that one tab and asks nothing more. Keep the tab id it
+   returns.
+2. Call `snapshot` on that tab and report what it shows. Do not `open` a new
+   tab: the grant reaches the shared tab and tabs it opens, no others.
+3. The tab keeps the person's sign-ins. Act there only as the user asked.
+   An `invalid_code` reply means the code was used, replaced or older than
+   ten minutes: ask the person to copy the tab again.
+4. Access ends when the person chooses Stop Sharing or closes the tab; then
+   calls fail and you stop.
+
+Without the MCP server, run `printf %s <code> | clast-browser claim` once
+(the code on stdin stays out of the process list). On success
+it prints `export CLAST_BROWSER_TOKEN=...`; set that variable for each later
+`clast-browser` command. On failure it prints nothing and exits nonzero:
+do not keep using an earlier token.
 
 ## Open your own tab
 

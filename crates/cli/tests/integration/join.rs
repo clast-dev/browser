@@ -6,8 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::host::{Host, HostCalls, HostSender};
-use clast_browser_sdk::{Client, Event, JoinRole, Subscription, WorkspaceEngine, WorkspaceOptions};
+use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostSender};
+use clast_browser_sdk::{
+    Client, Event, JoinRole, Subscription, Tab, WorkspaceEngine, WorkspaceOptions,
+};
 use clast_browser_service::Service;
 
 fn command(state: &Path, args: &[&str]) -> tokio::process::Command {
@@ -241,4 +243,78 @@ async fn a_grant_of_a_window_that_quit_is_forgotten() {
     person.browser().answer_join(asked, true).await.unwrap();
     let (code, _, err) = finished(again).await;
     assert_eq!(code, 0, "{err}");
+}
+
+/// #565: `claim CODE` turns a Copy for Agent code into a token for the
+/// shared tab alone, with no prompt, and the code works once.
+#[tokio::test]
+async fn claim_prints_a_token_for_the_shared_tab_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (service, owner) = Service::new(FakeEngine, state.join("files"));
+    service.set_auto_allow_join(false);
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+    tokio::spawn(service.serve(listener));
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let shell = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
+    let (_calls, send) = Host::connect(&socket, &shell.host_token, "webkit", &["open"])
+        .await
+        .unwrap();
+    let mut events = Client::connect(&socket, &shell.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    for tab in ["fixture-shared", "fixture-private"] {
+        send.event(tab, HostEvent::Opened { opener: None })
+            .await
+            .unwrap();
+        while !matches!(events.next().await.unwrap().unwrap(), Event::TabOpened { tab: id, .. } if id == tab)
+        {
+        }
+    }
+    let mut person = Client::connect(&socket, &shell.host_token).await.unwrap();
+    let shared = Tab("fixture-shared".into());
+    let code = person.browser().share_tab(&shared).await.unwrap().code;
+
+    let (status, out, err) = finished(run(state, &["claim", &code]).await).await;
+    assert_eq!(status, 0, "{err}");
+    let token = out
+        .trim()
+        .strip_prefix("export CLAST_BROWSER_TOKEN=")
+        .expect("an export line")
+        .to_owned();
+    let mut tabs = command(state, &["tabs"]);
+    tabs.env("CLAST_BROWSER_TOKEN", &token);
+    let (status, out, err) = finished(tabs.spawn().unwrap()).await;
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("fixture-shared"), "{out}");
+    assert!(!out.contains("fixture-private"), "{out}");
+
+    // The code may also come on stdin, kept out of the process list.
+    let private = Tab("fixture-private".into());
+    let code_two = person.browser().share_tab(&private).await.unwrap().code;
+    let mut piped = command(state, &["claim"]);
+    piped.stdin(std::process::Stdio::piped());
+    let mut child = piped.spawn().unwrap();
+    use tokio::io::AsyncWriteExt as _;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{code_two}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let (status, out, err) = finished(child).await;
+    assert_eq!(status, 0, "{err}");
+    assert!(out.starts_with("export CLAST_BROWSER_TOKEN="), "{out}");
+
+    let (status, _, err) = finished(run(state, &["claim", &code]).await).await;
+    assert_eq!(status, 1);
+    assert!(err.contains("InvalidCode"), "{err}");
 }

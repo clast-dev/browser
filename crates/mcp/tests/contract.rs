@@ -10,9 +10,9 @@ use std::time::Duration;
 use clast_browser_engine::fake::{DrivingEngine, FakeEngine};
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
-use clast_browser_sdk::host::{Host, HostCalls, HostOp, HostResult, HostSender};
+use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    Client, Event, JoinEnd, ProfileHost, Subscription, WorkspaceEngine, WorkspaceGrant,
+    Client, Event, JoinEnd, ProfileHost, Subscription, Tab, WorkspaceEngine, WorkspaceGrant,
     WorkspaceOptions,
 };
 use clast_browser_service::{Config, Service};
@@ -611,6 +611,67 @@ async fn mcp_asks_again_after_its_grant_is_revoked() {
     assert_ne!(reply["result"]["isError"], true, "{reply}");
 }
 
+/// #565: a code from Copy for Agent reaches the shared tab with no prompt,
+/// and only that tab, until the person stops sharing.
+#[tokio::test]
+async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shown")).await;
+    for tab in ["fixture-shared", "fixture-private"] {
+        shown
+            .sender
+            .event(tab, HostEvent::Opened { opener: None })
+            .await
+            .unwrap();
+        assert!(matches!(shown.next_event().await, Event::TabOpened { tab: id, .. } if id == tab));
+    }
+    std::fs::remove_file(fixture.state.path().join("owner-token")).unwrap();
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+
+    let wrong = mcp
+        .err("claim_shared_tab", json!({ "code": "not-a-code" }))
+        .await;
+    assert!(wrong.contains("invalid_code"), "{wrong}");
+
+    let shared = Tab("fixture-shared".into());
+    let code = shown
+        .requests
+        .browser()
+        .share_tab(&shared)
+        .await
+        .unwrap()
+        .code;
+    let claimed = mcp.ok("claim_shared_tab", json!({ "code": code })).await;
+    assert!(claimed.contains("claimed tab fixture-shared"), "{claimed}");
+    let tabs = mcp.ok("tabs", json!({})).await;
+    assert!(tabs.contains("fixture-shared"), "{tabs}");
+    assert!(!tabs.contains("fixture-private"), "{tabs}");
+    // A tab grant holds no notes, on this tab or another.
+    for tab in ["fixture-shared", "fixture-private"] {
+        mcp.err("claim", json!({ "tab": tab })).await;
+    }
+    let reused = mcp.err("claim_shared_tab", json!({ "code": code })).await;
+    assert!(reused.contains("invalid_code"), "{reused}");
+
+    shown
+        .requests
+        .browser()
+        .stop_sharing(&shared)
+        .await
+        .unwrap();
+    // It stays cut off: no join prompt and no workspace in its place.
+    for _ in 0..3 {
+        mcp.err("tabs", json!({})).await;
+    }
+    let ended = mcp.err("open", json!({})).await;
+    assert!(ended.contains("stopped sharing"), "{ended}");
+    let asked = tokio::time::timeout(Duration::from_millis(300), shown.events.next()).await;
+    assert!(
+        !matches!(asked, Ok(Ok(Some(Event::JoinRequested { .. })))),
+        "{asked:?}"
+    );
+}
+
 #[tokio::test]
 async fn mcp_reports_when_a_host_is_connected_but_no_workspace_is_joinable() {
     let mut fixture = PairingFixture::start().await;
@@ -1099,6 +1160,7 @@ async fn lists_the_tools() {
             "note_image",
             "request_human",
             "request_site_signin",
+            "claim_shared_tab",
             "chromium_trace_start",
             "chromium_trace_stop",
             "chromium_record_start",

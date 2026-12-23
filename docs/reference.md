@@ -684,7 +684,9 @@ tab's notes so they arrive without polling (see [Notes](#notes)).
 `request_human` asks the person to come to a tab (see [Asking for the
 person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
-workspace](#site-sign-in-for-a-headless-workspace)). The evidence
+workspace](#site-sign-in-for-a-headless-workspace)). `claim_shared_tab{code}`
+works in the one tab a person shared (see [An agent in a shared
+tab](#an-agent-in-a-shared-tab)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
 [Requests](#requests)), `scripts` (see [Scripts](#scripts)),
@@ -724,6 +726,10 @@ agent open the page in a new tab of its own, claim the tab's
 [Waiting for notes in any harness](#waiting-for-notes-in-any-harness). The
 agent also loads it on its own when asked to view a page. It is the skill in
 [`skills/clast-browser/SKILL.md`](../skills/clast-browser/SKILL.md).
+`/clast-browser claim <code>` has the agent work in the tab a person shared
+instead ([An agent in a shared tab](#an-agent-in-a-shared-tab)). Claude Code
+and Antigravity take the `/clast-browser` form, Codex `$clast-browser`; any
+agent that loaded the skill also follows a pasted code on its own.
 
 On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
 `~/.claude/skills/clast-browser/` for Claude Code, `~/.agents/skills/` for
@@ -2600,7 +2606,20 @@ answers `joined` with a grant ID and token, with no second prompt. Unknown,
 used, expired, replaced and cancelled codes all return `invalid_code`.
 Connect with the token to get the role `tab { workspace, tab }`. The SDK
 provides `Client::claim_tab`, `browser().share_tab` and
-`browser().stop_sharing`.
+`browser().stop_sharing`; `claim_tab_grant` on a pairing connection returns
+the grant instead of a connection.
+
+An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
+replaces the server's workspace with the tab grant for every later call, or
+with `clast-browser claim [CODE]`, which prints
+`export CLAST_BROWSER_TOKEN=...` for the CLI and keeps nothing; without
+CODE it reads the code from stdin. Neither asks the person. Check the exit
+status before using the output, and pass the code on stdin to keep it out of
+the process list: `out=$(printf %s "$CODE" | clast-browser claim) && eval "$out"`.
+Once the grant ends, MCP refuses every later call with `unauthorized`
+until another code is claimed; it does not join or create a workspace in its
+place. The [`/clast-browser` command](#the-clast-browser-command)
+takes `claim CODE` as its argument.
 
 The grant reaches the shared tab and tabs opened from it after you copy it,
 including further descendants of those tabs. The tab keeps the person's
