@@ -36,7 +36,8 @@ code, the person chose **Copy for Agent** on one of their tabs.
 4. Access ends when the person chooses Stop Sharing or closes the tab; then
    calls fail and you stop.
 
-Without the MCP server, run `clast-browser claim <code>` once. On success
+Without the MCP server, run `printf %s <code> | clast-browser claim` once
+(the code on stdin stays out of the process list). On success
 it prints `export CLAST_BROWSER_TOKEN=...`; set that variable for each later
 `clast-browser` command. On failure it prints nothing and exits nonzero:
 do not keep using an earlier token.

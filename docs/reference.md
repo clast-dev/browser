@@ -2614,7 +2614,8 @@ replaces the server's workspace with the tab grant for every later call, or
 with `clast-browser claim [CODE]`, which prints
 `export CLAST_BROWSER_TOKEN=...` for the CLI and keeps nothing; without
 CODE it reads the code from stdin. Neither asks the person. Check the exit
-status before using the output: `out=$(clast-browser claim CODE) && eval "$out"`.
+status before using the output, and pass the code on stdin to keep it out of
+the process list: `out=$(printf %s "$CODE" | clast-browser claim) && eval "$out"`.
 Once the grant ends, MCP refuses every later call with `unauthorized`
 until another code is claimed; it does not join or create a workspace in its
 place. The [`/clast-browser` command](#the-clast-browser-command)
