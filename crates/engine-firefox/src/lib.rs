@@ -369,6 +369,12 @@ fn sweep_profiles(dir: &Path) {
 /// By default Firefox gives a person's press and scroll to the page's own
 /// process, where they end at the frame of another site they are over. Sent
 /// from the parent process they reach what is in the frame.
+///
+/// The remote agent turns the popup blocker off; a user value masks that, so
+/// a page opens a tab only from a click or key press, one per input
+/// (`dom.block_multiple_popups`, on by default). Every popup is a tab, one
+/// that asks for a size too, and opens behind its opener, which keeps the
+/// focus, so the agent's next key press reaches it.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -379,6 +385,9 @@ user_pref("network.http.network-changed.timeout", 600);
 user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
+user_pref("dom.disable_open_during_load", true);
+user_pref("browser.link.open_newwindow.restriction", 0);
+user_pref("browser.tabs.loadDivertedInBackground", true);
 "#;
 
 const EVENTS: &[&str] = &[
@@ -725,6 +734,17 @@ const ELEMENT_BOX: &str = "(number) => {
     return JSON.stringify({ status: 'ok', rect });
 }";
 
+/// Whether the DOM projection's click would pass its checks before the hit
+/// test, read without moving the focus or scrolling: `"true"` or `"false"`.
+const CLICKABLE: &str = "(number) => {
+    const node = globalThis.__clastPage?.nodes.get(number);
+    if (!node?.isConnected) return 'false';
+    const r = node.getBoundingClientRect();
+    if (!r.width || !r.height || getComputedStyle(node).visibility !== 'visible') return 'false';
+    const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
+    return String(!disabled);
+}";
+
 impl FirefoxContext {
     /// The browsing context behind `tab`, if it is still open.
     fn context(&self, tab: &TabId) -> Result<String> {
@@ -832,11 +852,23 @@ impl FirefoxContext {
 
     /// Evaluates `expression` in the tab's sandbox; its string result.
     async fn evaluate(&self, context: &str, expression: String) -> Result<String> {
+        self.evaluate_as(context, expression, false).await
+    }
+
+    /// [`Self::evaluate`]; with `activated`, the page first gets the user
+    /// activation a person's click gives it, which lets it open one tab.
+    async fn evaluate_as(
+        &self,
+        context: &str,
+        expression: String,
+        activated: bool,
+    ) -> Result<String> {
         let params = json!({
             "expression": expression,
             "target": { "context": context, "sandbox": SANDBOX },
             "awaitPromise": false,
             "resultOwnership": "none",
+            "userActivation": activated,
         });
         let result = self.call("script.evaluate", params, CALL).await?;
         match result["type"].as_str() {
@@ -860,10 +892,20 @@ impl FirefoxContext {
         operation: &str,
         argument: Value,
     ) -> Result<T> {
+        self.dom_as(context, operation, argument, false).await
+    }
+
+    /// [`Self::dom`], with user activation as [`Self::evaluate_as`] gives it.
+    async fn dom_as<T: for<'de> Deserialize<'de>>(
+        &self,
+        context: &str,
+        operation: &str,
+        argument: Value,
+        activated: bool,
+    ) -> Result<T> {
         let function = dom_function();
-        let json = self
-            .evaluate(context, format!("({function})({operation:?}, {argument})"))
-            .await?;
+        let call = format!("({function})({operation:?}, {argument})");
+        let json = self.evaluate_as(context, call, activated).await?;
         from_page_json(&json).map_err(|e| engine(format!("invalid page script result: {e}")))
     }
 
@@ -875,13 +917,25 @@ impl FirefoxContext {
     }
 
     async fn input(&self, context: &str, r: &str, operation: &str, argument: Value) -> Result<()> {
+        self.input_as(context, r, operation, argument, false).await
+    }
+
+    /// [`Self::input`], with user activation as [`Self::evaluate_as`] gives it.
+    async fn input_as(
+        &self,
+        context: &str,
+        r: &str,
+        operation: &str,
+        argument: Value,
+        activated: bool,
+    ) -> Result<()> {
         let (number, issued) = self.number(context, r)?;
         let mut argument = argument;
         argument
             .as_array_mut()
             .expect("an argument list")
             .insert(0, number.into());
-        match self.dom(context, operation, argument).await? {
+        match self.dom_as(context, operation, argument, activated).await? {
             InputResult::Ok => Ok(()),
             InputResult::Stale => Err(stale(r, issued)),
             InputResult::Hidden => Err(EngineError::NotInteractable(
@@ -1135,8 +1189,19 @@ impl Context for FirefoxContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let context = self.context(tab)?;
-        self.unless_dialog(&context, self.input(&context, r, "click", json!([])))
-            .await
+        self.unless_dialog(&context, async {
+            // The click's user activation comes before its script runs, so
+            // an element the probe rejects gets none; the click then reports
+            // why. A covered element, or one that changes between the two
+            // calls, still gets it. The check moves no focus, so the page's focus
+            // handlers run in the click, with the activation.
+            let (number, _) = self.number(&context, r)?;
+            let probe = format!("({CLICKABLE})({number})");
+            let activated = self.evaluate(&context, probe).await? == "true";
+            self.input_as(&context, r, "click", json!([]), activated)
+                .await
+        })
+        .await
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
