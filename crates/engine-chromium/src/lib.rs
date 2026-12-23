@@ -18,6 +18,7 @@ mod site_data;
 mod snapshot;
 mod stats;
 pub use stats::memory as process_memory;
+mod test_setup;
 mod trace;
 
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::test_setup::{Setup, SetupChange};
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
@@ -36,9 +38,10 @@ use clast_browser_engine::{
     InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest,
     PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
     RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
-    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
-    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
+    SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint,
+    UploadFile, Usage, Viewport, anchor_expression, describe_expression, from_page_json,
+    inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -74,6 +77,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::SetViewport,
     Capability::EmulateMedia,
+    Capability::TestSetup,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -754,6 +758,7 @@ struct Parked {
     session_storage: Option<SessionStorage>,
     viewport: Option<Viewport>,
     media: MediaFeatures,
+    setup: Setup,
 }
 
 /// A page's sessionStorage items and the top-level origin they belong to.
@@ -1454,7 +1459,7 @@ impl Shared {
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let _restoring = restoring.lock().await;
-        let (info, log, loading, session_storage, viewport, media) = match self
+        let (info, log, loading, session_storage, viewport, media, setup) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
                 Slot::Unloaded(p) => Ok((
@@ -1464,6 +1469,7 @@ impl Shared {
                     p.session_storage.clone(),
                     p.viewport,
                     p.media,
+                    p.setup.clone(),
                 )),
             })
             .await?
@@ -1504,6 +1510,13 @@ impl Shared {
         // stay on the origin.
         if let Some(storage) = &session_storage {
             self.restore_session_storage(&fresh, storage).await?;
+        }
+        // After what the tab had, which is written only into empty storage.
+        *fresh.revision.setup() = test_setup::Active::new(setup);
+        let waiting = fresh.revision.setup().unwritten();
+        for waiting in waiting {
+            self.register_setup(&fresh, &waiting.id, &waiting.item)
+                .await?;
         }
         if let Some(wait) = wait {
             {
@@ -1629,6 +1642,7 @@ impl Shared {
                 session_storage: None,
                 viewport: tab.sizing.get_mut().explicit,
                 media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
+                setup: tab.revision.setup().setup.clone(),
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -1671,6 +1685,7 @@ impl Shared {
                     p.info.revision = tab.revision.get();
                     p.closing = false;
                     p.session_storage = session_storage;
+                    p.setup = tab.revision.setup().setup.clone();
                 }
                 true
             }
@@ -2816,6 +2831,109 @@ impl Shared {
         )
         .await?;
         Ok(())
+    }
+
+    /// [`Context::change_setup`] on a loaded tab.
+    async fn apply_setup(
+        &self,
+        tab: &Tab,
+        change: SetupChange,
+    ) -> Result<std::result::Result<TestSetup, String>> {
+        refuse_open(&tab.revision.dialog())?;
+        let mut added = None;
+        match change {
+            SetupChange::Add(SetupItem::Cookie(cookie)) => {
+                clast_browser_engine::may_start()?;
+                if let Err(why) = self.set_test_cookie(&Cookie::from(&cookie)).await? {
+                    return Ok(Err(why));
+                }
+            }
+            SetupChange::Add(item) => {
+                if let SetupItem::Script(script) = &item {
+                    let compile = test_setup::compile(script);
+                    let compiled = self.call(tab, "Runtime.compileScript", compile).await?;
+                    if let Some(why) = test_setup::syntax_error(&compiled) {
+                        return Ok(Err(why));
+                    }
+                }
+                clast_browser_engine::may_start()?;
+                // Listed first: the page can report it before the reply.
+                let listed = tab.revision.setup().setup.add(item.clone());
+                let id = match listed {
+                    Ok(id) => id,
+                    Err(why) => return Ok(Err(why)),
+                };
+                if let Err(e) = self.register_setup(tab, &id, &item).await {
+                    tab.revision.setup().remove(&id);
+                    return Err(e);
+                }
+                added = Some(id);
+            }
+            SetupChange::Remove(id) => {
+                let named = tab.revision.setup().setup.named(id.as_deref());
+                let named = match named {
+                    Ok(named) => named,
+                    Err(why) => return Ok(Err(why)),
+                };
+                clast_browser_engine::may_start()?;
+                for id in named {
+                    let script = tab.revision.setup().script(&id).map(str::to_owned);
+                    if let Some(script) = script {
+                        let script = json!({ "identifier": script });
+                        self.call_any(tab, test_setup::REMOVE, script).await?;
+                    }
+                    tab.revision.setup().remove(&id);
+                }
+            }
+            SetupChange::List => {}
+        }
+        let setup = tab.revision.setup().setup.list();
+        Ok(Ok(TestSetup { added, ..setup }))
+    }
+
+    /// Has the browser run `item` in the tab's next documents.
+    async fn register_setup(&self, tab: &Tab, id: &str, item: &SetupItem) -> Result<()> {
+        for (method, params) in test_setup::commands(id, item) {
+            if method != test_setup::ADD {
+                self.call_any(tab, method, params).await?;
+                continue;
+            }
+            let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+            let remove = move |added: Value| {
+                let script = json!({ "identifier": added["identifier"] });
+                cdp.send_and_forget(Some(&session), test_setup::REMOVE, script);
+            };
+            let added = self
+                .cdp
+                .call_creating(Some(&tab.session), method, params, Box::new(remove.clone()))
+                .await
+                .map_err(engine)?;
+            let script = str_field(&added, "identifier")?;
+            if !tab.revision.setup().registered(id, &script) {
+                remove(added);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets `cookie` in the context, or deletes it when it has expired.
+    async fn set_test_cookie(&self, cookie: &Cookie) -> Result<std::result::Result<(), String>> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if cookie.expires.is_some_and(|at| at <= now) {
+            site_data::delete(&self.cdp, &self.context, &[cookie.key()]).await?;
+            return Ok(Ok(()));
+        }
+        let cookies = std::slice::from_ref(cookie);
+        let set = site_data::copy(&self.cdp, &self.context, cookies).await?;
+        Ok(match set.refused.is_empty() {
+            true => Ok(()),
+            false => Err(
+                "the browser refused the cookie: check its name, value, domain and prefix rules"
+                    .into(),
+            ),
+        })
     }
 
     /// The CSS cursor under `at` ([`CURSOR_AT`]). A page that cannot be
@@ -4738,19 +4856,21 @@ impl Context for ChromiumContext {
         let mut session_storage = Vec::new();
         let mut viewports = Vec::new();
         let mut media = Vec::new();
+        let mut setups = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport, overrides) = match registry.get(&id.0) {
+            let (next_ref, viewport, overrides, setup) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
                     }
-                    (p.refs.next, p.viewport, p.media)
+                    (p.refs.next, p.viewport, p.media, p.setup.clone())
                 }
                 Some(Slot::Live(t)) => {
                     let next_ref = t.refs.lock().await.next;
                     let viewport = t.sizing.lock().await.explicit;
                     let overrides = *t.media.lock().unwrap_or_else(|e| e.into_inner());
-                    (next_ref, viewport, overrides)
+                    let setup = t.revision.setup().setup.clone();
+                    (next_ref, viewport, overrides, setup)
                 }
                 None => continue,
             };
@@ -4760,6 +4880,8 @@ impl Context for ChromiumContext {
             if !overrides.is_empty() {
                 media.push((id.clone(), overrides));
             }
+            // Also when nothing waits: ids count on.
+            setups.push((id.clone(), setup));
             tabs.push((id, info, next_ref));
         }
         drop(registry);
@@ -4769,6 +4891,7 @@ impl Context for ChromiumContext {
             tabs,
             viewports,
             media,
+            setup: setups,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -4793,11 +4916,13 @@ impl Context for ChromiumContext {
         let mut registry = self.tabs.lock().await;
         let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
         let mut media: HashMap<_, _> = carried.media.into_iter().collect();
+        let mut setups: HashMap<_, _> = carried.setup.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
             let viewport = viewports.remove(&id);
             let media = media.remove(&id).unwrap_or_default();
+            let setup = setups.remove(&id).unwrap_or_default();
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
@@ -4823,6 +4948,7 @@ impl Context for ChromiumContext {
                 session_storage,
                 viewport,
                 media,
+                setup,
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
         }
@@ -5100,6 +5226,33 @@ impl Context for ChromiumContext {
                 engine.override_media(&tab, features),
             )
             .await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
+    async fn change_setup(
+        &self,
+        tab: &TabId,
+        change: SetupChange,
+    ) -> Result<std::result::Result<TestSetup, String>> {
+        if matches!(change, SetupChange::List) {
+            let list = |s: &Slot| match s {
+                Slot::Live(t) => t.revision.setup().setup.list(),
+                Slot::Unloaded(p) => p.setup.list(),
+            };
+            return self.slot(tab, list).await.map(Ok);
+        }
+        clast_browser_engine::may_start()?;
+        let tab = self.tab(tab).await?;
+        let busy = tab.busy.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // Its own task: a caller that goes away leaves no change half made.
+        tokio::spawn(async move {
+            let _busy = busy;
+            let change = engine.apply_setup(&tab, change);
+            clast_browser_engine::checking_start(move || check.run(), change).await
         })
         .await
         .map_err(|error| EngineError::Engine(error.to_string()))?
@@ -8658,6 +8811,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                setup: Setup::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -9540,6 +9694,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                setup: Setup::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()

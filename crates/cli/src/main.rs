@@ -14,6 +14,9 @@
 //! clast-browser viewport TAB PRESET|WIDTHxHEIGHT[@RATIO]|reset  # one tab's CSS size and ratio
 //! clast-browser viewport-presets         # name, kind, WIDTHxHEIGHT@RATIO
 //! clast-browser media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default]
+//! clast-browser test-setup TAB           # what waits for the tab's next page
+//! clast-browser test-setup TAB add '{"script":{"source":"window.ready = true"}}'  # or - for stdin
+//! clast-browser test-setup TAB remove ID | clear
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
@@ -156,11 +159,12 @@ use clast_browser_sdk::{
     describe_network, describe_request,
 };
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
+use clast_browser_sdk::{SetupItem, describe_test_setup};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -315,6 +319,9 @@ fn valid(args: &[&str]) -> bool {
             | ["viewport", _, _]
             | ["viewport-presets"]
             | ["media", _, ..]
+            | ["test-setup", _]
+            | ["test-setup", _, "add" | "remove", _]
+            | ["test-setup", _, "clear"]
             | ["receipt", _]
             | ["config", "list"]
             | ["config", "get", _]
@@ -661,6 +668,21 @@ fn media_options(options: &[&str]) -> Result<MediaFeatures, Error> {
     Ok(features)
 }
 
+/// `test-setup TAB add`'s item: JSON, or `-` for standard input.
+fn setup_item(json: &str) -> Result<SetupItem, Error> {
+    let json = match json {
+        "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io)?,
+        json => json.to_owned(),
+    };
+    // The parser's own words could quote a value or a source.
+    let form = |_| {
+        "a setup item is JSON with one cookie, local_storage, session_storage or script, such as {\"script\":{\"source\":\"window.ready = true\"}}"
+            .to_owned()
+    };
+    let item = serde_json::from_str::<SetupItem>(&json).map_err(form);
+    item.and_then(SetupItem::checked).map_err(Error::Protocol)
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -688,6 +710,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let media = match args {
         ["media", _, options @ ..] => media_options(options)?,
         _ => MediaFeatures::default(),
+    };
+    let item = match args {
+        ["test-setup", _, "add", item] => Some(setup_item(item)?),
+        _ => None,
     };
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
@@ -1004,6 +1030,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 c.set_viewport(&tab(t), viewport).await?;
             }
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
+            ["test-setup", t, change @ ..] => {
+                let (tab, automation) = (tab(t), c.automation());
+                let setup = match (change, item) {
+                    (_, Some(item)) => automation.add_test_setup(&tab, item).await?,
+                    (["remove", id], _) => automation.remove_test_setup(&tab, Some(id)).await?,
+                    (["clear"], _) => automation.remove_test_setup(&tab, None).await?,
+                    _ => automation.list_test_setup(&tab).await?,
+                };
+                print!("{}", describe_test_setup(&setup));
+            }
             ["close", t] => c.close_tab(&tab(t)).await?,
             ["request-human", t, "--resolved"] => c.resolve_human(&tab(t)).await?,
             ["request-human", t, reason, detail @ ..] => {

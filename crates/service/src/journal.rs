@@ -562,6 +562,9 @@ impl Pending {
                 "set_viewport"
             }
             Op::EmulateMedia { .. } => "emulate_media",
+            // Its values and source can be credentials.
+            Op::AddTestSetup { .. } => "add_test_setup",
+            Op::RemoveTestSetup { .. } => "remove_test_setup",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Client, JournalCursor, JournalDay, JournalEvent, Op, Receipt, Reply, Result, Screenshot,
-    SecretValue, Snapshot, Tab, WorkflowReport, WorkflowStep, unexpected,
+    SecretValue, SetupItem, Snapshot, Tab, TestSetup, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -75,6 +75,36 @@ impl Automation<'_> {
             .await?
         {
             Reply::Workflow(report) => Ok(*report),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Has the tab's next documents start with `item`, or sets a cookie in
+    /// the workspace: before the page's own first script, and for a cookie
+    /// before the first request. Only in a private test workspace
+    /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
+    /// Chromium only.
+    pub async fn add_test_setup(self, tab: &Tab, item: SetupItem) -> Result<TestSetup> {
+        let tab = tab.0.clone();
+        self.test_setup(Op::AddTestSetup { tab, item }).await
+    }
+
+    /// Removes the waiting item `id`, or with `None` all the tab has. What
+    /// was written already stays.
+    pub async fn remove_test_setup(self, tab: &Tab, id: Option<&str>) -> Result<TestSetup> {
+        let (tab, id) = (tab.0.clone(), id.map(str::to_owned));
+        self.test_setup(Op::RemoveTestSetup { tab, id }).await
+    }
+
+    /// The tab's startup scripts and the storage it has not written yet.
+    pub async fn list_test_setup(self, tab: &Tab) -> Result<TestSetup> {
+        let tab = tab.0.clone();
+        self.test_setup(Op::ListTestSetup { tab }).await
+    }
+
+    async fn test_setup(self, op: Op) -> Result<TestSetup> {
+        match self.0.request(op).await? {
+            Reply::TestSetup(setup) => Ok(setup),
             other => Err(unexpected(other)),
         }
     }

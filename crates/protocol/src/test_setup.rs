@@ -1,0 +1,305 @@
+//! What a tab of a private test workspace starts with (#618): cookies, web
+//! storage and scripts that are there before the page's own first script.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::CookieSameSite;
+
+/// Most items that wait in one tab at a time.
+pub const MAX_SETUP_ITEMS: usize = 32;
+/// Most bytes of values, or of source, in one item.
+pub const MAX_SETUP_BYTES: usize = 256 << 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupItem {
+    /// Set at once, for the whole workspace, by the site rules of any cookie.
+    Cookie(SetupCookie),
+    /// Written once, into the tab's next top-level document on the origin.
+    LocalStorage(SetupStorage),
+    /// As [`SetupItem::LocalStorage`]; only this tab has it.
+    SessionStorage(SetupStorage),
+    /// Runs in each new top-level document of the tab until removed.
+    Script(SetupScript),
+}
+
+/// A cookie as a server at `origin` would set it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupCookie {
+    pub origin: String,
+    pub name: String,
+    pub value: String,
+    /// The origin's host or a parent domain, whose other hosts get the
+    /// cookie too. Only the origin's host when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// `/` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<CookieSameSite>,
+    /// Seconds since the Unix epoch; a session cookie when unset. A time in
+    /// the past deletes the cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupStorage {
+    /// `scheme://host[:port]`, `http` or `https`.
+    pub origin: String,
+    pub items: BTreeMap<String, String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupScript {
+    /// The body of a function that runs in the page.
+    pub source: String,
+    /// Only in documents of this origin; in all when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+// Values and sources can hold credentials, so no log shows them.
+impl fmt::Debug for SetupCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupCookie")
+            .field("origin", &self.origin)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SetupStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupStorage")
+            .field("origin", &self.origin)
+            .field("keys", &self.items.keys())
+            .finish()
+    }
+}
+
+impl fmt::Debug for SetupScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupScript")
+            .field("origin", &self.origin)
+            .field("source_bytes", &self.source.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupKind {
+    LocalStorage,
+    SessionStorage,
+    Script,
+}
+
+/// An item as replies show it: names and sizes, never a value or a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupInfo {
+    /// Never reused within a tab.
+    pub id: String,
+    pub kind: SetupKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The storage keys it writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bytes: Option<u64>,
+    /// The kind of error it last ended with, such as `TypeError at line 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The tab's scripts, and its storage items that are not written yet, in the
+/// order they apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestSetup {
+    pub items: Vec<SetupInfo>,
+    /// The id of the item this call added; a cookie has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
+}
+
+impl SetupItem {
+    /// The item with its origin as a page's `location.origin` has it, or why
+    /// it is refused. Checking a checked item changes nothing.
+    pub fn checked(mut self) -> Result<Self, String> {
+        match &mut self {
+            SetupItem::Cookie(cookie) => cookie.check()?,
+            SetupItem::LocalStorage(storage) | SetupItem::SessionStorage(storage) => {
+                storage.origin = origin(&storage.origin)?;
+                if storage.items.is_empty() {
+                    return Err("items must name at least one key".into());
+                }
+                let bytes = storage.items.iter().map(|(k, v)| k.len() + v.len());
+                check_size("items", bytes.sum())?;
+            }
+            SetupItem::Script(script) => {
+                if let Some(only) = &mut script.origin {
+                    *only = origin(only)?;
+                }
+                if script.source.trim().is_empty() {
+                    return Err("source is empty".into());
+                }
+                check_size("source", script.source.len())?;
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl SetupCookie {
+    fn check(&mut self) -> Result<(), String> {
+        self.origin = origin(&self.origin)?;
+        if self.name.is_empty() {
+            return Err("name is empty".into());
+        }
+        if let Some(domain) = &mut self.domain {
+            *domain = domain.trim_start_matches('.').to_ascii_lowercase();
+            let host = host(&self.origin);
+            let parent = host.strip_suffix(domain.as_str());
+            if domain.is_empty() || !parent.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+            {
+                return Err("domain must be the origin's host or a parent of it".into());
+            }
+        }
+        if self.path.as_ref().is_some_and(|p| !p.starts_with('/')) {
+            return Err("path must start with /".into());
+        }
+        if self.same_site == Some(CookieSameSite::None) && !self.secure {
+            return Err("a cookie with same_site none must be secure".into());
+        }
+        Ok(())
+    }
+
+    /// The host the cookie is for: that of its origin, without the port.
+    pub fn host(&self) -> &str {
+        host(&self.origin)
+    }
+}
+
+/// `origin` as the browser writes it.
+fn origin(origin: &str) -> Result<String, String> {
+    let bad = || {
+        "origin must be http or https with a host and nothing after it, such as http://127.0.0.1:3000"
+            .to_owned()
+    };
+    let lower = origin.to_ascii_lowercase();
+    let lower = lower.strip_suffix('/').unwrap_or(&lower);
+    let (scheme, authority) = lower.split_once("://").ok_or_else(bad)?;
+    let default = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return Err(bad()),
+    };
+    let authority = authority.strip_suffix(default).unwrap_or(authority);
+    let outside = |b: u8| !b.is_ascii_graphic() || b"/?#@\\*".contains(&b);
+    if authority.is_empty() || authority.starts_with(':') || authority.bytes().any(outside) {
+        return Err(bad());
+    }
+    Ok(format!("{scheme}://{authority}"))
+}
+
+fn host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    match authority.rfind(':') {
+        // Not a colon inside an IPv6 address.
+        Some(at) if !authority[at..].contains(']') => &authority[..at],
+        _ => authority,
+    }
+}
+
+fn check_size(what: &str, bytes: usize) -> Result<(), String> {
+    match bytes <= MAX_SETUP_BYTES {
+        true => Ok(()),
+        false => Err(format!("{what} are over {} KiB", MAX_SETUP_BYTES >> 10)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn checked(item: Value) -> Result<SetupItem, String> {
+        serde_json::from_value::<SetupItem>(item).unwrap().checked()
+    }
+
+    #[test]
+    fn an_origin_is_written_as_the_page_sees_it() {
+        for (given, seen) in [
+            ("http://127.0.0.1:3000", Some("http://127.0.0.1:3000")),
+            ("HTTP://LocalHost:80/", Some("http://localhost")),
+            ("https://a.test:443", Some("https://a.test")),
+            ("https://a.test:80", Some("https://a.test:80")),
+            ("http://[::1]:80", Some("http://[::1]")),
+            ("http://a.test/x", None),
+            ("http://u@a.test", None),
+            ("http://*.test", None),
+            ("http://:80", None),
+            ("http://", None),
+            ("a.test", None),
+            ("file:///x", None),
+        ] {
+            assert_eq!(origin(given).ok().as_deref(), seen, "{given}");
+        }
+        assert_eq!(host("http://[::1]:3000"), "[::1]");
+        assert_eq!(host("http://[::1]"), "[::1]");
+        assert_eq!(host("https://a.test:80"), "a.test");
+    }
+
+    #[test]
+    fn a_bad_item_is_refused_without_its_values() {
+        let secret = "fixture-key-4711";
+        let cookie = |change: Value| {
+            let mut cookie = json!({ "origin": "http://a.b.test", "name": "n", "value": secret });
+            for (key, value) in change.as_object().unwrap() {
+                cookie[key] = value.clone();
+            }
+            json!({ "cookie": cookie })
+        };
+        for good in [
+            cookie(json!({})),
+            cookie(json!({ "domain": ".B.test", "path": "/x" })),
+            cookie(json!({ "domain": "a.b.test", "same_site": "none", "secure": true })),
+            json!({ "script": { "source": "x" } }),
+        ] {
+            let once = checked(good).unwrap();
+            assert_eq!(once.clone().checked().unwrap(), once);
+            assert!(!format!("{once:?}").contains(secret), "{once:?}");
+        }
+        let large = secret.repeat(MAX_SETUP_BYTES / secret.len() + 1);
+        for bad in [
+            cookie(json!({ "name": "" })),
+            cookie(json!({ "domain": "other.test" })),
+            cookie(json!({ "domain": "x.a.b.test" })),
+            cookie(json!({ "domain": "est" })),
+            cookie(json!({ "domain": "" })),
+            cookie(json!({ "path": "x" })),
+            cookie(json!({ "same_site": "none" })),
+            json!({ "local_storage": { "origin": "http://a", "items": {} } }),
+            json!({ "session_storage": { "origin": "x", "items": { "k": secret } } }),
+            json!({ "local_storage": { "origin": "http://a", "items": { "k": large } } }),
+            json!({ "script": { "source": " " } }),
+            json!({ "script": { "source": large } }),
+            json!({ "script": { "source": secret, "origin": "about:blank" } }),
+        ] {
+            let why = checked(bad).unwrap_err();
+            assert!(!why.contains(secret), "{why}");
+        }
+    }
+}
