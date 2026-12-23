@@ -10,6 +10,8 @@
 mod certificate_hosts;
 #[path = "acceptance/clip.rs"]
 mod clip;
+#[path = "acceptance/frames.rs"]
+mod frames;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
 mod viewport;

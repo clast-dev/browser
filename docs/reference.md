@@ -793,6 +793,12 @@ and lists the hosts without any of them. The SDK has
   host, the tab then stays on the page it shows; without one it goes to
   Chromium's error page, and a reload there replies like one that worked. A
   service worker's script does not load from an accepted host either.
+- **Aborted while a frame loads:** Chromium drops the certificate checks it is
+  waiting for whenever a page or a frame finishes loading, and aborts those
+  requests. A page with frames that opens many connections at once can lose one
+  on its first load, most of all over HTTP/1.1. `network` then says that
+  Chromium dropped the check; load the page again. A connection that is open
+  needs no new check.
 - **After a removal,** a connection that is already open stays usable until it
   closes. The next one fails. Restart the server or start a new test session
   to be sure.
@@ -997,7 +1003,36 @@ wraps it in boundary lines carrying a per-process nonce. The CLI prints
 control characters other than tabs and line breaks as escapes such as `\u{1b}`,
 so page text cannot clear the terminal; `--json` output is unchanged.
 
-Iframe contents are not in snapshots yet.
+On Chromium a frame's document shows under its element, which names the
+document's origin (`null` for one without an origin, such as a sandboxed frame):
+
+```text
+- Iframe "Payment" [frame=https://pay.example]
+  - document "Pay"
+    - textbox "Card number" [ref=e7]
+```
+
+`click`, `fill`, `type`, `press`, `select_option`, `paste`, `upload`, `inspect`
+and a snapshot's `root` take a ref in a frame, of any origin. It belongs to the
+document the frame showed: once the frame navigates or is removed the ref fails
+with `stale_ref`, while refs in the rest of the page stay valid. A click also
+checks every document around the frame, so an element that covers the frame
+stops it. The page's origin rules stay as they are: scripts and CSS selectors do
+not reach another origin's frame.
+
+- A snapshot whose `root` is in a frame says so on its first line:
+  `- button "Pay" [in frame=https://pay.example] [ref=e8]`.
+- If a script moves the focus out of the frame, text and keys still to come
+  are not sent, and the call answers `not_interactable`.
+- `pointer`, element screenshots and clips do not take a ref in a frame and
+  answer `not_interactable`. An overlay reports its item as missing.
+- Saved workflows find the page's own elements only, and a step recorded in a
+  frame does not save.
+- Any frame past the 64th or nested deeper than eight levels shows as
+  `[frame unread]`, and so does one with a renderer of its own that does not
+  answer within two seconds. A frame that shares the page's renderer, as most
+  do in the pinned build, holds up the snapshot like a busy page.
+- WebKit and Firefox show the frame element only.
 
 A snapshot can be scoped (`Client::snapshot_scoped`, MCP `snapshot`'s
 options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--max`):
@@ -1009,8 +1044,8 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
   `locate`. Chromium and hosted WebKit have both; Firefox takes only a ref.
 - `depth`: only lines that many levels below the top one. A kept line whose
   children were cut ends in `[+N]`; snapshot it as a root to see them.
-- `interactive`: only elements with a ref, indented under the nearest such
-  element that contains them.
+- `interactive`: only elements with a ref and the frames that hold one,
+  indented under the nearest such element that contains them.
 - `max_items`: at most that many lines, after the other limits.
 
 The reply's `omitted` counts the lines the scope left out of the root's
@@ -1049,8 +1084,8 @@ html:
 - **HTML** goes `depth` levels down (3, at most 24) and is cut to `max_bytes`
   (8 KiB, at most 256 KiB). Long texts and attributes are shortened, and scripts,
   styles and frames are shown empty.
-- `place` says when the element is in an open shadow root or a same-origin frame.
-  A selector is looked up there only if the document has no match, and none of the
+- `place` says when the element is in an open shadow root or a frame. Only a ref
+  reaches a frame of another origin. A selector is looked up there only if the document has no match, and none of the
   element's selectors is `unique`, because a selector run on the document does
   not reach it.
 
@@ -1125,9 +1160,9 @@ read or written. The events are synthetic (`isTrusted` is false), and the
 insertion's `beforeinput` says `insertText`, not `insertFromPaste`. A page
 whose handler replaces the document gets no text, and the call fails
 (`stale_ref` with a ref). Pasting where nothing is editable inserts nothing
-and still succeeds, as in a browser. Main frame only: with focus inside an
-iframe, the `paste` event goes to the iframe element, not to the field in
-it. Chromium and hosted WebKit implement both; the visible shell declares
+and still succeeds, as in a browser. A ref in a frame sends the event to the
+field there. Without a ref, a focused frame of another origin gets the text and
+no event. Chromium and hosted WebKit implement both; the visible shell declares
 them because it declares every operation its WebKit engine implements. On
 hosted WebKit, `paste` with a ref also needs the element visible and
 uncovered, as `click` does. Neither is a workflow step yet.
@@ -1483,8 +1518,10 @@ command replays a [saved workflow](#saved-workflows).
   another case) or in a binary response body.
 - `sleep` waits `ms` (at most 5000). `extract` reads the names and values in
   the element and what it contains, one per line, into the reply's
-  `extracted` as untrusted page text; one workflow's extracts return at most
-  256 KiB together, and the one that reaches that is marked `truncated`.
+  `extracted` as untrusted page text. It leaves out what a frame inside the
+  element shows; for an element in a frame, the text carries the frame's
+  origin. One workflow's extracts return at most 256 KiB together, and the
+  one that reaches that is marked `truncated`.
 - `wait` checks its condition every 100 ms until it holds, for `timeout_ms`
   (default 5 s, at most 60 s), then fails with `timeout`. The deadline also
   bounds each check. A check that fails because the page is navigating (a
@@ -1963,7 +2000,7 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root or an out-of-process iframe, or one a
+- a password in a closed shadow root, or one a
   script sets and sends without any input to the page.
 
 It also hides some harmless values, such as a paging token.

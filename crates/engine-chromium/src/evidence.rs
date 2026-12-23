@@ -66,6 +66,9 @@ impl Default for LogId {
     }
 }
 
+/// The failure of a request that [`Log::drop_certificate`] is about.
+const DROPPED: &str = "net::ERR_ABORTED: Chromium dropped its certificate check while a page or frame loaded; load it again";
+
 /// A listed request and its number, counted from 1.
 struct Entry {
     number: u64,
@@ -73,7 +76,8 @@ struct Entry {
     stream: Option<Stream>,
     document_url: Option<String>,
     frame: Option<String>,
-    /// Why its certificate was refused ([`Log::refuse_certificate`]).
+    /// Why its certificate check ends it ([`Log::refuse_certificate`],
+    /// [`Log::drop_certificate`]).
     refused: Option<String>,
 }
 
@@ -350,6 +354,28 @@ impl Log {
             let r = &e.request;
             if r.url == url && r.status.is_none() && r.failure.is_none() {
                 e.refused = Some(format!("net::{error}"));
+            }
+        }
+    }
+
+    /// Notes that Chromium aborted what waits for `url`, though its
+    /// certificate is accepted. The abort can be recorded already.
+    pub fn drop_certificate(&mut self, url: &str) {
+        let url = bounded(url.split('#').next().unwrap_or_default());
+        let aborted = |failure: &Option<String>| failure.as_deref() == Some("net::ERR_ABORTED");
+        for e in &mut self.requests {
+            let r = &mut e.request;
+            if r.url != url || r.status.is_some() {
+                continue;
+            }
+            if r.failure.is_none() {
+                e.refused = Some(DROPPED.into());
+            } else if aborted(&r.failure) {
+                r.failure = Some(DROPPED.into());
+                let kept = self.exchanges.iter_mut().rev().find(|x| x.id == r.id);
+                if let Some(kept) = kept.filter(|x| aborted(&x.failure)) {
+                    kept.failure = Some(DROPPED.into());
+                }
             }
         }
     }
@@ -950,6 +976,32 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The abort and the word that the check was dropped come in any order.
+    #[test]
+    fn a_dropped_certificate_check_is_named() {
+        const URL: &str = "https://localhost:8443/a";
+        let failed = |id: &str| json!({"requestId": id, "errorText": "net::ERR_ABORTED"});
+        let mut log = Log::default();
+        for id in ["1", "2", "3"] {
+            let url = if id == "3" {
+                "https://localhost/b"
+            } else {
+                URL
+            };
+            let sent = json!({"requestId": id, "type": "Fetch", "request": {"url": url}});
+            log.record("Network.requestWillBeSent", &sent);
+        }
+        log.record("Network.loadingFailed", &failed("1"));
+        log.drop_certificate(URL);
+        log.record("Network.loadingFailed", &failed("2"));
+        log.record("Network.loadingFailed", &failed("3"));
+        for (id, failure) in [("1", DROPPED), ("2", DROPPED), ("3", "net::ERR_ABORTED")] {
+            let listed = log.requests.iter().find(|e| e.request.id == id).unwrap();
+            assert_eq!(listed.request.failure.as_deref(), Some(failure), "{id}");
+            assert_eq!(log.details(id).unwrap().failure.as_deref(), Some(failure));
+        }
+    }
 
     #[test]
     fn a_document_on_its_way_stays_listed_until_it_ends() {

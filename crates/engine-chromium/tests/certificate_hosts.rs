@@ -74,11 +74,11 @@ async fn only_the_accepted_host_of_one_context_loads() {
 
     refused(&context, &tab, &other).await;
     refused(&context, &tab, &format!("{ours}to?{other}")).await;
-    context
-        .navigate(&tab, &format!("{ours}uses?{other}"))
-        .await
-        .unwrap();
-    titled(&context, &tab, "blocked").await;
+    for (page, title) in [("frame", "Frame"), ("fetch", "blocked")] {
+        let url = format!("{ours}{page}?{other}");
+        context.navigate(&tab, &url).await.unwrap();
+        titled(&context, &tab, title).await;
+    }
     let failures: Vec<_> = (context.network(&tab).await.unwrap().entries.into_iter())
         .filter(|r| r.url == other)
         .map(|r| (r.resource_type, r.failure))
@@ -106,6 +106,31 @@ async fn only_the_accepted_host_of_one_context_loads() {
     let later = chromium.create_context().await.unwrap();
     let tab = later.open_tab(None).await.unwrap();
     refused(&later, &tab, &ours).await;
+}
+
+/// A frame of another site has a renderer and a session of its own (#616).
+#[tokio::test]
+async fn a_frame_of_another_site_follows_the_accepted_hosts() {
+    let (chromium, port) = (launched().await, https::serve().await);
+    let context = chromium.create_context().await.unwrap();
+    change(&context, Add("localhost".into())).await;
+    change(&context, Add("127.0.0.1".into())).await;
+    let tab = context.open_tab(None).await.unwrap();
+    // The page is on one site, the frame that fetches on another.
+    for (asked, said) in [("127.0.0.1", "allowed"), ("app.localhost", "blocked")] {
+        let url = format!(
+            "https://127.0.0.1:{port}/frame?https://localhost:{port}/fetch?https://{asked}:{port}/"
+        );
+        context.navigate(&tab, &url).await.unwrap();
+        let want = format!("fetch {said}");
+        let shown = async {
+            while !context.snapshot(&tab).await.unwrap().text.contains(&want) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let shown = tokio::time::timeout(Duration::from_secs(20), shown).await;
+        shown.unwrap_or_else(|_| panic!("{asked}: never {want:?}"));
+    }
 }
 
 /// Chromium shows no error page for a certificate it asked about: a reload

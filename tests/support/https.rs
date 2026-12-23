@@ -12,8 +12,9 @@ use tokio_rustls::rustls::{ServerConfig, crypto::ring};
 /// `localhost` and `127.0.0.1`.
 ///
 /// `/` is titled `Secure`. After `?`, `/to` redirects to a URL, `/link` has
-/// a link that opens it in a new tab, and `/uses` frames and fetches it: its
-/// title then says whether the fetch was `allowed` or `blocked`.
+/// a link that opens it in a new tab, `/frame` frames it and `/fetch`
+/// fetches it: its title and text then say whether that was `allowed` or
+/// `blocked`.
 pub async fn serve() -> u16 {
     let names = ["localhost".to_owned(), "127.0.0.1".to_owned()];
     let made = rcgen::generate_simple_self_signed(names).unwrap();
@@ -46,10 +47,14 @@ pub async fn serve() -> u16 {
                         "200 OK".into(),
                         format!("<title>Link</title><a href='{url}' target=_blank>Open</a>"),
                     ),
-                    "/uses" => (
+                    "/frame" => (
+                        "200 OK".into(),
+                        format!("<title>Frame</title><iframe src='{url}'></iframe>"),
+                    ),
+                    "/fetch" => (
                         "200 OK".into(),
                         format!(
-                            "<title>waits</title><iframe src='{url}'></iframe><script>fetch('{url}').then(() => document.title = 'allowed', () => document.title = 'blocked')</script>"
+                            "<title>waits</title><script>const say = (what) => {{ document.title = what; document.body.append('fetch ' + what); }}; fetch('{url}').then(() => say('allowed'), () => say('blocked'))</script>"
                         ),
                     ),
                     _ => (

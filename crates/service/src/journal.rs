@@ -301,6 +301,16 @@ impl Values {
             })
     }
 
+    /// Whether an origin holds a typed value. Its host is lowercase, however
+    /// the value was typed.
+    fn origin_contains_value(&self, origin: &str) -> bool {
+        self.overflowed
+            || self.indices.keys().any(|value| {
+                let value = secrets::norm(value).to_ascii_lowercase();
+                !value.is_empty() && value_matches(origin, &value).next().is_some()
+            })
+    }
+
     fn replace(&self, text: &mut String) {
         // Match the original text so a placeholder cannot hide another value
         // or become input to another replacement.
@@ -433,12 +443,13 @@ impl Session {
         scoped: bool,
     ) {
         let refs = scope::refs(&snap.text)
-            .map(|(role, name, reference)| {
+            .map(|found| {
                 (
-                    reference.to_owned(),
+                    found.reference.to_owned(),
                     JournalTarget {
-                        role: Some(role.to_owned()),
-                        name,
+                        role: Some(found.role.to_owned()),
+                        name: found.name,
+                        frame: found.frame.map(str::to_owned),
                         ..JournalTarget::default()
                     },
                 )
@@ -680,6 +691,13 @@ impl Pending {
         target.label = label;
         target.text = text;
         target.test_id = test_id;
+    }
+
+    /// Says that the change's target is in a frame document of `origin`. What
+    /// a snapshot showed stays: it can hide a password only the page knows.
+    pub(crate) fn in_frame(&mut self, origin: String) {
+        let target = self.event.target.get_or_insert_default();
+        target.frame.get_or_insert(origin);
     }
 
     pub(crate) fn finish(
@@ -973,6 +991,16 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             // Page-controlled and cut short, as label and text are.
             input_field(&mut t.test_id, true);
             css_field(&mut t.css);
+            if let Some(origin) = &mut t.frame {
+                // Hidden or not, the target stays one in a frame.
+                let mut shown = origin.clone();
+                if let Some(redactor) = secrets.and_then(|s| s.for_host()) {
+                    redactor.str(&mut shown);
+                }
+                if shown != *origin || values.origin_contains_value(origin) {
+                    *origin = SECRET_MARK.to_owned();
+                }
+            }
             // A ref alone names no element a replay can find.
             if (JournalTarget {
                 r#ref: None,
@@ -1385,10 +1413,17 @@ mod tests {
   - text "A literal [ref=wrong]"
 "#;
         assert_eq!(
-            scope::refs(snapshot).collect::<Vec<_>>(),
+            scope::refs(snapshot)
+                .map(|r| (r.role, r.name, r.reference, r.frame))
+                .collect::<Vec<_>>(),
             [
-                ("button", Some(r#"A "quote" [ref=wrong]"#.into()), "e1~4.2"),
-                ("link", None, "e2"),
+                (
+                    "button",
+                    Some(r#"A "quote" [ref=wrong]"#.into()),
+                    "e1~4.2",
+                    None
+                ),
+                ("link", None, "e2", None),
             ],
         );
     }
@@ -1737,6 +1772,54 @@ mod tests {
         });
         let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
         assert_eq!(event.target, None, "{:?}", event.target);
+
+        // No snapshot was kept: the engine says the target is in a frame. A
+        // typed value in the origin is hidden, the frame is not.
+        let fill = Op::Fill {
+            tab: "t1".into(),
+            r#ref: "e3".into(),
+            text: "PrivateValue".into(),
+        };
+        Pending::new(&journal, &session, "w1", Some("t1"), &fill, None, None).unwrap();
+        for (origin, shown) in [
+            ("https://pay.test", "https://pay.test"),
+            ("https://privatevalue.test", SECRET_MARK),
+            ("https://fictional-typed-value.test", SECRET_MARK),
+        ] {
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+            pending.describe(Described {
+                test_id: Some("go".into()),
+                ..Described::default()
+            });
+            pending.in_frame(origin.into());
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            let target = event.target.unwrap();
+            assert_eq!(target.test_id.as_deref(), Some("go"));
+            assert_eq!(target.frame.as_deref(), Some(shown));
+        }
+
+        // The snapshot hid a password that no call typed: the engine's
+        // answer does not bring it back.
+        session.snapshot(
+            "t1",
+            &PageSnapshot {
+                revision: 1,
+                url: "https://shop.test".into(),
+                text: "- document \"Shop\"\n  \
+                       - Iframe \"Pay\" [frame=https://[secret].test]\n    \
+                       - button \"Copy [secret]\" [ref=e2]\n"
+                    .into(),
+            },
+            false,
+        );
+        let mut pending =
+            Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+        pending.in_frame("https://hunter22.test".into());
+        let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+        let target = event.target.unwrap();
+        assert_eq!(target.name.as_deref(), Some("Copy [secret]"));
+        assert_eq!(target.frame.as_deref(), Some("https://[secret].test"));
     }
 
     #[test]

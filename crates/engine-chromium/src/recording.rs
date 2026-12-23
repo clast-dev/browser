@@ -6,6 +6,7 @@ use clast_browser_engine::{ElementShot, EngineError, Result, Screenshot, from_pa
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::frames::Object;
 use crate::{Shared, Tab, Undo, str_field};
 
 const MAX_SIDE: f64 = 2048.0;
@@ -134,7 +135,7 @@ enum Reading {
 }
 
 impl Shared {
-    async fn read_recording(&self, tab: &Tab, r: &str, object: &str) -> Result<Measured> {
+    async fn read_recording(&self, tab: &Tab, r: &str, object: &Object) -> Result<Measured> {
         let reply = self
             .on_isolated(tab, object, &script(MEASURE), json!([]))
             .await?;
@@ -181,7 +182,7 @@ impl Shared {
             json!({ "objectGroup": group }),
         );
         let captured = async {
-            let object = self.isolated_element(tab, r, node, group).await?;
+            let object = self.isolated_element(tab, r, &node, group).await?;
             let before = self.read_recording(tab, r, &object).await?;
             let [left, top, width, height] = before.frame.rect;
             let [sx, sy] = before.scroll;

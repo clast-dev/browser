@@ -240,7 +240,14 @@ impl Answering {
                     }
                     let action = if accepted { "continue" } else { "cancel" };
                     let answer = json!({ "eventId": error["eventId"], "action": action });
-                    cdp.send_and_forget(Some(&to), "Security.handleCertificateError", answer);
+                    let method = "Security.handleCertificateError";
+                    let answered = cdp.call(Some(&to), method, answer).await;
+                    // Chromium drops what it asked, and aborts the requests,
+                    // whenever a page or a frame finishes a navigation.
+                    if accepted && answered.is_err_and(|e| e.message.contains("Unknown event id")) {
+                        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                        log.drop_certificate(url);
+                    }
                 });
             }
         })

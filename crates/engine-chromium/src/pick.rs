@@ -841,7 +841,7 @@ mod tests {
             .call(
                 Some(&state.session),
                 "DOM.describeNode",
-                json!({ "backendNodeId": node }),
+                json!({ "backendNodeId": node.node }),
             )
             .await
             .unwrap();
@@ -878,7 +878,7 @@ mod tests {
             .call(
                 Some(&state.session),
                 "DOM.describeNode",
-                json!({ "backendNodeId": node }),
+                json!({ "backendNodeId": node.node }),
             )
             .await
             .unwrap();
