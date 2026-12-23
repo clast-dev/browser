@@ -4404,7 +4404,7 @@ impl<E: Engine> Service<E> {
                 let mut url = snap.url;
                 if !entry.show_revealed_passwords {
                     let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, &mut url);
+                    secrets::hide_address(&passwords, None, &mut url);
                 }
                 Ok(Reply::Snapshot(Snapshot {
                     content: self.untrusted(&url, text),
@@ -5851,7 +5851,7 @@ impl<E: Engine> Service<E> {
                 entry.events.journal.snapshot(&client, &snap, false);
             }
             let mut url = snap.url;
-            secrets::hide_address(&passwords, &mut url);
+            secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
             let reply = Reply::Snapshot(Snapshot {
                 content: self.untrusted(&url, snap.text),
                 url,

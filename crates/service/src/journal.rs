@@ -1051,10 +1051,9 @@ fn scrub(
         }
     };
     let address = |url: &mut Option<String>| {
+        input_field(url, false);
         if url.as_deref().is_some_and(in_lowercase) {
             *url = Some(SECRET_MARK.to_owned());
-        } else {
-            input_field(url, false);
         }
     };
     input_field(&mut event.action, false);

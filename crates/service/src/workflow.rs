@@ -418,11 +418,10 @@ impl<C: Context> Runner<'_, C> {
                 let passwords = self.ctx.typed_passwords(self.tab).await;
                 let passwords = passwords.map_err(crate::fail)?;
                 let mut url = snap.url;
-                secrets::hide_address(&passwords, &mut url);
+                secrets::hide_address(&passwords, self.known.as_deref(), &mut url);
                 let text: Vec<String> = quoted(&snap.text).collect();
                 let mut text = text.join("\n");
                 if let Some(known) = self.known.as_ref().and_then(|r| r.over(&passwords)) {
-                    known.str(&mut url);
                     known.str(&mut text);
                 }
                 Ok(Some((url, text)))

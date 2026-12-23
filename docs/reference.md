@@ -1953,8 +1953,9 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root, or one a
-  script sets and sends without any input to the page.
+- a password in a closed shadow root, one that came filled in an open shadow
+  root and nobody edited, or one a script sets and sends without any input to
+  the page.
 
 It also hides some harmless values, such as a paging token.
 

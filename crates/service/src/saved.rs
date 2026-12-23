@@ -844,7 +844,16 @@ impl Builder {
                 };
                 let condition = match until.kind.as_str() {
                     "text" => Condition::Text(self.plain(&text()?)),
-                    "url" => Condition::Url(self.plain(&text()?)),
+                    "url" => {
+                        let url = text()?;
+                        // The page's address never holds the mark: a replay
+                        // gives it, like one recorded as an origin only.
+                        Condition::Url(if url.contains(SECRET_MARK) {
+                            self.origin(&url)
+                        } else {
+                            self.plain(&url)
+                        })
+                    }
                     "visible" => Condition::Visible(placeholder()),
                     "gone" => Condition::Gone(placeholder()),
                     other => return Err(format!("its condition {other:?} is unknown")),

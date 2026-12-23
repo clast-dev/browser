@@ -159,7 +159,9 @@ async fn a_snapshot_hides_a_password_whose_frame_navigated() {
         .click(&tab, &ref_of(&text, "button \"Show\""))
         .await
         .unwrap();
-    let text = shows(agent, &tab, "Go on").await;
+    // The message can come after the frame's next page.
+    shows(agent, &tab, "Go on").await;
+    let text = shows(agent, &tab, "Heard ").await;
     assert!(text.contains("\"Heard [secret]\""), "{text}");
     assert!(!text.contains(PASSWORD), "{text}");
 }
@@ -224,6 +226,9 @@ async fn the_journal_hides_a_password_no_call_typed() {
         .unwrap();
     let workflow = std::fs::read_to_string(&saved.path).unwrap();
     assert!(workflow.contains("\"copy\""), "{workflow}");
+    // The hidden addresses are the replay's to give.
+    assert!(workflow.contains("\"url\": \"{url_"), "{workflow}");
+    assert!(!workflow.contains("[secret]"), "{workflow}");
     let journal = std::fs::read_dir(service.state.path().join("state/journal"))
         .unwrap()
         .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())

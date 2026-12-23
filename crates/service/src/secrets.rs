@@ -158,13 +158,17 @@ impl Redactor {
     /// The values also as they are once the engine hid `passwords` in them: an
     /// earlier password can be a part of a workflow's secret.
     pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
+        // In a frame's origin the engine hides them in lowercase.
         let held = Self::held(passwords.iter());
-        let left = self.values.iter().filter_map(|value| {
-            let mut text = value.text.clone();
-            held.as_ref()?.str(&mut text);
-            (text != value.text && text != SECRET_MARK).then_some(Value {
-                text,
-                matching: value.matching,
+        let lowercase = held.as_ref().and_then(|r| r.for_host());
+        let left = [held, lowercase].into_iter().flatten().flat_map(|hidden| {
+            self.values.iter().filter_map(move |value| {
+                let mut text = value.text.clone();
+                hidden.str(&mut text);
+                (text != value.text && text != SECRET_MARK).then_some(Value {
+                    text,
+                    matching: value.matching,
+                })
             })
         });
         Self::of(self.values.iter().cloned().chain(left))
@@ -409,10 +413,12 @@ impl Redactor {
 }
 
 /// Hides in a page's address what the tab's password fields held,
-/// `passwords`.
-pub(crate) fn hide_address(passwords: &[String], url: &mut String) {
-    if let Some(held) = Redactor::held(passwords.iter()).and_then(|r| r.for_address()) {
-        held.str(url);
+/// `passwords`, and the values of `known`, matched together: one can be a part
+/// of another.
+pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: &mut String) {
+    let held = Redactor::held(passwords.iter()).and_then(|r| r.for_address());
+    if let Some(all) = Redactor::combined(held.as_deref().into_iter().chain(known)) {
+        all.str(url);
     }
 }
 
@@ -1013,7 +1019,7 @@ mod tests {
             ),
         ] {
             let mut s = url.to_owned();
-            hide_address(&held, &mut s);
+            hide_address(&held, None, &mut s);
             assert_eq!(s, shown);
         }
     }
@@ -1021,9 +1027,14 @@ mod tests {
     /// The engine hides a password before the service sees the text.
     #[test]
     fn a_secret_that_holds_a_password_is_hidden_whole() {
-        let r = redactor(&["test-key-8734"])
-            .over(&["test".to_owned()])
-            .unwrap();
+        let held = ["Test".to_owned(), "test".to_owned()];
+        let secret = redactor(&["test-key-8734"]);
+        let mut url = "http://test-key-8734.test/".to_owned();
+        hide_address(&held[..1], Some(&*secret), &mut url);
+        assert_eq!(url, "http://[secret].[secret]/");
+        // `Test` hides it in a frame's lowercase host.
+        assert!(secret.over(&held[..1]).unwrap().values.len() > secret.values.len());
+        let r = secret.over(&held).unwrap();
         for shown in ["[secret]-key-8734", "test-key-8734"] {
             let mut s = format!("Echo: {shown}, [secret] and key");
             r.str(&mut s);
