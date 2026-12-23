@@ -299,7 +299,7 @@ impl Values {
             self.setup_bytes += value.len();
             self.setup_values.insert(value.clone());
         }
-        self.setup_redactor = secrets::Redactor::credentials(self.setup_values.iter());
+        self.setup_redactor = secrets::Redactor::setup(self.setup_values.iter());
     }
 
     fn variable(&mut self, text: &str) -> String {
@@ -537,9 +537,6 @@ impl Pending {
             values.remember_secrets(secrets.values());
             secrets::Redactor::new(secrets)
         });
-        if let Op::AddTestSetup { item, .. } = op {
-            values.remember_setup(item);
-        }
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
         let reference = |r: &str| {

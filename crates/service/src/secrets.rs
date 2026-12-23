@@ -66,6 +66,7 @@ enum Matching {
     Workflow,
     Password,
     Credential,
+    Setup,
 }
 
 const HEAD: usize = 4;
@@ -97,11 +98,12 @@ impl Redactor {
         }))
     }
 
-    /// For values that can also be ordinary words, such as a cookie's.
-    pub(crate) fn credentials<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
+    /// For what test setup gave a page. A short value can be an ordinary word
+    /// as well as a PIN: it counts where no letter or digit touches it.
+    pub(crate) fn setup<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
         Self::of(values.flat_map(|v| written(v)).map(|text| Value {
             text,
-            matching: Matching::Credential,
+            matching: Matching::Setup,
         }))
     }
 
@@ -246,9 +248,14 @@ impl Redactor {
                     if !work.spend(LOOKUP + end - at) {
                         return found;
                     }
-                    if *matching == Matching::Credential {
+                    if matches!(matching, Matching::Credential | Matching::Setup) {
+                        let joins: &[u8] = match matching {
+                            Matching::Credential => b"_-",
+                            _ => b"",
+                        };
                         if end - at != text.len()
-                            || (text.len() < MIN_CREDENTIAL_BYTES && !whole_token(b, at, end))
+                            || (text.len() < MIN_CREDENTIAL_BYTES
+                                && !whole_token(b, at, end, joins))
                         {
                             continue;
                         }
@@ -375,8 +382,9 @@ impl Redactor {
     }
 }
 
-fn whole_token(bytes: &[u8], at: usize, end: usize) -> bool {
-    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+/// Whether neither a letter, a digit nor one of `joins` touches the bytes.
+fn whole_token(bytes: &[u8], at: usize, end: usize, joins: &[u8]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || joins.contains(b);
     !at.checked_sub(1)
         .and_then(|i| bytes.get(i))
         .is_some_and(word)

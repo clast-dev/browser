@@ -971,7 +971,9 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 - **Scripts** run as the body of a function in the page's own world, so assign
   to `window` what the page should see. The page's content security policy does
   not stop them. The `scripts` tool does not list them.
-- **Removal** ends what waits, in an unloaded tab without loading it. A cookie,
+- **Unloaded tabs** are not loaded for a change: what waits applies when the tab
+  loads again.
+- **Removal** ends what waits. A cookie,
   storage that was written and the page a script already ran in stay as they are.
   Ids are not reused.
 - **Sleep:** waiting items stay with the tab through an idle unload and a browser
@@ -982,8 +984,10 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   broken `__Host-` prefix, `same_site` `none` without `secure`, `secure` without
   `https` or a loopback host), over 256 KiB in one item and more than 32 waiting
   items.
-- **Errors in the page:** a script that throws shows `failed: TypeError at line 2`
-  in the list and its message in `console`; the page and the other items go on.
+- **Errors in the page:** a script that throws while it starts shows `failed: TypeError at line 2`
+  in the list, until it next runs well, and its message in `console`; the page and
+  the other items go on. What it throws later, from a callback, is in `console`
+  only.
   Storage that does not fit shows `failed: QuotaExceededError` and is not tried
   again.
 

@@ -1008,13 +1008,16 @@ fn frame_event(
         }
         // Here, in the reader, so that a written item's script goes before
         // the page can ask for its next document.
-        "Runtime.bindingCalled" | "Runtime.exceptionThrown" if own => {
-            let written = lock(&page.setup).hear(method, params);
-            if let (Some(script), Some(commands)) = (written, commands.upgrade()) {
-                let script = json!({ "identifier": script });
-                commands.send_and_forget(Some(session), test_setup::REMOVE, script);
+        "Runtime.bindingCalled" if own && params["name"] == test_setup::BINDING => {
+            let report = params["payload"].as_str().unwrap_or_default();
+            let done = lock(&page.setup).hear(report);
+            if let Some(commands) = commands.upgrade() {
+                for script in done {
+                    let script = json!({ "identifier": script });
+                    commands.send_and_forget(Some(session), test_setup::REMOVE, script);
+                }
             }
-            false
+            true
         }
         // Nobody listens to a frame's own session.
         _ => !own,

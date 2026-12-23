@@ -170,7 +170,11 @@ impl SetupCookie {
             return Err("name is empty".into());
         }
         if let Some(domain) = &mut self.domain {
-            *domain = domain.trim_start_matches('.').to_ascii_lowercase();
+            // Browsers ignore one leading dot, no more.
+            *domain = domain
+                .strip_prefix('.')
+                .unwrap_or(domain)
+                .to_ascii_lowercase();
             let host = host(&self.origin);
             let parent = host.strip_suffix(domain.as_str());
             if domain.is_empty() || !parent.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
@@ -364,6 +368,8 @@ mod tests {
             cookie(json!({ "domain": "est" })),
             cookie(json!({ "origin": "http://127.0.0.1", "domain": "0.0.1" })),
             cookie(json!({ "domain": "" })),
+            cookie(json!({ "domain": "..b.test" })),
+            cookie(json!({ "domain": "." })),
             cookie(json!({ "path": "x" })),
             cookie(json!({ "path": "/x y" })),
             cookie(json!({ "secure": true })),

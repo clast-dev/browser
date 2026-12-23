@@ -86,6 +86,23 @@ async fn the_cli_and_mcp_set_up_the_same_tab() {
     assert!(done && !said.contains("s2"), "{said}");
     assert_eq!(title(&mut browser).await, "sid=c1 seed");
 
+    // A change takes an action id, a list does not.
+    let receipt = async |browser: &Browser, id: &str| {
+        let out = browser.run(&["receipt", id], None).await;
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let add = script.to_string();
+    let args = ["--action", "cli-1", "test-setup", &tab.0, "add", &add];
+    assert!(browser.run(&args, None).await.status.success());
+    assert!(receipt(&browser, "cli-1").await.contains("cli-1"));
+    let (done, said) = mcp(&browser, json!({ "clear": true, "action": "mcp-1" })).await;
+    assert!(done, "{said}");
+    assert!(receipt(&browser, "mcp-1").await.contains("mcp-1"));
+    let (done, said) = mcp(&browser, json!({ "action": "mcp-2" })).await;
+    assert!(!done && said.contains("no action id"), "{said}");
+    let args = ["--action", "cli-2", "test-setup", &tab.0];
+    assert_eq!(browser.run(&args, None).await.status.code(), Some(2));
+
     // Refused without a word of what was sent.
     let secret = "fixture-key-4711";
     for bad in [

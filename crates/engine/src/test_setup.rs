@@ -64,10 +64,10 @@ impl Setup {
         self.items.retain(|i| i.id != id);
     }
 
-    /// An item ran and ended with an error.
-    pub fn failed(&mut self, id: &str, error: String) {
+    /// An item ran and ended, with an error or without.
+    pub fn ended(&mut self, id: &str, error: Option<String>) {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            item.error = Some(error);
+            item.error = error;
         }
     }
 

@@ -67,6 +67,16 @@ async fn serve() -> (u16, Cookies) {
                          document.write('<img src=/never>'); }</script>"
                     }
                     "/never" => std::future::pending().await,
+                    // Throws in the name of the setup script whose URL it learned.
+                    "/forge" => {
+                        "<script>localStorage.setItem('fine', '1');\
+                         const at = where().match(/clast-setup:s1:[0-9a-f]+/)[0];\
+                         document.title = at; const s = document.createElement('script');\
+                         s.textContent = 'null.x;\\n//# sourceURL=' + at;\
+                         document.head.append(s);\
+                         dispatchEvent(new CustomEvent(at,\
+                         { detail: '{\"error\":\"TypeError\",\"line\":1}' }))</script>"
+                    }
                     "/framed" => "<script>parent.postMessage(String(window.marker), '*')</script>",
                     _ => "",
                 };
@@ -533,4 +543,132 @@ async fn setup_is_not_among_the_pages_scripts() {
         context.reload(&tab).await.unwrap();
     }
     assert_eq!(found(&context, &tab).await["session"], "fixture-key-4711");
+}
+
+/// A source that ends its function early would run on every origin.
+#[tokio::test]
+async fn a_source_that_leaves_its_function_is_refused() {
+    let (_chromium, context) = launch().await;
+    let tab = context.open_tab(None).await.unwrap();
+    for source in [
+        "}); window.marker = 'outside'; (function () {",
+        "}]; window.marker = 'outside'; [function () {",
+        "}\nwindow.marker = 'outside'\nfunction f() {",
+        "}); /*",
+        "`",
+    ] {
+        let refused = add(&context, &tab, script(source)).await;
+        let why = refused.expect_err(source);
+        assert!(why.starts_with("source does not parse"), "{why}");
+    }
+    // One that stays inside keeps to its origin, whatever it closes.
+    let odd = "}, window.marker = 'outside', function () {";
+    let item = json!({ "script": { "source": odd, "origin": "https://a.test" } });
+    let _ = add(&context, &tab, item).await;
+    let page = "data:text/html,<script>document.title = String(window.marker)</script>";
+    context.navigate(&tab, page).await.unwrap();
+    assert_eq!(context.tab_info(&tab).await.unwrap().title, "undefined");
+    for good in [
+        "return 1 // }",
+        "if (1) { return } else { }",
+        "'use strict'; let a = () => {}",
+    ] {
+        add(&context, &tab, script(good)).await.expect(good);
+    }
+}
+
+#[tokio::test]
+async fn only_a_script_itself_says_how_it_ended() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    let tab = context.open_tab(None).await.unwrap();
+    // Hides errors from the page, and gives it a way to learn a script's URL.
+    let hides = "window.onerror = () => true; window.where = () => new Error().stack";
+    add(&context, &tab, script(hides)).await.unwrap();
+    let throws = "if (!localStorage.getItem('fine')) {\n  throw new RangeError('x');\n}";
+    add(&context, &tab, script(throws)).await.unwrap();
+    context
+        .navigate(&tab, &format!("{here}/forge"))
+        .await
+        .unwrap();
+    let title = context.tab_info(&tab).await.unwrap().title;
+    assert!(
+        title.contains("clast-setup:s1:"),
+        "the page knows it: {title}"
+    );
+    let errors = async || {
+        let listed = change(&context, &tab, SetupChange::List).await;
+        let errors: Vec<_> = listed.items.into_iter().map(|i| i.error).collect();
+        errors
+    };
+    assert_eq!(
+        errors().await,
+        [None, Some("RangeError at line 2".to_owned())]
+    );
+    // The page stored what the script asks for: it runs well now.
+    context.reload(&tab).await.unwrap();
+    assert_eq!(errors().await, [None, None]);
+}
+
+#[tokio::test]
+async fn adding_to_an_unloaded_tab_loads_nothing() {
+    let (port, requests) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context.open_tab(Some(&here)).await.unwrap();
+    add(&context, &tab, storage("local_storage", &here, "seed"))
+        .await
+        .unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    let before = requests.lock().unwrap().len();
+    add(&context, &tab, script("const x = ;"))
+        .await
+        .unwrap_err();
+    let listed = add(&context, &tab, script("window.marker = 1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (listed.added.as_deref(), listed.items.len()),
+        (Some("s2"), 2)
+    );
+    assert_eq!(requests.lock().unwrap().len(), before);
+    context.close_tab(&other).await.unwrap();
+    context.reload(&tab).await.unwrap();
+    let report = json!({ "cookie": "", "local": "seed", "session": null, "marker": 1 });
+    assert_eq!(found(&context, &tab).await, report);
+}
+
+/// The caller leaves while an earlier script still runs: what comes after it
+/// happens in a page nobody waits for, and counts all the same.
+#[tokio::test]
+async fn a_restore_given_up_in_its_first_script_is_followed_to_its_end() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context.open_tab(Some(&here)).await.unwrap();
+    let slow = "const end = Date.now() + 1500; while (Date.now() < end) {}";
+    add(&context, &tab, script(slow)).await.unwrap();
+    let slow = change(&context, &tab, SetupChange::List).await.items[0]
+        .id
+        .clone();
+    add(&context, &tab, storage("local_storage", &here, "seed"))
+        .await
+        .unwrap();
+    let count = "const n = Number(localStorage.getItem('n')) + 1;\
+        if (localStorage.getItem('k') === 'seed') {\
+            localStorage.setItem('n', n); localStorage.setItem('k', 'page' + n); }";
+    add(&context, &tab, script(count)).await.unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    context.close_tab(&other).await.unwrap();
+    let restore = context.snapshot(&tab);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), restore).await;
+    assert!(waited.is_err(), "the script still runs");
+    let left = change(&context, &tab, SetupChange::Remove(Some(slow))).await;
+    let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
+    assert_eq!(ids, ["s3"], "written, though nobody waited");
+    context.navigate(&tab, &here).await.unwrap();
+    assert_eq!(found(&context, &tab).await["local"], "page1");
 }

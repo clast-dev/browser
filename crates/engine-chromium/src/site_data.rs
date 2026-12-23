@@ -19,7 +19,8 @@ use clast_browser_engine::{
 use serde_json::{Value, json};
 
 use crate::cdp::{Cdp, CdpError};
-use crate::{engine, str_field};
+use crate::engine;
+use crate::scratch::Scratch;
 
 /// How long one context's save or restore may take; a slower one fails,
 /// and the browser stays awake (or the session asleep) until a later try
@@ -266,23 +267,12 @@ pub(crate) async fn set_cookie(cdp: &Arc<Cdp>, context: &str, cookie: Value) -> 
 /// suffix such as `co.uk` Chromium makes one for that very host instead, so
 /// this asks in a context of its own.
 pub(crate) async fn may_share(cdp: &Arc<Cdp>, domain: &str) -> Result<bool> {
-    let made = cdp.call(
-        None,
-        "Target.createBrowserContext",
-        json!({ "disposeOnDetach": true }),
-    );
-    let made = made.await.map_err(engine)?;
-    let context = str_field(&made, "browserContextId")?;
+    let scratch = Scratch::new(cdp).await?;
     let domain = format!(".{domain}");
     let probe = json!({ "name": "probe", "value": "", "domain": domain, "path": "/" });
-    let held = async {
-        set_cookie(cdp, &context, probe).await?;
-        unpartitioned(cdp, &context).await
-    }
-    .await;
-    let gone = json!({ "browserContextId": context });
-    cdp.send_and_forget(None, "Target.disposeBrowserContext", gone);
-    Ok(held?.iter().any(|c| c.domain == domain))
+    set_cookie(cdp, &scratch.context, probe).await?;
+    let held = unpartitioned(cdp, &scratch.context).await?;
+    Ok(held.iter().any(|c| c.domain == domain))
 }
 
 /// The context's unpartitioned cookies.

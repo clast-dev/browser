@@ -449,26 +449,28 @@ fn human_reason(reason: &str) -> Option<HumanReason> {
 
 /// The verbs that change something and so may carry `--action ID`.
 fn takes_action(args: &[&str]) -> bool {
-    matches!(
-        args.first(),
-        Some(
-            &("open"
-                | "navigate"
-                | "viewport"
-                | "media"
-                | "click"
-                | "type"
-                | "press"
-                | "fill"
-                | "fill-login"
-                | "select-option"
-                | "paste"
-                | "upload"
-                | "pointer"
-                | "answer-dialog"
-                | "close")
+    let set_up = matches!(args, ["test-setup", _, _, ..]);
+    set_up
+        || matches!(
+            args.first(),
+            Some(
+                &("open"
+                    | "navigate"
+                    | "viewport"
+                    | "media"
+                    | "click"
+                    | "type"
+                    | "press"
+                    | "fill"
+                    | "fill-login"
+                    | "select-option"
+                    | "paste"
+                    | "upload"
+                    | "pointer"
+                    | "answer-dialog"
+                    | "close")
+            )
         )
-    )
 }
 
 /// `pointer`'s gesture (JSON) and options: `--border`, `--frac`,

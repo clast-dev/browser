@@ -3,19 +3,24 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::Arc;
 
-use clast_browser_engine::test_setup::{Setup, Waiting};
+use clast_browser_engine::test_setup::{Setup, SetupChange, Waiting};
 use clast_browser_engine::{
-    CookieSameSite, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
+    CookieSameSite, Result as Answer, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
 };
 use serde_json::{Value, json};
+
+use crate::cdp::Cdp;
+use crate::engine;
+use crate::scratch::Scratch;
 
 pub(crate) const ADD: &str = "Page.addScriptToEvaluateOnNewDocument";
 pub(crate) const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
 /// Where storage is written and reported: page scripts cannot reach it.
 pub(crate) const WORLD: &str = "clast-setup";
-const BINDING: &str = "__clastSetup";
+pub(crate) const BINDING: &str = "__clastSetup";
 /// Starts the URL of a script of the setup; its id and the nonce follow.
 const SCRIPT_URL: &str = "clast-setup:";
 
@@ -38,14 +43,14 @@ const ERRORS: &[&str] = &[
 /// is taken, also when the load is given up.
 pub(crate) struct Active {
     pub setup: Setup,
-    scripts: HashMap<String, String>,
+    scripts: HashMap<String, Vec<String>>,
     /// While an unloaded tab loads again: the sessionStorage items its new
     /// page wrote. They are the tab's once that page is.
     restored: Option<Vec<String>>,
     /// Which of the tab's pages has the items, so that one given up says
     /// nothing about the next.
     page: u64,
-    /// No page can guess the URL of a setup script, to pass for one.
+    /// Part of the URL of a setup script, so that no page's own passes for one.
     nonce: u64,
 }
 
@@ -89,30 +94,44 @@ impl Active {
         items.filter(move |i| !tried(i) && !wrote(i))
     }
 
-    /// Notes the browser's name for the item `id`. False when the item is
-    /// not waiting any more, so that its script must go.
+    /// Whether a next document writes storage.
+    pub fn writes_storage(&self) -> bool {
+        self.waiting()
+            .any(|i| !matches!(i.item, SetupItem::Script(_)))
+    }
+
+    /// Notes the browser's name for a script of the item `id`. False when the
+    /// item is not waiting any more, so that its script must go.
     pub fn registered(&mut self, id: &str, script: &str) -> bool {
         let waits = self.waiting().any(|i| i.id == id);
         if waits {
-            self.scripts.insert(id.to_owned(), script.to_owned());
+            let scripts = self.scripts.entry(id.to_owned()).or_default();
+            scripts.push(script.to_owned());
         }
         waits
     }
 
-    /// Takes out the item `id` and answers its script, which must go.
-    pub fn remove(&mut self, id: &str) -> Option<String> {
+    /// Takes out the item `id` and answers its scripts, which must go.
+    pub fn remove(&mut self, id: &str) -> Vec<String> {
         self.setup.remove(id);
-        self.scripts.remove(id)
+        self.scripts.remove(id).unwrap_or_default()
     }
 
-    /// [`SetupChange::Remove`] while no page has the items.
-    ///
-    /// [`SetupChange::Remove`]: clast_browser_engine::test_setup::SetupChange::Remove
-    pub fn remove_named(&mut self, id: Option<&str>) -> Result<TestSetup, String> {
-        for id in self.setup.named(id)? {
-            self.remove(&id);
+    /// Makes `change` and answers the setup after it, with the scripts that
+    /// must go. A refused one changes nothing.
+    pub fn change(&mut self, change: &SetupChange) -> Result<(TestSetup, Vec<String>), String> {
+        let (mut added, mut gone) = (None, Vec::new());
+        match change {
+            SetupChange::Add(item) => added = Some(self.setup.add(item.clone())?),
+            SetupChange::Remove(id) => {
+                for id in self.setup.named(id.as_deref())? {
+                    gone.extend(self.remove(&id));
+                }
+            }
+            SetupChange::List => {}
         }
-        Ok(self.setup.list())
+        let listed = self.setup.list();
+        Ok((TestSetup { added, ..listed }, gone))
     }
 
     /// Whether `url` names a script of this setup, not one of the page.
@@ -129,83 +148,149 @@ impl Active {
         (self.url(id) == url).then_some(id)
     }
 
-    /// Takes an event of the tab's page. A storage item that was written has
-    /// had its one time: answers its script, which must go before the page's
-    /// next document.
-    pub fn hear(&mut self, method: &str, params: &Value) -> Option<String> {
-        match method {
-            "Runtime.bindingCalled" if params["name"] == BINDING => {
-                let report: Value = serde_json::from_str(params["payload"].as_str()?).ok()?;
-                let id = report["id"].as_str()?;
-                let mut items = self.setup.items().iter();
-                let item = items.find(|i| i.id == id).map(|i| &i.item);
-                let session = matches!(item, Some(SetupItem::SessionStorage(_)));
-                match (report["error"].as_str(), &mut self.restored) {
-                    (Some(name), _) => self.setup.failed(id, class(name).to_owned()),
-                    // It goes with the page if the load is given up.
-                    (None, _) if session && report["page"] != self.page => return None,
-                    (None, Some(wrote)) if session => {
-                        wrote.push(id.to_owned());
-                    }
-                    (None, _) => self.setup.remove(id),
-                }
-                self.scripts.remove(id)
+    /// Takes a report through [`BINDING`], which a page cannot reach. A
+    /// storage item that was written has had its one time: answers its
+    /// scripts, which must go before the page's next document.
+    pub fn hear(&mut self, report: &str) -> Vec<String> {
+        let report: Value = serde_json::from_str(report).unwrap_or_default();
+        let id = report["id"].as_str().unwrap_or_default();
+        let error = report["error"].as_str().map(class);
+        let mut items = self.setup.items().iter();
+        let Some(item) = items.find(|i| i.id == id).map(|i| &i.item) else {
+            return self.scripts.remove(id).unwrap_or_default();
+        };
+        match item {
+            SetupItem::Script(script) => {
+                let line = report["line"].as_u64().filter(|line| *line > 0);
+                let error = error.map(|name| match line {
+                    Some(line) => format!("{name} at line {}", line.min(lines(script))),
+                    None => name.to_owned(),
+                });
+                self.setup.ended(id, error);
+                return Vec::new();
             }
-            "Runtime.exceptionThrown" => {
-                let details = &params["exceptionDetails"];
-                let id = self.id_of(details["url"].as_str()?)?;
-                let name = details["exception"]["className"].as_str();
-                let mut items = self.setup.items().iter();
-                if let SetupItem::Script(script) = &items.find(|i| i.id == id)?.item {
-                    let line = line(script, details);
-                    let name = class(name.unwrap_or_default());
-                    self.setup.failed(id, format!("{name} at line {line}"));
+            SetupItem::SessionStorage(_) if error.is_none() => {
+                // It goes with a page that is given up, before the next one.
+                if report["page"] != self.page {
+                    return Vec::new();
                 }
-                None
+                match &mut self.restored {
+                    Some(wrote) => wrote.push(id.to_owned()),
+                    None => self.setup.remove(id),
+                }
             }
-            _ => None,
+            _ if error.is_none() => self.setup.remove(id),
+            _ => self.setup.ended(id, error.map(str::to_owned)),
         }
+        self.scripts.remove(id).unwrap_or_default()
     }
 
     /// What makes the browser run `item` in every new document.
     pub fn commands(&self, id: &str, item: &SetupItem) -> Vec<(&'static str, Value)> {
-        let storage = |area: &str, storage: &SetupStorage| {
-            let binding = json!({ "name": BINDING, "executionContextName": WORLD });
-            let script =
-                json!({ "source": write(id, self.page, area, storage), "worldName": WORLD });
-            vec![("Runtime.addBinding", binding), (ADD, script)]
-        };
+        let binding = json!({ "name": BINDING, "executionContextName": WORLD });
+        let mut commands = vec![("Runtime.addBinding", binding)];
+        let isolated = |source| (ADD, json!({ "source": source, "worldName": WORLD }));
         match item {
-            SetupItem::LocalStorage(items) => storage("localStorage", items),
-            SetupItem::SessionStorage(items) => storage("sessionStorage", items),
-            SetupItem::Script(script) => {
-                let only = match &script.origin {
-                    Some(origin) => format!(" && location.origin === {}", json!(origin)),
-                    None => String::new(),
-                };
-                let source = format!(
-                    "if (window === top{only}) {}.call(window);\n//# sourceURL={}",
-                    function(script),
-                    self.url(id)
-                );
-                vec![(ADD, json!({ "source": source }))]
+            SetupItem::LocalStorage(items) => {
+                commands.push(isolated(self.write(id, "localStorage", items)));
             }
-            SetupItem::Cookie(_) => Vec::new(),
+            SetupItem::SessionStorage(items) => {
+                commands.push(isolated(self.write(id, "sessionStorage", items)));
+            }
+            SetupItem::Script(script) => {
+                commands.push(isolated(self.listen(id, script)));
+                commands.push((ADD, json!({ "source": self.run(id, script) })));
+            }
+            SetupItem::Cookie(_) => {}
         }
+        commands
     }
 
-    /// Asks the browser to compile a script without running it.
-    pub fn compile(&self, script: &SetupScript) -> Value {
-        let url = self.url("check");
-        json!({ "expression": function(script), "sourceURL": url, "persistScript": false })
+    fn write(&self, id: &str, area: &str, storage: &SetupStorage) -> String {
+        let (id, page) = (json!(id), self.page);
+        let only = only(Some(&storage.origin));
+        let items = json!(json!(storage.items).to_string());
+        format!(
+            "if ({only}) {{
+                let error = null;
+                try {{
+                    const items = JSON.parse({items});
+                    for (const key of Object.keys(items)) {area}.setItem(key, items[key]);
+                }} catch (e) {{ error = e.name; }}
+                {BINDING}(JSON.stringify({{ id: {id}, page: {page}, error }}));
+            }}"
+        )
+    }
+
+    /// Hears once how the script `id` ended, right before it runs: no page
+    /// script can come between.
+    fn listen(&self, id: &str, script: &SetupScript) -> String {
+        let only = only(script.origin.as_deref());
+        let (event, id) = (json!(self.url(id)), json!(id));
+        format!(
+            "if ({only}) addEventListener({event}, (e) => {{
+                const {{ error, line }} = JSON.parse(e.detail);
+                {BINDING}(JSON.stringify({{ id: {id}, error, line }}));
+            }}, {{ once: true }});"
+        )
+    }
+
+    /// Runs the script in the page's world. An error it throws still reaches
+    /// the page's console.
+    fn run(&self, id: &str, script: &SetupScript) -> String {
+        let only = only(script.origin.as_deref());
+        let url = self.url(id);
+        let event = json!(url);
+        let report = format!(
+            "(run) => {{ let error = null, line = 0; \
+             try {{ run.call(window); }} \
+             catch (e) {{ error = String(e?.name); \
+             line = parseInt(String(e?.stack).split({event} + ':')[1]) || 0; throw e; }} \
+             finally {{ dispatchEvent(new CustomEvent({event}, \
+             {{ detail: JSON.stringify({{ error, line }}) }})); }} }}"
+        );
+        format!(
+            "if ({only}) ({report})({});\n//# sourceURL={url}",
+            function(script)
+        )
     }
 }
 
-/// Why [`Active::compile`] failed, without V8's own words: they quote the
-/// source.
-pub(crate) fn syntax_error(script: &SetupScript, compiled: &Value) -> Option<String> {
+/// Which documents an item is for: only the page itself, not a frame.
+fn only(origin: Option<&str>) -> String {
+    match origin {
+        Some(origin) => format!("window === top && location.origin === {}", json!(origin)),
+        None => "window === top".to_owned(),
+    }
+}
+
+/// Why `script` cannot be a setup script, asked in a page of its own.
+///
+/// It must parse between round and between square brackets. One that closes
+/// the function to go on outside the condition around it has to close the
+/// bracket too, which only one of the two lets it.
+pub(crate) async fn refused(cdp: &Arc<Cdp>, script: &SetupScript) -> Answer<Option<String>> {
+    let scratch = Scratch::new(cdp).await?;
+    let session = scratch.page().await?;
+    let enabled = cdp.call(Some(&session), "Runtime.enable", json!({}));
+    enabled.await.map_err(engine)?;
+    let body = function(script);
+    for expression in [format!("({body})"), format!("[{body}]")] {
+        let params = json!({ "expression": expression, "sourceURL": "", "persistScript": false });
+        let compiled = cdp.call(Some(&session), "Runtime.compileScript", params);
+        let compiled = compiled.await.map_err(engine)?;
+        if let Some(why) = syntax_error(script, &compiled) {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
+}
+
+/// Without V8's own words: they quote the source.
+fn syntax_error(script: &SetupScript, compiled: &Value) -> Option<String> {
     let details = compiled.get("exceptionDetails")?;
-    let line = line(script, details);
+    // The end of an unfinished source is after its last line.
+    let line = (details["lineNumber"].as_u64().unwrap_or(0) + 1).min(lines(script));
     Some(format!("source does not parse: SyntaxError at line {line}"))
 }
 
@@ -241,30 +326,13 @@ pub(crate) fn cookie_param(cookie: &SetupCookie) -> Value {
 }
 
 /// The script as a function. Its source starts on the first line, so that
-/// lines count the same in it, in the console and in V8, from 0 there.
+/// lines count the same in it, in the console and here.
 fn function(script: &SetupScript) -> String {
-    format!("(function () {{{}\n}})", script.source)
+    format!("function () {{{}\n}}", script.source)
 }
 
-/// Where in the source an error is. The end of an unfinished one is after it.
-fn line(script: &SetupScript, details: &Value) -> u64 {
-    let last = script.source.lines().count() as u64;
-    (details["lineNumber"].as_u64().unwrap_or(0) + 1).min(last)
-}
-
-fn write(id: &str, page: u64, area: &str, storage: &SetupStorage) -> String {
-    let (id, origin) = (json!(id), json!(storage.origin));
-    let items = json!(json!(storage.items).to_string());
-    format!(
-        "if (window === top && location.origin === {origin}) {{
-            let error = null;
-            try {{
-                const items = JSON.parse({items});
-                for (const key of Object.keys(items)) {area}.setItem(key, items[key]);
-            }} catch (e) {{ error = e.name; }}
-            {BINDING}(JSON.stringify({{ id: {id}, page: {page}, error }}));
-        }}"
-    )
+fn lines(script: &SetupScript) -> u64 {
+    script.source.lines().count() as u64
 }
 
 fn class(name: &str) -> &str {
@@ -288,19 +356,8 @@ mod tests {
         json!({ kind: { "origin": "http://a", "items": { "k": "v" } } })
     }
 
-    fn written(tab: &mut Active, id: &str, error: Option<&str>) -> Option<String> {
-        let payload = json!({ "id": id, "page": tab.page, "error": error }).to_string();
-        let report = json!({ "name": BINDING, "payload": payload });
-        tab.hear("Runtime.bindingCalled", &report)
-    }
-
-    fn thrown(tab: &mut Active, url: &str, class: &str) {
-        let details = json!({
-            "url": url, "lineNumber": 1,
-            "exception": { "className": class, "description": "Error: secret text" },
-        });
-        let thrown = json!({ "exceptionDetails": details });
-        assert_eq!(tab.hear("Runtime.exceptionThrown", &thrown), None);
+    fn written(tab: &mut Active, id: &str, error: Option<&str>) -> Vec<String> {
+        tab.hear(&json!({ "id": id, "page": tab.page, "error": error }).to_string())
     }
 
     fn errors(tab: &Active) -> Vec<Option<String>> {
@@ -315,9 +372,9 @@ mod tests {
             storage("session_storage")
         ]));
         assert!(tab.registered("s1", "7"));
-        assert_eq!(written(&mut tab, "s1", None).as_deref(), Some("7"));
+        assert_eq!(written(&mut tab, "s1", None), ["7"]);
         // The document can come before the reply that names the script.
-        assert_eq!(written(&mut tab, "s2", None), None);
+        assert!(written(&mut tab, "s2", None).is_empty());
         assert!(!tab.registered("s2", "8"), "its script must go");
         assert!(tab.setup.items().is_empty());
     }
@@ -335,9 +392,8 @@ mod tests {
         assert!(!tab.registered("s2", "8"));
         // Given up: the site keeps its localStorage, the tab lost its own.
         assert_eq!(ids(tab.restore()), ["s2"]);
-        let late = json!({ "id": "s2", "page": 1, "error": null }).to_string();
-        let late = json!({ "name": BINDING, "payload": late });
-        tab.hear("Runtime.bindingCalled", &late);
+        assert!(tab.writes_storage());
+        tab.hear(&json!({ "id": "s2", "page": 1, "error": null }).to_string());
         assert!(tab.registered("s2", "9"), "that was the page given up");
         written(&mut tab, "s2", None);
         tab.restored();
@@ -350,19 +406,31 @@ mod tests {
         let mut tab = active(json!([storage("local_storage"), script]));
         assert!(tab.registered("s1", "7"));
         let gone = written(&mut tab, "s1", Some("QuotaExceededError"));
-        assert_eq!(gone.as_deref(), Some("7"), "it is not tried again");
-        let url = tab.url("s2");
-        thrown(&mut tab, &url, "SAMPLESECRET");
+        assert_eq!(gone, ["7"], "it is not tried again");
+        let ran = |tab: &mut Active, error: Value, line: u64| {
+            let report = json!({ "id": "s2", "error": error, "line": line }).to_string();
+            assert!(tab.hear(&report).is_empty(), "a script stays");
+            errors(tab).pop().unwrap()
+        };
         let quota = Some("QuotaExceededError".to_owned());
-        assert_eq!(errors(&tab), [quota, Some("Error at line 2".into())]);
+        assert_eq!(
+            ran(&mut tab, json!("SAMPLESECRET"), 0),
+            Some("Error".into())
+        );
+        let at = Some("TypeError at line 2".to_owned());
+        assert_eq!(ran(&mut tab, json!("TypeError"), 2), at);
+        assert_eq!(errors(&tab), [quota.clone(), at]);
+        assert_eq!(ran(&mut tab, Value::Null, 0), None, "it ran well since");
+        assert_eq!(errors(&tab), [quota, None]);
         let again: Vec<_> = tab.restore().into_iter().map(|i| i.id).collect();
         assert_eq!(again, ["s2"], "a new page gets only what still applies");
+        assert!(!tab.writes_storage());
     }
 
     #[test]
-    fn a_page_cannot_pass_for_a_setup_script() {
+    fn a_page_cannot_name_its_script_as_one_of_the_setup() {
         let script = json!({ "script": { "source": "x" } });
-        let mut tab = active(json!([script, storage("local_storage")]));
+        let tab = active(json!([script]));
         let other = Active::default().url("s1");
         for url in [
             "clast-setup:s1",
@@ -371,12 +439,7 @@ mod tests {
             &other,
         ] {
             assert!(!tab.owns(url), "{url}");
-            thrown(&mut tab, url, "TypeError");
         }
-        // Storage reports from its own world alone.
-        let url = tab.url("s2");
-        thrown(&mut tab, &url, "TypeError");
-        assert_eq!(errors(&tab), [None, None]);
         assert!(tab.owns(&tab.url("s1")));
     }
 

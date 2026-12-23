@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::{Service, journal_day_with_events, journaling_service, ref_of};
 
 const KEY: &str = "fixture-key-4711";
+const PIN: &str = "482913";
 
 fn item(value: Value) -> SetupItem {
     serde_json::from_value(value).unwrap()
@@ -26,7 +27,7 @@ async fn agent(service: &Service, options: WorkspaceOptions) -> (Client, Client)
 async fn only_a_private_test_workspace_takes_setup() {
     let service = Service::start().await;
     let chromium = || WorkspaceOptions::new(WorkspaceEngine::Chromium);
-    let (_, mut personal) = agent(&service, chromium()).await;
+    let (mut owner, mut personal) = agent(&service, chromium()).await;
     // Tab ids count from t1 in each workspace: this one is t2.
     personal.open_tab(None).await.unwrap();
     let tab = personal.open_tab(None).await.unwrap();
@@ -64,6 +65,27 @@ async fn only_a_private_test_workspace_takes_setup() {
     let none = private.automation().list_test_setup(&own).await.unwrap();
     assert!(none.items.is_empty());
 
+    // What was refused leaves the ordinary workspace's journal as it was.
+    let many: serde_json::Map<_, _> = (0..300)
+        .map(|n| (n.to_string(), json!(format!("Checkout {n}"))))
+        .collect();
+    let many = item(json!({ "local_storage": { "origin": origin, "items": many } }));
+    let refused = personal.automation().add_test_setup(&tab, many).await;
+    assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Forbidden));
+    let page = "data:text/html,<title>x</title><button>Checkout 7</button>";
+    personal.navigate(&tab, page).await.unwrap();
+    let snapshot = personal.snapshot(&tab).await.unwrap().content.text;
+    let button = ref_of(&snapshot, "button \"Checkout 7\" [ref=");
+    personal.click(&tab, &button).await.unwrap();
+    // Two tabs, a navigation and a click; and the refused setup calls.
+    let days = owner.automation().journal_list().await.unwrap();
+    let mut events = String::new();
+    for day in days {
+        let shown = owner.automation().journal_show(&day.session, None).await;
+        events.push_str(&format!("{:?}", shown.unwrap()));
+    }
+    assert!(events.contains("Checkout 7"), "{events}");
+
     // Nor does it reach another workspace's tab.
     let other = private.automation().add_test_setup(&tab, cookie()).await;
     assert_eq!(other.unwrap_err().code(), Some(ErrorCode::UnknownTab));
@@ -79,7 +101,7 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     let mut shown = Vec::new();
     for add in [
         json!({ "cookie": { "origin": origin, "name": "sid", "value": KEY } }),
-        json!({ "local_storage": { "origin": origin, "items": { "token": KEY } } }),
+        json!({ "local_storage": { "origin": origin, "items": { "token": KEY, "pin": PIN } } }),
         json!({ "script": { "source": format!("throw new Error('{KEY}')") } }),
     ] {
         let add = item(add);
@@ -89,10 +111,14 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     }
     // The script fails here; its message is for `console` alone. The page
     // shows a value set up, and the journal keeps the name of what is clicked.
-    let page = format!("data:text/html,<title>x</title><button>Copy {KEY}</button>");
+    let page = format!(
+        "data:text/html,<title>x</title><button>Copy {KEY}</button><button>Checkout-{PIN}</button>"
+    );
     agent.navigate(&tab, &page).await.unwrap();
     let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
     let button = ref_of(&snapshot, "button \"Copy fixture-key-4711\" [ref=");
+    agent.click(&tab, &button).await.unwrap();
+    let button = ref_of(&snapshot, "button \"Checkout-482913\" [ref=");
     agent.click(&tab, &button).await.unwrap();
     let listed = agent.automation().list_test_setup(&tab).await.unwrap();
     let [storage, script] = &listed.items[..] else {
@@ -100,7 +126,10 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     };
     assert_eq!(
         (storage.kind, &*storage.keys),
-        (SetupKind::LocalStorage, &["token".to_owned()][..])
+        (
+            SetupKind::LocalStorage,
+            &["pin".to_owned(), "token".to_owned()][..]
+        )
     );
     assert_eq!(script.error.as_deref(), Some("Error at line 1"));
     shown.push(format!("{listed:?}"));
@@ -110,9 +139,9 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
         .await
         .unwrap();
 
-    // Three items, a navigation, a click and a removal, after the tab's
+    // Three items, a navigation, two clicks and a removal, after the tab's
     // opening.
-    let day = journal_day_with_events(&mut owner, 7).await;
+    let day = journal_day_with_events(&mut owner, 8).await;
     let events = owner.automation().journal_show(&day.session, None).await;
     let events = format!("{:?}", events.unwrap());
     for op in ["add_test_setup", "remove_test_setup", "[secret]"] {
@@ -120,6 +149,6 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     }
     shown.push(events);
     for shown in shown {
-        assert!(!shown.contains(KEY), "{shown}");
+        assert!(!shown.contains(KEY) && !shown.contains(PIN), "{shown}");
     }
 }

@@ -13,6 +13,7 @@ mod pick;
 mod pointer;
 mod recording;
 mod release;
+mod scratch;
 mod scripts;
 mod site_data;
 mod snapshot;
@@ -794,6 +795,29 @@ impl Drop for TargetGuard {
     }
 }
 
+/// The page an unloaded tab loads again in, until it is the tab's. Given up,
+/// by an error or because its caller went away, the page is closed only once
+/// what runs in it ended, and followed until it is gone: what it took of the
+/// tab's setup must not be given again. Other calls on the tab wait for that.
+struct Restoring {
+    context: Arc<Shared>,
+    page: Option<Arc<Tab>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        let (Some(page), held) = (self.page.take(), self.held.take()) else {
+            return;
+        };
+        let context = self.context.clone();
+        tokio::spawn(async move {
+            context.give_up(&page).await;
+            drop(held);
+        });
+    }
+}
+
 /// Closes a tab whose open was cancelled during its first load, unless
 /// `context` was taken.
 struct Opening {
@@ -1465,7 +1489,7 @@ impl Shared {
             Err(lock) => lock,
         };
         // Only calls on this tab wait; other tabs restore in parallel.
-        let _restoring = restoring.lock().await;
+        let held = restoring.lock_owned().await;
         let (info, log, loading, session_storage, viewport, media, setup) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
@@ -1506,6 +1530,12 @@ impl Shared {
             .await?;
         fresh.revision.share_setup(setup);
         let fresh = Arc::new(fresh);
+        guard.target = None;
+        let mut restoring = Restoring {
+            context: self.clone(),
+            page: Some(fresh.clone()),
+            held: Some(held),
+        };
         if let Some(viewport) = viewport {
             self.override_viewport(&fresh, Some(viewport)).await?;
         }
@@ -1573,16 +1603,36 @@ impl Shared {
                 fresh.revision.setup().restored();
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
                 drop(admission);
-                guard.target = None;
+                restoring.page = None;
                 let _ = registered.send(());
                 Ok((InUse(fresh), true))
             }
             other => {
-                // Closed while it was loading again; the guard closes the page.
+                // Closed while it was loading again: this closes the page.
                 if let Some(slot) = other {
                     registry.insert(tab.0.clone(), slot);
                 }
                 Err(EngineError::UnknownTab(tab.0.clone()))
+            }
+        }
+    }
+
+    /// Closes a page an unloaded tab was loading again in ([`Restoring`]).
+    async fn give_up(&self, page: &Tab) {
+        if page.revision.setup().writes_storage() {
+            // Nothing new starts, and the reply comes after what runs now.
+            let _ = self.call_any(page, "Page.stopLoading", json!({})).await;
+            let nothing = json!({ "expression": "0" });
+            let _ = self.call_any(page, "Runtime.evaluate", nothing).await;
+        }
+        let target = json!({ "targetId": page.target });
+        let _ = self.cdp.call(None, "Target.closeTarget", target).await;
+        for _ in 0..100 {
+            match self.live_targets().await {
+                Ok(live) if live.contains_key(&page.target) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => return,
             }
         }
     }
@@ -2848,54 +2898,35 @@ impl Shared {
         change: SetupChange,
     ) -> Result<std::result::Result<TestSetup, String>> {
         refuse_open(&tab.revision.dialog())?;
-        let mut added = None;
-        match change {
-            SetupChange::Add(item) => {
-                if let SetupItem::Script(script) = &item {
-                    let compile = tab.revision.setup().compile(script);
-                    let compiled = self.call(tab, "Runtime.compileScript", compile).await?;
-                    if let Some(why) = test_setup::syntax_error(script, &compiled) {
-                        return Ok(Err(why));
-                    }
-                }
-                clast_browser_engine::may_start()?;
-                // Listed first: the page can report it before the reply.
-                let listed = tab.revision.setup().setup.add(item.clone());
-                let id = match listed {
-                    Ok(id) => id,
-                    Err(why) => return Ok(Err(why)),
-                };
-                if let Err(e) = self.register_setup(tab, &id, &item).await {
-                    tab.revision.setup().remove(&id);
-                    return Err(e);
-                }
-                added = Some(id);
-            }
-            SetupChange::Remove(id) => {
-                let named = tab.revision.setup().setup.named(id.as_deref());
-                let named = match named {
-                    Ok(named) => named,
-                    Err(why) => return Ok(Err(why)),
-                };
-                clast_browser_engine::may_start()?;
-                // Taken out first: a lost reply must not bring one back. The
-                // browser gets every command sent, also one that times out.
-                let scripts: Vec<_> = {
-                    let mut setup = tab.revision.setup();
-                    named.iter().filter_map(|id| setup.remove(id)).collect()
-                };
-                let removed = scripts.into_iter().map(|script| {
-                    let script = json!({ "identifier": script });
-                    self.call_any(tab, test_setup::REMOVE, script)
-                });
-                for removed in join_all(removed).await {
-                    removed?;
-                }
-            }
-            SetupChange::List => {}
+        clast_browser_engine::may_start()?;
+        // The state changes first: the page can report an item before the
+        // browser's reply, and a lost reply must not bring one back.
+        let changed = tab.revision.setup().change(&change);
+        let (listed, gone) = match changed {
+            Ok(changed) => changed,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let (SetupChange::Add(item), Some(id)) = (&change, &listed.added)
+            && let Err(e) = self.register_setup(tab, id, item).await
+        {
+            let scripts = tab.revision.setup().remove(id);
+            self.stop_scripts(tab, scripts).await?;
+            return Err(e);
         }
-        let setup = tab.revision.setup().setup.list();
-        Ok(Ok(TestSetup { added, ..setup }))
+        self.stop_scripts(tab, gone).await?;
+        Ok(Ok(listed))
+    }
+
+    /// The browser gets every one of these commands, also when one times out.
+    async fn stop_scripts(&self, tab: &Tab, scripts: Vec<String>) -> Result<()> {
+        let stopped = scripts.into_iter().map(|script| {
+            let script = json!({ "identifier": script });
+            self.call_any(tab, test_setup::REMOVE, script)
+        });
+        for stopped in join_all(stopped).await {
+            stopped?;
+        }
+        Ok(())
     }
 
     /// Has the browser run `item` in the tab's next documents.
@@ -5254,27 +5285,34 @@ impl Context for ChromiumContext {
                 "the browser refused the cookie: check its name, value, domain and prefix rules";
             return Ok(if set { Ok(listed) } else { Err(why.into()) });
         }
-        clast_browser_engine::may_start()?;
-        // Removing from an unloaded tab does not load its page, which would
-        // still take what is to go.
-        while let SetupChange::Remove(id) = &change {
+        self.slot(tab, |_| ()).await?;
+        if let SetupChange::Add(SetupItem::Script(script)) = &change
+            && let Some(why) = test_setup::refused(&self.cdp, script).await?
+        {
+            return Ok(Err(why));
+        }
+        // An unloaded tab stays so: its page would take what waits.
+        let tab = loop {
+            if let Some(live) = self.live_tab(tab).await? {
+                break live;
+            }
             let parked = |s: &Slot| match s {
                 Slot::Live(_) => None,
                 Slot::Unloaded(p) => Some(p.restoring.clone()),
             };
             let Some(restoring) = self.slot(tab, parked).await? else {
-                break;
+                continue;
             };
             let _settled = restoring.lock().await;
-            let removed = self.slot(tab, |s| match s {
+            clast_browser_engine::may_start()?;
+            let parked = |s: &Slot| match s {
                 Slot::Live(_) => None,
-                Slot::Unloaded(p) => Some(lock_setup(&p.setup).remove_named(id.as_deref())),
-            });
-            if let Some(removed) = removed.await? {
-                return Ok(removed);
+                Slot::Unloaded(p) => Some(lock_setup(&p.setup).change(&change)),
+            };
+            if let Some(changed) = self.slot(tab, parked).await? {
+                return Ok(changed.map(|(listed, _)| listed));
             }
-        }
-        let tab = self.tab(tab).await?;
+        };
         let busy = tab.busy.clone().lock_owned().await;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
