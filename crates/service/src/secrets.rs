@@ -416,8 +416,9 @@ impl Redactor {
 /// `passwords`, and the values of `known`, matched together: one can be a part
 /// of another.
 pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: &mut String) {
-    let held = Redactor::held(passwords.iter()).and_then(|r| r.for_address());
-    if let Some(all) = Redactor::combined(held.as_deref().into_iter().chain(known)) {
+    let held = Redactor::held(passwords.iter());
+    let all = Redactor::combined(held.as_deref().into_iter().chain(known));
+    if let Some(all) = all.and_then(|all| all.for_address()) {
         all.str(url);
     }
 }

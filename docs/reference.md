@@ -1473,8 +1473,10 @@ command replays a [saved workflow](#saved-workflows).
   another case) or in a binary response body.
 - `sleep` waits `ms` (at most 5000). `extract` reads the names and values in
   the element and what it contains, one per line, into the reply's
-  `extracted` as untrusted page text; one workflow's extracts return at most
-  256 KiB together, and the one that reaches that is marked `truncated`.
+  `extracted` as untrusted page text. It leaves out what a frame inside the
+  element shows; for an element in a frame, the text carries the frame's
+  origin. One workflow's extracts return at most 256 KiB together, and the
+  one that reaches that is marked `truncated`.
 - `wait` checks its condition every 100 ms until it holds, for `timeout_ms`
   (default 5 s, at most 60 s), then fails with `timeout`. The deadline also
   bounds each check. A check that fails because the page is navigating (a

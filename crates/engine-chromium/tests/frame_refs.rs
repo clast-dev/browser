@@ -455,6 +455,52 @@ async fn goes_stale(isolated: bool) {
 }
 
 #[tokio::test]
+async fn an_element_shows_only_while_the_frames_around_it_do() {
+    tokio::join!(hides_with_its_frame(false), hides_with_its_frame(true));
+}
+
+async fn hides_with_its_frame(isolated: bool) {
+    let (port, _sent) = serve().await;
+    let (_chromium, context) = launch(isolated).await;
+    let page = format!("http://127.0.0.1:{port}/");
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    let text = snapshot(&context, &tab).await;
+    let field = |name| reference(&text, name, "textbox \"Name\"");
+    // `Back` is in `Cross`; `Same` is beside it.
+    let fields = [field("Cross"), field("Back"), field("Same")];
+    let style = async |css: &str| {
+        let frame = "document.querySelector('iframe[title=Cross]')";
+        let run = format!("{page}#{frame}.style.cssText='{css}'").replace(' ', "%20");
+        context.navigate(&tab, &run).await.unwrap();
+    };
+    for (css, shown) in [
+        ("", true),
+        ("opacity:0", false),
+        ("visibility:hidden", false),
+        ("height:0", false),
+        ("height:0;border:0;padding:0", false),
+        ("display:none", false),
+        ("", true),
+    ] {
+        style(css).await;
+        for (field, wanted) in fields.iter().zip([shown, shown, true]) {
+            until(
+                &format!("{isolated} {css:?} {field} {wanted}"),
+                async || context.is_visible(&tab, field).await.unwrap() == wanted,
+            )
+            .await;
+        }
+        if css == "display:none" {
+            // As for a hidden element of the page.
+            for field in &fields[..2] {
+                let part = context.snapshot_root(&tab, field).await.unwrap();
+                assert_eq!(part.text, "", "{isolated} {field}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_password_typed_in_a_frame_never_shows() {
     tokio::join!(hides_passwords(false), hides_passwords(true));
 }

@@ -129,6 +129,15 @@ impl Element {
         self.frame.as_ref().map_or(&tab.session, |f| &f.session)
     }
 
+    /// The element, then the frame elements around it.
+    pub(crate) fn outwards(&self) -> Vec<&Element> {
+        let mut through = vec![self];
+        while let Some(frame) = &through[through.len() - 1].frame {
+            through.push(&frame.element);
+        }
+        through
+    }
+
     /// Tells the frame's document from any other; none for the page's own.
     pub(crate) fn loader(&self) -> Option<&str> {
         self.frame.as_ref().map(|f| f.loader())
@@ -434,11 +443,7 @@ impl Shared {
     /// each document on the way checked at the point the click goes through.
     pub(crate) async fn click_in_frame(&self, tab: &Tab, r: &str, element: &Element) -> Result<()> {
         let group = "clast-click";
-        // The element, then the frame elements around it.
-        let mut through = vec![element];
-        while let Some(frame) = &through[through.len() - 1].frame {
-            through.push(&frame.element);
-        }
+        let through = element.outwards();
         let ready = self.point_in_frame(tab, r, &through, group).await;
         // Not waited for: the press follows the last check at once.
         for element in &through {

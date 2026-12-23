@@ -125,7 +125,8 @@ pub(crate) struct SelectorUse {
     pub(crate) url: Option<String>,
 }
 
-/// What an extract step read, and the URL it read it at.
+/// What an extract step read, and the URL it read it at: for an element in
+/// a frame, the origin of that frame.
 pub(crate) struct Read {
     pub(crate) step: u32,
     pub(crate) url: String,
@@ -417,11 +418,13 @@ impl<C: Context> Runner<'_, C> {
                 // Now, as the tab can close before the workflow ends.
                 let passwords = self.ctx.typed_passwords(self.tab).await;
                 let passwords = passwords.map_err(crate::fail)?;
-                let mut url = snap.url;
-                secrets::hide_address(&passwords, self.known.as_deref(), &mut url);
-                let text: Vec<String> = quoted(&snap.text).collect();
+                let known = self.known.as_ref().and_then(|r| r.over(&passwords));
+                let (frame, own) = crate::scope::own_text(&snap.text);
+                let mut url = frame.map_or(snap.url, str::to_owned);
+                secrets::hide_address(&passwords, known.as_deref(), &mut url);
+                let text: Vec<String> = quoted(&own).collect();
                 let mut text = text.join("\n");
-                if let Some(known) = self.known.as_ref().and_then(|r| r.over(&passwords)) {
+                if let Some(known) = known {
                     known.str(&mut text);
                 }
                 Ok(Some((url, text)))
