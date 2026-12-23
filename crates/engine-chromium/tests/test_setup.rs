@@ -505,6 +505,10 @@ async fn a_restore_given_up_does_not_repeat_what_its_page_took() {
         _ = context.snapshot(&tab) => panic!("the page still loads"),
         () = asked(&requests, "/never") => {}
     }
+    // The request can be here before the page's report. A list answers at
+    // once; a change waits until that page is gone.
+    let unknown = SetupChange::Remove(Some("s9".into()));
+    assert!(context.change_setup(&tab, unknown).await.unwrap().is_err());
     let left = change(&context, &tab, SetupChange::List).await;
     let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
     assert_eq!(ids, ["s2"], "sessionStorage went with that page");
