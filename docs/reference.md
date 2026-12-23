@@ -686,7 +686,9 @@ person](#asking-for-the-person)). `request_site_signin{site}` asks for their
 sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). `claim_shared_tab{code}`
 works in the one tab a person shared (see [An agent in a shared
-tab](#an-agent-in-a-shared-tab)). The evidence
+tab](#an-agent-in-a-shared-tab)). `test_setup` gives a tab cookies, web
+storage and scripts before its page starts, in a private test workspace (see
+[Test setup](#test-setup)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
 [Requests](#requests)), `scripts` (see [Scripts](#scripts)),
@@ -928,6 +930,62 @@ The override reaches the page and its frames, a cross-site frame included.
 on its next frame, which a tab in the background gets later, so read a page
 that reacts to them with a workflow `wait` step rather than at once. Journal
 events record the call, but `journal save` cannot replay it yet.
+
+## Test setup
+
+In a [private test workspace](#unattended-runs), give a tab what its next page
+starts with. A cookie is there before the first request, storage and scripts
+before the page's first script:
+
+```sh
+t=$(clast-browser open)                          # blank: nothing has loaded yet
+clast-browser test-setup $t add - < cookie.json  # keeps a value off the command line
+clast-browser test-setup $t add '{"local_storage":{"origin":"http://127.0.0.1:3000","items":{"theme":"dark"}}}'
+clast-browser test-setup $t add '{"script":{"source":"Math.random = () => 0.5"}}'
+clast-browser navigate $t http://127.0.0.1:3000/
+clast-browser test-setup $t                      # s2  script  any origin  source: 25 bytes
+clast-browser test-setup $t remove s2            # or: clear
+```
+
+MCP's `test_setup{tab, add, remove, clear}` takes the same item, an id or
+`"clear": true`, and lists what waits without any of them. The SDK has
+`automation().add_test_setup`, `remove_test_setup` and `list_test_setup`; the
+operations are `add_test_setup`, `remove_test_setup` and `list_test_setup`.
+Elsewhere than in a private test workspace they answer `forbidden`, and
+without the `test_setup` capability (every engine but Chromium) `unsupported`.
+
+| Item | Fields | Reaches | Lasts |
+| --- | --- | --- | --- |
+| `cookie` | `origin`, `name`, `value`; optional `domain`, `path` (default `/`), `secure`, `http_only`, `same_site` (`strict`, `lax`, `none`), `expires` (Unix seconds) | Every tab of the workspace, by the browser's own cookie rules. Without `domain` only the origin's host, on any port | Set at once; until it expires, the page or an `expires` in the past deletes it, or the workspace ends |
+| `local_storage` | `origin`, `items` | The origin, in every tab of the workspace once written | Written once; then the page's own |
+| `session_storage` | `origin`, `items` | The origin in this tab | Written once; then the page's own |
+| `script` | `source`; optional `origin` | This tab's documents on `origin`, or all of them | Runs in each new document until removed |
+
+- **Order:** waiting items apply in the order they were added. Storage waits for
+  the tab's next document on its origin, however many others load before, and
+  replaces the keys it names. A reload after that keeps what the page changed.
+- **Documents:** only the page itself. Its frames and the tabs it opens get no
+  storage and no scripts from here; a frame of the same origin shares the page's
+  storage as usual.
+- **Scripts** run as the body of a function in the page's own world, so assign
+  to `window` what the page should see. The page's content security policy does
+  not stop them.
+- **Removal** ends what waits. A cookie, storage that was written and the page a
+  script already ran in stay as they are. Ids are not reused.
+- **Sleep:** waiting items stay with the tab through an idle unload and a browser
+  sleep.
+- **Refused** with `bad_request`, changing nothing: an origin with a path, a
+  source that does not parse, a cookie the browser would refuse from that host
+  (a foreign `domain`, a broken `__Host-` prefix, `same_site` `none` without
+  `secure`), over 256 KiB in one item and more than 32 waiting items.
+- **Errors in the page:** a script that throws shows `failed: TypeError at line 2`
+  in the list and its message in `console`; the page and the other items go on.
+  Storage that does not fit shows `failed: QuotaExceededError` and is not tried
+  again.
+
+Replies about setup, errors and the journal show names, origins and sizes,
+never a value or a source. Page code can read and send everything set up here,
+and a snapshot shows what the page shows: use test credentials.
 
 ## Snapshots and refs
 

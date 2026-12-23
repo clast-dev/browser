@@ -39,7 +39,8 @@ async fn serve() -> (u16, Cookies) {
                 let path = request.split(' ').nth(1).unwrap_or_default();
                 let cookie = request.lines().find_map(|line| {
                     let (name, value) = line.split_once(": ")?;
-                    name.eq_ignore_ascii_case("cookie").then(|| value.to_owned())
+                    name.eq_ignore_ascii_case("cookie")
+                        .then(|| value.to_owned())
                 });
                 let seen = (path.to_owned(), cookie.unwrap_or_default());
                 log.lock().unwrap().push(seen);
@@ -53,17 +54,13 @@ async fn serve() -> (u16, Cookies) {
                         "<script>if (sessionStorage.getItem('k') === 'seed') {\
                          sessionStorage.setItem('k', 'page'); location.reload(); }</script>"
                     }
-                    "/frames" => {
-                        &format!(
-                            "<iframe src='http://127.0.0.1:{port}/framed'></iframe>\
+                    "/frames" => &format!(
+                        "<iframe src='http://127.0.0.1:{port}/framed'></iframe>\
                              <iframe src='http://localhost:{port}/framed'></iframe>\
                              <script>const said = []; onmessage = (e) => {{ said.push(e.data);\
                              if (said.length === 2) document.title = said.join() }}</script>"
-                        )
-                    }
-                    "/framed" => {
-                        "<script>parent.postMessage(String(window.marker), '*')</script>"
-                    }
+                    ),
+                    "/framed" => "<script>parent.postMessage(String(window.marker), '*')</script>",
                     _ => "",
                 };
                 let body = REPORT.to_owned() + more;
@@ -126,15 +123,28 @@ async fn setup_is_there_before_the_pages_first_script_and_nowhere_else() {
     let cookie = json!({ "cookie": { "origin": here, "name": "sid", "value": "c1" } });
     let set = add(&context, &tab, cookie).await.unwrap();
     assert_eq!(set, TestSetup::default(), "a cookie does not wait");
-    add(&context, &tab, storage("local_storage", &here, "seed")).await.unwrap();
-    add(&context, &tab, storage("session_storage", &here, "seed")).await.unwrap();
+    add(&context, &tab, storage("local_storage", &here, "seed"))
+        .await
+        .unwrap();
+    add(&context, &tab, storage("session_storage", &here, "seed"))
+        .await
+        .unwrap();
     // Both run, in this order, after the storage is written.
-    add(&context, &tab, script("window.marker = localStorage.getItem('k')")).await.unwrap();
+    add(
+        &context,
+        &tab,
+        script("window.marker = localStorage.getItem('k')"),
+    )
+    .await
+    .unwrap();
     let only = json!({ "script": { "source": "window.marker += '!'", "origin": here } });
     let listed = add(&context, &tab, only).await.unwrap();
     assert_eq!(listed.added.as_deref(), Some("s4"));
 
-    context.navigate(&tab, &format!("{here}/change")).await.unwrap();
+    context
+        .navigate(&tab, &format!("{here}/change"))
+        .await
+        .unwrap();
     let first = cookies.lock().unwrap()[0].clone();
     assert_eq!(first, ("/change".to_owned(), "sid=c1".to_owned()));
     let all = json!({ "cookie": "sid=c1", "local": "seed", "session": "seed", "marker": "seed!" });
@@ -144,7 +154,10 @@ async fn setup_is_there_before_the_pages_first_script_and_nowhere_else() {
     let kept = json!({ "cookie": "sid=c1", "local": "page", "session": "page", "marker": "page!" });
     context.reload(&tab).await.unwrap();
     assert_eq!(found(&context, &tab).await, kept);
-    context.navigate(&tab, &format!("{here}/second")).await.unwrap();
+    context
+        .navigate(&tab, &format!("{here}/second"))
+        .await
+        .unwrap();
     assert_eq!(found(&context, &tab).await, kept);
     let left = change(&context, &tab, SetupChange::List).await;
     let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
@@ -190,15 +203,24 @@ async fn cookies_keep_their_restrictions() {
     };
     for good in [
         cookie("plain", json!({})),
-        cookie("hidden", json!({ "http_only": true, "same_site": "strict" })),
+        cookie(
+            "hidden",
+            json!({ "http_only": true, "same_site": "strict" }),
+        ),
         cookie("deep", json!({ "path": "/deep" })),
-        cookie("far", json!({ "origin": "https://secure.test", "secure": true })),
+        cookie(
+            "far",
+            json!({ "origin": "https://secure.test", "secure": true }),
+        ),
     ] {
         add(&context, &tab, good).await.unwrap();
     }
     context.navigate(&tab, &here).await.unwrap();
     assert_eq!(found(&context, &tab).await["cookie"], "plain=1");
-    context.navigate(&tab, &format!("{here}/deep")).await.unwrap();
+    context
+        .navigate(&tab, &format!("{here}/deep"))
+        .await
+        .unwrap();
     // Host-only: neither the parent nor a sibling host gets one.
     for host in ["localhost", "b.localhost"] {
         let url = format!("http://{host}:{port}/{host}");
@@ -225,7 +247,10 @@ async fn cookies_keep_their_restrictions() {
     for bad in [
         cookie("__Host-x", json!({})),
         cookie("bad;name", json!({})),
-        cookie("public", json!({ "origin": "https://a.co.uk", "domain": "co.uk" })),
+        cookie(
+            "public",
+            json!({ "origin": "https://a.co.uk", "domain": "co.uk" }),
+        ),
     ] {
         let refused = add(&context, &tab, bad).await.unwrap_err();
         assert!(refused.contains("refused the cookie"), "{refused}");
@@ -245,7 +270,10 @@ async fn a_failed_item_says_so_and_changes_nothing_else() {
     let tab = context.open_tab(None).await.unwrap();
     let why = add(&context, &tab, script("let a = 1;\nlet hunter2 hunter3")).await;
     let why = why.unwrap_err();
-    assert_eq!(why, "SyntaxError: Unexpected identifier at line 2 of source");
+    assert_eq!(
+        why,
+        "SyntaxError: Unexpected identifier at line 2 of source"
+    );
     let listed = change(&context, &tab, SetupChange::List).await;
     assert!(listed.items.is_empty());
 
@@ -253,16 +281,27 @@ async fn a_failed_item_says_so_and_changes_nothing_else() {
     add(&context, &tab, script(throws)).await.unwrap();
     // More than Chromium gives an origin, in this order: it stays unwritten.
     let large = "x".repeat(6 << 20);
-    add(&context, &tab, storage("local_storage", &here, &large)).await.unwrap();
-    add(&context, &tab, script("window.marker = 'ran'")).await.unwrap();
+    add(&context, &tab, storage("local_storage", &here, &large))
+        .await
+        .unwrap();
+    add(&context, &tab, script("window.marker = 'ran'"))
+        .await
+        .unwrap();
     context.navigate(&tab, &here).await.unwrap();
     let report = found(&context, &tab).await;
-    assert_eq!((&report["marker"], &report["local"]), (&json!("ran"), &Value::Null));
+    assert_eq!(
+        (&report["marker"], &report["local"]),
+        (&json!("ran"), &Value::Null)
+    );
     let listed = change(&context, &tab, SetupChange::List).await;
     let errors: Vec<_> = listed.items.iter().map(|i| i.error.as_deref()).collect();
     assert_eq!(
         errors,
-        [Some("TypeError at line 2"), Some("QuotaExceededError"), None]
+        [
+            Some("TypeError at line 2"),
+            Some("QuotaExceededError"),
+            None
+        ]
     );
     let console = context.console(&tab).await.unwrap();
     assert!(console.entries.iter().any(|m| m.text.contains("hunter2")));
@@ -275,8 +314,13 @@ async fn storage_is_written_once_even_for_a_page_that_leaves_at_once() {
     let here = format!("http://127.0.0.1:{port}");
     for _ in 0..20 {
         let tab = context.open_tab(None).await.unwrap();
-        add(&context, &tab, storage("session_storage", &here, "seed")).await.unwrap();
-        context.navigate(&tab, &format!("{here}/bounce")).await.unwrap();
+        add(&context, &tab, storage("session_storage", &here, "seed"))
+            .await
+            .unwrap();
+        context
+            .navigate(&tab, &format!("{here}/bounce"))
+            .await
+            .unwrap();
         let mut last = Value::Null;
         for _ in 0..200 {
             let title = context.tab_info(&tab).await.unwrap().title;
@@ -299,25 +343,42 @@ async fn setup_outlives_an_unloaded_page_and_a_browser_sleep() {
     let there = format!("http://localhost:{port}");
     context.set_max_loaded_tabs(Some(1)).unwrap();
     let tab = context.open_tab(None).await.unwrap();
-    add(&context, &tab, storage("session_storage", &here, "seed")).await.unwrap();
-    context.navigate(&tab, &format!("{here}/change")).await.unwrap();
-    add(&context, &tab, script("window.marker = 1")).await.unwrap();
-    add(&context, &tab, storage("session_storage", &there, "later")).await.unwrap();
+    add(&context, &tab, storage("session_storage", &here, "seed"))
+        .await
+        .unwrap();
+    context
+        .navigate(&tab, &format!("{here}/change"))
+        .await
+        .unwrap();
+    add(&context, &tab, script("window.marker = 1"))
+        .await
+        .unwrap();
+    add(&context, &tab, storage("session_storage", &there, "later"))
+        .await
+        .unwrap();
     let other = context.open_tab(None).await.unwrap();
     let listed = change(&context, &tab, SetupChange::List).await;
     assert_eq!(listed.items.len(), 2, "listed without loading the tab");
     context.close_tab(&other).await.unwrap();
     context.reload(&tab).await.unwrap();
     let report = found(&context, &tab).await;
-    assert_eq!((&report["session"], &report["marker"]), (&json!("page"), &json!(1)));
+    assert_eq!(
+        (&report["session"], &report["marker"]),
+        (&json!("page"), &json!(1))
+    );
 
     let carried = context.carry().await.unwrap();
     let woken = chromium.create_context().await.unwrap();
     woken.adopt_unloaded(carried).await.unwrap();
     woken.navigate(&tab, &there).await.unwrap();
     let report = found(&woken, &tab).await;
-    assert_eq!((&report["session"], &report["marker"]), (&json!("later"), &json!(1)));
-    let added = add(&woken, &tab, script("window.marker = 2")).await.unwrap();
+    assert_eq!(
+        (&report["session"], &report["marker"]),
+        (&json!("later"), &json!(1))
+    );
+    let added = add(&woken, &tab, script("window.marker = 2"))
+        .await
+        .unwrap();
     assert_eq!(added.added.as_deref(), Some("s4"), "ids count on");
 }
 
@@ -335,7 +396,10 @@ async fn scripts_run_in_order_in_the_page_and_not_in_its_frames() {
     let page = format!("http://127.0.0.1:{port}/");
     context.navigate(&tab, &page).await.unwrap();
     assert_eq!(found(&context, &tab).await["marker"], wanted);
-    context.navigate(&tab, &format!("{page}frames")).await.unwrap();
+    context
+        .navigate(&tab, &format!("{page}frames"))
+        .await
+        .unwrap();
     let mut title = String::new();
     for _ in 0..200 {
         title = context.tab_info(&tab).await.unwrap().title;

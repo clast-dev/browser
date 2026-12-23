@@ -1,0 +1,118 @@
+//! #618: who may set up a tab, what is refused before any of it applies, and
+//! that no reply and no journal shows a value or a source.
+
+use clast_browser_sdk::{
+    Client, ErrorCode, SetupItem, SetupKind, WorkspaceEngine, WorkspaceOptions,
+};
+use serde_json::{Value, json};
+
+use super::{Service, journal_day_with_events, journaling_service};
+
+const KEY: &str = "fixture-key-4711";
+
+fn item(value: Value) -> SetupItem {
+    serde_json::from_value(value).unwrap()
+}
+
+async fn agent(service: &Service, options: WorkspaceOptions) -> (Client, Client) {
+    let owner = service.owner_token();
+    let mut owner = Client::connect(&service.socket, &owner).await.unwrap();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let agent = Client::connect(&service.socket, &grant.token).await;
+    (owner, agent.unwrap())
+}
+
+#[tokio::test]
+async fn only_a_private_test_workspace_takes_setup() {
+    let service = Service::start().await;
+    let chromium = || WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    let (_, mut personal) = agent(&service, chromium()).await;
+    // Tab ids count from t1 in each workspace: this one is t2.
+    personal.open_tab(None).await.unwrap();
+    let tab = personal.open_tab(None).await.unwrap();
+    let origin = "http://127.0.0.1:3000";
+    let cookie = || item(json!({ "cookie": { "origin": origin, "name": "n", "value": "v" } }));
+    let refused = [
+        personal.automation().add_test_setup(&tab, cookie()).await,
+        personal.automation().remove_test_setup(&tab, None).await,
+        personal.automation().list_test_setup(&tab).await,
+    ];
+    for refused in refused {
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Forbidden));
+    }
+
+    let (_, mut private) = agent(&service, chromium().private_test()).await;
+    let own = private.open_tab(None).await.unwrap();
+    for bad in [
+        json!({ "cookie": { "origin": "file:///x", "name": "n", "value": KEY } }),
+        json!({ "cookie": { "origin": origin, "name": "n", "value": format!("{KEY};\n") } }),
+        json!({ "local_storage": { "origin": "http://a/b", "items": { "k": KEY } } }),
+        json!({ "script": { "source": format!("'{KEY}' '{KEY}'") } }),
+    ] {
+        let refused = private.automation().add_test_setup(&own, item(bad)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::BadRequest), "{refused}");
+        assert!(!refused.to_string().contains(KEY), "{refused}");
+    }
+    let unknown = private.automation().remove_test_setup(&own, Some("s1"));
+    assert_eq!(
+        unknown.await.unwrap_err().code(),
+        Some(ErrorCode::BadRequest)
+    );
+    let none = private.automation().list_test_setup(&own).await.unwrap();
+    assert!(none.items.is_empty());
+
+    // Nor does it reach another workspace's tab.
+    let other = private.automation().add_test_setup(&tab, cookie()).await;
+    assert_eq!(other.unwrap_err().code(), Some(ErrorCode::UnknownTab));
+}
+
+#[tokio::test]
+async fn no_reply_or_journal_shows_a_value_or_a_source() {
+    let service = journaling_service().await;
+    let private = WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test();
+    let (mut owner, mut agent) = agent(&service, private).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let origin = "http://127.0.0.1:3000";
+    let mut shown = Vec::new();
+    for add in [
+        json!({ "cookie": { "origin": origin, "name": "sid", "value": KEY } }),
+        json!({ "local_storage": { "origin": origin, "items": { "token": KEY } } }),
+        json!({ "script": { "source": format!("throw new Error('{KEY}')") } }),
+    ] {
+        let add = item(add);
+        shown.push(format!("{add:?}"));
+        let added = agent.automation().add_test_setup(&tab, add).await;
+        shown.push(format!("{:?}", added.unwrap()));
+    }
+    // The script fails here; its message is for `console` alone.
+    let page = "data:text/html,<title>x</title>";
+    agent.navigate(&tab, page).await.unwrap();
+    let listed = agent.automation().list_test_setup(&tab).await.unwrap();
+    let [storage, script] = &listed.items[..] else {
+        panic!("two items wait: {listed:?}");
+    };
+    assert_eq!(
+        (storage.kind, &*storage.keys),
+        (SetupKind::LocalStorage, &["token".to_owned()][..])
+    );
+    assert_eq!(script.error.as_deref(), Some("Error at line 1"));
+    shown.push(format!("{listed:?}"));
+    agent
+        .automation()
+        .remove_test_setup(&tab, None)
+        .await
+        .unwrap();
+
+    // Three items, a navigation and a removal, after the tab's opening.
+    let day = journal_day_with_events(&mut owner, 6).await;
+    let events = owner.automation().journal_show(&day.session, None).await;
+    let events = format!("{:?}", events.unwrap());
+    for op in ["add_test_setup", "remove_test_setup"] {
+        assert!(events.contains(op), "{events}");
+    }
+    shown.push(events);
+    for shown in shown {
+        assert!(!shown.contains(KEY), "{shown}");
+    }
+}
