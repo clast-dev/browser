@@ -450,7 +450,7 @@ pub enum HostOp {
     Navigate {
         url: String,
     },
-    /// Sent to the service-owned headless Firefox host.
+    /// For hosts declaring `set_viewport`. A null viewport restores automatic sizing.
     SetViewport {
         viewport: Option<Viewport>,
     },

@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use clast_browser_engine::{Capability, Engine, SearchLink, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
-    inspector, off_screen, persistent_stores, search_link,
+    inspector, off_screen, persistent_stores, search_link, set_automatic_frame,
 };
 use clast_browser_sdk::{Tab, host::Host};
 use objc2::rc::Retained;
@@ -73,7 +73,7 @@ const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
 /// `fill_login` for a host that has saved logins to fill, and
 /// `site_cookies` for one whose store is its workspace's own.
 fn declared_capabilities(fill_login: bool, site_cookies: bool) -> Vec<&'static str> {
-    WebKitEngine::CAPABILITIES
+    WebKitEngine::available_capabilities()
         .iter()
         .copied()
         .chain(fill_login.then_some(Capability::FillLogin))
@@ -560,7 +560,7 @@ impl ViewHost for AppKitHost {
         // Resetting the page's frame here would cover the inspector until
         // WebKit splits it again.
         if !inspector::is_docked(&view) {
-            view.setFrame(frame);
+            set_automatic_frame(&view, frame);
         }
         if let Some(views) = self.views.upgrade() {
             views.mounted.notify_waiters();
@@ -574,7 +574,7 @@ impl ViewHost for AppKitHost {
         let frame = frame(bounds)?;
         // A docked inspector shares these bounds; WebKit sizes the page.
         if !inspector::is_docked(&view) {
-            view.setFrame(frame);
+            set_automatic_frame(&view, frame);
         }
         Ok(())
     }
@@ -688,7 +688,7 @@ mod tests {
             .filter(|n| !HOST_PROVIDED.contains(n))
             .map(|n| declared_capability(n).unwrap())
             .collect();
-        assert_eq!(from_engine, WebKitEngine::CAPABILITIES);
+        assert_eq!(from_engine, WebKitEngine::available_capabilities());
         for name in HOST_PROVIDED.iter().filter(|n| **n != "pointer_hold") {
             assert!(declared_capability(name).is_some(), "{name}");
         }

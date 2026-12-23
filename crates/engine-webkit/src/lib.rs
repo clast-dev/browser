@@ -33,7 +33,7 @@ use clast_browser_engine::{
     EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
     RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck, TabEvent, TabId,
-    TabInfo, Traffic, TrafficPoint, UploadFile,
+    TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -51,6 +51,7 @@ pub use cookies::{
     SameSite, StoreCookie, copy_cookies, delete_cookies, persistent_stores, read_cookies,
     write_cookies,
 };
+pub use lifecycle::set_automatic_frame;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot, search_link};
 pub use pointer::{Mouse, Placement};
@@ -83,7 +84,7 @@ impl WebKitEngine {
         Self { _private: () }
     }
 
-    /// What [`Engine::capabilities`] returns, readable without an engine.
+    /// All capabilities, including those that need optional WebKit selectors.
     /// `Events` is not advertised: [`Context::events`] carries only pick
     /// and dialog events, not the navigation and title events that
     /// capability promises. The service never runs this engine directly; a
@@ -92,6 +93,7 @@ impl WebKitEngine {
     pub const CAPABILITIES: &'static [Capability] = &[
         Capability::Open,
         Capability::Navigate,
+        Capability::SetViewport,
         Capability::History,
         Capability::Snapshot,
         Capability::SnapshotRoot,
@@ -118,13 +120,25 @@ impl WebKitEngine {
         Capability::ResponseBody,
         Capability::Traffic,
     ];
+
+    /// What this version of WebKit supports, also used for the app's hello.
+    pub fn available_capabilities() -> &'static [Capability] {
+        static AVAILABLE: OnceLock<Vec<Capability>> = OnceLock::new();
+        AVAILABLE.get_or_init(|| {
+            Self::CAPABILITIES
+                .iter()
+                .copied()
+                .filter(|c| *c != Capability::SetViewport || lifecycle::supports_viewport())
+                .collect()
+        })
+    }
 }
 
 impl Engine for WebKitEngine {
     type Context = WebKitContext;
 
     fn capabilities(&self) -> &'static [Capability] {
-        Self::CAPABILITIES
+        Self::available_capabilities()
     }
 
     async fn create_context(&self) -> Result<WebKitContext> {
@@ -753,6 +767,10 @@ impl Context for WebKitContext {
 
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         self.navigate_tab(tab, Navigation::Url(url.into())).await
+    }
+
+    async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
+        lifecycle::set_viewport(self.id, tab, viewport).await
     }
 
     async fn back(&self, tab: &TabId) -> Result<()> {
