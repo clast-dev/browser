@@ -23,8 +23,9 @@ pub mod popup;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, ColorScheme, MediaFeatures, OverlayItem, OverlayPlacement,
-    ReducedMotion, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
+    AnchorMatch, Capability, ColorScheme, CookieSameSite, MediaFeatures, OverlayItem,
+    OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
+    Viewport,
 };
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};

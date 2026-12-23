@@ -6,7 +6,7 @@ use clast_browser_sdk::{
 };
 use serde_json::{Value, json};
 
-use super::{Service, journal_day_with_events, journaling_service};
+use super::{Service, journal_day_with_events, journaling_service, ref_of};
 
 const KEY: &str = "fixture-key-4711";
 
@@ -48,6 +48,8 @@ async fn only_a_private_test_workspace_takes_setup() {
         json!({ "cookie": { "origin": origin, "name": "n", "value": format!("{KEY};\n") } }),
         json!({ "local_storage": { "origin": "http://a/b", "items": { "k": KEY } } }),
         json!({ "script": { "source": format!("'{KEY}' '{KEY}'") } }),
+        json!({ "script": { "source": format!("x = /{KEY}(/") } }),
+        json!({ "cookie": { "origin": "http://127.0.0.1:bad", "name": "n", "value": KEY } }),
     ] {
         let refused = private.automation().add_test_setup(&own, item(bad)).await;
         let refused = refused.unwrap_err();
@@ -85,9 +87,13 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
         let added = agent.automation().add_test_setup(&tab, add).await;
         shown.push(format!("{:?}", added.unwrap()));
     }
-    // The script fails here; its message is for `console` alone.
-    let page = "data:text/html,<title>x</title>";
-    agent.navigate(&tab, page).await.unwrap();
+    // The script fails here; its message is for `console` alone. The page
+    // shows a value set up, and the journal keeps the name of what is clicked.
+    let page = format!("data:text/html,<title>x</title><button>Copy {KEY}</button>");
+    agent.navigate(&tab, &page).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let button = ref_of(&snapshot, "button \"Copy fixture-key-4711\" [ref=");
+    agent.click(&tab, &button).await.unwrap();
     let listed = agent.automation().list_test_setup(&tab).await.unwrap();
     let [storage, script] = &listed.items[..] else {
         panic!("two items wait: {listed:?}");
@@ -104,11 +110,12 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
         .await
         .unwrap();
 
-    // Three items, a navigation and a removal, after the tab's opening.
-    let day = journal_day_with_events(&mut owner, 6).await;
+    // Three items, a navigation, a click and a removal, after the tab's
+    // opening.
+    let day = journal_day_with_events(&mut owner, 7).await;
     let events = owner.automation().journal_show(&day.session, None).await;
     let events = format!("{:?}", events.unwrap());
-    for op in ["add_test_setup", "remove_test_setup"] {
+    for op in ["add_test_setup", "remove_test_setup", "[secret]"] {
         assert!(events.contains(op), "{events}");
     }
     shown.push(events);

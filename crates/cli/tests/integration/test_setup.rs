@@ -64,7 +64,10 @@ async fn the_cli_and_mcp_set_up_the_same_tab() {
     let (done, said) = cli(&browser, &["add", "-"], Some(&cookie)).await;
     assert_eq!(
         (done, &*said),
-        (true, "nothing waits for the tab's next page\n")
+        (
+            true,
+            "cookie set in the workspace\nnothing waits for the tab's next page\n"
+        )
     );
     let storage = json!({ "local_storage": { "origin": base, "items": { "k": "seed" } } });
     let (done, said) = mcp(&browser, json!({ "add": storage })).await;
@@ -89,6 +92,7 @@ async fn the_cli_and_mcp_set_up_the_same_tab() {
         json!({ "cookie": secret }),
         json!({ "cookie": { "origin": secret, "name": "n", "value": secret } }),
         json!({ "script": { "source": format!("x '{secret}'") } }),
+        json!({ "script": { "source": format!("x = /{secret}(/") } }),
     ] {
         for (done, said) in [
             cli(&browser, &["add", &bad.to_string()], None).await,

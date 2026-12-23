@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::test_setup::SetupChange;
-use clast_browser_engine::{Context, Engine, TabId, TestSetup};
+use clast_browser_engine::{Context, Engine, SetupItem, TabId, TestSetup};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -60,6 +60,13 @@ async fn serve() -> (u16, Cookies) {
                              <script>const said = []; onmessage = (e) => {{ said.push(e.data);\
                              if (said.length === 2) document.title = said.join() }}</script>"
                     ),
+                    // Never finishes loading once something is stored.
+                    "/hang" => {
+                        "<script>if (localStorage.getItem('k')) {\
+                         localStorage.setItem('k', 'page');\
+                         document.write('<img src=/never>'); }</script>"
+                    }
+                    "/never" => std::future::pending().await,
                     "/framed" => "<script>parent.postMessage(String(window.marker), '*')</script>",
                     _ => "",
                 };
@@ -91,7 +98,7 @@ async fn launch() -> (Chromium, ChromiumContext) {
 }
 
 async fn add(context: &ChromiumContext, tab: &TabId, item: Value) -> Result<TestSetup, String> {
-    let item = serde_json::from_value(item).unwrap();
+    let item = serde_json::from_value::<SetupItem>(item).unwrap();
     let change = SetupChange::Add(item);
     context.change_setup(tab, change).await.unwrap()
 }
@@ -208,6 +215,7 @@ async fn cookies_keep_their_restrictions() {
             json!({ "http_only": true, "same_site": "strict" }),
         ),
         cookie("deep", json!({ "path": "/deep" })),
+        cookie("__Host-kept", json!({ "secure": true, "http_only": true })),
         cookie(
             "far",
             json!({ "origin": "https://secure.test", "secure": true }),
@@ -235,9 +243,11 @@ async fn cookies_keep_their_restrictions() {
             (path.as_str(), names.join(" "))
         })
         .collect();
+    // Browsers send secure cookies to loopback hosts without https too.
+    let secure = "__Host-kept=1";
     let want = [
-        ("/", "hidden=1 plain=1".to_owned()),
-        ("/deep", "deep=1 hidden=1 plain=1".to_owned()),
+        ("/", format!("{secure} hidden=1 plain=1")),
+        ("/deep", "__Host-kept=1 deep=1 hidden=1 plain=1".to_owned()),
         ("/localhost", String::new()),
         ("/b.localhost", String::new()),
     ];
@@ -251,15 +261,33 @@ async fn cookies_keep_their_restrictions() {
             "public",
             json!({ "origin": "https://a.co.uk", "domain": "co.uk" }),
         ),
+        // Not deleted by one that breaks the prefix's rules.
+        cookie("__Host-kept", json!({ "expires": 1 })),
     ] {
-        let refused = add(&context, &tab, bad).await.unwrap_err();
+        let refused = add(&context, &tab, bad.clone()).await;
+        let refused = refused.expect_err(&bad.to_string());
         assert!(refused.contains("refused the cookie"), "{refused}");
     }
     // A time in the past deletes the cookie under the same key.
     let gone = cookie("plain", json!({ "expires": 1 }));
     add(&context, &tab, gone).await.unwrap();
     context.navigate(&tab, &here).await.unwrap();
-    assert_eq!(cookies.lock().unwrap()[0].1, "hidden=1");
+    let sent = cookies.lock().unwrap()[0].1.clone();
+    let mut left: Vec<_> = sent.split("; ").collect();
+    left.sort();
+    assert_eq!(left, ["__Host-kept=1", "hidden=1"]);
+    // With a domain, the hosts under it get the cookie too.
+    let wide = json!({ "origin": format!("http://b.localhost:{port}"), "domain": "b.localhost" });
+    add(&context, &tab, cookie("wide", wide)).await.unwrap();
+    for (host, sent) in [
+        ("b.localhost", "wide=1"),
+        ("x.b.localhost", "wide=1"),
+        ("c.localhost", ""),
+    ] {
+        let url = format!("http://{host}:{port}/");
+        context.navigate(&tab, &url).await.unwrap();
+        assert_eq!(found(&context, &tab).await["cookie"], sent, "{host}");
+    }
 }
 
 #[tokio::test]
@@ -270,10 +298,7 @@ async fn a_failed_item_says_so_and_changes_nothing_else() {
     let tab = context.open_tab(None).await.unwrap();
     let why = add(&context, &tab, script("let a = 1;\nlet hunter2 hunter3")).await;
     let why = why.unwrap_err();
-    assert_eq!(
-        why,
-        "SyntaxError: Unexpected identifier at line 2 of source"
-    );
+    assert_eq!(why, "source does not parse: SyntaxError at line 2");
     let listed = change(&context, &tab, SetupChange::List).await;
     assert!(listed.items.is_empty());
 
@@ -409,4 +434,103 @@ async fn scripts_run_in_order_in_the_page_and_not_in_its_frames() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(title, "undefined,undefined");
+}
+
+#[tokio::test]
+async fn clearing_an_unloaded_tab_loads_nothing() {
+    let (port, requests) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context.open_tab(Some(&here)).await.unwrap();
+    add(&context, &tab, storage("local_storage", &here, "seed"))
+        .await
+        .unwrap();
+    add(&context, &tab, script("window.marker = 1"))
+        .await
+        .unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    let before = requests.lock().unwrap().len();
+    let unknown = SetupChange::Remove(Some("s9".into()));
+    assert!(context.change_setup(&tab, unknown).await.unwrap().is_err());
+    let left = change(&context, &tab, SetupChange::Remove(None)).await;
+    assert!(left.items.is_empty());
+    // Nor does a cookie need the page.
+    let cookie = json!({ "cookie": { "origin": here, "name": "n", "value": "1" } });
+    add(&context, &tab, cookie).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), before);
+    context.close_tab(&other).await.unwrap();
+    context.reload(&tab).await.unwrap();
+    let report = json!({ "cookie": "n=1", "local": null, "session": null, "marker": null });
+    assert_eq!(found(&context, &tab).await, report);
+}
+
+#[tokio::test]
+async fn a_restore_given_up_does_not_repeat_what_its_page_took() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context
+        .open_tab(Some(&format!("{here}/hang")))
+        .await
+        .unwrap();
+    add(&context, &tab, storage("local_storage", &here, "seed"))
+        .await
+        .unwrap();
+    add(&context, &tab, storage("session_storage", &here, "seed"))
+        .await
+        .unwrap();
+    let other = context.open_tab(None).await.unwrap();
+    context.close_tab(&other).await.unwrap();
+    // The page takes both items, changes one and never finishes loading.
+    let restore = context.snapshot(&tab);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), restore).await;
+    assert!(waited.is_err(), "the page still loads");
+    let left = change(&context, &tab, SetupChange::List).await;
+    let ids: Vec<_> = left.items.iter().map(|i| &*i.id).collect();
+    assert_eq!(ids, ["s2"], "sessionStorage went with that page");
+    context.navigate(&tab, &here).await.unwrap();
+    let report = found(&context, &tab).await;
+    assert_eq!(
+        (&report["local"], &report["session"]),
+        (&json!("page"), &json!("seed"))
+    );
+    let left = change(&context, &tab, SetupChange::List).await;
+    assert!(left.items.is_empty());
+}
+
+#[tokio::test]
+async fn setup_is_not_among_the_pages_scripts() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch().await;
+    let here = format!("http://127.0.0.1:{port}");
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    // A function that stays keeps its script in V8.
+    let source = "window.keep = () => 'fixture-key-4711'";
+    let only = json!({ "script": { "source": source, "origin": "http://a.test" } });
+    add(&context, &tab, only).await.unwrap();
+    add(&context, &tab, script(source)).await.unwrap();
+    let key = storage("session_storage", &here, "fixture-key-4711");
+    add(&context, &tab, key).await.unwrap();
+    context.navigate(&tab, &here).await.unwrap();
+    // The same once the tab's sessionStorage was written back.
+    for _ in 0..2 {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut query = clast_browser_engine::ScriptQuery {
+            id: None,
+            contains: None,
+        };
+        let all = context.scripts(&tab, &query, until).await.unwrap();
+        assert!(!all.scripts.is_empty(), "the page's own is listed");
+        assert!(all.scripts.iter().all(|s| !s.url.contains("clast-setup")));
+        query.contains = Some("fixture-key-4711".into());
+        let found = context.scripts(&tab, &query, until).await.unwrap();
+        assert_eq!((found.scripts.len(), found.unread), (0, 0));
+        let other = context.open_tab(None).await.unwrap();
+        context.close_tab(&other).await.unwrap();
+        context.reload(&tab).await.unwrap();
+    }
+    assert_eq!(found(&context, &tab).await["session"], "fixture-key-4711");
 }

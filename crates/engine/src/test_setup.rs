@@ -1,11 +1,8 @@
 //! What waits in a tab for its next documents (#618).
 
 use clast_browser_protocol::{
-    CookieSameSite, MAX_SETUP_ITEMS, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupStorage,
-    TestSetup,
+    MAX_SETUP_ITEMS, SetupInfo, SetupItem, SetupKind, SetupStorage, TestSetup,
 };
-
-use crate::{Cookie, SameSite};
 
 /// A change to a tab's setup, or a look at it.
 #[derive(Debug, Clone)]
@@ -107,28 +104,6 @@ impl Waiting {
             SetupItem::Cookie(_) => {}
         }
         info
-    }
-}
-
-impl From<&SetupCookie> for Cookie {
-    fn from(cookie: &SetupCookie) -> Self {
-        Self {
-            name: cookie.name.clone(),
-            value: cookie.value.clone(),
-            domain: match &cookie.domain {
-                Some(domain) => format!(".{domain}"),
-                None => cookie.host().to_owned(),
-            },
-            path: cookie.path.clone().unwrap_or_else(|| "/".into()),
-            expires: cookie.expires,
-            secure: cookie.secure,
-            http_only: cookie.http_only,
-            same_site: cookie.same_site.map(|same_site| match same_site {
-                CookieSameSite::Strict => SameSite::Strict,
-                CookieSameSite::Lax => SameSite::Lax,
-                CookieSameSite::None => SameSite::None,
-            }),
-        }
     }
 }
 

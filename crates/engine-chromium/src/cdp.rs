@@ -352,6 +352,18 @@ impl Revision {
         self.value.load(Ordering::Relaxed)
     }
 
+    /// Has the page take what waits in an unloaded tab, in place of its own.
+    pub fn share_setup(&mut self, setup: Arc<Mutex<test_setup::Active>>) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.setup = setup.clone();
+        }
+        self.setup = setup;
+    }
+
+    pub fn shared_setup(&self) -> Arc<Mutex<test_setup::Active>> {
+        self.setup.clone()
+    }
+
     /// What waits for the tab's next documents. The reader takes out each
     /// storage item as the page reports it written.
     pub fn setup(&self) -> std::sync::MutexGuard<'_, test_setup::Active> {

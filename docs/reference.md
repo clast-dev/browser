@@ -943,7 +943,7 @@ clast-browser test-setup $t add - < cookie.json  # keeps a value off the command
 clast-browser test-setup $t add '{"local_storage":{"origin":"http://127.0.0.1:3000","items":{"theme":"dark"}}}'
 clast-browser test-setup $t add '{"script":{"source":"Math.random = () => 0.5"}}'
 clast-browser navigate $t http://127.0.0.1:3000/
-clast-browser test-setup $t                      # s2  script  any origin  source: 25 bytes
+clast-browser test-setup $t                      # s2  script  any origin  source: 23 bytes
 clast-browser test-setup $t remove s2            # or: clear
 ```
 
@@ -964,28 +964,35 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 - **Order:** waiting items apply in the order they were added. Storage waits for
   the tab's next document on its origin, however many others load before, and
   replaces the keys it names. A reload after that keeps what the page changed.
-- **Documents:** only the page itself. Its frames and the tabs it opens get no
-  storage and no scripts from here; a frame of the same origin shares the page's
-  storage as usual.
+- **Documents:** only the page itself. Nothing is written or run in its frames
+  or in the tabs it opens. What those share by the browser's own rules they still
+  share: a frame of the same origin the page's storage, a `window.open` tab a copy
+  of its sessionStorage.
 - **Scripts** run as the body of a function in the page's own world, so assign
   to `window` what the page should see. The page's content security policy does
-  not stop them.
-- **Removal** ends what waits. A cookie, storage that was written and the page a
-  script already ran in stay as they are. Ids are not reused.
+  not stop them. The `scripts` tool does not list them.
+- **Removal** ends what waits, in an unloaded tab without loading it. A cookie,
+  storage that was written and the page a script already ran in stay as they are.
+  Ids are not reused.
 - **Sleep:** waiting items stay with the tab through an idle unload and a browser
   sleep.
-- **Refused** with `bad_request`, changing nothing: an origin with a path, a
-  source that does not parse, a cookie the browser would refuse from that host
-  (a foreign `domain`, a broken `__Host-` prefix, `same_site` `none` without
-  `secure`), over 256 KiB in one item and more than 32 waiting items.
+- **Refused** with `bad_request`, changing nothing: an origin with a path or a
+  host that is not ASCII (write `xn--...`), a source that does not parse, a cookie
+  no server at the origin could set (a foreign `domain` or a public suffix, a
+  broken `__Host-` prefix, `same_site` `none` without `secure`, `secure` without
+  `https` or a loopback host), over 256 KiB in one item and more than 32 waiting
+  items.
 - **Errors in the page:** a script that throws shows `failed: TypeError at line 2`
   in the list and its message in `console`; the page and the other items go on.
   Storage that does not fit shows `failed: QuotaExceededError` and is not tried
   again.
 
-Replies about setup, errors and the journal show names, origins and sizes,
-never a value or a source. Page code can read and send everything set up here,
-and a snapshot shows what the page shows: use test credentials.
+Replies about setup show origins, storage keys and source sizes, never a value or
+a source; an error names only its kind and line. The journal records only that
+setup was added or removed, and hides cookie and storage values where a later
+event would show one whole. A part of one, such as a token inside stored JSON, it
+does not know. Page code can read and send everything set up here, and a snapshot
+shows what the page shows: use test credentials.
 
 ## Snapshots and refs
 

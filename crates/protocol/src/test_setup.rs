@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,9 +177,20 @@ impl SetupCookie {
             {
                 return Err("domain must be the origin's host or a parent of it".into());
             }
+            // An address has no parent, and naming it is naming the host.
+            if host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok() {
+                if domain != host {
+                    return Err("an address has no parent domain".into());
+                }
+                self.domain = None;
+            }
         }
-        if self.path.as_ref().is_some_and(|p| !p.starts_with('/')) {
-            return Err("path must start with /".into());
+        let path = |p: &String| p.starts_with('/') && p.bytes().all(|b| b.is_ascii_graphic());
+        if !self.path.as_ref().is_none_or(path) {
+            return Err("path must start with / and be ASCII without spaces".into());
+        }
+        if self.secure && !self.origin.starts_with("https:") && !is_loopback(self.host()) {
+            return Err("only an https or loopback origin can set a secure cookie".into());
         }
         if self.same_site == Some(CookieSameSite::None) && !self.secure {
             return Err("a cookie with same_site none must be secure".into());
@@ -194,33 +206,79 @@ impl SetupCookie {
 
 /// `origin` as the browser writes it.
 fn origin(origin: &str) -> Result<String, String> {
-    let bad = || {
-        "origin must be http or https with a host and nothing after it, such as http://127.0.0.1:3000"
+    let read = || {
+        let lower = origin.to_ascii_lowercase();
+        let (scheme, authority) = lower
+            .strip_suffix('/')
+            .unwrap_or(&lower)
+            .split_once("://")?;
+        let default = match scheme {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let (host, port) = authority.split_at(host_end(authority));
+        let host = canonical_host(host)?;
+        let port = match port.strip_prefix(':') {
+            None => default,
+            Some(digits) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+                digits.parse::<u16>().ok()?
+            }
+            Some(_) => return None,
+        };
+        Some(match port == default {
+            true => format!("{scheme}://{host}"),
+            false => format!("{scheme}://{host}:{port}"),
+        })
+    };
+    read().ok_or_else(|| {
+        "origin must be http or https with an ASCII host and nothing after its port, such as http://127.0.0.1:3000"
             .to_owned()
-    };
-    let lower = origin.to_ascii_lowercase();
-    let lower = lower.strip_suffix('/').unwrap_or(&lower);
-    let (scheme, authority) = lower.split_once("://").ok_or_else(bad)?;
-    let default = match scheme {
-        "http" => ":80",
-        "https" => ":443",
-        _ => return Err(bad()),
-    };
-    let authority = authority.strip_suffix(default).unwrap_or(authority);
-    let outside = |b: u8| !b.is_ascii_graphic() || b"/?#@\\*".contains(&b);
-    if authority.is_empty() || authority.starts_with(':') || authority.bytes().any(outside) {
-        return Err(bad());
-    }
-    Ok(format!("{scheme}://{authority}"))
+    })
 }
 
+/// Where the host ends and `:port` starts.
+fn host_end(authority: &str) -> usize {
+    let address = authority.find(']').map_or(0, |at| at + 1);
+    let port = authority[address..].find(':');
+    port.map_or(authority.len(), |at| address + at)
+}
+
+/// A lowercase host name or an IP address in its usual form.
+fn canonical_host(host: &str) -> Option<String> {
+    if let Some(address) = host.strip_prefix('[') {
+        let address: Ipv6Addr = address.strip_suffix(']')?.parse().ok()?;
+        // Browsers and the standard library write these differently.
+        return address
+            .to_ipv4_mapped()
+            .is_none()
+            .then(|| format!("[{address}]"));
+    }
+    let name = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    if !host
+        .split('.')
+        .all(|label| !label.is_empty() && label.bytes().all(name))
+    {
+        return None;
+    }
+    // A last label that starts as a number makes it an IPv4 address.
+    let last = host.rsplit('.').next()?;
+    match last.starts_with(|c: char| c.is_ascii_digit()) {
+        true => host.parse::<Ipv4Addr>().ok().map(|a| a.to_string()),
+        false => Some(host.to_owned()),
+    }
+}
+
+/// The host of a checked origin.
 fn host(origin: &str) -> &str {
     let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    match authority.rfind(':') {
-        // Not a colon inside an IPv6 address.
-        Some(at) if !authority[at..].contains(']') => &authority[..at],
-        _ => authority,
-    }
+    &authority[..host_end(authority)]
+}
+
+/// Whether browsers trust `host` without `https`.
+fn is_loopback(host: &str) -> bool {
+    let v4 = host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_loopback());
+    v4 || host == "[::1]" || host == "localhost" || host.ends_with(".localhost")
 }
 
 fn check_size(what: &str, bytes: usize) -> Result<(), String> {
@@ -247,6 +305,21 @@ mod tests {
             ("https://a.test:443", Some("https://a.test")),
             ("https://a.test:80", Some("https://a.test:80")),
             ("http://[::1]:80", Some("http://[::1]")),
+            ("http://[0:0::1]:080/", Some("http://[::1]")),
+            ("http://a.test:0443", Some("http://a.test:443")),
+            ("http://[::1", None),
+            ("http://[::1]x", None),
+            ("http://[1]", None),
+            ("http://[::ffff:127.0.0.1]", None),
+            ("http://127.0.0.1:bad", None),
+            ("http://127.0.0.1:", None),
+            ("http://127.0.0.1:+1", None),
+            ("http://127.0.0.1:65536", None),
+            ("http://127.1", None),
+            ("http://0x7f.0.0.1", None),
+            ("http://a..test", None),
+            ("http://a:1:2", None),
+            ("http://m\u{fc}nchen.test", None),
             ("http://a.test/x", None),
             ("http://u@a.test", None),
             ("http://*.test", None),
@@ -275,7 +348,8 @@ mod tests {
         for good in [
             cookie(json!({})),
             cookie(json!({ "domain": ".B.test", "path": "/x" })),
-            cookie(json!({ "domain": "a.b.test", "same_site": "none", "secure": true })),
+            cookie(json!({ "origin": "https://a.b.test", "same_site": "none", "secure": true })),
+            cookie(json!({ "origin": "http://a.localhost:3000", "secure": true })),
             json!({ "script": { "source": "x" } }),
         ] {
             let once = checked(good).unwrap();
@@ -288,8 +362,11 @@ mod tests {
             cookie(json!({ "domain": "other.test" })),
             cookie(json!({ "domain": "x.a.b.test" })),
             cookie(json!({ "domain": "est" })),
+            cookie(json!({ "origin": "http://127.0.0.1", "domain": "0.0.1" })),
             cookie(json!({ "domain": "" })),
             cookie(json!({ "path": "x" })),
+            cookie(json!({ "path": "/x y" })),
+            cookie(json!({ "secure": true })),
             cookie(json!({ "same_site": "none" })),
             json!({ "local_storage": { "origin": "http://a", "items": {} } }),
             json!({ "session_storage": { "origin": "x", "items": { "k": secret } } }),

@@ -1032,12 +1032,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
+                let cookie = matches!(item, Some(SetupItem::Cookie(_)));
                 let setup = match (change, item) {
                     (_, Some(item)) => automation.add_test_setup(&tab, item).await?,
                     (["remove", id], _) => automation.remove_test_setup(&tab, Some(id)).await?,
                     (["clear"], _) => automation.remove_test_setup(&tab, None).await?,
                     _ => automation.list_test_setup(&tab).await?,
                 };
+                if cookie {
+                    println!("cookie set in the workspace");
+                }
                 print!("{}", describe_test_setup(&setup));
             }
             ["close", t] => c.close_tab(&tab(t)).await?,

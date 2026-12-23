@@ -14,7 +14,7 @@ use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
     Condition, ErrorBody, ErrorCode, JournalAgent, JournalCondition, JournalCursor, JournalDay,
     JournalEvent, JournalOutcome, JournalStep, JournalTarget, Op, ReceiptState, Reply, SECRET_MARK,
-    SecretValue, Step, Target, Text,
+    SecretValue, SetupItem, Step, Target, Text,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -247,6 +247,10 @@ struct Values {
     workflow_values: HashSet<String>,
     workflow_bytes: usize,
     workflow_redactor: Option<Arc<secrets::Redactor>>,
+    /// What test setup gave the session's pages, which may show it.
+    setup_values: HashSet<String>,
+    setup_bytes: usize,
+    setup_redactor: Option<Arc<secrets::Redactor>>,
     /// An input or secret was not kept, so fields that could show it are dropped.
     overflowed: bool,
 }
@@ -274,6 +278,28 @@ impl Values {
             self.workflow_redactor =
                 secrets::Redactor::from_values(self.workflow_values.iter().map(String::as_str));
         }
+    }
+
+    fn remember_setup(&mut self, item: &SetupItem) {
+        let values: Vec<&String> = match item {
+            SetupItem::Cookie(cookie) => vec![&cookie.value],
+            SetupItem::LocalStorage(s) | SetupItem::SessionStorage(s) => s.items.values().collect(),
+            SetupItem::Script(_) => return,
+        };
+        for value in values {
+            if self.overflowed || value.is_empty() || self.setup_values.contains(value) {
+                continue;
+            }
+            if self.setup_values.len() == MAX_SECRETS
+                || self.setup_bytes + value.len() > MAX_SECRET_BYTES
+            {
+                self.overflowed = true;
+                return;
+            }
+            self.setup_bytes += value.len();
+            self.setup_values.insert(value.clone());
+        }
+        self.setup_redactor = secrets::Redactor::credentials(self.setup_values.iter());
     }
 
     fn variable(&mut self, text: &str) -> String {
@@ -436,6 +462,10 @@ impl Session {
         lock(&self.values).remember_secrets(secrets);
     }
 
+    pub(crate) fn remember_setup(&self, item: &SetupItem) {
+        lock(&self.values).remember_setup(item);
+    }
+
     pub(crate) fn snapshot(
         &self,
         tab: &str,
@@ -507,6 +537,9 @@ impl Pending {
             values.remember_secrets(secrets.values());
             secrets::Redactor::new(secrets)
         });
+        if let Op::AddTestSetup { item, .. } = op {
+            values.remember_setup(item);
+        }
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
         let reference = |r: &str| {
@@ -738,6 +771,7 @@ impl Pending {
                 .chain(&self.retained)
                 .chain(&retained)
                 .chain(&values.workflow_redactor)
+                .chain(&values.setup_redactor)
                 .map(|r| &**r),
         );
         scrub(&mut event, &values, redactor.as_deref());

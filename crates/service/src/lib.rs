@@ -35,7 +35,7 @@ use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
     DialogKind, ErrorBody, ErrorCode, JoinRole, Joinable, JournalAgent, Level, LoginField, Notice,
     Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody,
-    Role, ServerMessage, SessionInfo, Snapshot, TabEntry, TestSetup, Untrusted, Usage,
+    Role, ServerMessage, SessionInfo, SetupItem, Snapshot, TabEntry, TestSetup, Untrusted, Usage,
     WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
@@ -2931,6 +2931,9 @@ impl<E: Engine> Service<E> {
             Grant::Workspace(w, Access::Host) if self.journal.recording() && receipt.is_ok() => {
                 if let Some(secrets) = workflow_secrets(&op) {
                     w.events.journal.remember_secrets(secrets.values());
+                }
+                if let Op::AddTestSetup { item, .. } = &op {
+                    w.events.journal.remember_setup(item);
                 }
                 None
             }
@@ -9765,8 +9768,10 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
-        | Op::AddTestSetup { tab, .. }
-        | Op::RemoveTestSetup { tab, .. }
+        | Op::AddTestSetup {
+            tab,
+            item: SetupItem::LocalStorage(_) | SetupItem::SessionStorage(_) | SetupItem::Script(_),
+        }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::PickedAnchor { tab, .. }
@@ -9842,6 +9847,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Stop { .. }
         | Op::PickCancel { .. }
         | Op::ListTestSetup { .. }
+        | Op::RemoveTestSetup { .. }
+        // A cookie needs no page.
+        | Op::AddTestSetup { .. }
         | Op::SetOverlay { .. }
         | Op::ClearOverlay { .. }
         // An unloaded tab has no dialog to answer, and is not loaded for one.

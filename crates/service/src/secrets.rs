@@ -97,6 +97,14 @@ impl Redactor {
         }))
     }
 
+    /// For values that can also be ordinary words, such as a cookie's.
+    pub(crate) fn credentials<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
+        Self::of(values.flat_map(|v| written(v)).map(|text| Value {
+            text,
+            matching: Matching::Credential,
+        }))
+    }
+
     /// One redactor for the values of several, so their matches are found
     /// together: applied one after another, a shorter value's replacement
     /// would leave the rest of a longer one.

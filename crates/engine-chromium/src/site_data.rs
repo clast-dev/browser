@@ -19,7 +19,7 @@ use clast_browser_engine::{
 use serde_json::{Value, json};
 
 use crate::cdp::{Cdp, CdpError};
-use crate::engine;
+use crate::{engine, str_field};
 
 /// How long one context's save or restore may take; a slower one fails,
 /// and the browser stays awake (or the session asleep) until a later try
@@ -253,13 +253,36 @@ pub(crate) fn forget(data: &mut SiteData, keys: &[CookieKey]) {
 
 /// Sets one cookie; false when Chromium refused it. Fails only when the
 /// browser went away or stopped answering.
-async fn set_cookie(cdp: &Arc<Cdp>, context: &str, cookie: Value) -> Result<bool> {
+pub(crate) async fn set_cookie(cdp: &Arc<Cdp>, context: &str, cookie: Value) -> Result<bool> {
     let params = json!({ "cookies": [cookie], "browserContextId": context });
     match cdp.call(None, "Storage.setCookies", params).await {
         Ok(_) => Ok(true),
         Err(e) if e.exited || e.timed_out || cdp.exited() => Err(engine(e)),
         Err(_) => Ok(false),
     }
+}
+
+/// Whether a cookie can be for `domain` and all hosts under it. For a public
+/// suffix such as `co.uk` Chromium makes one for that very host instead, so
+/// this asks in a context of its own.
+pub(crate) async fn may_share(cdp: &Arc<Cdp>, domain: &str) -> Result<bool> {
+    let made = cdp.call(
+        None,
+        "Target.createBrowserContext",
+        json!({ "disposeOnDetach": true }),
+    );
+    let made = made.await.map_err(engine)?;
+    let context = str_field(&made, "browserContextId")?;
+    let domain = format!(".{domain}");
+    let probe = json!({ "name": "probe", "value": "", "domain": domain, "path": "/" });
+    let held = async {
+        set_cookie(cdp, &context, probe).await?;
+        unpartitioned(cdp, &context).await
+    }
+    .await;
+    let gone = json!({ "browserContextId": context });
+    cdp.send_and_forget(None, "Target.disposeBrowserContext", gone);
+    Ok(held?.iter().any(|c| c.domain == domain))
 }
 
 /// The context's unpartitioned cookies.
