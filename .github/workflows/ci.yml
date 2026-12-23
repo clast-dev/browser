@@ -175,6 +175,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # TEMP starts on the system disk. The tests keep every browser profile
+      # there, and its queue slows all of them at once, likely past the
+      # deadline of a page load (#607).
+      # Closed to other accounts, or the service refuses to keep state in it.
+      - name: Keep temporary files on the runner's fast disk
+        run: |
+          $temp = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 't')
+          icacls $temp /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
+
       - name: Setup Rust
         run: |
           rustup toolchain install
