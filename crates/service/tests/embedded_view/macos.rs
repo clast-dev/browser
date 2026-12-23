@@ -523,7 +523,7 @@ fn sleep_captures_the_page_after_a_held_tab_navigates(
 ) {
     let tab = drive(runtime, async {
         let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
-        clients.app.take_over(&tab).await.unwrap();
+        clients.app.browser().take_over(&tab).await.unwrap();
         tab
     });
     host.mount(&tab, parent, FRAME).unwrap();
@@ -608,7 +608,7 @@ fn app_navigations_are_the_persons_in_history(
             .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let entries = loop {
-            let entries = owner.history(None, None).await.unwrap();
+            let entries = owner.browser().history(None, None).await.unwrap();
             if entries.iter().any(|e| e.url == last) {
                 break entries;
             }
@@ -1388,7 +1388,7 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
         .unwrap();
         let reached = app.automation().workflow(tab, over).await.unwrap();
         assert_eq!(reached.failed, None, "{reached:?}");
-        app.take_over(tab).await
+        app.browser().take_over(tab).await
     });
     taken.unwrap();
     let failed = report.unwrap().failed.expect("the takeover stops the drag");
@@ -1397,7 +1397,7 @@ async fn sdk_html_drag_drops_or_stops(clients: &mut Clients, tab: &Tab) {
     assert!(page.contains("dragenter:b"), "{page}");
     assert!(page.contains("dragleave:b dragend:a=none"), "{page}");
     assert!(!page.contains("drop:"), "{page}");
-    clients.app.hand_back(tab).await.unwrap();
+    clients.app.browser().hand_back(tab).await.unwrap();
     clients.app.close_tab(tab).await.unwrap();
 }
 
@@ -1475,7 +1475,7 @@ async fn sdk_pointer_holds_release(
 
     pointer_at(&mut clients.agent, tab, &board, down.clone()).await;
     pointer_at(&mut clients.agent, tab, &board, moved.clone()).await;
-    clients.app.take_over(tab).await.unwrap();
+    clients.app.browser().take_over(tab).await.unwrap();
     wait_for_rect(&mut clients.agent, tab, [30.0, 40.0, 90.0, 140.0]).await;
     let error = clients
         .agent
@@ -1483,7 +1483,7 @@ async fn sdk_pointer_holds_release(
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::UnderHumanControl), "{error}");
-    clients.app.hand_back(tab).await.unwrap();
+    clients.app.browser().hand_back(tab).await.unwrap();
 
     // Handing the tab back invalidates its old element refs.
     let board = pointer_board(&mut clients.agent, tab).await;

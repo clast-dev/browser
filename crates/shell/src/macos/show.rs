@@ -272,7 +272,7 @@ impl Showing {
                             // first; the person's input waits at most this long.
                             Control::Take => tokio::time::timeout(TAKE_TIMEOUT, async {
                                 let mut client = Client::connect(socket, &token).await?;
-                                client.take_over(&tab).await?;
+                                client.browser().take_over(&tab).await?;
                                 Ok(Some(client))
                             })
                             .await
@@ -285,7 +285,7 @@ impl Showing {
                             }),
                             Control::HandBack => {
                                 if let Some(mut client) = connection {
-                                    client.hand_back(&tab).await?;
+                                    client.browser().hand_back(&tab).await?;
                                 }
                                 Ok(None)
                             }

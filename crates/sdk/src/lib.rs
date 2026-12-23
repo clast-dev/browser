@@ -440,7 +440,7 @@ impl Screenshot {
     }
 }
 
-/// One open tab from [`Client::list_tabs`] or [`Client::session_tabs`].
+/// One open tab from [`Client::list_tabs`] or `Browser::session_tabs`.
 /// The title is page text.
 #[derive(Debug, Clone)]
 pub struct TabSummary {
@@ -742,15 +742,6 @@ impl Client {
         }
     }
 
-    /// Owner only: the service's effective settings and the source of each.
-    pub async fn settings(&mut self) -> Result<Vec<settings::Setting>> {
-        match self.request(Op::Settings).await? {
-            Reply::Settings { settings } => Ok(settings),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: every workspace.
     /// Tells the service who this agent is (#907); [`agent_context`] gathers
     /// it. The service checks the pid against this connection's peer and
     /// picks the session's color and glyph itself.
@@ -759,95 +750,6 @@ impl Client {
             Reply::Done => Ok(()),
             other => Err(unexpected(other)),
         }
-    }
-
-    pub async fn list_sessions(&mut self) -> Result<Vec<SessionInfo>> {
-        match self.request(Op::ListSessions).await? {
-            Reply::Sessions { sessions } => Ok(sessions),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: what the browser's processes and each session's tabs
-    /// cost. Takes about a second, the CPU sample.
-    pub async fn stats(&mut self) -> Result<Stats> {
-        match self.request(Op::Stats).await? {
-            Reply::Stats(stats) => Ok(stats),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: history entries, newest first; with `text`, those whose
-    /// URL or title contains it, ignoring case.
-    pub async fn history(
-        &mut self,
-        text: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<Vec<HistoryEntry>> {
-        let text = text.map(str::to_owned);
-        match self.request(Op::HistoryList { text, limit }).await? {
-            Reply::History { entries } => Ok(entries),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: removes the history entries with these ids.
-    pub async fn history_delete(&mut self, ids: &[String]) -> Result<()> {
-        let ids = ids.to_vec();
-        match self.request(Op::HistoryDelete { ids }).await? {
-            Reply::Done => Ok(()),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: removes every history entry, or those visited at or
-    /// after `since` (Unix milliseconds).
-    pub async fn history_clear(&mut self, since: Option<u64>) -> Result<()> {
-        match self.request(Op::HistoryClear { since }).await? {
-            Reply::Done => Ok(()),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Host only: the local dev servers to show on a new tab.
-    pub async fn list_dev_servers(&mut self) -> Result<Vec<DevServerProject>> {
-        match self.request(Op::ListDevServers).await? {
-            Reply::DevServers { projects } => Ok(projects),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: puts the session in `ending`; ten seconds later its tabs
-    /// close and its tokens and connections end, unless
-    /// [`Client::cancel_end`] comes first.
-    pub async fn end_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession {
-            id: id.to_owned(),
-            delete_space: false,
-        })
-        .await
-    }
-
-    /// Owner only: [`Self::end_session`] for a project's own space
-    /// ([`SessionInfo::space`]), which deletes its logins and tabs. Ask the
-    /// person first.
-    pub async fn delete_space(&mut self, id: &str) -> Result<()> {
-        self.done(Op::EndSession {
-            id: id.to_owned(),
-            delete_space: true,
-        })
-        .await
-    }
-
-    /// Owner only: restores a session that is `ending`.
-    pub async fn cancel_end(&mut self, id: &str) -> Result<()> {
-        self.done(Op::CancelEnd { id: id.to_owned() }).await
-    }
-
-    /// Owner only: a `settled` session is active again; its tabs load
-    /// their last URLs on their next use, still signed in.
-    pub async fn revive_session(&mut self, id: &str) -> Result<()> {
-        self.done(Op::ReviveSession { id: id.to_owned() }).await
     }
 
     /// Pairing or host: workspaces open to join requests, most recently
@@ -1004,108 +906,6 @@ impl Client {
         plain.then_some(dir)
     }
 
-    /// Host only: lets agents ask to join under `title`, or stops that
-    /// with `None`, for as long as this connection lasts.
-    pub async fn set_joinable(&mut self, title: Option<&str>) -> Result<()> {
-        let title = title.map(str::to_owned);
-        self.done(Op::SetJoinable {
-            title,
-            profile: false,
-        })
-        .await
-    }
-
-    /// Host only: [`Self::set_joinable`] for a window on the person's
-    /// profile. Every join asks the person, whatever
-    /// `sessions.auto_allow_join` says, and grants the person did not
-    /// approve that way end now.
-    pub async fn set_profile_joinable(&mut self, title: &str) -> Result<()> {
-        let title = Some(title.to_owned());
-        self.done(Op::SetJoinable {
-            title,
-            profile: true,
-        })
-        .await
-    }
-
-    /// Host only: the person focused the workspace's window.
-    pub async fn focused(&mut self) -> Result<()> {
-        self.done(Op::Focused).await
-    }
-
-    /// Host only: approves or denies an [`Event::JoinRequested`].
-    pub async fn answer_join(&mut self, request: u64, allow: bool) -> Result<()> {
-        self.done(Op::AnswerJoin {
-            request,
-            allow,
-            scope: None,
-            own_space: None,
-            role: JoinRole::Agent,
-        })
-        .await
-    }
-
-    /// Host only: approves an [`Event::JoinRequested`] for `scope`.
-    /// [`JoinScope::Project`] needs a request that reported a project.
-    pub async fn allow_join(&mut self, request: u64, scope: JoinScope) -> Result<()> {
-        self.done(Op::AnswerJoin {
-            request,
-            allow: true,
-            scope: Some(scope),
-            own_space: None,
-            role: JoinRole::Agent,
-        })
-        .await
-    }
-
-    /// Host only: approves an [`Event::JoinRequested`], choosing where the
-    /// agent works: its project's own space, or this window. With no
-    /// `scope` the approval lasts as [`Self::answer_join`]'s does. A service
-    /// too old to know spaces would let the agent into the window, so the
-    /// request stays unanswered there: [`ErrorCode::Unsupported`].
-    ///
-    /// `role` must be the request's: the service refuses an approval that
-    /// names another, so only a host that showed the person a feature as a
-    /// feature can let it in. For a feature `own_space` must be false and
-    /// `scope` this time or none (until revoked); the service refuses others.
-    pub async fn allow_join_in(
-        &mut self,
-        request: u64,
-        scope: Option<JoinScope>,
-        own_space: bool,
-        role: JoinRole,
-    ) -> Result<()> {
-        if own_space {
-            self.knows_own_spaces().await?;
-        }
-        self.done(Op::AnswerJoin {
-            request,
-            allow: true,
-            scope,
-            own_space: Some(own_space),
-            role,
-        })
-        .await
-    }
-
-    /// Host only: approved grants that still work.
-    pub async fn list_grants(&mut self) -> Result<Vec<GrantEntry>> {
-        match self.request(Op::ListGrants { session: None }).await? {
-            Reply::Grants { grants } => Ok(grants),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Host only: ends a grant and closes its connections.
-    pub async fn revoke_grant(&mut self, grant: &str) -> Result<()> {
-        let grant = grant.to_owned();
-        self.done(Op::RevokeGrant {
-            grant,
-            session: None,
-        })
-        .await
-    }
-
     pub async fn open_tab(&mut self, url: Option<&str>) -> Result<Tab> {
         match self
             .request(Op::OpenTab {
@@ -1162,15 +962,6 @@ impl Client {
     /// The workspace's open tabs, in the order they were opened.
     pub async fn list_tabs(&mut self) -> Result<Vec<TabSummary>> {
         self.request_tabs(Op::ListTabs).await
-    }
-
-    /// One session's open tabs, in the order they were opened. Owner only.
-    /// Does not start or wake its browser.
-    pub async fn session_tabs(&mut self, session: &str) -> Result<Vec<TabSummary>> {
-        self.request_tabs(Op::ListSessionTabs {
-            session: session.to_owned(),
-        })
-        .await
     }
 
     async fn request_tabs(&mut self, op: Op) -> Result<Vec<TabSummary>> {
@@ -1290,185 +1081,6 @@ impl Client {
     /// in-flight navigation.
     pub async fn stop(&mut self, tab: &Tab) -> Result<()> {
         self.done(Op::Stop { tab: tab.0.clone() }).await
-    }
-
-    /// Takes control of the tab for a person: other clients' mutations of
-    /// it answer [`ErrorCode::UnderHumanControl`] until [`Client::hand_back`]
-    /// or this connection closes. Reads still work for everyone.
-    pub async fn take_over(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::Takeover { tab: tab.0.clone() }).await
-    }
-
-    /// Gives control of the tab back to every client; refs issued before
-    /// are stale.
-    pub async fn hand_back(&mut self, tab: &Tab) -> Result<()> {
-        self.done(Op::HandBack { tab: tab.0.clone() }).await
-    }
-
-    /// The owner or the session's app grant sends `input` to `tab` of the headless
-    /// session `session` (#10). The first input takes the tab over for this
-    /// connection: an agent's call already running finishes first, and
-    /// another driven tab is handed back. An app drive answers
-    /// [`ErrorCode::Busy`] while another connection drives. Agents' changes of the tab answer
-    /// [`ErrorCode::UnderHumanControl`] until [`Client::drive_end`] or this
-    /// connection closes, and a [`Watch`] of it streams at
-    /// `view.drive_fps`. Points are viewport CSS pixels.
-    /// A [`DriveInput::Copy`] answers with its text: use
-    /// [`Client::drive_copy`] for it. Popups open in the page; a client
-    /// that shows them itself uses [`Client::drive_popups`].
-    pub async fn drive(&mut self, session: &str, tab: &Tab, input: DriveInput) -> Result<()> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input,
-            popups: false,
-        };
-        self.done(op).await
-    }
-
-    /// The owner or the session's app grant reads the dialog open in a
-    /// watched tab, even before takeover.
-    /// A service without support for this operation answers
-    /// [`ErrorCode::Unsupported`] and closes the connection.
-    pub async fn watched_dialog(&mut self, session: &str, tab: &Tab) -> Result<WatchedDialogState> {
-        self.request_watched_dialog(session, tab, None).await
-    }
-
-    /// Answers the identified dialog from the connection driving the tab
-    /// and returns the dialog now open, if any. An answer to a closed or
-    /// replaced dialog fails with [`ErrorCode::NoDialog`].
-    pub async fn answer_watched_dialog(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        dialog_id: u64,
-        accept: bool,
-        text: Option<String>,
-    ) -> Result<WatchedDialogState> {
-        self.request_watched_dialog(
-            session,
-            tab,
-            Some(clast_browser_protocol::WatchedDialogAnswer {
-                id: dialog_id,
-                accept,
-                text,
-            }),
-        )
-        .await
-    }
-
-    async fn request_watched_dialog(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        answer: Option<clast_browser_protocol::WatchedDialogAnswer>,
-    ) -> Result<WatchedDialogState> {
-        let reply = self
-            .request(Op::WatchedDialog {
-                session: session.to_owned(),
-                tab: tab.0.clone(),
-                answer,
-            })
-            .await;
-        match reply {
-            Ok(Reply::WatchedDialog {
-                dialog,
-                driving,
-                right_click,
-                opening,
-                loading,
-            }) => Ok(WatchedDialogState {
-                dialog,
-                driving,
-                right_click,
-                opening,
-                loading: loading || opening,
-            }),
-            Ok(other) => Err(unexpected(other)),
-            Err(Error::Rejected(body))
-                if body.code == ErrorCode::BadRequest
-                    && body.message.contains("unknown variant `watched_dialog`") =>
-            {
-                Err(Error::Service(ErrorBody {
-                    code: ErrorCode::Unsupported,
-                    message: "Update the browser service to show dialogs in the watched tab."
-                        .into(),
-                }))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Owner only: [`Client::drive`] for a client that shows the page's
-    /// popups itself (#15). A press or release on a `<select>` or a color
-    /// input answers with the [`Popup`] the page would have opened, which
-    /// stays closed: show it, then send [`DriveInput::Choose`] or
-    /// [`DriveInput::Color`] naming it. A date or time field keeps its
-    /// picker closed and takes typed digits. A service older than this
-    /// answers as [`Client::drive`] does.
-    pub async fn drive_popups(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        input: DriveInput,
-    ) -> Result<Option<Popup>> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input,
-            popups: true,
-        };
-        match self.request(op).await? {
-            Reply::Done => Ok(None),
-            Reply::Popup { popup } => Ok(Some(popup)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: [`Client::drive`] with [`DriveInput::Copy`] (#14): the
-    /// page's selected text, for the person's clipboard, empty when nothing
-    /// is selected. With `cut`, a selection in an editable field is
-    /// deleted too.
-    pub async fn drive_copy(&mut self, session: &str, tab: &Tab, cut: bool) -> Result<String> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input: DriveInput::Copy { cut },
-            popups: false,
-        };
-        match self.request(op).await? {
-            Reply::Copied { text } => Ok(text),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: a hover ([`DriveInput::Move`] without `pressed`) of a tab
-    /// the person drives (#15): the CSS cursor keyword under the pointer.
-    pub async fn drive_hover(&mut self, session: &str, tab: &Tab, at: [f64; 2]) -> Result<String> {
-        let op = Op::Drive {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-            input: DriveInput::Move {
-                x: at[0],
-                y: at[1],
-                pressed: false,
-            },
-            popups: false,
-        };
-        match self.request(op).await? {
-            Reply::Cursor { cursor } => Ok(cursor),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// The owner or the session's app grant hands back a tab [`Client::drive`] took; refs issued
-    /// before are stale. A tab nobody holds is a no-op.
-    pub async fn drive_end(&mut self, session: &str, tab: &Tab) -> Result<()> {
-        let op = Op::DriveEnd {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-        };
-        self.done(op).await
     }
 
     pub async fn snapshot(&mut self, tab: &Tab) -> Result<Snapshot> {
@@ -1764,51 +1376,6 @@ impl Client {
         .await
     }
 
-    /// Pick once on a dedicated connection for the owner or the session's
-    /// app grant. Dropping the connection cancels a pending pick. Input
-    /// continues over the watch's driver.
-    pub async fn pick_clip(&mut self, session: &str, tab: &Tab) -> Result<(String, u64)> {
-        match self
-            .request(Op::WatchClip {
-                session: session.into(),
-                tab: tab.0.clone(),
-                reference: None,
-            })
-            .await?
-        {
-            Reply::ClipTarget {
-                reference,
-                revision,
-            } => Ok((reference, revision)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// One page-only frame in a watched session, for the owner or its app grant.
-    pub async fn clip_frame(
-        &mut self,
-        session: &str,
-        tab: &Tab,
-        reference: &str,
-    ) -> Result<Screenshot> {
-        match self
-            .request(Op::WatchClip {
-                session: session.into(),
-                tab: tab.0.clone(),
-                reference: Some(reference.into()),
-            })
-            .await?
-        {
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture),
-            other => Err(unexpected(other)),
-        }
-    }
-
     /// PNG of the tab's viewport and the revision it shows.
     pub async fn screenshot(&mut self, tab: &Tab) -> Result<Screenshot> {
         self.screenshot_of(tab, Area::Viewport).await
@@ -1846,46 +1413,6 @@ impl Client {
         }
         self.done(Op::Subscribe).await?;
         Ok(Subscription(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// The owner or the session's app grant opens a live view of `tab` in the
-    /// headless session `session` (#9). [`Watch::next`] returns the tab's
-    /// viewport each time the page changes, at most `view.watch_fps` times
-    /// a second (`view.drive_fps` while [`Client::drive`] drives it); a
-    /// frame not read in time is replaced by a newer one. The
-    /// agent keeps working in the tab, and the session does not settle
-    /// while watched. Dropping the [`Watch`] unwatches. A hosted session
-    /// answers [`ErrorCode::Unsupported`].
-    pub async fn watch(mut self, session: &str, tab: &Tab) -> Result<Watch> {
-        if let Some(client) = self.stream_client()? {
-            return client.watch(session, tab).await;
-        }
-        let op = Op::Watch {
-            session: session.to_owned(),
-            tab: tab.0.clone(),
-        };
-        self.done(op).await?;
-        Ok(Watch(StreamTransport::V3(self.into_sequential())))
-    }
-
-    /// Owner only: registers this connection as the profile host, the app
-    /// whose windows share the person's persistent browser profile. The
-    /// registration lasts until the returned [`ProfileHost`] is dropped or
-    /// the service goes away, with or without windows. One profile host at
-    /// a time: while another is registered this answers
-    /// [`ErrorCode::HostTaken`].
-    pub async fn attach_profile(mut self) -> Result<ProfileHost> {
-        if let Some(client) = self.stream_client()? {
-            return client.attach_profile().await;
-        }
-        match self.request(Op::AttachProfile).await? {
-            Reply::Profile { store } => Ok(ProfileHost {
-                store,
-                transport: StreamTransport::V3(self.into_sequential()),
-                events: Default::default(),
-            }),
-            other => Err(unexpected(other)),
-        }
     }
 
     async fn done(&mut self, op: Op) -> Result<()> {
@@ -2016,8 +1543,8 @@ impl Subscription {
     }
 }
 
-/// The registered profile host, from [`Client::attach_profile`]. Dropping
-/// it unregisters.
+/// The registered profile host, from `ProfileHost::attach` (feature
+/// `browser`). Dropping it unregisters.
 pub struct ProfileHost {
     store: String,
     transport: StreamTransport,
@@ -2026,6 +1553,7 @@ pub struct ProfileHost {
 }
 
 impl ProfileHost {
+    #[cfg(feature = "browser")]
     fn multiplexed(store: String, stream: MuxStream) -> Self {
         Self {
             store,
@@ -2157,7 +1685,8 @@ impl ProfileHost {
     }
 }
 
-/// A live view of one tab, from [`Client::watch`]. Dropping it unwatches.
+/// A live view of one tab, from `Watch::open` (feature `browser`). Dropping it
+/// unwatches.
 pub struct Watch(StreamTransport);
 
 /// One frame of a [`Watch`]: the tab's viewport.
@@ -2177,6 +1706,7 @@ pub struct WatchFrame {
 }
 
 impl Watch {
+    #[cfg(feature = "browser")]
     fn multiplexed(stream: MuxStream) -> Self {
         Self(StreamTransport::V4(stream))
     }
@@ -2961,6 +2491,7 @@ mod tests {
 
     /// A service from before #907 closes the connection on `report_context`
     /// (codex review on e9cf2740): the client connects again and works.
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn a_service_that_cannot_read_the_report_still_serves() {
         let dir = tempfile::tempdir().unwrap();
@@ -3005,9 +2536,10 @@ mod tests {
         let mut client = Client::connect_reporting(&socket, "t", agent_context("test"))
             .await
             .unwrap();
-        assert!(client.list_sessions().await.unwrap().is_empty());
+        assert!(client.browser().list_sessions().await.unwrap().is_empty());
     }
 
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn watched_dialog_requires_a_service_that_knows_the_operation() {
         let dir = tempfile::tempdir().unwrap();
@@ -3032,6 +2564,7 @@ mod tests {
         });
         let mut client = Client::connect(&socket, "owner").await.unwrap();
         let refused = client
+            .browser()
             .watched_dialog("session", &Tab("t1".into()))
             .await
             .unwrap_err();
@@ -3041,6 +2574,7 @@ mod tests {
 
     /// #21: a service from before own spaces ignores `own_space` and would
     /// let the agent into the person's window, so no request reaches it.
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn an_old_service_is_not_asked_for_an_own_space() {
         let dir = tempfile::tempdir().unwrap();
@@ -3085,7 +2619,10 @@ mod tests {
         let refused = client.request_own_space("w1", "agent", "/a").await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // Nor does the person's window put an agent in one there.
-        let refused = client.allow_join_in(1, None, true, JoinRole::Agent).await;
+        let refused = client
+            .browser()
+            .allow_join_in(1, None, true, JoinRole::Agent)
+            .await;
         assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
         // #528: it would admit a feature as an agent, so none asks either.
         let refused = client.request_feature_join("w1", "reporter").await;

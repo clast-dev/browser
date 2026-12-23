@@ -659,7 +659,10 @@ async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
     let mut host = Client::connect(&env.socket, &env.grant.host_token)
         .await
         .unwrap();
-    host.set_joinable(Some("Clast Browser")).await.unwrap();
+    host.browser()
+        .set_joinable(Some("Clast Browser"))
+        .await
+        .unwrap();
     let (socket, workspace) = (env.socket.clone(), env.grant.workspace.clone());
     let asking = tokio::spawn(async move {
         Client::pair(&socket)
@@ -671,7 +674,7 @@ async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
         Event::JoinRequested { request, .. } => request,
         _ => unreachable!(),
     };
-    host.answer_join(request, true).await.unwrap();
+    host.browser().answer_join(request, true).await.unwrap();
     let joined = asking.await.unwrap().unwrap();
     let mut agent = Client::connect(&env.socket, &joined.token).await.unwrap();
     agent.key_down(&env.tab, "Shift").await.unwrap();
@@ -681,7 +684,10 @@ async fn revoking_a_grant_releases_the_keys_its_connection_holds() {
         Some(ErrorCode::InputBusy)
     );
 
-    host.revoke_grant(&joined.grant).await.unwrap();
+    host.browser()
+        .revoke_grant(None, &joined.grant)
+        .await
+        .unwrap();
     env.saw("release_keys t1 ShiftLeft").await;
     other.key_down(&env.tab, "b").await.unwrap();
 }
@@ -694,7 +700,7 @@ async fn a_takeover_releases_held_keys_before_the_lease_starts() {
     holder.key_down(&env.tab, "Shift").await.unwrap();
     holder.key_down(&env.tab, "a").await.unwrap();
 
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     let taken = event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
     assert_eq!(
         taken,
@@ -710,7 +716,7 @@ async fn a_takeover_releases_held_keys_before_the_lease_starts() {
         code(holder.key_up(&env.tab, "a").await),
         Some(ErrorCode::UnderHumanControl)
     );
-    person.hand_back(&env.tab).await.unwrap();
+    person.browser().hand_back(&env.tab).await.unwrap();
     holder.key_down(&env.tab, "b").await.unwrap();
 }
 
@@ -876,7 +882,8 @@ async fn a_key_down_queued_behind_a_takeover_does_not_hold_the_tab() {
         .await
         .unwrap();
     let tab = env.tab.clone();
-    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    let taking =
+        tokio::spawn(async move { person.browser().take_over(&tab).await.map(|()| person) });
     // The takeover is stuck listing tabs, with the gate held.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.tab.clone();
@@ -908,7 +915,8 @@ async fn a_press_queued_behind_a_takeover_presses_nothing() {
         .await
         .unwrap();
     let tab = env.tab.clone();
-    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    let taking =
+        tokio::spawn(async move { person.browser().take_over(&tab).await.map(|()| person) });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.tab.clone();
     let pressing = tokio::spawn(async move { agent.press(&tab, None, "a").await });
@@ -939,7 +947,8 @@ async fn a_pick_start_queued_behind_a_takeover_starts_nothing() {
         .await
         .unwrap();
     let tab = env.pending.clone();
-    let taking = tokio::spawn(async move { person.take_over(&tab).await.map(|()| person) });
+    let taking =
+        tokio::spawn(async move { person.browser().take_over(&tab).await.map(|()| person) });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.pending.clone();
     let picking = tokio::spawn(async move { agent.pick_start(&tab).await });
@@ -1059,9 +1068,9 @@ async fn a_pick_ends_with_the_connection_that_armed_it() {
 async fn retaking_a_held_tab_keeps_the_holders_keys_down() {
     let env = start().await;
     let mut person = env.host().await;
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     person.key_down(&env.tab, "Shift").await.unwrap();
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     assert_eq!(env.log(), ["key_down t1 ShiftLeft"], "nothing was released");
     person.key_up(&env.tab, "Shift").await.unwrap();
 }
@@ -1073,10 +1082,10 @@ async fn a_refused_takeover_leaves_the_lease_holders_keys_down() {
     // Two host connections: only a host may take over, and the second is
     // refused because the first holds the lease.
     let (mut person, mut other) = (env.host().await, env.host().await);
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     person.key_down(&env.tab, "Shift").await.unwrap();
     assert_eq!(
-        code(other.take_over(&env.tab).await),
+        code(other.browser().take_over(&env.tab).await),
         Some(ErrorCode::UnderHumanControl)
     );
     assert_eq!(env.log(), ["key_down t1 ShiftLeft"], "nothing was released");
@@ -1115,7 +1124,7 @@ async fn a_takeover_mid_drag_releases_the_button_before_the_lease() {
     });
     env.saw("pointer_move t1 2,0").await;
 
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     // The event is sent once the lease starts: the release is logged by now.
     event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
     let lines = pointer_lines(&env);
@@ -1175,7 +1184,7 @@ async fn a_pick_mid_drag_stops_it_and_a_workflow_drag_too() {
 async fn only_a_takeover_or_pick_that_goes_ahead_stops_a_drag() {
     let env = start().await;
     let (mut person, mut other) = (env.host().await, env.host().await);
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     let tab = env.tab.clone();
     let dragging = tokio::spawn(async move {
         let gesture = drag((0..20).map(|x| f64::from(x) * 10.0));
@@ -1187,7 +1196,7 @@ async fn only_a_takeover_or_pick_that_goes_ahead_stops_a_drag() {
     });
     env.saw("pointer_move t1 10,0").await;
     assert_eq!(
-        code(other.take_over(&env.tab).await),
+        code(other.browser().take_over(&env.tab).await),
         Some(ErrorCode::UnderHumanControl)
     );
     // An agent's pick waits for the gate behind the drag, then is refused.
@@ -1359,7 +1368,7 @@ async fn a_takeover_releases_the_button_before_the_lease_starts() {
     at(&mut holder, &env.tab, "e1", down, 2.0).await.unwrap();
     at(&mut holder, &env.tab, "e1", mv, 3.0).await.unwrap();
 
-    person.take_over(&env.tab).await.unwrap();
+    person.browser().take_over(&env.tab).await.unwrap();
     event(&mut events, |e| matches!(e, Event::TakenOver { .. })).await;
     // The event is sent after the release: the log has it by now.
     assert_eq!(
@@ -1371,7 +1380,7 @@ async fn a_takeover_releases_the_button_before_the_lease_starts() {
         code(at(&mut holder, &env.tab, "e1", up, 3.0).await),
         Some(ErrorCode::UnderHumanControl)
     );
-    person.hand_back(&env.tab).await.unwrap();
+    person.browser().hand_back(&env.tab).await.unwrap();
     // The hold is gone: an up has nothing to release.
     assert_eq!(
         code(at(&mut holder, &env.tab, "e1", up, 3.0).await),

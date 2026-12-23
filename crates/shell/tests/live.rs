@@ -244,7 +244,7 @@ async fn pick_confirmation(
         .act(Action::Notes(NotesAction::StartPick(tab.clone())))
         .await
         .unwrap();
-    driver.take_over(&tab).await.unwrap();
+    driver.browser().take_over(&tab).await.unwrap();
     driver
         .click(&tab, reference("Confirm purchase"))
         .await
@@ -272,7 +272,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         .unwrap();
     // Handing the tab back makes earlier refs stale: only after the note
     // pinned the picked one.
-    driver.hand_back(&tab).await.unwrap();
+    driver.browser().hand_back(&tab).await.unwrap();
     drop(driver);
     assert_eq!(session.frame().notes().items()[0].status, NoteStatus::Draft);
     let id = session.frame().notes().items()[0].note.clone();

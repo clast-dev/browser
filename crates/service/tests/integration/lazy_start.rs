@@ -180,16 +180,17 @@ async fn calls_that_need_no_browser_never_start_one() {
     // Usage needs `Budget`, which the fake lacks; the daemon test covers it.
     assert!(ws.list_tabs().await.unwrap().is_empty());
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
-    let sessions = owner.list_sessions().await.unwrap();
+    let sessions = owner.browser().list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 1);
     assert!(
         owner
+            .browser()
             .session_tabs(&sessions[0].id)
             .await
             .unwrap()
             .is_empty()
     );
-    owner.settings().await.unwrap();
+    owner.browser().settings().await.unwrap();
 
     assert_eq!(download.runs.load(Ordering::SeqCst), 0);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
@@ -285,8 +286,8 @@ async fn the_daemon_answers_hello_at_once_and_starts_no_browser_unused() {
         .unwrap();
     assert!(ws.list_tabs().await.unwrap().is_empty());
     ws.usage().await.unwrap();
-    owner.list_sessions().await.unwrap();
-    owner.settings().await.unwrap();
+    owner.browser().list_sessions().await.unwrap();
+    owner.browser().settings().await.unwrap();
 
     assert!(!daemon.has_children(), "the daemon started a browser");
     let cached = std::fs::read_dir(daemon.cache()).map_or(0, |d| d.count());

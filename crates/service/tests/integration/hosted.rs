@@ -16,8 +16,9 @@ use clast_browser_sdk::host::{
 };
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
-    ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ScriptsQuery,
-    SnapshotScope, Step, Subscription, Tab, Target, WorkspaceEngine, WorkspaceOptions,
+    ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ProfileHost,
+    ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -140,8 +141,8 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     agent.open_tab(None).await.unwrap();
 
     let mut owner = env.client(&env.owner).await;
-    let id = owner.list_sessions().await.unwrap()[0].id.clone();
-    owner.end_session(&id).await.unwrap();
+    let id = owner.browser().list_sessions().await.unwrap()[0].id.clone();
+    owner.browser().end_session(&id).await.unwrap();
     within("the host closes the tab", async {
         while !host.calls().contains(&HostOp::CloseTab) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -149,7 +150,7 @@ async fn ending_a_hosted_session_closes_its_tabs_in_the_host() {
     })
     .await;
     within("the session closes", async {
-        while !owner.list_sessions().await.unwrap().is_empty() {
+        while !owner.browser().list_sessions().await.unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -3121,7 +3122,7 @@ async fn a_hosted_session_lists_its_tabs_in_stats() {
     let _host = env.host(&token).await;
     let (_agent, tab) = with_tab(&env, &token).await;
     let mut owner = env.client(&env.owner).await;
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     let tabs = stats.sessions[0].tabs.as_ref().expect("the host's tabs");
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0].tab, tab.0);
@@ -3784,11 +3785,11 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
     // The person's lease on any tab, or a picker armed in one, keeps the
     // window as it is; nothing reaches the host.
     let mut shell = env.client(&env.host_token(&token)).await;
-    shell.take_over(&shown).await.unwrap();
+    shell.browser().take_over(&shown).await.unwrap();
     let before = seen.lock().unwrap().len();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
-    shell.hand_back(&shown).await.unwrap();
+    shell.browser().hand_back(&shown).await.unwrap();
     shell.pick_start(&shown).await.unwrap();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::PickerActive), "{err}");
@@ -3801,7 +3802,7 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
 
     // A lease on a tab the person closed meanwhile no longer counts.
     let gone = agent.open_tab(Some("http://fixture.test/c")).await.unwrap();
-    shell.take_over(&gone).await.unwrap();
+    shell.browser().take_over(&gone).await.unwrap();
     let err = agent.select_tab(&other).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
     sender.event(&gone.0, HostEvent::Closed).await.unwrap();
@@ -3855,7 +3856,7 @@ async fn a_takeover_waits_for_a_selection_in_flight() {
     let takeover = tokio::spawn({
         let a = a.clone();
         async move {
-            let result = shell.take_over(&a).await;
+            let result = shell.browser().take_over(&a).await;
             (shell, result)
         }
     });
@@ -3955,8 +3956,13 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
     });
     let mut requests = env.client(&host_token).await.subscribe().await.unwrap();
     let mut host = env.client(&host_token).await;
-    host.set_profile_joinable("Clast Browser").await.unwrap();
-    let profile = env.client(&env.owner).await.attach_profile().await.unwrap();
+    host.browser()
+        .set_profile_joinable("Clast Browser")
+        .await
+        .unwrap();
+    let profile = ProfileHost::attach(env.client(&env.owner).await)
+        .await
+        .unwrap();
     let socket = env.socket.clone();
     let joining = tokio::spawn(async move {
         let mut pairing = Client::pair(&socket).await.unwrap();
@@ -3970,7 +3976,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
             Event::JoinRequested { request, .. } => request,
             _ => unreachable!(),
         };
-    host.answer_join(request, true).await.unwrap();
+    host.browser().answer_join(request, true).await.unwrap();
     let joined = joining.await.unwrap();
     let mut agent = env.client(&joined.token).await;
     let tab = agent
@@ -4122,11 +4128,12 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     // One capture a second while watched, many more once driven.
     fps(1, 60);
     let watcher = env.client(&env.owner).await;
-    let mut watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
     let first = watch.next().await.unwrap().unwrap();
     assert_eq!(first.css_size, Some([800.0, 600.0]));
     let before = count();
     owner
+        .browser()
         .drive(&grant.workspace, &tab, click.clone())
         .await
         .unwrap();
@@ -4137,7 +4144,11 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     })
     .await
     .expect("ten captures in less than the ten seconds a watch takes");
-    owner.drive_end(&grant.workspace, &tab).await.unwrap();
+    owner
+        .browser()
+        .drive_end(&grant.workspace, &tab)
+        .await
+        .unwrap();
     drop(watch);
 
     // A still tab at one frame a second is captured after 1, 2, 4 and 7
@@ -4145,14 +4156,19 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     moving.store(false, Ordering::SeqCst);
     fps(1, 1);
     let watcher = env.client(&env.owner).await;
-    let _watch = watcher.watch(&grant.workspace, &tab).await.unwrap();
+    let _watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
     owner
+        .browser()
         .drive(&grant.workspace, &tab, click.clone())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(4700)).await;
     let before = count();
-    owner.drive(&grant.workspace, &tab, click).await.unwrap();
+    owner
+        .browser()
+        .drive(&grant.workspace, &tab, click)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_millis(900), async {
         while count() == before {
             tokio::time::sleep(Duration::from_millis(5)).await;

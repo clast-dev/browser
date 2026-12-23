@@ -121,7 +121,10 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
         .await
         .unwrap();
     let mut host = Client::connect(&socket, &shell.host_token).await.unwrap();
-    host.set_joinable(Some("Clast Browser")).await.unwrap();
+    host.browser()
+        .set_joinable(Some("Clast Browser"))
+        .await
+        .unwrap();
     let joined = Client::pair(&socket)
         .await
         .unwrap()
@@ -136,7 +139,10 @@ async fn a_stop_spares_only_the_callers_own_hosted_workspace() {
         "{text}"
     );
     assert!(!text.contains(&shell.workspace), "{text}");
-    host.revoke_grant(&joined.grant).await.unwrap();
+    host.browser()
+        .revoke_grant(None, &joined.grant)
+        .await
+        .unwrap();
 
     let stopping = ask(&socket, message).await;
     assert_eq!(stopping, json!({ "type": "stopping" }));

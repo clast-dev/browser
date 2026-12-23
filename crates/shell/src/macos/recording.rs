@@ -74,7 +74,7 @@ async fn record(
         return "Browser connection lost".into();
     };
     let (reference, revision) = match (watched, target) {
-        (Some(session), None) => match client.pick_clip(session, tab).await {
+        (Some(session), None) => match client.browser().pick_clip(session, tab).await {
             Ok(pick) => pick,
             Err(_) => {
                 return "Pick cancelled or unavailable. Hand back control before picking.".into();
@@ -93,7 +93,7 @@ async fn record(
         }
         let read = async {
             match watched {
-                Some(session) => client.clip_frame(session, tab, &reference).await,
+                Some(session) => client.browser().clip_frame(session, tab, &reference).await,
                 None => {
                     client
                         .screenshot_of(tab, Area::Recording(reference.clone()))

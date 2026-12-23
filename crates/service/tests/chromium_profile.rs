@@ -185,7 +185,7 @@ async fn chromium_profile_is_removed_after_ending_a_session() {
     let profile = Path::new(path);
     assert!(profile.is_dir(), "{}", profile.display());
 
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while profile.exists() {
         assert!(

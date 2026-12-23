@@ -282,5 +282,5 @@ async fn list_asks_a_running_service_for_its_effective_values() {
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     let token = owner.create_workspace().await.unwrap().token;
     let mut agent = Client::connect(&socket, &token).await.unwrap();
-    assert!(agent.settings().await.is_err());
+    assert!(agent.browser().settings().await.is_err());
 }

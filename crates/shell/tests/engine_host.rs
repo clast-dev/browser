@@ -84,7 +84,7 @@ async fn the_daemon_starts_the_app_windowless_and_its_page_runs_at_full_speed() 
     );
     // The app is killed after the test; ending the workspace first deletes
     // its store.
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     if let Some(ours) = ours {
         store_deleted(&ours).await;
     }
@@ -245,7 +245,7 @@ async fn a_workspace_keeps_its_cookies_when_the_app_quits_until_it_ends() {
     let id = ours.replace('-', "").to_lowercase();
     let lists = || std::fs::read_to_string(&listed).is_ok_and(|file| file.contains(&id));
     assert!(lists(), "the service lists the running workspace's store");
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     store_deleted(&ours).await;
     // #255: once the app said the store is gone, and not before.
     timeout(Duration::from_secs(30), async {
@@ -324,7 +324,7 @@ async fn the_next_app_deletes_the_store_a_killed_service_left_behind() {
     agent.open_tab(Some(&format!("{base}/set"))).await.unwrap();
     store_deleted(&left).await;
     let running = own_store(&endpoint);
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
     store_deleted(&running).await;
 }
 
@@ -354,7 +354,7 @@ async fn own_spaces(endpoint: &Endpoint, projects: [&str; 2]) -> [(String, Clien
         .subscribe()
         .await
         .unwrap();
-    host.set_joinable(Some("Window")).await.unwrap();
+    host.browser().set_joinable(Some("Window")).await.unwrap();
     let mut joined = Vec::new();
     for project in projects {
         let mut pairing = Client::pair(&endpoint.socket).await.unwrap();
@@ -456,9 +456,12 @@ async fn own_spaces_are_apart_and_outlive_the_app_and_the_service() {
     assert!(text.contains("cookie login=kept"), "{text}");
 
     let mut owner = owner(&endpoint).await;
-    assert!(owner.end_session(&space_a).await.is_err(), "not by End");
-    owner.delete_space(&space_a).await.unwrap();
-    owner.delete_space(&space_b).await.unwrap();
+    assert!(
+        owner.browser().end_session(&space_a).await.is_err(),
+        "not by End"
+    );
+    owner.browser().delete_space(&space_a).await.unwrap();
+    owner.browser().delete_space(&space_b).await.unwrap();
     for store in &ours {
         store_deleted(store).await;
     }
@@ -566,7 +569,7 @@ async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
     let _host = EngineHost::new(instance.clone());
     let base = cookie_server().await;
     let at = |host: &str| format!("{}/read", base.replace("127.0.0.1", host));
-    let mut profile = owner(&endpoint).await.attach_profile().await.unwrap();
+    let mut profile = ProfileHost::attach(owner(&endpoint).await).await.unwrap();
     let mut person = owner(&endpoint).await;
 
     let [(space, mut a), (other, mut b)] = own_spaces(&endpoint, ["/a", "/b"]).await;
@@ -612,8 +615,8 @@ async fn a_site_sign_in_reaches_a_space_until_its_approval_ends() {
 
     let ours = own_stores(&endpoint);
     let mut person = owner(&endpoint).await;
-    person.delete_space(&space).await.unwrap();
-    person.delete_space(&other).await.unwrap();
+    person.browser().delete_space(&space).await.unwrap();
+    person.browser().delete_space(&other).await.unwrap();
     for store in &ours {
         store_deleted(store).await;
     }
@@ -770,5 +773,5 @@ async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
     })
     .await
     .expect("the popup draws frames");
-    owner.end_session(&grant.workspace).await.unwrap();
+    owner.browser().end_session(&grant.workspace).await.unwrap();
 }

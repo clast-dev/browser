@@ -448,7 +448,7 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
         let agents = agent.snapshot(&tab).await.unwrap().content.text;
         let ours = crate::hidden_app::stores(&state_dir);
         assert_eq!(ours.len(), 1, "one store: {ours:?}");
-        owner.end_session(&grant.workspace).await.unwrap();
+        owner.browser().end_session(&grant.workspace).await.unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             while crate::hidden_app::store_exists(&ours[0]) {
                 tokio::time::sleep(Duration::from_millis(200)).await;

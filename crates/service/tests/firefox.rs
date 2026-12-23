@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
+    BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit, Watch,
     WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -442,7 +442,15 @@ async fn stats_measure_the_owned_firefox_process_tree_once() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    assert!(owner.stats().await.unwrap().firefox_processes.is_empty());
+    assert!(
+        owner
+            .browser()
+            .stats()
+            .await
+            .unwrap()
+            .firefox_processes
+            .is_empty()
+    );
     let mut workspace = service.firefox_workspace().await;
     let base = fixtures().await;
     workspace
@@ -455,7 +463,7 @@ async fn stats_measure_the_owned_firefox_process_tree_once() {
         .find(|p| p.ppid == host && p.comm.contains("firefox"))
         .unwrap();
     let mut owned = tree(parent.pid);
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     owned.extend(tree(parent.pid));
     let mut seen = std::collections::HashSet::new();
     for row in &stats.firefox_processes {
@@ -600,8 +608,8 @@ async fn killing_the_host_takes_firefox_with_it() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let session = owner.list_sessions().await.unwrap()[0].id.clone();
-    let kept = owner.cancel_end(&session).await.unwrap_err();
+    let session = owner.browser().list_sessions().await.unwrap()[0].id.clone();
+    let kept = owner.browser().cancel_end(&session).await.unwrap_err();
     assert_eq!(kept.code(), Some(clast_browser_sdk::ErrorCode::BadRequest));
 }
 
@@ -841,25 +849,39 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
     let field = ref_of(&before, "Query");
     agent.fill(&tab, &field, "agent").await.unwrap();
 
-    let mut watch = owner().await.unwrap().watch(session, &tab).await.unwrap();
+    let mut watch = Watch::open(owner().await.unwrap(), session, &tab)
+        .await
+        .unwrap();
     let first = frame(&mut watch, |_| true).await;
     let css = first.css_size.expect("the viewport's size");
     assert!(css[0] > 100.0 && css[1] > 100.0, "{css:?}");
 
     let mut person = owner().await.unwrap();
-    let state = person.watched_dialog(session, &tab).await.unwrap();
+    let state = person
+        .browser()
+        .watched_dialog(session, &tab)
+        .await
+        .unwrap();
     assert!(state.dialog.is_none() && !state.driving, "{state:?}");
     let click = |x, y| DriveInput::Click { x, y, count: 1 };
     person
+        .browser()
         .drive(session, &tab, click(200.0, 50.0))
         .await
         .unwrap();
     let typed = DriveInput::Text {
         text: " person".into(),
     };
-    person.drive(session, &tab, typed).await.unwrap();
+    person.browser().drive(session, &tab, typed).await.unwrap();
     frame(&mut watch, |f| f.image != first.image).await;
-    assert!(person.watched_dialog(session, &tab).await.unwrap().driving);
+    assert!(
+        person
+            .browser()
+            .watched_dialog(session, &tab)
+            .await
+            .unwrap()
+            .driving
+    );
     let refused = agent.fill(&tab, &field, "late").await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
 
@@ -869,8 +891,8 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
         y: 300.0,
         count: 1,
     };
-    person.drive(session, &tab, down).await.unwrap();
-    person.drive_end(session, &tab).await.unwrap();
+    person.browser().drive(session, &tab, down).await.unwrap();
+    person.browser().drive_end(session, &tab).await.unwrap();
     let stale = agent.fill(&tab, &field, "stale").await.unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::StaleRef));
     let after = agent.snapshot(&tab).await.unwrap().content.text;
@@ -881,6 +903,7 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
 
     // A window that goes away gives the tab back too.
     person
+        .browser()
         .drive(session, &tab, click(40.0, 50.0))
         .await
         .unwrap();
@@ -924,7 +947,7 @@ async fn dialog_in(
 ) -> (u64, String) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let state = person.watched_dialog(session, tab).await.unwrap();
+        let state = person.browser().watched_dialog(session, tab).await.unwrap();
         if let Some(open) = state.dialog {
             return (open.id, open.dialog.message.text);
         }
@@ -984,12 +1007,19 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
         y: 20.0,
         count: 1,
     };
-    let asked = person.drive(session, &tab, click).await.unwrap_err();
+    let asked = person
+        .browser()
+        .drive(session, &tab, click)
+        .await
+        .unwrap_err();
     assert!(matches!(asked, Error::DialogOpened(_)), "{asked}");
     let (id, _) = dialog_in(&mut person, session, &tab).await;
-    let late = person.answer_watched_dialog(session, &tab, id + 1, true, None);
+    let late = person
+        .browser()
+        .answer_watched_dialog(session, &tab, id + 1, true, None);
     assert_eq!(late.await.unwrap_err().code(), Some(ErrorCode::NoDialog));
     let answered = person
+        .browser()
         .answer_watched_dialog(session, &tab, id, true, Some("Grace".into()))
         .await
         .unwrap();
@@ -997,7 +1027,7 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
         answered.dialog.is_none() && answered.driving,
         "{answered:?}"
     );
-    person.drive_end(session, &tab).await.unwrap();
+    person.browser().drive_end(session, &tab).await.unwrap();
     let text = agent.snapshot(&tab).await.unwrap().content.text;
     assert!(text.contains("Grace"), "{text}");
     assert!(text.contains("false"), "{text}");
@@ -1021,15 +1051,23 @@ async fn a_person_sees_that_a_tab_loads_and_stops_it() {
         .unwrap();
     let page = format!("{base}/counter.html");
     let tab = agent.open_tab(Some(&page)).await.unwrap();
-    let state = person.watched_dialog(session, &tab).await.unwrap();
+    let state = person
+        .browser()
+        .watched_dialog(session, &tab)
+        .await
+        .unwrap();
     assert!(!state.opening && !state.loading, "{state:?}");
 
     for stop in [true, false] {
         let started = Instant::now();
         let go = DriveInput::Navigate { url: never.clone() };
-        person.drive(session, &tab, go).await.unwrap();
+        person.browser().drive(session, &tab, go).await.unwrap();
         loop {
-            let state = person.watched_dialog(session, &tab).await.unwrap();
+            let state = person
+                .browser()
+                .watched_dialog(session, &tab)
+                .await
+                .unwrap();
             if state.opening && state.loading {
                 break;
             }
@@ -1037,11 +1075,19 @@ async fn a_person_sees_that_a_tab_loads_and_stops_it() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         if stop {
-            person.drive(session, &tab, DriveInput::Stop).await.unwrap();
-            let state = person.watched_dialog(session, &tab).await.unwrap();
+            person
+                .browser()
+                .drive(session, &tab, DriveInput::Stop)
+                .await
+                .unwrap();
+            let state = person
+                .browser()
+                .watched_dialog(session, &tab)
+                .await
+                .unwrap();
             assert!(!state.opening && !state.loading, "{state:?}");
         }
-        person.drive_end(session, &tab).await.unwrap();
+        person.browser().drive_end(session, &tab).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "it waited");
         let text = agent.snapshot(&tab).await.unwrap().content.text;
         assert!(text.contains("Count: 0"), "{text}");
@@ -1065,7 +1111,10 @@ async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
         .unwrap();
     let first = format!("{base}/counter.html");
     let tab = agent.open_tab(Some(&first)).await.unwrap();
-    let nowhere = person.drive(session, &tab, DriveInput::Forward).await;
+    let nowhere = person
+        .browser()
+        .drive(session, &tab, DriveInput::Forward)
+        .await;
     assert_eq!(
         nowhere.unwrap_err().code(),
         Some(ErrorCode::NavigationFailed)
@@ -1073,10 +1122,14 @@ async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
     let second = format!("{base}/form.html");
     agent.navigate(&tab, &second).await.unwrap();
 
-    person.drive(session, &tab, DriveInput::Back).await.unwrap();
+    person
+        .browser()
+        .drive(session, &tab, DriveInput::Back)
+        .await
+        .unwrap();
     let refused = agent.navigate(&tab, &second).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
-    person.drive_end(session, &tab).await.unwrap();
+    person.browser().drive_end(session, &tab).await.unwrap();
     let page = agent.snapshot(&tab).await.unwrap().content.text;
     assert!(page.contains("Count: 0"), "{page}");
 }

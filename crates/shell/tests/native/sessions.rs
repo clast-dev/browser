@@ -499,7 +499,7 @@ async fn show_a_backstage_tab(
     }
     let workspace = grant.workspace.clone();
     env.runtime
-        .spawn(async move { owner.end_session(&workspace).await.unwrap() })
+        .spawn(async move { owner.browser().end_session(&workspace).await.unwrap() })
         .await
         .unwrap();
 }

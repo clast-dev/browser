@@ -336,29 +336,34 @@ impl Endpoint {
     }
 
     /// The running service's effective settings, read with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn settings(&self) -> Result<Vec<crate::settings::Setting>> {
-        self.owner().await?.settings().await
+        self.owner().await?.browser().settings().await
     }
 
     /// Registers this process as the service's profile host with the owner
-    /// token ([`Client::attach_profile`]).
+    /// token (`ProfileHost::attach`).
+    #[cfg(feature = "browser")]
     pub async fn attach_profile(&self) -> Result<crate::ProfileHost> {
-        self.owner().await?.attach_profile().await
+        crate::ProfileHost::attach(self.owner().await?).await
     }
 
     /// Every workspace, read with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn list_sessions(&self) -> Result<Vec<crate::SessionInfo>> {
-        self.owner().await?.list_sessions().await
+        self.owner().await?.browser().list_sessions().await
     }
 
     /// One session's open tabs, read with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn session_tabs(&self, session: &str) -> Result<Vec<crate::TabSummary>> {
-        self.owner().await?.session_tabs(session).await
+        self.owner().await?.browser().session_tabs(session).await
     }
 
     /// What the browser and each session cost, with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn stats(&self) -> Result<crate::Stats> {
-        self.owner().await?.stats().await
+        self.owner().await?.browser().stats().await
     }
 
     /// Opens an owner connection for reading the retained session journals.
@@ -367,28 +372,32 @@ impl Endpoint {
     }
 
     /// Starts ending session `id`, with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn end_session(&self, id: &str) -> Result<()> {
-        self.owner().await?.end_session(id).await
+        self.owner().await?.browser().end_session(id).await
     }
 
-    /// Deletes project space `id` ([`Client::delete_space`]), with the owner
+    /// Deletes project space `id` (`Browser::delete_space`), with the owner
     /// token.
+    #[cfg(feature = "browser")]
     pub async fn delete_space(&self, id: &str) -> Result<()> {
-        self.owner().await?.delete_space(id).await
+        self.owner().await?.browser().delete_space(id).await
     }
 
     /// Restores the ending session `id`, with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn cancel_end(&self, id: &str) -> Result<()> {
-        self.owner().await?.cancel_end(id).await
+        self.owner().await?.browser().cancel_end(id).await
     }
 
     /// Watches `tab` in the headless session `session` live, on its own
-    /// owner connection ([`Client::watch`]).
+    /// owner connection (`Watch::open`).
+    #[cfg(feature = "browser")]
     pub async fn watch(&self, session: &str, tab: &crate::Tab) -> Result<crate::Watch> {
-        self.owner().await?.watch(session, tab).await
+        crate::Watch::open(self.owner().await?, session, tab).await
     }
 
-    /// An owner connection to drive watched tabs with ([`Client::drive`]).
+    /// An owner connection to drive watched tabs with (`Browser::drive`).
     /// Keep it while driving: the tab it drives goes back when it closes,
     /// so each drive call cannot open a connection of its own.
     pub async fn driver(&self) -> Result<Client> {
@@ -403,8 +412,9 @@ impl Endpoint {
     }
 
     /// Revives the settled session `id`, with the owner token.
+    #[cfg(feature = "browser")]
     pub async fn revive_session(&self, id: &str) -> Result<()> {
-        self.owner().await?.revive_session(id).await
+        self.owner().await?.browser().revive_session(id).await
     }
 
     async fn owner(&self) -> Result<Client> {

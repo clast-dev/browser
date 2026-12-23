@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clast_browser_engine::fake::FakeEngine;
-use clast_browser_sdk::{Client, ErrorCode};
+use clast_browser_sdk::{Client, ErrorCode, ProfileHost};
 use clast_browser_service::Service;
 use tokio::time::timeout;
 
@@ -42,10 +42,13 @@ impl Running {
 #[tokio::test]
 async fn the_owner_attaches_once_and_a_second_attach_is_refused() {
     let service = start().await;
-    let host = service.owner().await.attach_profile().await.unwrap();
+    let host = ProfileHost::attach(service.owner().await).await.unwrap();
     assert_eq!(host.store().len(), 32);
 
-    let second = service.owner().await.attach_profile().await.err().unwrap();
+    let second = ProfileHost::attach(service.owner().await)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(second.code(), Some(ErrorCode::HostTaken), "{second}");
     assert!(second.to_string().contains("profile"), "{second}");
 }
@@ -57,22 +60,22 @@ async fn a_workspace_token_cannot_attach() {
     let workspace = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
-    let denied = workspace.attach_profile().await.err().unwrap();
+    let denied = ProfileHost::attach(workspace).await.err().unwrap();
     assert_eq!(denied.code(), Some(ErrorCode::Forbidden), "{denied}");
 
     // The refusal registered nothing: the owner still attaches.
-    service.owner().await.attach_profile().await.unwrap();
+    ProfileHost::attach(service.owner().await).await.unwrap();
 }
 
 #[tokio::test]
 async fn the_role_frees_when_the_host_connection_closes() {
     let service = start().await;
-    let host = service.owner().await.attach_profile().await.unwrap();
+    let host = ProfileHost::attach(service.owner().await).await.unwrap();
     drop(host);
     // The service notices the hang up on its own schedule.
     timeout(Duration::from_secs(5), async {
         loop {
-            match service.owner().await.attach_profile().await {
+            match ProfileHost::attach(service.owner().await).await {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.code(), Some(ErrorCode::HostTaken), "{e}");
@@ -88,7 +91,7 @@ async fn the_role_frees_when_the_host_connection_closes() {
 #[tokio::test]
 async fn the_profile_store_keeps_its_name_across_registrations() {
     let service = start().await;
-    let first = service.owner().await.attach_profile().await.unwrap();
+    let first = ProfileHost::attach(service.owner().await).await.unwrap();
     let store = first.store().to_owned();
     drop(first);
     assert_eq!(
@@ -99,7 +102,7 @@ async fn the_profile_store_keeps_its_name_across_registrations() {
     );
     let again = timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(host) = service.owner().await.attach_profile().await {
+            if let Ok(host) = ProfileHost::attach(service.owner().await).await {
                 break host;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -113,7 +116,7 @@ async fn the_profile_store_keeps_its_name_across_registrations() {
 #[tokio::test]
 async fn a_registered_host_stays_registered_while_workspaces_come_and_go() {
     let service = start().await;
-    let _host = service.owner().await.attach_profile().await.unwrap();
+    let _host = ProfileHost::attach(service.owner().await).await.unwrap();
     // Workspaces ending, or none existing, never release the role.
     let mut owner = service.owner().await;
     let grant = owner.create_workspace().await.unwrap();
@@ -121,10 +124,13 @@ async fn a_registered_host_stays_registered_while_workspaces_come_and_go() {
         .await
         .unwrap();
     ws.open_tab(None).await.unwrap();
-    for session in owner.list_sessions().await.unwrap() {
-        owner.end_session(&session.id).await.unwrap();
+    for session in owner.browser().list_sessions().await.unwrap() {
+        owner.browser().end_session(&session.id).await.unwrap();
     }
-    let refused = service.owner().await.attach_profile().await.err().unwrap();
+    let refused = ProfileHost::attach(service.owner().await)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(refused.code(), Some(ErrorCode::HostTaken), "{refused}");
 }
 
@@ -137,7 +143,7 @@ async fn concurrent_first_attaches_keep_the_winners_store_name() {
         let mut attaches = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let client = service.owner().await;
-            attaches.spawn(async move { client.attach_profile().await });
+            attaches.spawn(async move { ProfileHost::attach(client).await });
         }
         let results = attaches.join_all().await;
         let mut hosts = results.into_iter().filter_map(Result::ok);

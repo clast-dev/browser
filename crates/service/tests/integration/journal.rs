@@ -64,7 +64,7 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
     };
     let _requests = connect(&grant.host_token).await.subscribe().await.unwrap();
     let mut host = connect(&grant.host_token).await;
-    host.set_joinable(Some("window")).await.unwrap();
+    host.browser().set_joinable(Some("window")).await.unwrap();
     let mut own = connect(&grant.token).await;
     own.open_tab(Some("https://fixture.test/")).await.unwrap();
     let mut joined = Vec::new();
@@ -76,7 +76,10 @@ async fn events_name_the_joined_agent_that_acted_and_keep_it_past_its_grant() {
         agent.open_tab(Some("https://fixture.test/")).await.unwrap();
         joined.push(join);
     }
-    host.revoke_grant(&joined[0].grant).await.unwrap();
+    host.browser()
+        .revoke_grant(None, &joined[0].grant)
+        .await
+        .unwrap();
 
     service.service.flush_journal().await;
     let shown = service
@@ -136,7 +139,7 @@ async fn a_secret_in_an_agents_name_is_not_stored() {
     let _requests = host.unwrap().subscribe().await.unwrap();
     let host = Client::connect(&service.socket, &grant.host_token).await;
     let mut host = host.unwrap();
-    host.set_joinable(Some("window")).await.unwrap();
+    host.browser().set_joinable(Some("window")).await.unwrap();
     let tab = host.open_tab(Some("https://fixture.test/")).await.unwrap();
     let mut pairing = Client::pair(&service.socket).await.unwrap();
     let join = pairing.request_join(&grant.workspace, SECRET).await;

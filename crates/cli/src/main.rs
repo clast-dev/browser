@@ -856,7 +856,7 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         Err(_) => Ok(()),
     };
     if throwaway {
-        owner.end_session(&session).await?;
+        owner.browser().end_session(&session).await?;
     }
     ran?;
     printed
@@ -955,7 +955,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
         ["sessions", "grants", id] => {
             let mut owner = endpoint.for_person().await?;
-            for g in owner.browser().grants(id).await? {
+            for g in owner.browser().grants(Some(id)).await? {
                 let role = match g.role {
                     JoinRole::Agent => "agent",
                     JoinRole::Feature => "feature",
@@ -968,7 +968,7 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         }
         ["sessions", "revoke", id, grant] => {
             let mut owner = endpoint.for_person().await?;
-            owner.browser().revoke_grant(id, grant).await?;
+            owner.browser().revoke_grant(Some(id), grant).await?;
         }
         _ => {
             let time = |ms: Option<u64>| ms.map_or("-".to_owned(), |ms| ms.to_string());

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{
     Area, BrowserMode, Client, CloseReason, Dialog, DialogKind, Error, ErrorCode, Event, Evidence,
     EvidenceKind, JournalDay, Level, LoadState, NetworkFilter, Notice, Role, SecretValue,
-    SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage,
+    SessionState, SnapshotScope, Step, Subscription, Tab, Target, Text, UploadSource, Usage, Watch,
     WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3434,7 +3434,7 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let asleep = owner.stats().await.unwrap();
+    let asleep = owner.browser().stats().await.unwrap();
     assert_eq!(asleep.browser, None, "stats start no browser");
     assert_eq!(
         asleep
@@ -3455,7 +3455,7 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
         let tabs = stats.sessions[0].tabs.as_ref().unwrap();
         tabs.iter().find(|t| t.tab == tab.0).unwrap().clone()
     };
-    let light = owner.stats().await.unwrap();
+    let light = owner.browser().stats().await.unwrap();
     let processes = light.browser.as_ref().unwrap().processes.clone().unwrap();
     let measured: std::collections::HashSet<_> =
         light.measured_processes().map(|p| p.pid).collect();
@@ -3498,7 +3498,7 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
         .unwrap();
     // Past the freeze: a frozen tab still answers, and stays unloaded.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let heavy = tokio::time::timeout(Duration::from_secs(20), owner.stats())
+    let heavy = tokio::time::timeout(Duration::from_secs(20), owner.browser().stats())
         .await
         .expect("a frozen tab does not stall stats")
         .unwrap();
@@ -3510,7 +3510,7 @@ async fn stats_report_processes_and_a_heavy_tabs_heap() {
     assert_eq!(session.js_heap_used_bytes, Some(summed));
     assert_eq!(ws.usage().await.unwrap(), usage(2, 1, Some(2)));
     ws.close_tab(&tab).await.unwrap();
-    let closed = owner.stats().await.unwrap();
+    let closed = owner.browser().stats().await.unwrap();
     assert!(
         !closed.sessions[0]
             .tabs
@@ -3637,11 +3637,11 @@ async fn listing_a_crashed_sessions_tabs_leaves_the_crash_to_its_agent() {
     let [old] = service.browsers()[..] else {
         panic!("one browser: {:?}", service.browsers())
     };
-    let session = owner.list_sessions().await.unwrap().remove(0);
+    let session = owner.browser().list_sessions().await.unwrap().remove(0);
 
     processes::kill(old);
-    let _ = owner.session_tabs(&session.id).await;
-    let _ = owner.session_tabs(&session.id).await;
+    let _ = owner.browser().session_tabs(&session.id).await;
+    let _ = owner.browser().session_tabs(&session.id).await;
     // The killed one may not be reaped yet; no other may start.
     let now = service.browsers();
     assert!(now.iter().all(|pid| *pid == old), "{old} then {now:?}");
@@ -3669,7 +3669,7 @@ async fn stats_do_not_wait_on_a_hung_tab() {
     ws.click(&hung, &hang).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = Instant::now();
-    let stats = owner.stats().await.unwrap();
+    let stats = owner.browser().stats().await.unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "{:?}",
@@ -3767,8 +3767,8 @@ async fn the_browser_sleeps_once_no_tab_is_loaded_and_keeps_its_tabs() {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let session = owner.list_sessions().await.unwrap().remove(0);
-    let tabs = owner.session_tabs(&session.id).await.unwrap();
+    let session = owner.browser().list_sessions().await.unwrap().remove(0);
+    let tabs = owner.browser().session_tabs(&session.id).await.unwrap();
     assert_eq!(tabs.len(), 1);
     assert_eq!((&tabs[0].tab, tabs[0].url.as_str()), (&tab, url.as_str()));
     assert_eq!(tabs[0].title.text, "Counter");
@@ -4019,7 +4019,7 @@ async fn a_settled_session_outlives_the_idle_timers_and_revives_signed_in() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let sessions = owner.list_sessions().await.unwrap();
+        let sessions = owner.browser().list_sessions().await.unwrap();
         let state = sessions.iter().find(|s| s.id == id).unwrap().state;
         if state == SessionState::Settled && host.usage().await.unwrap().unloaded_tabs == 1 {
             break;
@@ -4030,11 +4030,11 @@ async fn a_settled_session_outlives_the_idle_timers_and_revives_signed_in() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(service.browsers().len(), 1, "the settled session keeps it");
 
-    owner.revive_session(&id).await.unwrap();
+    owner.browser().revive_session(&id).await.unwrap();
     let mut agent = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
-    let sessions = owner.list_sessions().await.unwrap();
+    let sessions = owner.browser().list_sessions().await.unwrap();
     let state = sessions.iter().find(|s| s.id == id).unwrap().state;
     assert_eq!(state, SessionState::Active);
     let tabs = agent.list_tabs().await.unwrap();
@@ -4085,7 +4085,7 @@ async fn settling_leaves_a_recently_used_tab_loaded() {
     loop {
         host.snapshot(&used).await.unwrap();
         assert_eq!(host.take_notice(), None, "the used tab was unloaded");
-        let sessions = owner.list_sessions().await.unwrap();
+        let sessions = owner.browser().list_sessions().await.unwrap();
         let state = sessions
             .iter()
             .find(|s| s.id == grant.workspace)
@@ -4623,7 +4623,7 @@ async fn a_change_queued_in_chromium_is_refused_after_a_takeover() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let started = Instant::now();
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "waited for it");
     assert!(!load.is_finished() && !queued.iter().any(|call| call.is_finished()));
     person.stop(&tab).await.unwrap();
@@ -4658,7 +4658,7 @@ async fn a_leased_tab_that_closes_itself_frees_its_lease() {
         .open_tab(Some(&format!("{base}/selfclose.html")))
         .await
         .unwrap();
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     let snapshot = person.snapshot(&tab).await.unwrap().content.text;
     person
         .click(&tab, &ref_of(&snapshot, r#"button "Close me""#))
@@ -5921,7 +5921,7 @@ async fn a_button_held_across_calls_draws_like_a_drag_and_a_takeover_releases_it
     at(&mut agent, Gesture::Move { x: 0.6, y: 0.6 })
         .await
         .unwrap();
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
     let log = pointer_log(&mut person, &tab).await;
     let rect = log.split(" | ").next().unwrap();
     assert!(
@@ -6030,7 +6030,7 @@ async fn a_takeover_mid_drag_releases_the_button_and_interrupts_the_drag() {
     })
     .await
     .expect("the drag pressed");
-    person.take_over(&tab).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
 
     let err = dragging
         .await
@@ -6681,7 +6681,7 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let first = frame_within(&mut watch, Duration::from_secs(15))
         .await
         .expect("the first frame arrived");
@@ -6753,7 +6753,7 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
 
     for token in [&grant.token, &grant.host_token] {
         let other = Client::connect(&service.socket, token).await.unwrap();
-        let refused = other.watch(&session, &tab).await.err().unwrap();
+        let refused = Watch::open(other, &session, &tab).await.err().unwrap();
         assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
     }
     let hosted = owner
@@ -6763,18 +6763,23 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let refused = watcher.watch(&hosted.workspace, &tab).await.err().unwrap();
+    let refused = Watch::open(watcher, &hosted.workspace, &tab)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(refused.code(), Some(ErrorCode::Unsupported));
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let refused = watcher.watch(&session, &Tab("t999".into())).await.err();
+    let refused = Watch::open(watcher, &session, &Tab("t999".into()))
+        .await
+        .err();
     assert_eq!(refused.unwrap().code(), Some(ErrorCode::UnknownTab));
 
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let watch = watcher.watch(&session, &tab).await.unwrap();
+    let watch = Watch::open(watcher, &session, &tab).await.unwrap();
     drop(agent);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let state = session_state(&mut owner, &session).await;
@@ -6792,7 +6797,7 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
 }
 
 async fn session_state(owner: &mut Client, id: &str) -> SessionState {
-    let all = owner.list_sessions().await.unwrap();
+    let all = owner.browser().list_sessions().await.unwrap();
     all.into_iter().find(|s| s.id == id).unwrap().state
 }
 
@@ -6828,7 +6833,7 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let still = frame_as(&mut watch, FrameFormat::Png).await;
     let [width, height] = still.css_size.expect("the viewport size");
     assert!(width > 200.0 && height > 200.0, "{width}x{height}");
@@ -6850,7 +6855,7 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
             key: "Backspace".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     let streamed = frame_as(&mut watch, FrameFormat::Jpeg).await;
     assert!(streamed.image.starts_with(b"\xff\xd8"), "a JPEG");
@@ -6861,7 +6866,7 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     let enter = DriveInput::Key {
         key: "Enter".into(),
     };
-    driver.drive(&session, &tab, enter).await.unwrap();
+    driver.browser().drive(&session, &tab, enter).await.unwrap();
     let submitted = format!("{page}?q=hello+world&pick=One&day=");
     let deadline = Instant::now() + Duration::from_secs(5);
     while agent.tab_info(&tab).await.unwrap().url != submitted {
@@ -6872,7 +6877,7 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
     let streamed = frame_at(&mut watch, &submitted).await;
     assert_eq!(streamed.format, FrameFormat::Jpeg);
 
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     frame_as(&mut watch, FrameFormat::Png).await;
     agent.navigate(&tab, &page).await.unwrap();
 }
@@ -6914,7 +6919,7 @@ async fn drag(driver: &mut Client, session: &str, tab: &Tab, from: [f64; 2], to:
         count: 1,
     });
     for input in inputs {
-        driver.drive(session, tab, input).await.unwrap();
+        driver.browser().drive(session, tab, input).await.unwrap();
     }
 }
 
@@ -6936,7 +6941,7 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let still = tokio::time::timeout(Duration::from_secs(15), watch.next())
         .await
         .expect("no initial frame")
@@ -6954,7 +6959,11 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
     // The display's density follows the first gesture, as the shell sends
     // it, so that gesture lands on the layout it was aimed at.
     let retina = DriveInput::Scale { scale: 2.0 };
-    driver.drive(&session, &tab, retina).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, retina)
+        .await
+        .unwrap();
     drag(&mut driver, &session, &tab, [40.0, 140.0], [100.0, 150.0]).await;
     let log = pointer_log(&mut agent, &tab).await;
     assert_eq!(log, "dragstart | dropped card | knob 80px,130px");
@@ -6983,10 +6992,16 @@ async fn a_person_drags_in_a_watched_tab_and_the_frames_are_sharp() {
         [100.0, 292.0],
         [100.0, 332.0],
     ] {
-        cursors.push(driver.drive_hover(&session, &tab, at).await.unwrap());
+        cursors.push(
+            driver
+                .browser()
+                .drive_hover(&session, &tab, at)
+                .await
+                .unwrap(),
+        );
     }
     assert_eq!(cursors, ["pointer", "text", "default", "crosshair"]);
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
 }
 
 /// The popup fixture's event log, without its `log:` prefix.
@@ -7017,7 +7032,7 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
     let mut driver = Client::connect(&service.socket, &service.owner_token())
         .await
@@ -7027,6 +7042,7 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
 
     // The select: its menu, then the person's pick.
     let menu = driver
+        .browser()
         .drive_popups(&session, &tab, press(100.0, 35.0))
         .await;
     let Some(Popup::Select {
@@ -7042,6 +7058,7 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
     assert_eq!((options.len(), selected), (5, Some(2)));
     assert_eq!((options[2].index, options[2].label.as_str()), (3, "Lemon"));
     let up = driver
+        .browser()
         .drive_popups(&session, &tab, release(100.0, 35.0))
         .await;
     assert_eq!(up.unwrap(), None);
@@ -7049,20 +7066,24 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
         popup: id,
         index: 3,
     };
-    driver.drive(&session, &tab, pick).await.unwrap();
+    driver.browser().drive(&session, &tab, pick).await.unwrap();
     let log = popup_log(&mut agent, &tab).await;
     assert!(log.ends_with("s:input=lemon s:change=lemon"), "{log}");
 
     // The date: its first part, then typed digits (day and month are 01).
     for input in [press(550.0, 35.0), release(550.0, 35.0)] {
-        let answered = driver.drive_popups(&session, &tab, input).await;
+        let answered = driver.browser().drive_popups(&session, &tab, input).await;
         assert_eq!(answered.unwrap(), None);
     }
     for digit in "01012026".chars() {
         let text = DriveInput::Text {
             text: digit.to_string(),
         };
-        driver.drive_popups(&session, &tab, text).await.unwrap();
+        driver
+            .browser()
+            .drive_popups(&session, &tab, text)
+            .await
+            .unwrap();
     }
     let log = popup_log(&mut agent, &tab).await;
     assert!(
@@ -7072,10 +7093,12 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
 
     // The color: the click answers the picker, a color sets the input.
     driver
+        .browser()
         .drive_popups(&session, &tab, press(50.0, 315.0))
         .await
         .unwrap();
     let picker = driver
+        .browser()
         .drive_popups(&session, &tab, release(50.0, 315.0))
         .await;
     let Some(Popup::Color { id, value, .. }) = picker.unwrap() else {
@@ -7086,10 +7109,10 @@ async fn a_person_changes_a_select_a_date_and_a_color_in_a_watched_tab() {
         popup: id,
         value: "#336699".into(),
     };
-    driver.drive(&session, &tab, color).await.unwrap();
+    driver.browser().drive(&session, &tab, color).await.unwrap();
     let log = popup_log(&mut agent, &tab).await;
     assert!(log.ends_with("c:input=#336699 c:change=#336699"), "{log}");
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
 }
 
 /// Waits until `tab` shows `url`, the form's submission.
@@ -7136,7 +7159,7 @@ async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
         selection: None,
     });
     for input in inputs {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     // The composition shows in the field before anything commits it.
     let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
@@ -7150,7 +7173,7 @@ async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
             key: "Enter".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     let submitted = format!("{page}?q=Gr%C3%BC%C3%9Fe+%5E%C3%A4&pick=One&day=");
     until_url(&mut agent, &tab, &submitted).await;
@@ -7179,26 +7202,42 @@ async fn select_all_copy_cut_and_paste_in_a_driven_field() {
             text: "copy me".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let copied = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(copied, "", "nothing is selected yet");
     let select_all = DriveInput::Key {
         key: "Mod+A".into(),
     };
-    driver.drive(&session, &tab, select_all).await.unwrap();
-    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, select_all)
+        .await
+        .unwrap();
+    let copied = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(copied, "copy me");
-    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    let cut = driver
+        .browser()
+        .drive_copy(&session, &tab, true)
+        .await
+        .unwrap();
     assert_eq!(cut, "copy me");
     let paste = DriveInput::Paste {
         text: "pasted text".into(),
     };
-    driver.drive(&session, &tab, paste).await.unwrap();
+    driver.browser().drive(&session, &tab, paste).await.unwrap();
     let enter = DriveInput::Key {
         key: "Enter".into(),
     };
-    driver.drive(&session, &tab, enter).await.unwrap();
+    driver.browser().drive(&session, &tab, enter).await.unwrap();
     // The cut emptied the field: only the pasted text is submitted.
     let submitted = format!("{page}?q=pasted+text&pick=One&day=");
     until_url(&mut agent, &tab, &submitted).await;
@@ -7234,13 +7273,25 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
             key: "Mod+A".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let copied = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(copied, "framed");
-    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    let cut = driver
+        .browser()
+        .drive_copy(&session, &tab, true)
+        .await
+        .unwrap();
     assert_eq!(cut, "framed");
-    let after = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let after = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(after, "", "the cut emptied the framed field");
 
     // The second frame's field (300 px lower) handles the paste event
@@ -7258,9 +7309,13 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
             key: "Mod+A".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    let pasted = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let pasted = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(pasted, "SHOUT", "the framed field's paste handler ran");
 }
 
@@ -7295,9 +7350,9 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             key: "Mod+A".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     let shown = snapshot_with(&mut agent, &tab, r#"textbox "Query""#).await;
     assert!(
         shown.contains(r#"textbox "Query" [ref=e1]: "abx""#),
@@ -7319,9 +7374,13 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             selection: None,
         },
     ] {
-        driver.drive(&session, &fresh, input).await.unwrap();
+        driver
+            .browser()
+            .drive(&session, &fresh, input)
+            .await
+            .unwrap();
     }
-    driver.drive_end(&session, &fresh).await.unwrap();
+    driver.browser().drive_end(&session, &fresh).await.unwrap();
     let shown = snapshot_with(&mut agent, &fresh, r#"textbox "Query""#).await;
     assert!(
         shown.contains(r#"textbox "Query" [ref=e1]: "ok""#),
@@ -7358,7 +7417,7 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
             selection: None,
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     // A later pointer move opens the alert while the composition shows, so
     // it never opens during the composing call (#266); Hand back meanwhile.
@@ -7367,9 +7426,13 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
         y: 55.0,
         pressed: false,
     };
-    let opened = driver.drive(&session, &tab, hover).await.unwrap_err();
+    let opened = driver
+        .browser()
+        .drive(&session, &tab, hover)
+        .await
+        .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen), "{opened:?}");
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     // Answering proves the dialog was open through the hand back.
     agent.answer_dialog(&tab, true, None).await.unwrap();
     let shown = snapshot_with(&mut agent, &tab, r#"textbox "Field" [ref=e1]: "ok""#).await;
@@ -7409,7 +7472,11 @@ async fn watched_dialogs_redact_typed_secrets_for_the_window_owner() {
         .await
         .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::DialogOpen);
-    let watched = driver.watched_dialog(&session, &tab).await.unwrap();
+    let watched = driver
+        .browser()
+        .watched_dialog(&session, &tab)
+        .await
+        .unwrap();
     let dialog = watched.dialog.unwrap().dialog;
     assert_eq!(dialog.message.text, "Echo: [secret]");
     assert_eq!(dialog.default_prompt.unwrap().text, "[secret]");
@@ -7435,6 +7502,7 @@ async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
         .unwrap();
     agent.snapshot(&tab).await.unwrap();
     let pressed = driver
+        .browser()
         .drive(
             &session,
             &tab,
@@ -7448,6 +7516,7 @@ async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
         .unwrap_err();
     assert_eq!(pressed.code(), Some(ErrorCode::DialogOpen));
     let open = driver
+        .browser()
         .watched_dialog(&session, &tab)
         .await
         .unwrap()
@@ -7455,7 +7524,9 @@ async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
         .unwrap();
     let answer = tokio::time::timeout(
         Duration::from_secs(3),
-        driver.answer_watched_dialog(&session, &tab, open.id, true, None),
+        driver
+            .browser()
+            .answer_watched_dialog(&session, &tab, open.id, true, None),
     )
     .await
     .expect("answer waited for busy page input")
@@ -7464,13 +7535,13 @@ async fn answering_a_watched_dialog_does_not_wait_for_busy_page_input() {
     // Poll again while cleanup owns the release, then hand the tab back.
     let polled = tokio::time::timeout(
         Duration::from_secs(2),
-        driver.watched_dialog(&session, &tab),
+        driver.browser().watched_dialog(&session, &tab),
     )
     .await
     .expect("poll waited for busy page input")
     .unwrap();
     assert!(polled.driving);
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     let page = snapshot_with(&mut agent, &tab, "released;").await;
     assert_eq!(page.matches("released;").count(), 1, "{page}");
 }
@@ -7507,6 +7578,7 @@ async fn a_right_click_reaches_the_watched_page_and_releases_after_a_dialog() {
     agent.snapshot(&tab).await.unwrap();
     assert!(
         driver
+            .browser()
             .watched_dialog(&session, &tab)
             .await
             .unwrap()
@@ -7518,8 +7590,13 @@ async fn a_right_click_reaches_the_watched_page_and_releases_after_a_dialog() {
         y,
         count: 1,
     };
-    driver.drive(&session, &tab, left(50.0)).await.unwrap();
     driver
+        .browser()
+        .drive(&session, &tab, left(50.0))
+        .await
+        .unwrap();
+    driver
+        .browser()
         .drive(
             &session,
             &tab,
@@ -7530,34 +7607,53 @@ async fn a_right_click_reaches_the_watched_page_and_releases_after_a_dialog() {
         )
         .await
         .unwrap();
-    driver.drive(&session, &tab, right(60.0)).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, right(60.0))
+        .await
+        .unwrap();
     let page = snapshot_with(&mut agent, &tab, "committed-é").await;
     assert!(page.contains(r#"textbox "Message""#), "{page}");
     // The Plain button has no custom menu. The following left click
     // reaches it even though the listener did not cancel contextmenu.
-    driver.drive(&session, &tab, left(20.0)).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, left(20.0))
+        .await
+        .unwrap();
     snapshot_with(&mut agent, &tab, "plain-click-0-0").await;
 
     let opened = driver
+        .browser()
         .drive(&session, &tab, right(180.0))
         .await
         .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
     let open = driver
+        .browser()
         .watched_dialog(&session, &tab)
         .await
         .unwrap()
         .dialog
         .unwrap();
     assert_eq!(open.dialog.message.text, "From right click");
-    let refused = driver.drive(&session, &tab, right(60.0)).await.unwrap_err();
+    let refused = driver
+        .browser()
+        .drive(&session, &tab, right(60.0))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::DialogOpen));
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, open.id, true, None)
         .await
         .unwrap();
-    driver.drive(&session, &tab, left(20.0)).await.unwrap();
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, left(20.0))
+        .await
+        .unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     let page = snapshot_with(&mut agent, &tab, "dialog-mouseup-2-0").await;
     assert_eq!(page.matches("plain-click-0-0").count(), 2, "{page}");
     for target in ["plain", "dialog"] {
@@ -7614,10 +7710,19 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
         y: 20.0,
         count: 1,
     };
-    driver.drive(&session, &tab, down(60.0)).await.unwrap();
-    let opened = driver.drive(&session, &tab, up(60.0)).await.unwrap_err();
+    driver
+        .browser()
+        .drive(&session, &tab, down(60.0))
+        .await
+        .unwrap();
+    let opened = driver
+        .browser()
+        .drive(&session, &tab, up(60.0))
+        .await
+        .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
     let open = driver
+        .browser()
         .watched_dialog(&session, &tab)
         .await
         .unwrap()
@@ -7625,6 +7730,7 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
         .unwrap();
     assert_eq!(open.dialog.message.text, "on click");
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, open.id, true, None)
         .await
         .unwrap();
@@ -7633,11 +7739,20 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
     assert!(!page.contains("move away"), "{page}");
     agent.screenshot(&tab).await.expect("no button stays held");
 
-    let opened = driver.drive(&session, &tab, down(180.0)).await.unwrap_err();
+    let opened = driver
+        .browser()
+        .drive(&session, &tab, down(180.0))
+        .await
+        .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
     // The release is requested while Chromium is blocked by the dialog.
-    driver.drive(&session, &tab, up(180.0)).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, up(180.0))
+        .await
+        .unwrap();
     let open = driver
+        .browser()
         .watched_dialog(&session, &tab)
         .await
         .unwrap()
@@ -7645,6 +7760,7 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
         .unwrap();
     assert_eq!(open.dialog.message.text, "on down");
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, open.id, true, None)
         .await
         .unwrap();
@@ -7653,17 +7769,27 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
     assert_eq!(page.matches("up at ").count(), 2, "{page}");
     assert!(!page.contains("move away"), "{page}");
 
-    let opened = driver.drive(&session, &tab, down(180.0)).await.unwrap_err();
+    let opened = driver
+        .browser()
+        .drive(&session, &tab, down(180.0))
+        .await
+        .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen));
     let open = driver
+        .browser()
         .watched_dialog(&session, &tab)
         .await
         .unwrap()
         .dialog
         .unwrap();
     // This time the poll already took responsibility for the release.
-    driver.drive(&session, &tab, up(180.0)).await.unwrap();
     driver
+        .browser()
+        .drive(&session, &tab, up(180.0))
+        .await
+        .unwrap();
+    driver
+        .browser()
         .answer_watched_dialog(&session, &tab, open.id, true, None)
         .await
         .unwrap();
@@ -7677,8 +7803,12 @@ async fn a_watched_dialog_does_not_duplicate_a_pointer_release() {
         y: 20.0,
         pressed: true,
     };
-    driver.drive(&session, &tab, held).await.unwrap();
-    driver.drive(&session, &tab, up(200.0)).await.unwrap();
+    driver.browser().drive(&session, &tab, held).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, up(200.0))
+        .await
+        .unwrap();
     let page = agent.snapshot(&tab).await.unwrap().content.text;
     assert_eq!(page.matches("up at ").count(), 3, "{page}");
 }
@@ -7690,7 +7820,13 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
     async fn wait_for_dialog(driver: &mut Client, session: &str, tab: &Tab) -> WatchedDialog {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(dialog) = driver.watched_dialog(session, tab).await.unwrap().dialog {
+                if let Some(dialog) = driver
+                    .browser()
+                    .watched_dialog(session, tab)
+                    .await
+                    .unwrap()
+                    .dialog
+                {
                     return dialog;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -7724,6 +7860,7 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
     assert_eq!(prompt.dialog.kind, DialogKind::Prompt);
     assert_eq!(prompt.dialog.default_prompt.unwrap().text, "Grüße");
     driver
+        .browser()
         .drive(
             &session,
             &tab,
@@ -7744,6 +7881,7 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
     );
     assert_eq!(
         driver
+            .browser()
             .drive(
                 &session,
                 &tab,
@@ -7757,6 +7895,7 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
         Some(ErrorCode::DialogOpen)
     );
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, prompt.id, true, Some("Äpfel".into()))
         .await
         .unwrap();
@@ -7772,11 +7911,17 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
         count: 1,
     };
     assert_eq!(
-        driver.drive(&session, &tab, down).await.unwrap_err().code(),
+        driver
+            .browser()
+            .drive(&session, &tab, down)
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::DialogOpen)
     );
     let first = wait_for_dialog(&mut driver, &session, &tab).await;
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, first.id, false, None)
         .await
         .unwrap();
@@ -7784,6 +7929,7 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
     assert_ne!(first.id, second.id);
     assert_eq!(
         driver
+            .browser()
             .answer_watched_dialog(&session, &tab, first.id, true, None)
             .await
             .unwrap_err()
@@ -7791,6 +7937,7 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
         Some(ErrorCode::NoDialog)
     );
     driver
+        .browser()
         .answer_watched_dialog(&session, &tab, second.id, true, None)
         .await
         .unwrap();
@@ -7805,7 +7952,12 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
         count: 1,
     };
     assert_eq!(
-        driver.drive(&session, &tab, down).await.unwrap_err().code(),
+        driver
+            .browser()
+            .drive(&session, &tab, down)
+            .await
+            .unwrap_err()
+            .code(),
         Some(ErrorCode::DialogOpen)
     );
     assert_eq!(
@@ -7815,10 +7967,11 @@ async fn watched_dialogs_follow_chromium_and_release_interrupted_input() {
             .kind,
         DialogKind::Alert
     );
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     agent.answer_dialog(&tab, true, None).await.unwrap();
     assert!(
         driver
+            .browser()
             .watched_dialog(&session, &tab)
             .await
             .unwrap()
@@ -7863,15 +8016,19 @@ async fn a_composition_whose_first_step_opens_a_dialog_is_cancelled_at_hand_back
         },
         DriveInput::Text { text: "ok".into() },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     let compose = DriveInput::Compose {
         text: "^".into(),
         selection: None,
     };
-    let opened = driver.drive(&session, &tab, compose).await.unwrap_err();
+    let opened = driver
+        .browser()
+        .drive(&session, &tab, compose)
+        .await
+        .unwrap_err();
     assert_eq!(opened.code(), Some(ErrorCode::DialogOpen), "{opened:?}");
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     agent.answer_dialog(&tab, true, None).await.unwrap();
     let shown = snapshot_with(&mut agent, &tab, r#"textbox "Field" [ref=e1]: "ok""#).await;
     assert!(
@@ -7911,7 +8068,7 @@ async fn a_composition_shows_the_input_method_selected_segment() {
             selection: Some([1, 3]),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     let shown = snapshot_with(&mut agent, &tab, "selected 3 to 5").await;
     assert!(
@@ -7923,7 +8080,11 @@ async fn a_composition_shows_the_input_method_selected_segment() {
         text: "日本語".into(),
         selection: None,
     };
-    driver.drive(&session, &tab, compose).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, compose)
+        .await
+        .unwrap();
     let shown = snapshot_with(&mut agent, &tab, "selected 5 to 5").await;
     assert!(shown.contains("selected 5 to 5"), "{shown}");
 }
@@ -7959,11 +8120,19 @@ async fn copy_and_cut_take_what_the_page_handler_set() {
             key: "Mod+A".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let copied = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(copied, "from the editor");
-    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    let cut = driver
+        .browser()
+        .drive_copy(&session, &tab, true)
+        .await
+        .unwrap();
     assert_eq!(cut, "cut by the editor");
     let shown = snapshot_with(&mut agent, &tab, "kept").await;
     assert!(
@@ -8002,11 +8171,19 @@ async fn copy_and_cut_in_an_email_field_whose_emptying_opens_a_dialog() {
             key: "Mod+A".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
-    let copied = driver.drive_copy(&session, &tab, false).await.unwrap();
+    let copied = driver
+        .browser()
+        .drive_copy(&session, &tab, false)
+        .await
+        .unwrap();
     assert_eq!(copied, "a@b.example");
-    let cut = driver.drive_copy(&session, &tab, true).await.unwrap();
+    let cut = driver
+        .browser()
+        .drive_copy(&session, &tab, true)
+        .await
+        .unwrap();
     assert_eq!(cut, "a@b.example", "the cut's text survives its dialog");
 }
 
@@ -8037,7 +8214,7 @@ async fn a_paste_into_a_cross_origin_frame_does_not_reach_the_parent() {
             text: "secret".into(),
         },
     ] {
-        driver.drive(&session, &tab, input).await.unwrap();
+        driver.browser().drive(&session, &tab, input).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let title = agent.tab_info(&tab).await.unwrap().title.text;
@@ -8063,7 +8240,7 @@ async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let mut driver = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
@@ -8072,17 +8249,21 @@ async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
         y: 400.0,
         count: 1,
     };
-    driver.drive(&session, &tab, click.clone()).await.unwrap();
+    driver
+        .browser()
+        .drive(&session, &tab, click.clone())
+        .await
+        .unwrap();
     frame_as(&mut watch, FrameFormat::Jpeg).await;
     // The one loaded tab streams: a second tab finds no tab to unload.
     let refused = agent.open_tab(None).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::OverBudget), "{refused}");
-    driver.drive(&session, &tab, click).await.unwrap();
+    driver.browser().drive(&session, &tab, click).await.unwrap();
     agent.snapshot(&tab).await.unwrap();
     assert_eq!(agent.take_notice(), None, "the tab stayed loaded");
 
     // Handed back and unwatched, it is the one to unload.
-    driver.drive_end(&session, &tab).await.unwrap();
+    driver.browser().drive_end(&session, &tab).await.unwrap();
     drop(watch);
     let deadline = Instant::now() + Duration::from_secs(5);
     while let Err(e) = agent.open_tab(None).await {
@@ -8117,14 +8298,14 @@ async fn probe_popups_in_the_frame_stream() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let mut driver = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
     // The select's middle, and the date field's picker button.
     for (name, x, y) in [("select", 120.0, 115.0), ("date", 213.0, 176.0)] {
         let click = DriveInput::Click { x, y, count: 1 };
-        driver.drive(&session, &tab, click).await.unwrap();
+        driver.browser().drive(&session, &tab, click).await.unwrap();
         // The newest frame: the last before the stream goes quiet.
         let mut frame = frame_as(&mut watch, FrameFormat::Jpeg).await;
         while let Ok(next) = tokio::time::timeout(Duration::from_millis(800), watch.next()).await {
@@ -8136,7 +8317,11 @@ async fn probe_popups_in_the_frame_stream() {
         let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
         std::fs::write(dir.join(format!("{name}-snapshot.txt")), snapshot).unwrap();
         let escape = DriveInput::Key { key: "Tab".into() };
-        driver.drive(&session, &tab, escape).await.unwrap();
+        driver
+            .browser()
+            .drive(&session, &tab, escape)
+            .await
+            .unwrap();
     }
 }
 
@@ -8186,7 +8371,7 @@ async fn watching_an_animating_page_costs_little_cpu() {
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
-    let mut watch = watcher.watch(&session, &tab).await.unwrap();
+    let mut watch = Watch::open(watcher, &session, &tab).await.unwrap();
     let frames = tokio::spawn(async move {
         let mut n = 0;
         while let Ok(Some(_)) = watch.next().await {
@@ -8265,6 +8450,7 @@ async fn chromium_visits_are_recorded_as_the_agents_or_the_persons() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let visits: Vec<_> = owner
+            .browser()
             .history(None, None)
             .await
             .unwrap()

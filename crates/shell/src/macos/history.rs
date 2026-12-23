@@ -61,10 +61,10 @@ async fn run(
         let mut owner = endpoint.journal().await?;
         match op {
             HistoryCommand::List => {}
-            HistoryCommand::Delete(id) => owner.history_delete(&[id]).await?,
-            HistoryCommand::Clear(since) => owner.history_clear(since).await?,
+            HistoryCommand::Delete(id) => owner.browser().history_delete(&[id]).await?,
+            HistoryCommand::Clear(since) => owner.browser().history_clear(since).await?,
         }
-        owner.history(text, Some(history::LIMIT)).await
+        owner.browser().history(text, Some(history::LIMIT)).await
     };
     read.await.map_err(|error| error.to_string())
 }

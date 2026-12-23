@@ -213,6 +213,7 @@ async fn ending_tells_the_app_to_forget(attached: bool) {
 
     env.owner()
         .await
+        .browser()
         .end_session(&grant.workspace)
         .await
         .unwrap();
@@ -263,6 +264,7 @@ async fn forget_waits_for_a_handoff_whose_call_hung_up() {
 
     env.owner()
         .await
+        .browser()
         .end_session(&grant.workspace)
         .await
         .unwrap();
@@ -348,7 +350,15 @@ async fn an_app_that_never_attaches_leaves_no_workspace() {
         attach.is_err(),
         "the refused workspace's host token is gone"
     );
-    assert!(env.owner().await.list_sessions().await.unwrap().is_empty());
+    assert!(
+        env.owner()
+            .await
+            .browser()
+            .list_sessions()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -373,7 +383,16 @@ async fn a_creator_that_hangs_up_before_the_app_attaches_leaves_no_workspace() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let attach = Host::connect(&env.socket, &host_token, "webkit", &["open"]).await;
-            if attach.is_err() && env.owner().await.list_sessions().await.unwrap().is_empty() {
+            if attach.is_err()
+                && env
+                    .owner()
+                    .await
+                    .browser()
+                    .list_sessions()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -409,7 +428,7 @@ async fn an_app_that_cannot_start_is_an_engine_error() {
         "{detail}"
     );
     assert!(detail.contains(r#"engine: "chromium""#), "{detail}");
-    assert!(owner.list_sessions().await.unwrap().is_empty());
+    assert!(owner.browser().list_sessions().await.unwrap().is_empty());
     assert!(
         !owner
             .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))

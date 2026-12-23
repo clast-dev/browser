@@ -12,6 +12,8 @@ const CORE: &[&str] = &[
     "connect",
     "connect_negotiated",
     "connect_reporting",
+    "pair",
+    "peer_pid",
     "multiplex",
     "role",
     "take_notice",
@@ -26,8 +28,17 @@ const CORE: &[&str] = &[
     "claim_tab",
     "request_join_from",
     "request_feature_join",
+    "working_project",
+    "report_context",
+    "request_own_space",
+    "list_joinable",
+    "open_browser",
     "workspace_capabilities",
     "session_capabilities",
+    "usage",
+    // Asking the person to come to the tab.
+    "request_human",
+    "resolve_human",
     // Tabs and navigation.
     "open_tab",
     "close_tab",
@@ -78,54 +89,6 @@ const MODULES: &[&str] = &[
     "signin",
 ];
 
-/// Still flat on `Client`. Each later slice of #535 moves its methods into a
-/// module and deletes them here; nothing new is added.
-const NOT_YET_MOVED: &[&str] = &[
-    "allow_join",
-    "allow_join_in",
-    "answer_join",
-    "answer_watched_dialog",
-    "attach_profile",
-    "cancel_end",
-    "clip_frame",
-    "delete_space",
-    "drive",
-    "drive_copy",
-    "drive_end",
-    "drive_hover",
-    "drive_popups",
-    "end_session",
-    "focused",
-    "hand_back",
-    "history",
-    "history_clear",
-    "history_delete",
-    "list_dev_servers",
-    "list_grants",
-    "list_joinable",
-    "list_sessions",
-    "open_browser",
-    "pair",
-    "peer_pid",
-    "pick_clip",
-    "report_context",
-    "request_human",
-    "request_own_space",
-    "resolve_human",
-    "revive_session",
-    "revoke_grant",
-    "session_tabs",
-    "set_joinable",
-    "set_profile_joinable",
-    "settings",
-    "stats",
-    "take_over",
-    "usage",
-    "watch",
-    "watched_dialog",
-    "working_project",
-];
-
 /// Public method names in every top-level `impl Client` block under `dir`,
 /// whatever `cfg` they carry.
 fn client_methods(dir: &Path) -> BTreeSet<String> {
@@ -164,7 +127,7 @@ fn client_methods(dir: &Path) -> BTreeSet<String> {
 fn every_public_client_method_is_core_or_a_module() {
     let found = client_methods(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let mut listed = BTreeSet::new();
-    for name in CORE.iter().chain(MODULES).chain(NOT_YET_MOVED) {
+    for name in CORE.iter().chain(MODULES) {
         assert!(listed.insert(name.to_string()), "{name} is listed twice");
     }
     let unlisted: Vec<_> = found.difference(&listed).collect();

@@ -339,9 +339,9 @@ impl Reopen {
 /// asks the person for every join.
 async fn advertise(requests: &mut Client, profile: bool) -> clast_browser_sdk::Result<()> {
     if profile {
-        requests.set_profile_joinable(WINDOW_TITLE).await
+        requests.browser().set_profile_joinable(WINDOW_TITLE).await
     } else {
-        requests.set_joinable(Some(WINDOW_TITLE)).await
+        requests.browser().set_joinable(Some(WINDOW_TITLE)).await
     }
 }
 
@@ -598,7 +598,7 @@ async fn drive(
                         if matches!(event, Event::Lagged { .. }) {
                             // The stream cannot replay pending joins. End them before
                             // subscribing again so nobody waits on a lost prompt.
-                            session.requests.set_joinable(None).await?;
+                            session.requests.browser().set_joinable(None).await?;
                             session.apply_event(event).await?;
                             advertise(&mut session.requests, profile).await?;
                             if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
@@ -4579,7 +4579,10 @@ mod tests {
             let mut host = client(&grant.host_token).await.unwrap();
             let joins = client(&grant.host_token).await.unwrap();
             let mut joins = joins.subscribe().await.unwrap();
-            host.set_profile_joinable("Clast Browser").await.unwrap();
+            host.browser()
+                .set_profile_joinable("Clast Browser")
+                .await
+                .unwrap();
             let (socket, workspace) = (endpoint.socket.clone(), grant.workspace);
             let joining = tokio::spawn(async move {
                 let mut pairing = Client::pair(&socket).await.unwrap();
@@ -4593,7 +4596,10 @@ mod tests {
                     break request;
                 }
             };
-            host.allow_join(request, JoinScope::ThisTime).await.unwrap();
+            host.browser()
+                .allow_join(request, JoinScope::ThisTime)
+                .await
+                .unwrap();
             let mut agent = client(&joining.await.unwrap().token).await.unwrap();
             let page = "https://example.test/login";
             let tab = agent.open_tab(Some(page)).await.unwrap();

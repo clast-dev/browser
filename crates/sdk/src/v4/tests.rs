@@ -68,6 +68,7 @@ async fn start_call<F: Future>(future: F) -> Pin<Box<F>> {
     future
 }
 
+#[cfg(feature = "browser")]
 #[tokio::test]
 async fn v4_rejection_retries_v3_on_a_new_connection() {
     timeout(WAIT, async {
@@ -90,7 +91,7 @@ async fn v4_rejection_retries_v3_on_a_new_connection() {
         let sdk = async {
             let mut client = Client::connect_negotiated(&socket, "test-token").await.unwrap();
             assert!(client.multiplex().is_none());
-            assert!(client.list_sessions().await.unwrap().is_empty());
+            assert!(client.browser().list_sessions().await.unwrap().is_empty());
         };
         tokio::join!(server, sdk);
     }).await.unwrap();
@@ -159,6 +160,7 @@ async fn dropping_a_stream_open_cancels_even_after_its_success_reply() {
     .unwrap();
 }
 
+#[cfg(feature = "browser")]
 #[tokio::test]
 async fn unpolled_watch_keeps_the_newest_frame() {
     timeout(WAIT, async {
