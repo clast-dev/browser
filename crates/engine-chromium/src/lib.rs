@@ -6793,6 +6793,33 @@ mod tests {
         .expect("the first outline follows its element's layout");
         context.clear_overlay(&tab, "reporter").await.unwrap();
         assert_eq!(read().await, json!([["Two", "", false, second_x]]));
+        assert_eq!(
+            context
+                .in_world(
+                    &page,
+                    "document.documentElement.replaceChildren(document.head, document.body); \
+                     globalThis.__clastOverlay.host.isConnected",
+                )
+                .await
+                .unwrap(),
+            false
+        );
+        assert_eq!(
+            context
+                .set_overlay(&tab, "reporter", revision, std::slice::from_ref(&item))
+                .await
+                .unwrap()
+                .drawn,
+            [item.r#ref.as_str()]
+        );
+        assert_eq!(
+            context
+                .in_world(&page, "globalThis.__clastOverlay.host.isConnected")
+                .await
+                .unwrap(),
+            true
+        );
+        assert_eq!(read().await, json!([[label, "2px", false, moved]]));
         context
             .navigate(&tab, "data:text/html,<button>New page</button>")
             .await

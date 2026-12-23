@@ -607,10 +607,12 @@ pub enum HostOp {
     LookupAnchor {
         anchor: String,
     },
+    /// Replace a layer named by an opaque, workspace-local decimal id.
     SetOverlay {
         layer: String,
         items: Vec<OverlayItem>,
     },
+    /// Remove that layer. The host still applies the clear after its deadline.
     ClearOverlay {
         layer: String,
     },
@@ -3265,6 +3267,9 @@ pub struct OverlayItem {
 
 /// Maximum number of characters rendered in an overlay badge.
 pub const MAX_OVERLAY_BADGE_CHARS: usize = 32;
+
+/// Maximum number of items in a single overlay set.
+pub const MAX_OVERLAY_ITEMS: usize = 200;
 
 /// What was placed when an overlay was applied.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -7390,10 +7395,10 @@ mod tests {
         assert_eq!(serde_json::from_value::<Op>(json).unwrap(), clear);
         for op in [
             HostOp::SetOverlay {
-                layer: "g1".into(),
+                layer: "12".into(),
                 items,
             },
-            HostOp::ClearOverlay { layer: "g1".into() },
+            HostOp::ClearOverlay { layer: "12".into() },
         ] {
             assert_eq!(
                 serde_json::from_value::<HostOp>(serde_json::to_value(&op).unwrap()).unwrap(),

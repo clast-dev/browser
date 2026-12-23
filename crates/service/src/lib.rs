@@ -2384,7 +2384,7 @@ impl<E: Engine> Service<E> {
         if let Grant::Workspace(w, access) = &grant
             && let (Some(grant), Some(revoked)) = (access.overlay_grant(), &revoked)
         {
-            w.overlays.connected(grant, conn, revoked).await;
+            w.overlays.connected(grant, conn, revoked);
         }
         lock(&self.peers).insert(conn, peer);
         let agent = held.as_ref().map(|held| held.agent.clone());
@@ -2404,13 +2404,13 @@ impl<E: Engine> Service<E> {
             served = requests => served,
         };
         lock(&self.peers).remove(&conn);
+        if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
+            self.release_drive(conn).await;
+        }
         if let Grant::Workspace(w, access) = &grant
             && let Some(grant) = access.overlay_grant()
         {
             w.overlays.disconnected(grant, conn).await;
-        }
-        if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
-            self.release_drive(conn).await;
         }
         if let Grant::Workspace(w, access) = &grant {
             // Direct host recordings end here. Watch clips keep their own
@@ -2557,8 +2557,8 @@ impl<E: Engine> Service<E> {
                         call = calls.next_call() => call,
                     };
                     let Some(call) = call else { return Ok(()) };
-                    // A call whose time is out is not written, and one the
-                    // caller took back is not. The deadline goes out as the
+                    // Skip calls that expired or were taken back, apart
+                    // from overlay cleanup. The deadline goes out as the
                     // moment the service stops waiting, so time the line
                     // spends in a full socket counts against it. Both clocks
                     // are read before the time left, so a pause in between
@@ -3106,6 +3106,18 @@ impl<E: Engine> Service<E> {
         {
             return (
                 Err(forbidden("only feature and app grants can draw overlays")),
+                None,
+            );
+        }
+        if let Op::SetOverlay { items, .. } = &op
+            && items.len() > clast_browser_protocol::MAX_OVERLAY_ITEMS
+        {
+            let limit = clast_browser_protocol::MAX_OVERLAY_ITEMS;
+            return (
+                Err(err(
+                    ErrorCode::BadRequest,
+                    &format!("an overlay takes at most {limit} items"),
+                )),
                 None,
             );
         }
@@ -9956,6 +9968,61 @@ fn resume<W>(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn overlay_refuses_a_tab_share_grant_in_a_local_workspace() {
+        use super::{
+            Access, Dispatch, ErrorCode, Grant, Op, Reply, Service, WorkspaceEngine, lock,
+        };
+        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_protocol::OverlayItem;
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let Reply::Workspace { workspace, .. } = service
+            .create_workspace(Some(WorkspaceEngine::Chromium), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a workspace");
+        };
+        let workspace = service.find_session(&workspace).await.unwrap();
+        assert!(workspace.hosted.is_none());
+        let agent = Grant::Workspace(workspace.clone(), Access::Agent);
+        let (opened, _) = service
+            .run_op(&agent, 0, Op::OpenTab { url: None }, &Dispatch::default())
+            .await;
+        let Reply::Tab { tab } = opened.unwrap() else {
+            panic!("expected an open tab");
+        };
+        // The public share flow requires a live host. Seed a grant for this
+        // local tab so this case exercises the overlay role check.
+        let share = lock(&workspace.tabs).share_scope(&tab);
+        let grant = Grant::Workspace(
+            workspace,
+            Access::Tab {
+                grant: "fixture".into(),
+                share,
+            },
+        );
+        for op in [
+            Op::SetOverlay {
+                tab: tab.clone(),
+                revision: 1,
+                items: vec![OverlayItem {
+                    r#ref: "e1".into(),
+                    badge: None,
+                    outline: true,
+                }],
+            },
+            Op::ClearOverlay { tab },
+        ] {
+            let dispatch = Dispatch::default();
+            let (reply, _) = service.run_op(&grant, 1, op, &dispatch).await;
+            assert_eq!(reply.unwrap_err().code, ErrorCode::Forbidden);
+            assert!(!dispatch.reached.into_inner());
+        }
+    }
+
     #[test]
     fn driven_watch_uses_the_stream_during_a_clip_drag() {
         let mut open = super::Open::default();

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_engine::Engine;
-use clast_browser_engine::fake::{DrivingEngine, FakeEngine, KeyLog};
+use clast_browser_engine::fake::{
+    DrivingEngine, FakeEngine, KeyLog, LoggingEngine, OverlayGate, SlowOverlayEngine,
+};
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, OverlayItem, Role, Step,
@@ -1535,7 +1537,7 @@ async fn the_owner_lets_a_feature_into_a_workspace_no_window_shows() {
 #[tokio::test]
 async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_revocation() {
     let log = KeyLog::default();
-    let env = start_with(clast_browser_engine::fake::LoggingEngine(log.clone())).await;
+    let env = start_with(LoggingEngine(log.clone())).await;
     let workspace = env.workspace().await;
     let mut agent = env.client(&workspace.token).await;
     let mut host = env.client(&workspace.host_token).await;
@@ -1588,6 +1590,16 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
             .drawn,
         ["e1"]
     );
+    let (feature_layer, app_layer) = {
+        let log = log.lock().unwrap();
+        let set_layers: Vec<_> = log
+            .iter()
+            .filter_map(|line| line.strip_prefix("set_overlay t1 "))
+            .collect();
+        assert_eq!(set_layers.len(), 2);
+        (set_layers[0].to_owned(), set_layers[1].to_owned())
+    };
+    assert_ne!(feature_layer, app_layer);
     let clears = |grant: &str| {
         log.lock()
             .unwrap()
@@ -1607,7 +1619,7 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            wait_for_clear(feature.grant.clone())
+            wait_for_clear(feature_layer.clone())
         )
         .await
         .is_err()
@@ -1624,19 +1636,19 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
     drop(second);
     tokio::time::timeout(
         Duration::from_secs(5),
-        wait_for_clear(feature.grant.clone()),
+        wait_for_clear(feature_layer.clone()),
     )
     .await
     .unwrap();
-    assert_eq!(clears(&feature.grant), 1);
-    assert_eq!(clears(&app.grant), 0);
+    assert_eq!(clears(&feature_layer), 1);
+    assert_eq!(clears(&app_layer), 0);
 
     owner
         .browser()
         .revoke_grant(&workspace.workspace, &app.grant)
         .await
         .unwrap();
-    assert_eq!(clears(&app.grant), 1);
+    assert_eq!(clears(&app_layer), 1);
     assert!(app_client.list_tabs().await.is_err());
     assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
 
@@ -1663,6 +1675,141 @@ async fn overlay_layers_belong_to_feature_and_app_grants_until_disconnect_or_rev
         code(paired.overlay().clear(&tab).await),
         ErrorCode::Forbidden
     );
+}
+
+#[tokio::test]
+async fn overlay_rejects_foreign_tabs_stale_revisions_and_large_sets() {
+    let log = KeyLog::default();
+    let env = start_with(LoggingEngine(log.clone())).await;
+    let workspace = env.workspace().await;
+    let other = env.workspace().await;
+    let mut agent = env.client(&workspace.token).await;
+    let mut outside = env.client(&other.token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let revision = agent.snapshot(&tab).await.unwrap().revision;
+    // Tab addresses are workspace-local. Use a second tab that exists only outside.
+    outside.open_tab(None).await.unwrap();
+    let foreign = outside.open_tab(None).await.unwrap();
+    let foreign_revision = outside.snapshot(&foreign).await.unwrap().revision;
+    assert_ne!(foreign, tab);
+
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut feature = env.client(&grant.token).await;
+    let item = OverlayItem {
+        r#ref: "e1".into(),
+        badge: None,
+        outline: true,
+    };
+    let items = std::slice::from_ref(&item);
+    assert_eq!(
+        code(
+            feature
+                .overlay()
+                .set(&foreign, foreign_revision, items)
+                .await
+        ),
+        ErrorCode::UnknownTab
+    );
+    assert_eq!(
+        code(feature.overlay().clear(&foreign).await),
+        ErrorCode::UnknownTab
+    );
+    let oversized = vec![item.clone(); clast_browser_protocol::MAX_OVERLAY_ITEMS + 1];
+    assert_eq!(
+        code(feature.overlay().set(&tab, revision, &oversized).await),
+        ErrorCode::BadRequest
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "none of the refused overlays reached an engine"
+    );
+
+    agent
+        .navigate(&tab, "https://fixture.test/new")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(feature.overlay().set(&tab, revision, items).await),
+        ErrorCode::StaleRevision
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overlay_revocation_clears_after_an_in_flight_set_without_blocking_another_grant() {
+    let log = KeyLog::default();
+    let gate = OverlayGate::default();
+    let env = start_with(SlowOverlayEngine(log.clone(), gate.clone())).await;
+    let workspace = env.workspace().await;
+    let mut agent = env.client(&workspace.token).await;
+    let slow = agent.open_tab(Some("fake:slow-overlay")).await.unwrap();
+    let revision = agent.snapshot(&slow).await.unwrap().revision;
+    let normal = agent.open_tab(None).await.unwrap();
+    let normal_revision = agent.snapshot(&normal).await.unwrap().revision;
+    let mut owner = env.client(&env.owner).await;
+    let first = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let second = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Reviewer", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut feature = env.client(&first.token).await;
+    let mut watch = env.client(&first.token).await.subscribe().await.unwrap();
+    let mut other = env.client(&second.token).await;
+    let item = OverlayItem {
+        r#ref: "e1".into(),
+        badge: None,
+        outline: true,
+    };
+    let slow_item = item.clone();
+    let set =
+        tokio::spawn(async move { feature.overlay().set(&slow, revision, &[slow_item]).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered())
+        .await
+        .unwrap();
+    let revoke = tokio::spawn(async move {
+        owner
+            .browser()
+            .revoke_grant(&workspace.workspace, &first.grant)
+            .await
+    });
+    let closed = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
+    assert!(matches!(closed, Ok(Ok(None) | Err(_))));
+    let placed = tokio::time::timeout(
+        Duration::from_secs(2),
+        other.overlay().set(&normal, normal_revision, &[item]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(placed.drawn, ["e1"]);
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("clear_overlay t1 "))
+    );
+    gate.resume();
+    tokio::time::timeout(Duration::from_secs(5), revoke)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(set.await.unwrap().is_err());
+    let log = log.lock().unwrap();
+    let first: Vec<_> = log.iter().filter(|entry| entry.contains(" t1 ")).collect();
+    assert_eq!(first.len(), 2);
+    let layer = first[0].strip_prefix("set_overlay t1 ").unwrap();
+    assert_eq!(first[1].strip_prefix("clear_overlay t1 "), Some(layer));
 }
 
 #[tokio::test]

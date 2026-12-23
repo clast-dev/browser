@@ -807,17 +807,23 @@ async fn hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocat
         .unwrap();
     assert_eq!(placement.drawn, [reference]);
     assert_eq!(placement.missing, ["e1"]);
-    assert!(
-        host.log
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| matches!(&call.call,
-                HostOp::SetOverlay { layer, items } if layer == &feature.grant
-                    && items.len() == 1 && items[0].r#ref == "e1"
-                    && items[0].badge.as_ref().unwrap().len() == 32
-            ))
-    );
+    let first_layer = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|call| match &call.call {
+            HostOp::SetOverlay { layer, items } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].r#ref, "e1");
+                assert_eq!(items[0].badge.as_ref().unwrap().len(), 32);
+                Some(layer.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(first_layer.parse::<u64>().is_ok());
+    assert_ne!(first_layer, feature.grant);
     let other = agent
         .open_tab(Some("https://fixture.test/b"))
         .await
@@ -838,11 +844,7 @@ async fn hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocat
             .lock()
             .unwrap()
             .iter()
-            .filter(|call| {
-                matches!(&call.call,
-                    HostOp::ClearOverlay { layer } if layer == &feature.grant
-                )
-            })
+            .filter(|call| matches!(&call.call, HostOp::ClearOverlay { .. }))
             .count()
     };
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -869,8 +871,80 @@ async fn hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocat
         .await
         .unwrap();
     assert_eq!(count_clears(), 4);
+    let layers: Vec<_> = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| match &call.call {
+            HostOp::ClearOverlay { layer } => Some(layer.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(layers[..2], [first_layer.clone(), first_layer]);
+    assert_eq!(layers[2], layers[3]);
+    assert_ne!(layers[1], layers[2]);
     assert!(client.list_tabs().await.is_err());
     assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+}
+
+#[tokio::test]
+async fn clearing_a_hosted_overlay_leaves_another_live_feature_layer_on_the_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let items = [OverlayItem {
+        r#ref: ref_of(&snapshot.content.text),
+        badge: None,
+        outline: true,
+    }];
+    let clast_browser_sdk::Role::Workspace { workspace } = agent.role() else {
+        unreachable!()
+    };
+    let mut owner = env.client(&env.owner).await;
+    let first = owner
+        .browser()
+        .issue_grant(workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let second = owner
+        .browser()
+        .issue_grant(workspace, "Reviewer", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut first = env.client(&first.token).await;
+    let mut second = env.client(&second.token).await;
+    first
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+    second
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+
+    let called_layers: Vec<_> = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| match &call.call {
+            HostOp::SetOverlay { layer, .. } => Some(layer.clone()),
+            _ => None,
+        })
+        .collect();
+    let page = TabId("t1".into());
+    assert_eq!(called_layers.len(), 2);
+    assert_eq!(host.ctx.overlay_layers(&page).unwrap(), called_layers);
+    first.overlay().clear(&tab).await.unwrap();
+    assert_eq!(host.ctx.overlay_layers(&page).unwrap(), called_layers[1..]);
+    assert_eq!(first.list_tabs().await.unwrap()[0].tab, tab);
+    assert_eq!(second.list_tabs().await.unwrap()[0].tab, tab);
 }
 
 #[tokio::test]

@@ -3,6 +3,10 @@
 (function (layer, items, ...nodes) {
 	const placement = { drawn: [], hidden: [], missing: [] };
 	let state = globalThis.__clastOverlay;
+	if (state && !state.host.isConnected) {
+		state.stop();
+		state = undefined;
+	}
 	if (items.length && !state) {
 		const host = document.createElement('div');
 		host.setAttribute('aria-hidden', 'true');
@@ -49,7 +53,7 @@
 			if (event.isTrusted && event.persisted) stop();
 		}, { capture: true, signal: events.signal });
 		document.documentElement.append(host);
-		state = globalThis.__clastOverlay = { layers, root, sizes, schedule, stop };
+		state = globalThis.__clastOverlay = { host, layers, root, sizes, schedule, stop };
 	}
 	if (!state) return placement;
 

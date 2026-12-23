@@ -121,6 +121,7 @@ impl HostedContext {
             id,
             claim,
             mutates: true,
+            must_send: false,
             tab: TabId(String::new()),
             reference: None,
             capability: Capability::SiteCookies,

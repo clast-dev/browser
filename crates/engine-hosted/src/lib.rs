@@ -202,11 +202,14 @@ impl Drop for Writing {
 }
 
 impl OutgoingCall {
-    /// How long the service still waits for the answer; `None` once it has
-    /// stopped. The writer sends this, measured when it writes, as the call's
-    /// deadline, and does not write a call that has none left.
+    /// The time left to send with this call. Expired overlay cleanup still
+    /// goes to the host with zero time left. Other expired calls return `None`.
     pub fn remaining(&self) -> Option<Duration> {
-        self.expires.checked_duration_since(Instant::now())
+        self.expires
+            .checked_duration_since(Instant::now())
+            .or_else(|| {
+                matches!(self.call, wire::HostOp::ClearOverlay { .. }).then_some(Duration::ZERO)
+            })
     }
 
     /// The writer starts writing the call: from here it counts as sent, and
@@ -455,6 +458,8 @@ impl Tab {
 
 enum Waiter {
     Caller(oneshot::Sender<Answered>),
+    /// An overlay clear whose caller is no longer waiting.
+    OverlayCleanup,
     /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
     Reopen,
     /// An attach's delete of these cookies, ahead of its reopens.
@@ -1017,6 +1022,7 @@ impl Shared {
                 }
         );
         let releases_keys = matches!(op, wire::HostOp::ReleaseKeys);
+        let must_send = matches!(op, wire::HostOp::ClearOverlay { .. });
         let call = OutgoingCall {
             id,
             tab: tab.0.clone(),
@@ -1055,6 +1061,7 @@ impl Shared {
             id,
             claim,
             mutates,
+            must_send,
             tab: tab.clone(),
             reference,
             capability,
@@ -1064,8 +1071,9 @@ impl Shared {
 
 impl HostedContext {
     /// Waits for the answer to a queued call. A change that left for the host
-    /// and got no answer is [`EngineError::OutcomeUnknown`]; anything that
-    /// never left, and any read, is [`EngineError::HostUnavailable`].
+    /// and got no answer is [`EngineError::OutcomeUnknown`], as is a clear
+    /// that will still be sent. A read or a call taken back is
+    /// [`EngineError::HostUnavailable`].
     /// `opens` is the tab the call opens, if it does.
     async fn wait(&self, queued: Queued, opens: Option<TabId>) -> Result<Answer> {
         let Queued {
@@ -1074,24 +1082,26 @@ impl HostedContext {
             id,
             claim,
             mutates,
+            must_send,
             tab,
             reference,
             capability,
         } = queued;
         let opening = opens.is_some();
-        // A caller that gives up leaves nothing behind, and its call is not
-        // sent late.
         let mut forget = Forget {
             shared: &self.shared,
             id,
             claim: claim.clone(),
+            must_send,
             opens,
             keep: None,
         };
-        let lost = |why: &str| {
+        let lost = |why: &str, will_send: bool| {
             // Taken back if it had not left; whatever left may have run.
-            claim.cancel();
-            if mutates && claim.written() {
+            if !must_send {
+                claim.cancel();
+            }
+            if mutates && (claim.written() || will_send) {
                 (
                     true,
                     EngineError::OutcomeUnknown(format!("{why}; the call may have run")),
@@ -1119,12 +1129,12 @@ impl HostedContext {
                 (keep, Err(error))
             }
             Ok(Err(_)) => {
-                let (keep, e) = lost("the host disconnected");
+                let (keep, e) = lost("the host disconnected", false);
                 (keep, Err(e))
             }
             Err(_) => {
                 self.drop_if_silent(generation);
-                let (keep, e) = lost("the host did not answer in time");
+                let (keep, e) = lost("the host did not answer in time", must_send);
                 (keep, Err(e))
             }
         };
@@ -1330,21 +1340,21 @@ struct Queued {
     id: u64,
     claim: Claim,
     mutates: bool,
+    must_send: bool,
     tab: TabId,
     reference: Option<String>,
     /// What the call needs, named when the host answers `unsupported`.
     capability: Capability,
 }
 
-/// A waiting call's bookkeeping, settled in one critical section when its
-/// caller is done or gone: the pending entry goes, the call is kept from being
-/// sent if it has not been, and the tab a call opened goes with it unless the
-/// open may have run. One lock, so nothing (a reattach) can see one without
-/// the other.
+/// Releases a call when its caller stops waiting. Overlay cleanup stays
+/// queued for the host. An abandoned open loses its tab unless it may
+/// have run. A reattach sees both the call and tab changes under one lock.
 struct Forget<'a> {
     shared: &'a Shared,
     id: u64,
     claim: Claim,
+    must_send: bool,
     /// The tab the call opens for its caller.
     opens: Option<TabId>,
     /// Whether the opened tab stays; unset while the caller is still
@@ -1357,7 +1367,16 @@ impl Drop for Forget<'_> {
         // Cancelled under the lock: a host dropping meanwhile sees either the
         // whole cleanup or none of it.
         let mut st = self.shared.lock();
-        self.claim.cancel();
+        if self.must_send {
+            if let Some(pending) = st.pending.get_mut(&self.id)
+                && pending.outgoing.is_some()
+            {
+                pending.waiter = Waiter::OverlayCleanup;
+                return;
+            }
+        } else {
+            self.claim.cancel();
+        }
         st.pending.remove(&self.id);
         if let Some(tab) = &self.opens
             && !self.keep.unwrap_or(self.claim.written())
@@ -1544,8 +1563,7 @@ impl HostCalls {
     }
 }
 
-/// The next call still worth writing. A call that is out of time, or whose
-/// caller gave up, is let go here, payload and all.
+/// The next call still worth writing, including overlay cleanup past its deadline.
 async fn next_live(
     queue: &mut mpsc::UnboundedReceiver<u64>,
     shared: &Shared,
@@ -1556,10 +1574,19 @@ async fn next_live(
         let id = queue.recv().await?;
         let call = {
             let mut st = shared.lock();
-            st.pending
+            if let Some(pending) = st
+                .pending
                 .get_mut(&id)
                 .filter(|p| p.generation == generation)
-                .and_then(|p| p.outgoing.take())
+            {
+                let call = pending.outgoing.take();
+                if matches!(pending.waiter, Waiter::OverlayCleanup) {
+                    st.pending.remove(&id);
+                }
+                call
+            } else {
+                None
+            }
         };
         if let Some(call) = call
             && !call.claim.cancelled()
@@ -1583,8 +1610,8 @@ impl HostSession {
     }
 
     /// The next call for the host; `None` once the host counts as gone. A
-    /// call whose caller has given up, or whose time is out, is skipped. The
-    /// writer must [`OutgoingCall::begin`] the one it gets before writing it.
+    /// call whose caller gave up or whose time ran out is skipped, except
+    /// overlay cleanup. The writer must [`OutgoingCall::begin`] it first.
     pub async fn next_call(&mut self) -> Option<OutgoingCall> {
         next_live(self.queue.as_mut()?, &self.shared, self.generation).await
     }
@@ -2952,7 +2979,9 @@ mod tests {
     /// A context with host `session` attached and one open tab.
     async fn with_tab(timing: Timing) -> (Arc<HostedContext>, HostSession, TabId) {
         let ctx = Arc::new(HostedContext::new(timing));
-        let mut session = ctx.attach("webkit", &["open".into()]).unwrap();
+        let mut session = ctx
+            .attach("webkit", &["open".into(), "overlay".into()])
+            .unwrap();
         let opening = tokio::spawn({
             let ctx = ctx.clone();
             async move { ctx.open_tab(Some("http://a/")).await }
@@ -3487,6 +3516,28 @@ mod tests {
             call.begin().is_none(),
             "a call the caller took back was begun"
         );
+    }
+
+    #[tokio::test]
+    async fn overlay_cleanup_is_sent_even_when_the_wait_expires_before_the_write() {
+        let (ctx, mut host, tab) = with_tab(timing(50, 10_000)).await;
+        // The host hasn't read this call at the point where its caller times out.
+        let result = ctx.clear_overlay(&tab, "12").await;
+        assert!(
+            matches!(result, Err(EngineError::OutcomeUnknown(_))),
+            "{result:?}"
+        );
+        let call = tokio::time::timeout(Duration::from_secs(2), host.next_call())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.call, wire::HostOp::ClearOverlay { layer: "12".into() });
+        assert_eq!(call.remaining(), Some(Duration::ZERO));
+        drop(
+            call.begin()
+                .expect("the socket writer can still send the clear"),
+        );
+        assert!(ctx.shared.lock().pending.is_empty());
     }
 
     /// A tab the host opens unasked is listed and announced under the id the

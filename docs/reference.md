@@ -1919,7 +1919,8 @@ feature. Chromium, WebKit and app hosts that declare `overlay` support these
 calls. Firefox and older hosts answer `unsupported`. Other roles receive
 `forbidden`.
 
-Each item takes a `ref` from the supplied tab revision, an optional `badge`
+Each set takes up to 200 items. Larger sets answer `bad_request`. Each item
+takes a `ref` from the supplied tab revision, an optional `badge`
 string capped at 32 characters, and an `outline` flag. The reply lists refs
 under `drawn`, `hidden` (connected, with no mark in the viewport), and
 `missing` (no live element). A stale tab revision answers `stale_revision`.
