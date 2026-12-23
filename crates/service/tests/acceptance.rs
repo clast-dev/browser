@@ -248,31 +248,44 @@ fn report_sockets_on_buffer_space_panic() {
 
 #[cfg(windows)]
 fn socket_report() -> String {
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program).args(args).output().map_or_else(
-            |e| format!("{program}: {e}"),
-            |out| String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
+    // A failed query reads "unavailable", never as zero sockets.
+    let run = |program: &str, args: &[&str]| match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(format!(
+            "{program} unavailable: {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!("{program} unavailable: {e}")),
     };
-    let mut states = std::collections::BTreeMap::<String, usize>::new();
-    let mut owners = std::collections::BTreeMap::<String, usize>::new();
-    for row in run("netstat", &["-ano", "-p", "TCP"]).lines() {
-        if let ["TCP", _, _, state, pid] = row.split_whitespace().collect::<Vec<_>>()[..] {
-            *states.entry(state.to_owned()).or_default() += 1;
-            *owners.entry(pid.to_owned()).or_default() += 1;
+    let tcp = run("netstat", &["-ano", "-p", "TCP"]).map(|text| {
+        let mut states = std::collections::BTreeMap::<String, usize>::new();
+        let mut owners = std::collections::BTreeMap::<String, usize>::new();
+        for row in text.lines() {
+            if let ["TCP", _, _, state, pid] = row.split_whitespace().collect::<Vec<_>>()[..] {
+                *states.entry(state.to_owned()).or_default() += 1;
+                *owners.entry(pid.to_owned()).or_default() += 1;
+            }
         }
-    }
-    let mut owners: Vec<_> = owners.into_iter().collect();
-    owners.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    owners.truncate(5);
-    let udp = run("netstat", &["-ano", "-p", "UDP"])
-        .lines()
-        .filter(|row| row.trim_start().starts_with("UDP"))
-        .count();
-    let ports = run("netsh", &["int", "ipv4", "show", "dynamicport", "tcp"]);
+        let mut owners: Vec<_> = owners.into_iter().collect();
+        owners.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        owners.truncate(5);
+        format!("TCP by state {states:?}; TCP by owning PID {owners:?}")
+    });
+    let udp = run("netstat", &["-ano", "-p", "UDP"]).map(|text| {
+        let rows = text
+            .lines()
+            .filter(|row| row.trim_start().starts_with("UDP"));
+        format!("UDP {}", rows.count())
+    });
+    let ports = run("netsh", &["int", "ipv4", "show", "dynamicport", "tcp"])
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+    let part = |result: Result<String, String>| result.unwrap_or_else(|e| e);
     format!(
-        "#595 sockets: TCP by state {states:?}; TCP by owning PID {owners:?}; UDP {udp}; {}",
-        ports.split_whitespace().collect::<Vec<_>>().join(" ")
+        "#595 sockets: {}; {}; {}",
+        part(tcp),
+        part(udp),
+        part(ports)
     )
 }
 
