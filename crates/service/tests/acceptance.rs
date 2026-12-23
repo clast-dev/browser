@@ -4250,6 +4250,13 @@ async fn events_until(events: &mut Subscription, last: impl Fn(&Event) -> bool) 
     }
 }
 
+/// Adds the events that still come until a second passes without one.
+async fn settle(events: &mut Subscription, seen: &mut Vec<Event>) {
+    while let Ok(event) = tokio::time::timeout(Duration::from_secs(1), events.next()).await {
+        seen.push(event.unwrap().expect("the stream is open"));
+    }
+}
+
 /// Position of the first event that matches, failing with all of them.
 fn position(events: &[Event], matches: impl Fn(&Event) -> bool) -> usize {
     events
@@ -8515,7 +8522,11 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         .unwrap();
     let page = ws.snapshot(&opener).await.unwrap();
     let refused = |e: &Event| matches!(e, Event::PopupRefused { tab } if *tab == opener.0);
-    events_until(&mut events, refused).await;
+    let opened = |e: &Event| matches!(e, Event::TabOpened { tab, .. } if *tab != opener.0);
+    let mut seen = events_until(&mut events, refused).await;
+    settle(&mut events, &mut seen).await;
+    assert_eq!(seen.iter().filter(|e| refused(e)).count(), 1, "{seen:#?}");
+    assert_eq!(seen.iter().filter(|e| opened(e)).count(), 0, "{seen:#?}");
     ws.click(&opener, &ref_of(&page.content.text, "Open two"))
         .await
         .unwrap();
@@ -8530,9 +8541,21 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load() {
         assert!(Instant::now() < deadline, "the click's tab opens");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let seen = events_until(&mut events, refused).await;
-    let opened = |e: &&Event| matches!(e, Event::TabOpened { .. });
-    assert_eq!(seen.iter().filter(opened).count(), 1, "{seen:#?}");
+    // The click's tab and its refusal come in either order.
+    let mut seen = events_until(&mut events, |e| opened(e) || refused(e)).await;
+    let tab_came = seen.iter().any(&opened);
+    seen.extend(
+        events_until(
+            &mut events,
+            |e| {
+                if tab_came { refused(e) } else { opened(e) }
+            },
+        )
+        .await,
+    );
+    settle(&mut events, &mut seen).await;
+    assert_eq!(seen.iter().filter(|e| refused(e)).count(), 1, "{seen:#?}");
+    assert_eq!(seen.iter().filter(|e| opened(e)).count(), 1, "{seen:#?}");
     let urls: Vec<_> = ws
         .list_tabs()
         .await
