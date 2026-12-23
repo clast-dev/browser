@@ -302,6 +302,11 @@ try {
   Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
   Start-Sleep 1
+  # Kept with the captures: it says why a service stopped.
+  if (Test-Path "$state/service.log") {
+    Copy-Item "$state/service.log" "$out/service.log"
+    Get-Content "$state/service.log" -Tail 40
+  }
   Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.
