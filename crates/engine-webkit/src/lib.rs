@@ -107,6 +107,7 @@ impl WebKitEngine {
         Capability::Markers,
         Capability::Anchor,
         Capability::AnchorLookup,
+        Capability::Overlay,
         Capability::Locate,
         Capability::Describe,
         Capability::Inspect,
@@ -1490,6 +1491,50 @@ impl Context for WebKitContext {
         let (target, options) = (target.clone(), options.clone());
         self.on_page(tab, "inspect", move |view, delegate, reply| {
             page::inspect(view, delegate.clone(), target, &options, reply);
+        })
+        .await
+    }
+
+    async fn set_overlay(
+        &self,
+        tab: &TabId,
+        layer: &str,
+        revision: u64,
+        items: &[clast_browser_engine::OverlayItem],
+    ) -> Result<clast_browser_engine::OverlayPlacement> {
+        if items.is_empty() {
+            self.clear_overlay(tab, layer).await?;
+            return Ok(Default::default());
+        }
+        let script = page::overlay_script(layer, items);
+        self.on_page(tab, "set overlay", move |view, delegate, reply| {
+            if revision != delegate.revision() {
+                let _ = reply.send(Err(EngineError::StaleRevision("the page changed".into())));
+                return;
+            }
+            let delegate = delegate.clone();
+            page::evaluate_script(view, &script, move |result| {
+                let result = result.and_then(|json| {
+                    if revision != delegate.revision() {
+                        return Err(EngineError::StaleRevision("the page changed".into()));
+                    }
+                    clast_browser_engine::from_page_json(&json).map_err(|error| {
+                        EngineError::Engine(format!("could not place overlay: {error}"))
+                    })
+                });
+                let _ = reply.send(result);
+            });
+        })
+        .await
+    }
+
+    async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
+        let script = page::overlay_script(layer, &[]);
+        lifecycle::with_tab(self.id, tab, "clear overlay", move |view, _, reply| {
+            // Queue cleanup even if a dialog delays WebKit's evaluation.
+            page::evaluate_script(view, &script, move |result| {
+                let _ = reply.send(result.map(drop));
+            });
         })
         .await
     }

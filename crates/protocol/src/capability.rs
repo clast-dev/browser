@@ -81,6 +81,8 @@ pub enum Capability {
     Pick,
     /// Non-interactive markers anchored to elements on a tab.
     Markers,
+    /// Grant-scoped badges and outlines anchored to elements.
+    Overlay,
     /// Find a picked element again by its DOM anchor
     /// (`Context::find_anchor`).
     Anchor,
@@ -145,6 +147,7 @@ impl Capability {
             Capability::Takeover => "takeover",
             Capability::Pick => "pick",
             Capability::Markers => "markers",
+            Capability::Overlay => "overlay",
             Capability::Anchor => "anchor",
             Capability::AnchorLookup => "anchor_lookup",
             Capability::SelectTab => "select_tab",

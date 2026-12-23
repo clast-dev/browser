@@ -33,7 +33,8 @@ use clast_browser_protocol::{
 pub use clast_browser_protocol::{
     DialogKind, HostBriefRequest, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
     HostFile, HostOp, HostRequestDetails, HostRequestStep, HostResponseBody, HostResult,
-    HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
+    HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, OverlayItem,
+    OverlayPlacement, SiteCookieKey, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;

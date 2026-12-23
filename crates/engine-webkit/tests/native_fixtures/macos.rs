@@ -63,9 +63,16 @@ pub(super) fn run() {
             .enable_all()
             .build()
             .expect("start fixture test runtime");
-        if std::env::args().nth(1).as_deref() == Some("recording") {
-            recording::exercise_recording(mtm, &runtime, &run_loop);
-            return;
+        match std::env::args().nth(1).as_deref() {
+            Some("recording") => {
+                recording::exercise_recording(mtm, &runtime, &run_loop);
+                return;
+            }
+            Some("overlay") => {
+                picker::draw_and_clear_feature_overlay(mtm, &runtime, &run_loop);
+                return;
+            }
+            _ => {}
         }
         run_on_worker(&runtime, &run_loop, async move {
             a_refused_call_focuses_nothing(&engine).await;

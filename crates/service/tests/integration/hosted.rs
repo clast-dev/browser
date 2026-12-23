@@ -16,9 +16,9 @@ use clast_browser_sdk::host::{
 };
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
-    ErrorBody, ErrorCode, Event, LoadState, MarkerOutline, NetworkFilter, Notice, ProfileHost,
-    ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch, WorkspaceEngine,
-    WorkspaceOptions,
+    ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline, NetworkFilter, Notice,
+    OverlayItem, ProfileHost, ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -273,6 +273,35 @@ async fn a_host_that_does_not_declare_response_bodies_is_not_sent_one() {
     host.abort();
 }
 
+#[tokio::test]
+async fn an_old_host_with_markers_does_not_receive_overlay_calls() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = webkit_traffic_host(&env, &token, &["open", "markers"]).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let clast_browser_sdk::Role::Workspace { workspace } = agent.role() else {
+        unreachable!()
+    };
+    let mut owner = env.client(&env.owner).await;
+    let feature = owner
+        .browser()
+        .issue_grant(workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut client = env.client(&feature.token).await;
+    assert_eq!(
+        client.overlay().set(&tab, 1, &[]).await.unwrap_err().code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert_eq!(
+        client.overlay().clear(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Unsupported)
+    );
+    assert!(!host.is_finished(), "the host connection stays up");
+    host.abort();
+}
+
 /// The app side: a fake context behind a host connection.
 struct FakeHost {
     ctx: Arc<FakeContext>,
@@ -325,6 +354,7 @@ impl FakeHost {
             "markers",
             "anchor",
             "anchor_lookup",
+            "overlay",
         ];
         let (mut calls, sender) = Host::connect(socket, token, "webkit", &caps).await?;
         let host = FakeHost {
@@ -592,6 +622,16 @@ async fn run(
                 })
                 .map_err(failed)
         }
+        HostOp::SetOverlay { layer, items } => ctx
+            .set_overlay(&tab, layer, call.revision.unwrap(), items)
+            .await
+            .map(HostResult::OverlayPlacement)
+            .map_err(failed),
+        HostOp::ClearOverlay { layer } => ctx
+            .clear_overlay(&tab, layer)
+            .await
+            .map(|()| HostResult::Done)
+            .map_err(failed),
         HostOp::Wake => ctx
             .reload(&tab)
             .await
@@ -725,6 +765,188 @@ fn ref_of(content: &str) -> String {
 }
 
 #[tokio::test]
+async fn hosted_overlay_preserves_ref_scope_and_clears_on_disconnect_and_revocation() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent
+        .open_tab(Some("https://fixture.test/a"))
+        .await
+        .unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let reference = ref_of(&snapshot.content.text);
+    let items = [
+        OverlayItem {
+            r#ref: reference.clone(),
+            badge: Some("x".repeat(100)),
+            outline: true,
+        },
+        OverlayItem {
+            r#ref: "e1".into(),
+            badge: None,
+            outline: true,
+        },
+    ];
+    let clast_browser_sdk::Role::Workspace { workspace } = agent.role() else {
+        unreachable!()
+    };
+    let workspace = workspace.clone();
+    let mut owner = env.client(&env.owner).await;
+    let feature = owner
+        .browser()
+        .issue_grant(&workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut client = env.client(&feature.token).await;
+    let placement = client
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+    assert_eq!(placement.drawn, [reference]);
+    assert_eq!(placement.missing, ["e1"]);
+    let first_layer = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|call| match &call.call {
+            HostOp::SetOverlay { layer, items } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].r#ref, "e1");
+                assert_eq!(items[0].badge.as_ref().unwrap().len(), 32);
+                Some(layer.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(first_layer.parse::<u64>().is_ok());
+    assert_ne!(first_layer, feature.grant);
+    let other = agent
+        .open_tab(Some("https://fixture.test/b"))
+        .await
+        .unwrap();
+    let other_snapshot = agent.snapshot(&other).await.unwrap();
+    let other_items = [OverlayItem {
+        r#ref: ref_of(&other_snapshot.content.text),
+        ..items[0].clone()
+    }];
+    client
+        .overlay()
+        .set(&other, other_snapshot.revision, &other_items)
+        .await
+        .unwrap();
+    drop(client);
+    let count_clears = || {
+        host.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| matches!(&call.call, HostOp::ClearOverlay { .. }))
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count_clears() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut client = env.client(&feature.token).await;
+    client
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+    client
+        .overlay()
+        .set(&other, other_snapshot.revision, &other_items)
+        .await
+        .unwrap();
+    owner
+        .browser()
+        .revoke_grant(Some(&workspace), &feature.grant)
+        .await
+        .unwrap();
+    assert_eq!(count_clears(), 4);
+    let layers: Vec<_> = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| match &call.call {
+            HostOp::ClearOverlay { layer } => Some(layer.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(layers[..2], [first_layer.clone(), first_layer]);
+    assert_eq!(layers[2], layers[3]);
+    assert_ne!(layers[1], layers[2]);
+    assert!(client.list_tabs().await.is_err());
+    assert_eq!(agent.list_tabs().await.unwrap()[0].tab, tab);
+}
+
+#[tokio::test]
+async fn clearing_a_hosted_overlay_leaves_another_live_feature_layer_on_the_tab() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let items = [OverlayItem {
+        r#ref: ref_of(&snapshot.content.text),
+        badge: None,
+        outline: true,
+    }];
+    let clast_browser_sdk::Role::Workspace { workspace } = agent.role() else {
+        unreachable!()
+    };
+    let mut owner = env.client(&env.owner).await;
+    let first = owner
+        .browser()
+        .issue_grant(workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let second = owner
+        .browser()
+        .issue_grant(workspace, "Reviewer", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut first = env.client(&first.token).await;
+    let mut second = env.client(&second.token).await;
+    first
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+    second
+        .overlay()
+        .set(&tab, snapshot.revision, &items)
+        .await
+        .unwrap();
+
+    let called_layers: Vec<_> = host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| match &call.call {
+            HostOp::SetOverlay { layer, .. } => Some(layer.clone()),
+            _ => None,
+        })
+        .collect();
+    let page = TabId("t1".into());
+    assert_eq!(called_layers.len(), 2);
+    assert_eq!(host.ctx.overlay_layers(&page).unwrap(), called_layers);
+    first.overlay().clear(&tab).await.unwrap();
+    assert_eq!(host.ctx.overlay_layers(&page).unwrap(), called_layers[1..]);
+    assert_eq!(first.list_tabs().await.unwrap()[0].tab, tab);
+    assert_eq!(second.list_tabs().await.unwrap()[0].tab, tab);
+}
+
+#[tokio::test]
 async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
     let env = start().await;
     let token = env.hosted_workspace().await;
@@ -745,6 +967,19 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
 
     let share = host.browser().share_tab(&tab).await.unwrap();
     let mut scoped = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    assert_eq!(
+        scoped
+            .overlay()
+            .set(&tab, revision, &[])
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        scoped.overlay().clear(&tab).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
     let anchor = scoped.anchors().picked(&tab, &r#ref).await.unwrap();
     assert_eq!(
         scoped.anchors().lookup(&tab, &anchor).await.unwrap(),

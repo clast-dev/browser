@@ -11,10 +11,10 @@ use clast_browser_engine::{
     AnchorMatch, Area, Carried, Changes, Chord, ConsoleMessage, Context, Cookie, CookieCopy,
     CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions,
     InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, Messages,
-    NetworkRequest, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording,
-    RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId,
-    TabInfo, TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
-    Viewport,
+    NetworkRequest, OverlayItem, OverlayPlacement, PageScripts, PageSnapshot, PointFrame, Pointer,
+    Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
+    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, Traffic,
+    TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -104,6 +104,8 @@ impl<C: Context> Context for Ctx<C> {
         picked_anchor(tab: &TabId, reference: &str, revision: u64) -> Option<String>;
         find_anchor(tab: &TabId, anchor: &str) -> Option<String>;
         lookup_anchor(tab: &TabId, anchor: &str) -> AnchorMatch;
+        set_overlay(tab: &TabId, layer: &str, revision: u64, items: &[OverlayItem]) -> OverlayPlacement;
+        clear_overlay(tab: &TabId, layer: &str) -> ();
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
         usage() -> Usage;
         tab_stats() -> Vec<(TabId, TabStats)>;

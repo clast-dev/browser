@@ -159,6 +159,17 @@ struct Args {
     settings: Settings,
 }
 
+/// The service's worker thread stack. Debug builds give every awaited future
+/// its own slot in its caller's poll frame, so a request reserves about
+/// 2 MiB (#560) and overflowed the default 2 MiB on Windows, where `cargo
+/// run`'s `RUST_MIN_STACK` (#562) does not reach a service a client started
+/// detached. Release builds reuse the slots and keep the default.
+const WORKER_STACK: usize = if cfg!(debug_assertions) {
+    8 << 20
+} else {
+    2 << 20
+};
+
 const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
@@ -338,6 +349,7 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_STACK)
         .build()
     {
         Ok(runtime) => runtime,

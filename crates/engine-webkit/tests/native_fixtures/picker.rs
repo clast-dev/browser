@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use clast_browser_engine::{
-    AnchorMatch, Area, Context, Engine, MarkerPlacement, MarkerTarget, PageSnapshot, TabEvent,
-    TabEventKind, TabId, anchor_expression,
+    AnchorMatch, Area, Context, Engine, MarkerPlacement, MarkerTarget, OverlayItem, PageSnapshot,
+    TabEvent, TabEventKind, TabId, anchor_expression,
 };
 use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
@@ -87,6 +87,72 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.an_anchor_lookup_requires_a_unique_match_in_the_same_context();
     fixture.closes_tab();
     window.close();
+    draw_and_clear_feature_overlay(mtm, runtime, run_loop);
+}
+
+pub(super) fn draw_and_clear_feature_overlay(
+    mtm: MainThreadMarker,
+    runtime: &Runtime,
+    run_loop: &NSRunLoop,
+) {
+    fn orange_pixels(png: &[u8]) -> usize {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        pixels[..info.buffer_size()]
+            .chunks_exact(info.color_type.samples())
+            .filter(|pixel| pixel.starts_with(&[255, 165, 0]))
+            .count()
+    }
+
+    let engine = WebKitEngine::new(mtm);
+    run_on_worker(runtime, run_loop, async move {
+        let context = engine.create_context().await.unwrap();
+        let tab = context
+            .open_tab(Some(&fixture_url("counter.html")))
+            .await
+            .unwrap();
+        let snapshot = context.snapshot(&tab).await.unwrap();
+        let r#ref = button_ref(&snapshot.text, "Add one").to_owned();
+        let screenshot = async || context.screenshot(&tab, &Area::Viewport).await.unwrap();
+        let initial = orange_pixels(&screenshot().await.png);
+        let layer = "1";
+        let placement = context
+            .set_overlay(
+                &tab,
+                layer,
+                snapshot.revision,
+                &[OverlayItem {
+                    r#ref: r#ref.clone(),
+                    badge: Some("Review".into()),
+                    outline: true,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(placement.drawn, [r#ref]);
+        let painted = |png: &[u8]| orange_pixels(png) > initial;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !painted(&screenshot().await.png) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("WebKit painted the overlay");
+        context.clear_overlay(&tab, layer).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while painted(&screenshot().await.png) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .expect("WebKit removed the cleared layer");
+        assert_eq!(context.list_tabs().await.unwrap()[0].0, tab);
+        context.close_tab(&tab).await.unwrap();
+    });
+    println!("WebKit painted and cleared the feature overlay");
 }
 
 struct PickerFixture<'a> {

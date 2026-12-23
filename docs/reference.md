@@ -1920,6 +1920,27 @@ A replacement element with the same recorded identity can take over an
 anchor. An unreadable page answers `engine`, and an invalid anchor answers
 `bad_request`. If the page changes during lookup, retry on `stale_revision`.
 
+## Feature overlays
+
+Feature and app grants can call `set_overlay {tab, revision, items}` and
+`clear_overlay {tab}` in their workspace. The SDK exposes them as
+`client.overlay().set` and `client.overlay().clear` with the `overlay`
+feature. Chromium, WebKit and app hosts that declare `overlay` support these
+calls. Firefox and older hosts answer `unsupported`. Other roles receive
+`forbidden`.
+
+Each set takes up to 200 items. Larger sets answer `bad_request`. Each item
+takes a `ref` from the supplied tab revision, an optional `badge`
+string capped at 32 characters, and an `outline` flag. The reply lists refs
+under `drawn`, `hidden` (connected, with no mark in the viewport), and
+`missing` (no live element). A stale tab revision answers `stale_revision`.
+
+Setting items replaces only that grant's layer on the tab. An empty set
+or `clear_overlay` removes it. Connections sharing a grant share its layer.
+The layer ends when the last connection closes or the grant is revoked.
+Navigation to a new document clears the drawing. To redraw after load,
+look up saved anchors and use their new refs and revision.
+
 ## Record an element on Mac
 
 In WebKit, pick an element and choose **Record element**. When watching
@@ -2641,6 +2662,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | Issue, list and revoke a named session's grants | yes | - | - | - | - | - |
 | Tabs: open, read, act, list, subscribe | - | yes | yes | yes | yes | scoped read, act, list and subscribe |
 | Watch and drive headless tabs | yes | - | - | - | own workspace | - |
+| Draw or clear an overlay (`set_overlay`, `clear_overlay`) | - | - | - | own grant layer | own grant layer | - |
 | Take a tab over, record a clip | - | yes | - | - | - | - |
 | Make joinable, answer joins, list and revoke grants | - | yes | - | - | - | - |
 | Share a WebKit tab, stop sharing | - | yes | - | - | - | - |
@@ -2658,6 +2680,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `console`, `network`, `network_messages`, `response_body`, `request_details`, `scripts`, `site_brief`, `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start`, `chromium_record_stop` | Forbidden. |
 | `workflow`, `run_saved`, `receipt`, `evidence` | Forbidden, as is attaching an action ID to a request. |
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
+| `set_overlay`, `clear_overlay` | Forbidden. |
 | `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |

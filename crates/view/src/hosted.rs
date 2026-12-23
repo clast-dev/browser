@@ -591,6 +591,9 @@ impl HostedViews {
                 let sender = &sender;
                 async move {
                     match call.call {
+                        // Cleanup can outlive the service's wait. The tab
+                        // queue keeps it ahead of any later set on this layer.
+                        HostOp::ClearOverlay { .. } => views.answer(call, sender).await,
                         _ if call.expired() => Ok(()),
                         HostOp::Stop => views.answer_stop(call, sender).await,
                         _ => views.answer(call, sender).await,
@@ -1138,6 +1141,12 @@ impl HostedViews {
                 None => Ok(Answer::live(tab.clone(), outcome)),
             };
         }
+        if let HostOp::ClearOverlay { layer } = &call.call {
+            if let Some(page) = &tab.page {
+                ctx.clear_overlay(page, layer).await?;
+            }
+            return Ok(Answer::live(tab.clone(), HostResult::Done));
+        }
         let page = tab.page.as_ref().ok_or_else(|| match &call.call {
             // The service never wakes a view for input to this host.
             HostOp::Click { .. }
@@ -1333,6 +1342,19 @@ impl HostedViews {
             HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
                 outcome: ctx.lookup_anchor(page, anchor).await?,
             },
+            HostOp::SetOverlay { layer, items } => {
+                let revision = call
+                    .revision
+                    .and_then(|revision| revision.checked_sub(tab.base))
+                    .ok_or_else(|| EngineError::StaleRevision("the page changed".into()))?;
+                let placement = ctx.set_overlay(page, layer, revision, items).await?;
+                // A failed metadata read does not undo a successful drawing.
+                let outcome = HostResult::OverlayPlacement(placement);
+                return match ctx.tab_metadata(page).await {
+                    Err(_) => Ok(Answer::live(tab.clone(), outcome)),
+                    metadata => Answer::after_page_call(tab, outcome, None, metadata),
+                };
+            }
             HostOp::Locate { selector } => {
                 let found = ctx.locate(page, selector).await?;
                 HostResult::Found {
@@ -1446,6 +1468,7 @@ impl HostedViews {
             | HostOp::TrafficPoint
             | HostOp::TrafficSince { .. }
             | HostOp::BriefTraffic
+            | HostOp::ClearOverlay { .. }
             | HostOp::SetMarkers { .. } => {
                 unreachable!()
             }

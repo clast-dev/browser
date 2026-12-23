@@ -720,6 +720,18 @@ fn dom_call(operation: &str, argument: &str) -> String {
     format!("({function})(\"{operation}\", {argument})")
 }
 
+pub(super) fn overlay_script(layer: &str, items: &[clast_browser_engine::OverlayItem]) -> String {
+    let layer = serde_json::json!(layer);
+    let overlay = clast_browser_engine::overlay_expression();
+    if items.is_empty() {
+        return format!("JSON.stringify(({overlay})({layer}, []))");
+    }
+    let numbers: Vec<_> = items.iter().map(|item| ref_number(&item.r#ref)).collect();
+    let nodes = dom_call("overlay_nodes", &serde_json::json!(numbers).to_string());
+    let items = serde_json::json!(items);
+    format!("JSON.stringify(({overlay})({layer}, {items}, ...({nodes})))")
+}
+
 pub(super) fn evaluate_script(
     view: &WKWebView,
     script: &str,

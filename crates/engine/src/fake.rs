@@ -5,6 +5,7 @@
 //! cancel or a new document. It exercises SDK → socket → service →
 //! engine without a browser. Enable with the `fake` feature.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
@@ -12,10 +13,10 @@ use tokio::sync::broadcast;
 use crate::{
     AnchorMatch, Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
-    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, PageSnapshot,
-    PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption,
-    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, UploadFile,
+    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, OverlayItem,
+    OverlayPlacement, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
+    Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -56,6 +57,7 @@ impl Engine for LoggingEngine {
             Capability::Pick,
             Capability::Anchor,
             Capability::AnchorLookup,
+            Capability::Overlay,
             Capability::Takeover,
             Capability::KeyHold,
             Capability::Press,
@@ -70,6 +72,41 @@ impl Engine for LoggingEngine {
     async fn create_context(&self) -> Result<FakeContext> {
         Ok(FakeContext {
             log: Some(self.0.clone()),
+            ..FakeContext::default()
+        })
+    }
+}
+
+/// Pauses an overlay set on `fake:slow-overlay` just before it draws.
+#[derive(Clone, Default)]
+pub struct OverlayGate {
+    entered: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl OverlayGate {
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
+}
+
+pub struct SlowOverlayEngine(pub KeyLog, pub OverlayGate);
+
+impl Engine for SlowOverlayEngine {
+    type Context = FakeContext;
+
+    fn capabilities(&self) -> &'static [Capability] {
+        LoggingEngine(self.0.clone()).capabilities()
+    }
+
+    async fn create_context(&self) -> Result<FakeContext> {
+        Ok(FakeContext {
+            log: Some(self.0.clone()),
+            overlay_gate: Some(self.1.clone()),
             ..FakeContext::default()
         })
     }
@@ -163,6 +200,7 @@ impl Engine for FakeEngine {
             Capability::Pick,
             Capability::Anchor,
             Capability::AnchorLookup,
+            Capability::Overlay,
             Capability::Takeover,
             Capability::KeyHold,
         ]
@@ -415,6 +453,7 @@ pub struct FakeContext {
     events: broadcast::Sender<TabEvent>,
     lifecycle: TabLifecycle,
     log: Option<KeyLog>,
+    overlay_gate: Option<OverlayGate>,
     /// A [`DrivingEngine`]'s: it takes screenshots and streams frames.
     shows: bool,
     /// A [`DrivingEngine`]'s [`Context::changes`]: a navigation raises it.
@@ -436,6 +475,7 @@ impl Default for FakeContext {
             events: broadcast::channel(EVENT_BUFFER).0,
             lifecycle: TabLifecycle::default(),
             log: None,
+            overlay_gate: None,
             shows: false,
             painted: Default::default(),
             refused: Default::default(),
@@ -463,6 +503,7 @@ struct Page {
     dialog_id: u64,
     /// Where the pointer is while its button is down.
     button: Option<[f64; 2]>,
+    overlays: BTreeSet<String>,
 }
 
 impl Page {
@@ -482,6 +523,7 @@ impl Page {
         self.current_ref = None;
         self.picked_ref = None;
         self.dialog = None;
+        self.overlays.clear();
     }
 
     /// A new document ends the pick; whether there was one.
@@ -612,6 +654,10 @@ impl FakeContext {
 
     fn with_page<T>(&self, tab: &TabId, f: impl FnOnce(&mut Page) -> T) -> Result<T> {
         self.with_tab(tab, |tabs, i| f(&mut tabs[i].1))
+    }
+
+    pub fn overlay_layers(&self, tab: &TabId) -> Result<Vec<String>> {
+        self.with_page(tab, |page| page.overlays.iter().cloned().collect())
     }
 
     /// Only a driving context: logs `drive_click t1 x,y count`,
@@ -758,6 +804,7 @@ impl Context for FakeContext {
                     dialog: None,
                     dialog_id: 0,
                     button: None,
+                    overlays: BTreeSet::new(),
                 },
             ));
             self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
@@ -1151,6 +1198,55 @@ impl Context for FakeContext {
                 AnchorMatch::Missing
             }
         })
+    }
+
+    async fn set_overlay(
+        &self,
+        tab: &TabId,
+        layer: &str,
+        revision: u64,
+        items: &[OverlayItem],
+    ) -> Result<OverlayPlacement> {
+        if let Some(gate) = &self.overlay_gate
+            && self.with_page(tab, |page| {
+                page.history[page.index].0 == "fake:slow-overlay"
+            })?
+        {
+            gate.entered.notify_one();
+            gate.resume.notified().await;
+        }
+        let placement = self.with_page(tab, |page| {
+            if revision != page.revision {
+                return Err(EngineError::StaleRevision("the page changed".into()));
+            }
+            let mut placed = OverlayPlacement::default();
+            let button = page.button_ref();
+            for item in items {
+                let refs = if item.r#ref != button {
+                    &mut placed.missing
+                } else if item.badge.as_ref().is_some_and(|badge| !badge.is_empty()) || item.outline
+                {
+                    &mut placed.drawn
+                } else {
+                    &mut placed.hidden
+                };
+                refs.push(item.r#ref.clone());
+            }
+            if placed.drawn.is_empty() {
+                page.overlays.remove(layer);
+            } else {
+                page.overlays.insert(layer.to_owned());
+            }
+            Ok(placed)
+        })??;
+        self.log(format!("set_overlay {} {layer}", tab.0));
+        Ok(placement)
+    }
+
+    async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
+        self.with_page(tab, |page| page.overlays.remove(layer))?;
+        self.log(format!("clear_overlay {} {layer}", tab.0));
+        Ok(())
     }
 
     /// A tab whose URL contains `stall` takes its time to press a key, until
