@@ -864,6 +864,41 @@ viewport. The page sees `devicePixelRatio` 3 and a viewport screenshot is
 automatic sizing and scale. On a mounted WebKit tab this uses the latest
 window bounds, including any resizes during the override.
 
+Agents set it the same way from MCP, the CLI and a workflow (#612). A
+viewport is a preset, `WIDTHxHEIGHT` with an optional `@RATIO` (default 1), or
+`reset` for automatic sizing:
+
+```sh
+clast-browser viewport-presets            # name, kind, WIDTHxHEIGHT@RATIO
+clast-browser viewport t1 phone           # 393 x 852 at 3x: a 1179 x 2556 screenshot
+clast-browser viewport t1 412x915@2.625
+clast-browser viewport t1 reset
+```
+
+MCP's `set_viewport{tab, viewport}` takes the same string, and
+`browser_help viewport` lists the presets. A workflow step is
+`{"step":"set_viewport","preset":"phone"}`,
+`{"step":"set_viewport","width":500,"height":400,"scale":1.5}` or
+`{"step":"set_viewport","reset":true}`; it resolves a preset when the workflow
+is read, so a page loaded after it sees the new size. The presets are
+`VIEWPORT_PRESETS` in the protocol crate:
+
+| Preset | Kind | CSS size | Ratio |
+| --- | --- | --- | --- |
+| `phone` | phone | 393 × 852 | 3 |
+| `phone-small` | phone | 375 × 667 | 2 |
+| `phone-android` | phone | 412 × 915 | 2.625 |
+| `tablet` | tablet | 820 × 1180 | 2 |
+| `tablet-landscape` | tablet | 1180 × 820 | 2 |
+| `tablet-small` | tablet | 744 × 1133 | 2 |
+| `laptop` | desktop | 1440 × 900 | 2 |
+| `desktop` | desktop | 1920 × 1080 | 1 |
+
+An unknown preset, a preset with a size or reset, half a size or a size out
+of range is refused before anything is resized (`bad_request` in MCP and
+the service, exit 1 in the CLI). Touch input and the user agent do not
+change.
+
 Check `workspace_capabilities` for `set_viewport`. A hosted workspace supports
 it only when the app declares it. The Mac app uses WebKit's private device
 scale override and omits the capability if that API is unavailable. WebKit

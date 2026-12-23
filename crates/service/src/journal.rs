@@ -769,6 +769,7 @@ fn step(
 ) -> JournalStep {
     let (name, target, text) = match step {
         Step::Navigate { .. } => ("navigate", None, None),
+        Step::SetViewport { .. } => ("set_viewport", None, None),
         Step::Click { target } => ("click", Some(target), None),
         Step::Type { target, text } => ("type", Some(target), Some(text)),
         Step::Press { target, .. } => ("press", target.as_ref(), None),

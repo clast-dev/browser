@@ -245,7 +245,7 @@ pub(crate) fn target_mut(step: &mut Step) -> Option<&mut Target> {
             Condition::Visible(target) | Condition::Gone(target) => Some(target),
             _ => None,
         },
-        Step::Navigate { .. } | Step::Sleep { .. } => None,
+        Step::Navigate { .. } | Step::SetViewport { .. } | Step::Sleep { .. } => None,
     }
 }
 
