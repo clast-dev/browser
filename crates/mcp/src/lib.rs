@@ -646,6 +646,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("resolved", Kind::Bool, false),
         ],
         "request_site_signin" => &[("site", Kind::Str, true)],
+        "claim_shared_tab" => &[("code", Kind::Str, true)],
         "browser_help" => &[("topic", Kind::OneOf(HELP_TOPICS), true)],
         _ => return None,
     })
@@ -1343,6 +1344,29 @@ impl Session {
         Ok(joined?.token)
     }
 
+    /// Claims a Copy for Agent code (#565). Copying was the person's
+    /// approval, so nothing asks again. The tab grant then replaces this
+    /// server's workspace for every later call.
+    async fn claim_shared_tab(&mut self, code: &str) -> Result<Vec<Value>, Error> {
+        let mut slot = self.token.clone().lock_owned().await;
+        self.endpoint.ensure_service().await?;
+        let socket = &self.endpoint.socket;
+        let grant = Client::pair(socket).await?.claim_tab_grant(code).await?;
+        let context = clast_browser_sdk::agent_context("clast-browser-mcp");
+        let client = Client::connect_reporting(socket, &grant.token, context).await?;
+        let Role::Tab { tab, .. } = client.role() else {
+            return Err(Error::Protocol("expected a tab grant".into()));
+        };
+        let text = format!(
+            "claimed tab {tab}: you can read and act in it and in tabs it opens, not in the person's other tabs. It keeps the person's sign-ins, so act there only as they asked. Access ends when they stop sharing or close the tab."
+        );
+        *slot = Some(grant.token.into());
+        // Not this process's own workspace: a revoked grant is not resumed.
+        self.minted.store(false, Ordering::Relaxed);
+        self.client = Some(client);
+        Ok(vec![text_item(text)])
+    }
+
     async fn join_visible(&self) -> Result<VisibleJoin, Error> {
         // This future owns the pairing socket. Timeout and MCP cancellation
         // both drop it, withdrawing any pending prompt.
@@ -1399,6 +1423,10 @@ impl Session {
         main: &mut MainReply,
     ) -> Result<Vec<Value>, Error> {
         let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+        // Before connecting: it must not join or create a workspace first.
+        if name == "claim_shared_tab" {
+            return self.claim_shared_tab(arg("code")).await;
+        }
         let tab = Tab(arg("tab").to_owned());
         let (claimed, endpoint, token) = (
             Arc::clone(&self.claimed),
@@ -2525,6 +2553,11 @@ fn tools() -> Value {
             "name": "request_site_signin",
             "description": "Ask the person to copy their sign-in to one site, such as example.com, into this session. Waits up to 60 s; returns copied and refused cookies.",
             "inputSchema": schema(json!({ "site": string }), &["site"]),
+        },
+        {
+            "name": "claim_shared_tab",
+            "description": "Work in the one tab the person shared with Copy for Agent, by its code. Replaces this server's workspace.",
+            "inputSchema": schema(json!({ "code": string }), &["code"]),
         },
         { "name": "chromium_trace_start", "description": "Chromium only: start a performance trace of the tab.", "inputSchema": on_tab.clone() },
         { "name": "chromium_trace_stop", "description": "Chromium only: stop the trace; returns load timings, long tasks and the trace's path.", "inputSchema": on_tab.clone() },

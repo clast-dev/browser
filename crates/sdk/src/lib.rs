@@ -801,12 +801,26 @@ impl Client {
     /// the resulting tab grant.
     pub async fn claim_tab(socket: impl AsRef<Path>, code: &str) -> Result<Self> {
         let socket = socket.as_ref();
-        let mut pairing = Self::pair(socket).await?;
+        let grant = Self::pair(socket).await?.claim_tab_grant(code).await?;
+        Self::connect(socket, &grant.token).await
+    }
+
+    /// Pairing only: claims a tab-share code and returns its tab grant, for
+    /// a client that keeps the token to connect again later.
+    pub async fn claim_tab_grant(&mut self, code: &str) -> Result<JoinGrant> {
         let op = Op::ClaimTab {
             code: clast_browser_protocol::SecretValue(code.to_owned()),
         };
-        match pairing.request(op).await? {
-            Reply::Joined { token, .. } => Self::connect(socket, &token).await,
+        match self.request(op).await? {
+            Reply::Joined {
+                workspace,
+                grant,
+                token,
+            } => Ok(JoinGrant {
+                workspace,
+                grant,
+                token,
+            }),
             _ => Err(Error::Protocol("expected a tab grant".into())),
         }
     }
