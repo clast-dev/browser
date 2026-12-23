@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_protocol::{
-    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Untrusted,
-    WorkflowReport,
+    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Snapshot,
+    Untrusted, WorkflowReport,
 };
 
 use crate::decoded::View;
@@ -65,6 +65,9 @@ struct Value {
 enum Matching {
     Workflow,
     Password,
+    /// A password in what a page shows, where only the whole value counts: the
+    /// label `Password` is also the start of `Password1`.
+    Held,
     Credential,
 }
 
@@ -89,11 +92,20 @@ impl Redactor {
         }))
     }
 
-    /// For what password fields held.
+    /// For what password fields held, in traffic: a page may send it on every
+    /// key.
     pub(crate) fn passwords(values: &[String]) -> Option<Arc<Self>> {
         Self::of(values.iter().flat_map(|v| written(v)).map(|text| Value {
             text,
             matching: Matching::Password,
+        }))
+    }
+
+    /// For what password fields held, in what a page shows and its address.
+    pub(crate) fn held<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
+        Self::of(values.flat_map(|v| written(v)).map(|text| Value {
+            text,
+            matching: Matching::Held,
         }))
     }
 
@@ -133,6 +145,25 @@ impl Redactor {
         }))
     }
 
+    /// Hides the values in `url`, whose host is lowercase, however a value was
+    /// typed.
+    pub(crate) fn address(&self, url: &mut String) {
+        // Not in `data:text/html,... http://`, which has no host.
+        let scheme = url.find(':').filter(|at| url[*at..].starts_with("://"));
+        let Some(host) = scheme.map(|at| at + 3) else {
+            return self.str(url);
+        };
+        let path = url[host..].find(['/', '?', '#']);
+        let mut rest = url.split_off(path.map_or(url.len(), |at| host + at));
+        let mut shown = url.split_off(host);
+        if let Some(lowercase) = self.for_host() {
+            lowercase.str(&mut shown);
+        }
+        self.str(&mut rest);
+        *url += &shown;
+        *url += &rest;
+    }
+
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
         let mut values: Vec<_> = values.filter(|v| !v.text.is_empty()).collect();
         values.sort();
@@ -141,7 +172,8 @@ impl Redactor {
         let mut filter = vec![0; (1 << 16) / 64];
         let mut whole = HashSet::new();
         for (i, Value { text, matching }) in values.iter().enumerate() {
-            if *matching == Matching::Password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
+            let password = matches!(matching, Matching::Password | Matching::Held);
+            if password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
                 whole.insert(text.clone());
                 continue;
             }
@@ -249,7 +281,10 @@ impl Redactor {
                             end -= 1;
                         }
                         let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
-                        if !long || !is_cut(&s[end..], *matching == Matching::Password) {
+                        if !long
+                            || *matching == Matching::Held
+                            || !is_cut(&s[end..], *matching == Matching::Password)
+                        {
                             continue;
                         }
                     }
@@ -364,6 +399,15 @@ impl Redactor {
             Event::DialogOpened { dialog, .. } => self.dialog(dialog),
             _ => {}
         }
+    }
+}
+
+/// Hides in a snapshot's page address what the tab's password fields held,
+/// `passwords`, which the engine hides in its text.
+pub(crate) fn hide_address(passwords: &[String], snapshot: &mut Snapshot) {
+    if let Some(held) = Redactor::held(passwords.iter()) {
+        held.address(&mut snapshot.url);
+        held.address(&mut snapshot.content.origin);
     }
 }
 
@@ -935,6 +979,32 @@ mod tests {
             s,
             r#"/?a=[secret]&b=1234&c=[secret] {"x":123,"y":"1234","z": "[secret]"}"#
         );
+    }
+
+    #[test]
+    fn a_page_address_hides_a_password_in_its_lowercase_host() {
+        let held = ["Hunter22", "12", "Password1"].map(str::to_owned);
+        let r = Redactor::held(held.iter()).unwrap();
+        for (url, shown) in [
+            ("http://hunter22.test:12/a", "http://[secret].test:12/a"),
+            (
+                "http://a.test?p=Hunter22&n=12",
+                "http://a.test?p=[secret]&n=[secret]",
+            ),
+            (
+                "http://a.test/password?q=%48unter22",
+                "http://a.test/password?q=[secret]",
+            ),
+            ("about:blank", "about:blank"),
+            (
+                "data:text/html,Hunter22 http://a.test",
+                "data:text/html,[secret] http://a.test",
+            ),
+        ] {
+            let mut s = url.to_owned();
+            r.address(&mut s);
+            assert_eq!(s, shown);
+        }
     }
 
     /// Typing, deleting and retyping leaves short values of several lengths.

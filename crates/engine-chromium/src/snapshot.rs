@@ -47,6 +47,11 @@ const FRAMES: &[&str] = &["Iframe", "IframePresentational"];
 /// WebKit's `page_dom.js`.
 const MAX_TEXT_NAME: usize = 256;
 
+/// The shortest earlier password that is hidden inside a longer text. Shorter,
+/// it would take letters off ordinary text for as long as the tab is open: the
+/// rule of the service's replies about traffic.
+const MIN_COPIED: usize = 4;
+
 struct Node<'a> {
     role: &'a str,
     name: &'a str,
@@ -273,74 +278,103 @@ fn tree(document: &Document) -> Tree<'_> {
 }
 
 /// Chromium can include an embedded textbox's value in another node's name,
-/// and a page can show what was typed into one of its frames. Check every
-/// full AX tree before picking the scope and quoting its text.
-pub fn redact_copied_password_values(documents: &mut [Document]) {
-    let mut hidden_values = HashSet::new();
-    for node in documents.iter().flat_map(|d| {
-        d.nodes.iter().filter(|n| {
-            n["backendDOMNodeId"]
-                .as_i64()
-                .is_some_and(|id| d.passwords.contains(&id))
-        })
-    }) {
-        let value = str_at(node, &["value", "value"]);
-        if value.is_empty() {
-            continue;
-        }
-        hidden_values.insert(value.to_owned());
-        // Accessible names collapse whitespace in embedded values.
-        let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-        if !normalized.is_empty() {
-            hidden_values.insert(normalized);
+/// and a page can show what was typed into one of its frames, or into a field
+/// it removed: `held` is what the tab's password fields held so far. Check
+/// every full AX tree before picking the scope and quoting its text.
+pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]) {
+    let mut hidden = Hidden::default();
+    for document in documents.iter() {
+        for node in &document.nodes {
+            if (node["backendDOMNodeId"].as_i64())
+                .is_some_and(|id| document.passwords.contains(&id))
+            {
+                hidden.add(str_at(node, &["value", "value"]), 1);
+            }
         }
     }
-    if hidden_values.is_empty() {
+    for value in held {
+        hidden.add(value, MIN_COPIED);
+    }
+    if hidden.anywhere.is_empty() && hidden.whole.is_empty() {
         return;
     }
     for node in documents.iter_mut().flat_map(|d| &mut d.nodes) {
         for field in ["/name/value", "/value/value"] {
             if let Some(value) = node.pointer_mut(field)
-                && let Some(redacted) = value.as_str().and_then(|s| redact(s, &hidden_values))
+                && let Some(redacted) = value.as_str().and_then(|s| hidden.redact(s))
             {
                 *value = Value::String(redacted);
             }
         }
     }
     // A page can copy one into the host of a frame, which is lowercase.
-    let hidden_values = (hidden_values.iter())
-        .map(|value| value.to_ascii_lowercase())
-        .collect();
+    let hidden = hidden.lowercase();
     for document in documents {
-        if let Some(redacted) = redact(&document.origin, &hidden_values) {
+        if let Some(redacted) = hidden.redact(&document.origin) {
             document.origin = redacted;
         }
     }
 }
 
-fn redact(text: &str, hidden_values: &HashSet<String>) -> Option<String> {
-    let mut matches: Vec<_> = hidden_values
-        .iter()
-        .flat_map(|value| {
-            text.match_indices(value.as_str())
-                .map(|(start, value)| (start, start + value.len()))
-        })
-        .collect();
-    if matches.is_empty() {
-        return None;
-    }
-    matches.sort_unstable();
-    let mut out = String::new();
-    let mut end = 0;
-    for (start, stop) in matches {
-        if start >= end {
-            out.push_str(&text[end..start]);
-            out.push_str("[secret]");
+/// Password values to hide in page text.
+#[derive(Default)]
+struct Hidden {
+    anywhere: HashSet<String>,
+    /// Hidden only where one is all of a text.
+    whole: HashSet<String>,
+}
+
+impl Hidden {
+    /// Hides `value` inside a longer text if it has `min` characters.
+    fn add(&mut self, value: &str, min: usize) {
+        // Accessible names collapse whitespace in embedded values.
+        let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        for form in [value.to_owned(), normalized] {
+            if form.chars().nth(min - 1).is_some() {
+                self.anywhere.insert(form);
+            } else if !form.is_empty() {
+                self.whole.insert(form);
+            }
         }
-        end = end.max(stop);
     }
-    out.push_str(&text[end..]);
-    Some(out)
+
+    fn lowercase(&self) -> Self {
+        let lower = |all: &HashSet<String>| all.iter().map(|v| v.to_ascii_lowercase()).collect();
+        Self {
+            anywhere: lower(&self.anywhere),
+            whole: lower(&self.whole),
+        }
+    }
+
+    /// `None` for a text that holds none of the values.
+    fn redact(&self, text: &str) -> Option<String> {
+        if self.whole.contains(text.trim()) {
+            return Some("[secret]".into());
+        }
+        let mut matches: Vec<_> = (self.anywhere.iter())
+            // A searcher costs the value's length to set up.
+            .filter(|value| value.len() <= text.len())
+            .flat_map(|value| {
+                text.match_indices(value.as_str())
+                    .map(|(start, value)| (start, start + value.len()))
+            })
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_unstable();
+        let mut out = String::new();
+        let mut end = 0;
+        for (start, stop) in matches {
+            if start >= end {
+                out.push_str(&text[end..start]);
+                out.push_str("[secret]");
+            }
+            end = end.max(stop);
+        }
+        out.push_str(&text[end..]);
+        Some(out)
+    }
 }
 
 /// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
@@ -568,7 +602,7 @@ mod tests {
         documents[0].nodes[1]["name"]["value"] = json!("Send Hunter22");
         // A host is lowercase, however the value was typed.
         documents[1].origin = "https://hunter22.test".into();
-        redact_copied_password_values(&mut documents);
+        redact_copied_password_values(&mut documents, &[]);
         let text = super::render(&documents, None, assign).unwrap();
         assert!(
             text.contains("\"Send [secret]\"")
@@ -634,12 +668,35 @@ mod tests {
             passwords: HashSet::from([2]),
             ..Document::default()
         }];
-        redact_copied_password_values(&mut page);
+        redact_copied_password_values(&mut page, &[]);
         let hidden = super::render(&page, Some((0, 1)), |_, b| format!("e{b}"));
         assert_eq!(
             hidden.as_deref(),
             Some("- button \"Code [secret]\" [ref=e1]\n")
         );
+    }
+
+    #[test]
+    fn a_password_whose_field_is_gone_is_hidden_without_blanking_other_text() {
+        let text = |name: &str| json!({"nodeId":"1","role":{"value":"StaticText"},"name":{"value":name},"backendDOMNodeId":1});
+        let held = ["Hunter22", "12", "Password1"].map(str::to_owned);
+        for (name, shown) in [
+            ("Typed Hunter22.", "Typed [secret]."),
+            ("12", "[secret]"),
+            (" 12 ", "[secret]"),
+            // Too short to look for inside a text, and only a value's start.
+            ("12 items, 120 left", "12 items, 120 left"),
+            ("Password", "Password"),
+        ] {
+            let mut page = [Document {
+                nodes: vec![text(name)],
+                origin: "https://hunter22.test:12".into(),
+                ..Document::default()
+            }];
+            redact_copied_password_values(&mut page, &held);
+            assert_eq!(page[0].nodes[0]["name"]["value"], shown);
+            assert_eq!(page[0].origin, "https://[secret].test:12");
+        }
     }
 
     #[test]

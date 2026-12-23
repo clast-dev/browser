@@ -1127,6 +1127,15 @@ struct Recorder {
     done: tokio::task::JoinHandle<Result<Recording>>,
 }
 
+fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> Vec<String> {
+    let passwords = log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .passwords
+        .clone();
+    passwords.lock().unwrap_or_else(|e| e.into_inner()).values()
+}
+
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
     tab.held.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3364,7 +3373,10 @@ impl Shared {
             ));
         }
         if !show_revealed_passwords {
-            snapshot::redact_copied_password_values(&mut documents);
+            // Read after the documents: a value the page copied was reported
+            // before it.
+            let held = held_passwords(&tab.log);
+            snapshot::redact_copied_password_values(&mut documents, &held);
         }
         let within = match &root {
             None => None,
@@ -6212,14 +6224,7 @@ impl Context for ChromiumContext {
     }
 
     async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
-        let log = self.log(tab).await?;
-        let passwords = log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .passwords
-            .clone();
-        let values = passwords.lock().unwrap_or_else(|e| e.into_inner()).values();
-        Ok(values)
+        Ok(held_passwords(&*self.log(tab).await?))
     }
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {

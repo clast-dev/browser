@@ -3025,6 +3025,7 @@ impl<E: Engine> Service<E> {
             if let Some(origin) = lock(&dispatched.frame).take() {
                 audit.in_frame(origin);
             }
+            audit.hide(std::mem::take(&mut lock(&dispatched.passwords)));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
             }
@@ -3853,6 +3854,12 @@ impl<E: Engine> Service<E> {
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
         let (result, reload) = clast_browser_engine::reporting_reload(async {
+            // Before the change, which can close the tab, and after it, which
+            // can be what fills a field.
+            let journaled = tab_of(&mut op).map(|tab| TabId(tab.clone()));
+            if let Some(tab) = &journaled {
+                dispatched.note_passwords(&*context, tab).await;
+            }
             if dispatched.describe
                 && let Some((tab, target)) = journal::target_ref(&op)
             {
@@ -3917,6 +3924,9 @@ impl<E: Engine> Service<E> {
                 }
                 None => executing.await,
             };
+            if let Some(tab) = &journaled {
+                dispatched.note_passwords(&*context, tab).await;
+            }
             if inspected && let (Some(tab), Ok(Reply::Inspected(found))) = (&page, &result) {
                 lock(&ws.events.brief).inspected(access, tab, found);
             }
@@ -4199,13 +4209,21 @@ impl<E: Engine> Service<E> {
             .into_iter()
             .map(|(step, error)| FailedStep { step, error })
             .collect();
+        let passwords = ws.typed_passwords(&tab).await.unwrap_or_default();
+        let held = secrets::Redactor::held(passwords.iter());
         let extracted = ran
             .extracted
             .into_iter()
-            .map(|read| Extracted {
-                step: read.step,
-                text: self.untrusted(&read.url, read.text),
-                truncated: read.truncated,
+            .map(|read| {
+                let mut text = self.untrusted(&read.url, read.text);
+                if let Some(held) = &held {
+                    held.address(&mut text.origin);
+                }
+                Extracted {
+                    step: read.step,
+                    text,
+                    truncated: read.truncated,
+                }
             })
             .collect();
         let info = ws.tab_info(&tab).await.ok();
@@ -4383,19 +4401,24 @@ impl<E: Engine> Service<E> {
                 .map_err(fail)?;
                 // Revealed values belong only in the explicit test reply.
                 if self.journal.recording() && !entry.show_revealed_passwords {
-                    let client = client_tab(tab.0, epoch);
+                    let client = client_tab(tab.0.clone(), epoch);
                     entry
                         .events
                         .journal
                         .snapshot(&client, &snap, root.is_some());
                 }
                 let (text, omitted) = scope::apply(&snap.text, &scope);
-                Ok(Reply::Snapshot(Snapshot {
+                let mut snapshot = Snapshot {
                     content: self.untrusted(&snap.url, text),
                     url: snap.url,
                     revision: snap.revision,
                     omitted,
-                }))
+                };
+                if !entry.show_revealed_passwords {
+                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    secrets::hide_address(&passwords, &mut snapshot);
+                }
+                Ok(Reply::Snapshot(snapshot))
             }
             Op::Inspect {
                 tab,
@@ -5832,12 +5855,16 @@ impl<E: Engine> Service<E> {
                 let client = client_tab(tab.0.clone(), epoch);
                 entry.events.journal.snapshot(&client, &snap, false);
             }
-            let reply = Reply::Snapshot(Snapshot {
+            let mut snapshot = Snapshot {
                 content: self.untrusted(&snap.url, snap.text),
                 url: snap.url,
                 revision: snap.revision,
                 omitted: 0,
-            });
+            };
+            if let Ok(passwords) = ws.typed_passwords(tab).await {
+                secrets::hide_address(&passwords, &mut snapshot);
+            }
+            let reply = Reply::Snapshot(snapshot);
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
             let reply = match redactor.clone() {
@@ -9582,6 +9609,19 @@ pub(crate) struct Dispatch {
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
+    /// What the password fields of the journaled change's tab held.
+    passwords: std::sync::Mutex<Vec<String>>,
+}
+
+impl Dispatch {
+    /// Notes what `tab`'s password fields held so far, for its journal event.
+    async fn note_passwords<C: Context>(&self, context: &C, tab: &TabId) {
+        if self.describe
+            && let Ok(values) = context.typed_passwords(tab).await
+        {
+            lock(&self.passwords).extend(values);
+        }
+    }
 }
 
 /// How long a journaled change waits for its target's description; a

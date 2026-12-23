@@ -290,6 +290,10 @@ impl Values {
         variable(self.next)
     }
 
+    fn typed(&self, text: &str) -> bool {
+        self.indices.contains_key(text)
+    }
+
     fn locator_contains_value(&self, text: &str) -> bool {
         self.overflowed
             || self.indices.keys().any(|value| {
@@ -490,6 +494,8 @@ pub(crate) struct Pending {
     started: Instant,
     secrets: Option<Arc<secrets::Redactor>>,
     retained: Option<Arc<secrets::Redactor>>,
+    /// What the tab's password fields held.
+    passwords: Vec<String>,
 }
 
 impl Pending {
@@ -664,6 +670,7 @@ impl Pending {
             started: Instant::now(),
             secrets: secret,
             retained,
+            passwords: Vec::new(),
         })
     }
 
@@ -698,6 +705,12 @@ impl Pending {
         target.frame.get_or_insert(origin);
     }
 
+    /// Hides what the tab's password fields held, `passwords`, also when no
+    /// call typed it.
+    pub(crate) fn hide(&mut self, passwords: Vec<String>) {
+        self.passwords = passwords;
+    }
+
     pub(crate) fn finish(
         self,
         session: &Session,
@@ -729,15 +742,18 @@ impl Pending {
         event.at = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         event.duration_ms = self.started.elapsed().as_millis() as u64;
         let values = lock(&session.values);
+        // One this session typed is its variable, which a replay can fill in.
+        let untyped = self.passwords.iter().filter(|p| !values.typed(p));
         let redactor = secrets::Redactor::combined(
             self.secrets
                 .iter()
                 .chain(&self.retained)
                 .chain(&retained)
                 .chain(&values.workflow_redactor)
+                .chain(&secrets::Redactor::held(untyped))
                 .map(|r| &**r),
         );
-        scrub(&mut event, &values, redactor.as_deref());
+        scrub(&mut event, &values, redactor.as_deref(), &self.passwords);
         Some(event)
     }
 }
@@ -908,8 +924,25 @@ fn condition_target(condition: &Condition) -> Option<&Target> {
 
 /// The final scrub covers every string from the client or page. Scrubbing
 /// strings before JSON encoding keeps escapes and schema fields intact,
-/// even when a secret is a quote or happens to equal a key.
-fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Redactor>) {
+/// even when a secret is a quote or happens to equal a key. `passwords` are
+/// what the tab's password fields held; `secrets` has those no call typed.
+fn scrub(
+    event: &mut JournalEvent,
+    values: &Values,
+    secrets: Option<&secrets::Redactor>,
+    passwords: &[String],
+) {
+    let hosts = secrets::Redactor::combined(
+        (secrets.into_iter()).chain(secrets::Redactor::held(passwords.iter()).as_deref()),
+    )
+    .and_then(|all| all.for_host());
+    let in_host = |host: &str| {
+        let mut shown = host.to_owned();
+        if let Some(hosts) = &hosts {
+            hosts.str(&mut shown);
+        }
+        shown != host
+    };
     let field = |field: &mut Option<String>, replace_values: bool| {
         let Some(mut text) = field.take() else {
             return;
@@ -952,6 +985,10 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
                 && text
                     .as_ref()
                     .is_some_and(|s| s.len() <= FIELD_BYTES && values.locator_contains_value(s)))
+            // The engine cuts these short, which can leave a password's start.
+            || (locator
+                && (text.as_ref())
+                    .is_some_and(|s| passwords.iter().any(|p| ends_with_start_of(s, p))))
         {
             *text = None;
         } else {
@@ -991,11 +1028,7 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             css_field(&mut t.css);
             if let Some(origin) = &mut t.frame {
                 // Hidden or not, the target stays one in a frame.
-                let mut shown = origin.clone();
-                if let Some(redactor) = secrets.and_then(|s| s.for_host()) {
-                    redactor.str(&mut shown);
-                }
-                if shown != *origin || values.origin_contains_value(origin) {
+                if in_host(origin) || values.origin_contains_value(origin) {
                     *origin = SECRET_MARK.to_owned();
                 }
             }
@@ -1009,8 +1042,17 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             }
         }
     };
+    // Its host is lowercase, however a password was typed.
+    let address = |url: &mut Option<String>| {
+        let host = url.as_deref().map(crate::origin);
+        if host.is_some_and(|host| in_host(&host)) {
+            *url = Some(SECRET_MARK.to_owned());
+        } else {
+            input_field(url, false);
+        }
+    };
     input_field(&mut event.action, false);
-    input_field(&mut event.url, false);
+    address(&mut event.url);
     target(&mut event.target);
     field(&mut event.key, false);
     input_field(&mut event.name, false);
@@ -1022,7 +1064,7 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
         agent.name = name.unwrap_or_default();
     }
     for step in event.steps.iter_mut().flatten() {
-        input_field(&mut step.url, false);
+        address(&mut step.url);
         target(&mut step.target);
         field(&mut step.key, false);
         if let Some(until) = &mut step.until {
@@ -1456,7 +1498,7 @@ mod tests {
                 "url":"https://fixture.test:8143/?q=e&x=1"}"#,
         )
         .unwrap();
-        scrub(&mut event, &values, None);
+        scrub(&mut event, &values, None, &[]);
         let target = event.target.unwrap();
         assert_eq!(target.role.as_deref(), Some("textbox"));
         assert_eq!(target.name.as_deref(), Some("Save 123"));
@@ -1523,7 +1565,7 @@ mod tests {
             (r"#a\.b", Some(r"#a\.b")),
         ] {
             let mut e = event(css);
-            scrub(&mut e, &values, Some(&secret));
+            scrub(&mut e, &values, Some(&secret), &[]);
             let line = serde_json::to_string(&e).unwrap();
             assert!(
                 !line.contains("assword") && !line.contains("typed"),
@@ -1555,7 +1597,7 @@ mod tests {
                          {"step":"click","target":{"css":"[value='one more']"}}]}"#,
         )
         .unwrap();
-        scrub(&mut event, &values, None);
+        scrub(&mut event, &values, None, &[]);
         assert!(event.url.is_none() && event.action.is_none());
         let steps = serde_json::to_value(event.steps).unwrap();
         assert!(steps[0].get("url").is_none());

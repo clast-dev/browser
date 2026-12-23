@@ -10,6 +10,8 @@
 mod clip;
 #[path = "acceptance/frames.rs"]
 mod frames;
+#[path = "acceptance/passwords.rs"]
+mod passwords;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
 mod viewport;
