@@ -1247,9 +1247,9 @@ impl Session {
                 if e.code().is_none() {
                     self.client = None;
                     // Stop Sharing ends a tab grant by closing its connection
-                    // (#600): ask the running service at once so this call
-                    // already says so. Never starts a service: a new one
-                    // would not know the grant either way.
+                    // (#600): ask the running service at once, briefly, so
+                    // this call already says so. The next call connects
+                    // through `client()` as usual.
                     let grant = self
                         .token
                         .lock()
@@ -1257,17 +1257,15 @@ impl Session {
                         .as_ref()
                         .filter(|t| t.shared)
                         .map(|t| t.value.clone());
-                    if let Some(grant) = grant {
-                        let context = clast_browser_sdk::agent_context("clast-browser-mcp");
-                        match Client::connect_reporting(&self.endpoint.socket, &grant, context)
-                            .await
-                        {
-                            Ok(client) => self.client = Some(client),
-                            Err(ended) if ended.code() == Some(ErrorCode::Unauthorized) => {
-                                e = sharing_stopped();
-                            }
-                            Err(_) => {}
-                        }
+                    if let Some(grant) = grant
+                        && let Ok(Err(ended)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            Client::connect(&self.endpoint.socket, &grant),
+                        )
+                        .await
+                        && ended.code() == Some(ErrorCode::Unauthorized)
+                    {
+                        e = sharing_stopped();
                     }
                 }
                 let mut detail = describe(&e);
