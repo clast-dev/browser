@@ -546,3 +546,46 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_ne!(context.tab_info(&tab).await.unwrap().title, "late");
 }
+
+#[tokio::test]
+async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
+    let (_chromium, context) = context().await;
+    let page = "data:text/html,<title>first</title><script>setTimeout(() => { \
+                const end = Date.now() + 1500; while (Date.now() < end); \
+                document.title = 'page done'; }, 300)</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let error = context
+        .run_page_script(&tab, "document.title = 'late'", Duration::from_millis(120))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the script did not run"), "{error}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(context.tab_info(&tab).await.unwrap().title, "page done");
+}
+
+#[tokio::test]
+async fn a_stuck_page_that_a_stream_holds_is_unloaded_once_the_stream_ends() {
+    let (_chromium, context) = context().await;
+    let tab = context
+        .open_tab(Some("data:text/html,<title>first</title>"))
+        .await
+        .unwrap();
+    let stream = context.frames(&tab).await.unwrap();
+    let getter = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    let held = context
+        .run_page_script(&tab, getter, Duration::from_millis(200))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(held.contains("end that and run a script again"), "{held}");
+    drop(stream);
+    let unloaded = context
+        .run_page_script(&tab, "7", TEST_LIMIT)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unloaded.contains("loads it again"), "{unloaded}");
+    assert_number(&context, &tab, "7", 7).await;
+}

@@ -1689,7 +1689,7 @@ pub enum LoadState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Notice {
-    /// The tab had been unloaded while idle and was loaded again at `url`
+    /// The tab had been unloaded and was loaded again at `url`
     /// before this call ran. Its page state (form input, scroll, script
     /// state, history) is gone and refs from before are stale; console and
     /// network entries recorded before the unload are kept.

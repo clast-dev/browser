@@ -978,12 +978,17 @@ changes or cancel what the page still waits for: code after an unsettled
 controls the tab. Navigate to drop them. If such code then never ends, the
 tab stops answering. The next script call frees it when it times out, or
 navigate or close the tab. The tab can take another call after
-cleanup.
+cleanup. If the page's own code keeps it busy for the whole time limit, the
+script does not run and the page keeps working.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out after a few more seconds, and the
+returns is one. The call then times out after about 5 more seconds, and the
 service unloads the page. Its state is lost and the next command loads it
-again. A page that shares its process, such as a popup or its opener, was
-stuck with it and crashes: navigate that tab to load a page again.
+again. A recording, trace, live view or other call on the tab can keep the
+page loaded and stuck. The error says so: end that and run a script again, or
+close the tab. A page that shares the process, such as a popup or its
+opener, can hang or crash: navigate that tab to load a page again, or close it.
+If the script opens a [dialog](#page-dialogs), the reply is `dialog_open`
+without the script's value.
 
 The page's Content Security Policy and Trusted Types enforcement stay in
 effect, including for `eval` and `Function` calls made by the script or page callbacks.

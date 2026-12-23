@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
+use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck, TabId};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast::error::RecvError, oneshot};
+use tokio::sync::{OwnedMutexGuard, broadcast::error::RecvError, oneshot};
 use tokio::time::Instant;
 
 use crate::{InUse, Shared, Slot, cdp, evidence::cut};
@@ -21,19 +21,42 @@ const CLEANUP_TIME: Duration = Duration::from_secs(3);
 const DISCARD_TIME: Duration = Duration::from_secs(5);
 pub(super) const SOURCE_URL: &str = "clast-internal://run-page-script";
 
+/// The tab, once no other page script or its cleanup uses it.
+pub(super) async fn turn(engine: &Arc<Shared>, id: &TabId) -> Result<(InUse, OwnedMutexGuard<()>)> {
+    loop {
+        // Awaited without the tab: a reference to it would keep a stuck page
+        // from being unloaded.
+        let turn = engine.tab(id).await?.page_script.clone();
+        let held = turn.clone().lock_owned().await;
+        let tab = engine.tab(id).await?;
+        // Another one after an unload.
+        if Arc::ptr_eq(&tab.page_script, &turn) {
+            return Ok((tab, held));
+        }
+    }
+}
+
+/// Runs with the tab's [`turn`] held until it returns.
 pub(super) async fn run(
     engine: Arc<Shared>,
-    id: String,
+    id: TabId,
     tab: InUse,
     source: String,
     timeout: Duration,
     check: StartCheck,
     mut reply: oneshot::Sender<Result<(String, PageScriptValue)>>,
 ) {
-    let _turn = tokio::select! {
-        () = reply.closed() => return,
-        turn = tab.page_script.clone().lock_owned() => turn,
-    };
+    let ran = *last_run(&tab);
+    if let Some((revision, true)) = ran
+        && revision == tab.revision.get()
+    {
+        // An unload that something else held up, such as a recording.
+        let target = tab.target.clone();
+        drop(tab);
+        let page = discard(&engine, &id, &target, revision, "about:blank").await;
+        let _ = reply.send(Err(unstoppable(page)));
+        return;
+    }
     if tab.revision.opening() {
         let _ = reply.send(Err(EngineError::Busy(
             "the tab is loading another document; run the script once it shows".into(),
@@ -50,6 +73,7 @@ pub(super) async fn run(
         }
     };
     let page = OnceLock::new();
+    let sent = AtomicBool::new(false);
     let evaluate = async {
         let (url, _) = engine.target_info(&tab.target).await?;
         let _ = page.set(url.clone());
@@ -64,6 +88,8 @@ pub(super) async fn run(
             .await
             .map_err(call_error)?;
         check.run()?;
+        *last_run(&tab) = Some((revision, false));
+        sent.store(true, Ordering::Relaxed);
         let value = evaluate(&engine, &tab.session, &source, timeout).await?;
         Ok((url, value))
     };
@@ -87,19 +113,35 @@ pub(super) async fn run(
             Some(done)
         }
     };
+    // A busy page that no script has touched is doing its own work.
+    if !sent.load(Ordering::Relaxed) && ran.is_none_or(|(at, _)| at != revision) {
+        if let Some(result) = result {
+            let _ = reply.send(result.map_err(|error| match error {
+                EngineError::Timeout(_) => EngineError::Timeout(
+                    "page script; the page was busy and the script did not run".into(),
+                ),
+                error => error,
+            }));
+        }
+        return;
+    }
     let freed = free_renderer(&engine, &tab, revision).await;
     let result = if freed {
         result
     } else {
         let target = tab.target.clone();
+        *last_run(&tab) = Some((revision, true));
         // For a popup or opener, which shares the stuck process.
         engine
             .cdp
             .send_and_forget(Some(&tab.session), "Page.crash", json!({}));
         drop(tab);
         let page = page.get().map_or("about:blank", String::as_str);
-        let unloaded = discard(&engine, &id, &target, page).await;
-        result.map(|_| Err(unstoppable(unloaded)))
+        let end = discard(&engine, &id, &target, revision, page).await;
+        result.map(|result| match end {
+            Discard::Moved => result,
+            end => Err(unstoppable(end)),
+        })
     };
     if let Some(result) = result {
         let _ = reply.send(result);
@@ -378,25 +420,51 @@ async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     }
 }
 
+enum Discard {
+    Unloaded,
+    /// The tab closed or shows another document.
+    Moved,
+    /// Something else uses the tab.
+    Held,
+}
+
 /// Unloads a tab whose page is stuck: its next use loads it again. Another
 /// call can hold the tab for a moment. `page` is the URL the script ran at.
-async fn discard(engine: &Arc<Shared>, id: &str, target: &str, page: &str) -> bool {
+async fn discard(
+    engine: &Arc<Shared>,
+    id: &TabId,
+    target: &str,
+    revision: u64,
+    page: &str,
+) -> Discard {
     let deadline = Instant::now() + DISCARD_TIME;
     loop {
-        if engine.unload(id, target, Duration::ZERO, false).await {
+        let stuck = matches!(engine.tabs.lock().await.get(&id.0), Some(Slot::Live(tab))
+            if tab.target == target && tab.revision.get() == revision);
+        if !stuck {
+            return Discard::Moved;
+        }
+        if engine.unload(&id.0, target, Duration::ZERO, false).await {
             // Chromium names no URL while one document replaces another.
-            if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(id)
+            if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(&id.0)
                 && parked.info.url.is_empty()
             {
                 page.clone_into(&mut parked.info.url);
             }
-            return true;
+            return Discard::Unloaded;
         }
         if Instant::now() >= deadline {
-            return false;
+            return Discard::Held;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The revision a page script last ran at, and whether the page is stuck.
+fn last_run(tab: &InUse) -> std::sync::MutexGuard<'_, Option<(u64, bool)>> {
+    tab.page_script_ran
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn probe() -> Value {
@@ -411,13 +479,18 @@ fn timed_out() -> EngineError {
     EngineError::Timeout("page script".into())
 }
 
-fn unstoppable(unloaded: bool) -> EngineError {
+fn unstoppable(end: Discard) -> EngineError {
     EngineError::Timeout(
-        if unloaded {
-            "page script; the page could not be stopped and was unloaded, so its state is lost \
-             and the next command loads it again"
-        } else {
-            "page script; the page could not be stopped, close the tab"
+        match end {
+            Discard::Held => {
+                "page script; the page could not be stopped, and a recording, trace, live view \
+                 or other call keeps it from being unloaded: end that and run a script again, \
+                 or close the tab"
+            }
+            Discard::Unloaded | Discard::Moved => {
+                "page script; the page could not be stopped and was unloaded, so its state is \
+                 lost and the next command loads it again"
+            }
         }
         .into(),
     )
