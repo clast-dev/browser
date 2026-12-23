@@ -883,7 +883,8 @@ async fn a_refused_click_lets_the_page_open_no_tab() {
         // The page tries to open a tab every 100 ms.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let tabs = ws.list_tabs().await.unwrap();
-        assert!(tabs.iter().all(|t| t.opener.is_none()), "{mode}: {tabs:?}");
+        let listed: Vec<_> = tabs.iter().map(|t| &t.tab).collect();
+        assert_eq!(listed, [&tab], "{mode}: {tabs:?}");
         ws.close_tab(&tab).await.unwrap();
     }
 }

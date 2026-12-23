@@ -1191,8 +1191,9 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         self.unless_dialog(&context, async {
             // The click's user activation comes before its script runs, so
-            // an element the click would refuse gets none; the click then
-            // reports why. The check moves no focus, so the page's focus
+            // an element the probe rejects gets none; the click then reports
+            // why. A covered element, or one that changes between the two
+            // calls, still gets it. The check moves no focus, so the page's focus
             // handlers run in the click, with the activation.
             let (number, _) = self.number(&context, r)?;
             let probe = format!("({CLICKABLE})({number})");
