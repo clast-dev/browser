@@ -1,7 +1,11 @@
 //! What a page keeps of a password once its field is gone: snapshots, the
 //! journal and saved workflows hide it.
 
-use clast_browser_sdk::{Client, SnapshotScope, Target, WorkspaceEngine, WorkspaceOptions};
+use std::time::{Duration, Instant};
+
+use clast_browser_sdk::{
+    Client, Condition, SecretValue, SnapshotScope, Step, Target, WorkspaceEngine, WorkspaceOptions,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{Service, journaling, journaling_service, ref_of};
@@ -29,7 +33,10 @@ async fn serve() -> u16 {
                          <iframe title=Login src=/frame></iframe>\
                          <script>onmessage = (e) => o.textContent = 'Heard ' + e.data;</script>"
                         .to_owned(),
-                    "/next" => "<title>Next</title><button>Go on</button>".to_owned(),
+                    "/next" => {
+                        "<title>Next</title><button>Go on</button><input value=Hunter22-key>"
+                            .to_owned()
+                    }
                     _ => {
                         let value = match path {
                             "/filled" => PASSWORD,
@@ -45,7 +52,7 @@ async fn serve() -> u16 {
                              <button onclick=\"const v = c.value; c.remove();\
                              o.textContent = 'Typed ' + v; b.textContent = 'Copy ' + v;\
                              a.href = 'http://' + v + '.localhost:{port}/next'; {then}\">Show</button>\
-                             <p id=o></p><p>12 items</p><button id=b>Copy</button><a id=a>Leave</a>"
+                             <p id=o></p><p>12 items</p><button id=b data-testid=copy>Copy</button><a id=a>Leave</a>"
                         )
                     }
                 };
@@ -69,7 +76,7 @@ async fn shows(agent: &mut Client, tab: &clast_browser_sdk::Tab, what: &str) -> 
         {
             return snapshot.content.text;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the page never showed {what}");
 }
@@ -183,15 +190,23 @@ async fn the_journal_hides_a_password_no_call_typed() {
         .click(&tab, &ref_of(&text, "button \"Go on\""))
         .await
         .unwrap();
+    // A check of the address, written as the page has it.
+    let there = [Step::Assert {
+        that: Condition::Url(format!("//hunter22.localhost:{port}")),
+    }];
+    let report = agent.automation().workflow(&tab, there).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
     // The journal writes a moment later.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let events = loop {
+        assert!(Instant::now() < deadline, "the journal never caught up");
         let (events, _) = (owner.automation().journal_show(&session, None))
             .await
             .unwrap();
-        if events.iter().filter(|e| e.op == "click").count() == 4 {
+        if events.iter().any(|e| e.op == "workflow") {
             break events;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let clicks: Vec<_> = events.iter().filter(|e| e.op == "click").collect();
     let name = |i: usize| clicks[i].target.as_ref().unwrap().name.as_deref();
@@ -205,18 +220,62 @@ async fn the_journal_hides_a_password_no_call_typed() {
     let saved = owner
         .automation()
         .journal_save(&session, first, last, "login", false)
-        .await;
-    let mut kept = format!("{events:?} {saved:?}");
-    for dir in ["state/journal", "state/workflows"] {
-        for file in std::fs::read_dir(service.state.path().join(dir))
-            .into_iter()
-            .flatten()
-        {
-            kept += &std::fs::read_to_string(file.unwrap().path()).unwrap();
-        }
+        .await
+        .unwrap();
+    let workflow = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(workflow.contains("\"copy\""), "{workflow}");
+    let journal = std::fs::read_dir(service.state.path().join("state/journal"))
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(journal.contains("\"Go on\""), "{journal}");
+    for kept in [workflow, journal, format!("{events:?}")] {
+        assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
     }
-    assert!(kept.contains("\"Go on\""), "{kept}");
-    assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
+}
+
+/// An earlier password can be a part of a secret the page then shows, and
+/// the tab can close before the workflow ends.
+#[tokio::test]
+async fn an_extract_hides_a_secret_that_holds_a_password_and_its_origin() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/filled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    agent
+        .click(&tab, &ref_of(&text, "button \"Show\""))
+        .await
+        .unwrap();
+    let text = shows(agent, &tab, "Typed ").await;
+    let leave = ref_of(&text, "link \"Leave\"");
+    agent.click(&tab, &leave).await.unwrap();
+    shows(agent, &tab, "Go on").await;
+    let steps = [
+        Step::Extract {
+            target: Target::Selector("body".into()),
+        },
+        Step::Press {
+            target: None,
+            key: "Escape".into(),
+        },
+    ];
+    let secrets = [("s".into(), SecretValue("Hunter22-key".into()))].into();
+    let report = agent
+        .automation()
+        .workflow_with_secrets(&tab, steps, secrets)
+        .await
+        .unwrap();
+    let read = &report.extracted[0].text;
+    assert!(read.text.contains("Go on"), "{report:?}");
+    assert!(!read.text.contains("-key"), "{report:?}");
+    assert_eq!(read.origin, format!("http://[secret].localhost:{port}"));
+    let handle = &report.evidence[0].handle;
+    let kept = format!("{:?}", agent.automation().evidence(handle).await.unwrap());
+    assert!(
+        !kept.contains("-key") && !kept.to_lowercase().contains("hunter22"),
+        "{kept}"
+    );
 }
 
 #[tokio::test]

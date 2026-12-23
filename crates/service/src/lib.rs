@@ -4186,6 +4186,7 @@ impl<E: Engine> Service<E> {
             &client,
             items,
             &secrets,
+            entry.events.tab_secrets.typed(&client),
             &snapshot,
             observe_selectors,
         ));
@@ -4209,21 +4210,13 @@ impl<E: Engine> Service<E> {
             .into_iter()
             .map(|(step, error)| FailedStep { step, error })
             .collect();
-        let passwords = ws.typed_passwords(&tab).await.unwrap_or_default();
-        let held = secrets::Redactor::held(passwords.iter());
         let extracted = ran
             .extracted
             .into_iter()
-            .map(|read| {
-                let mut text = self.untrusted(&read.url, read.text);
-                if let Some(held) = &held {
-                    held.address(&mut text.origin);
-                }
-                Extracted {
-                    step: read.step,
-                    text,
-                    truncated: read.truncated,
-                }
+            .map(|read| Extracted {
+                step: read.step,
+                text: self.untrusted(&read.url, read.text),
+                truncated: read.truncated,
             })
             .collect();
         let info = ws.tab_info(&tab).await.ok();
@@ -4408,17 +4401,17 @@ impl<E: Engine> Service<E> {
                         .snapshot(&client, &snap, root.is_some());
                 }
                 let (text, omitted) = scope::apply(&snap.text, &scope);
-                let mut snapshot = Snapshot {
-                    content: self.untrusted(&snap.url, text),
-                    url: snap.url,
-                    revision: snap.revision,
-                    omitted,
-                };
+                let mut url = snap.url;
                 if !entry.show_revealed_passwords {
                     let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, &mut snapshot);
+                    secrets::hide_address(&passwords, &mut url);
                 }
-                Ok(Reply::Snapshot(snapshot))
+                Ok(Reply::Snapshot(Snapshot {
+                    content: self.untrusted(&url, text),
+                    url,
+                    revision: snap.revision,
+                    omitted,
+                }))
             }
             Op::Inspect {
                 tab,
@@ -5850,24 +5843,24 @@ impl<E: Engine> Service<E> {
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
         if caps.contains(&Capability::Snapshot)
             && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
+            // Not kept without them: its address could show one.
+            && let Ok(passwords) = ws.typed_passwords(tab).await
         {
             if self.journal.recording() {
                 let client = client_tab(tab.0.clone(), epoch);
                 entry.events.journal.snapshot(&client, &snap, false);
             }
-            let mut snapshot = Snapshot {
-                content: self.untrusted(&snap.url, snap.text),
-                url: snap.url,
+            let mut url = snap.url;
+            secrets::hide_address(&passwords, &mut url);
+            let reply = Reply::Snapshot(Snapshot {
+                content: self.untrusted(&url, snap.text),
+                url,
                 revision: snap.revision,
                 omitted: 0,
-            };
-            if let Ok(passwords) = ws.typed_passwords(tab).await {
-                secrets::hide_address(&passwords, &mut snapshot);
-            }
-            let reply = Reply::Snapshot(snapshot);
+            });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let reply = match redactor.clone() {
+            let reply = match redactor.as_ref().and_then(|r| r.over(&passwords)) {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {

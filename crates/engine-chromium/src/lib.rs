@@ -3372,11 +3372,12 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
+        let mut hidden = snapshot::Hidden::default();
         if !show_revealed_passwords {
             // Read after the documents: a value the page copied was reported
             // before it.
             let held = held_passwords(&tab.log);
-            snapshot::redact_copied_password_values(&mut documents, &held);
+            hidden = snapshot::redact_copied_password_values(&mut documents, &held);
         }
         let within = match &root {
             None => None,
@@ -3394,7 +3395,7 @@ impl Shared {
             let mut refs = tab.refs.lock().await;
             refs.enter(revision);
             refs.retire(&gone);
-            snapshot::render(&documents, within, |document, node| {
+            snapshot::render(&documents, &hidden, within, |document, node| {
                 refs.assign(Element {
                     node,
                     frame: frames[document].clone(),

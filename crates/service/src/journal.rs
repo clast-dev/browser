@@ -425,6 +425,12 @@ fn ends_with_start_of(text: &str, value: &str) -> bool {
     })
 }
 
+/// Whether `describe.js` can have cut this label, text or test id: at 64 UTF-16
+/// units, or one less before a surrogate pair.
+fn was_cut(described: &str) -> bool {
+    described.encode_utf16().count() >= 63
+}
+
 fn variable(index: usize) -> String {
     format!("{{value_{index}}}")
 }
@@ -752,7 +758,8 @@ impl Pending {
                 .chain(&values.workflow_redactor)
                 .chain(&secrets::Redactor::held(untyped))
                 .map(|r| &**r),
-        );
+        )
+        .and_then(|all| all.over(&self.passwords));
         scrub(&mut event, &values, redactor.as_deref(), &self.passwords);
         Some(event)
     }
@@ -932,16 +939,17 @@ fn scrub(
     secrets: Option<&secrets::Redactor>,
     passwords: &[String],
 ) {
-    let hosts = secrets::Redactor::combined(
+    let hidden = secrets::Redactor::combined(
         (secrets.into_iter()).chain(secrets::Redactor::held(passwords.iter()).as_deref()),
     )
     .and_then(|all| all.for_host());
-    let in_host = |host: &str| {
-        let mut shown = host.to_owned();
-        if let Some(hosts) = &hosts {
-            hosts.str(&mut shown);
+    // A host is lowercase, however a value was typed.
+    let in_lowercase = |url: &str| {
+        let mut shown = url.to_owned();
+        if let Some(hidden) = &hidden {
+            hidden.str(&mut shown);
         }
-        shown != host
+        shown != url
     };
     let field = |field: &mut Option<String>, replace_values: bool| {
         let Some(mut text) = field.take() else {
@@ -985,10 +993,10 @@ fn scrub(
                 && text
                     .as_ref()
                     .is_some_and(|s| s.len() <= FIELD_BYTES && values.locator_contains_value(s)))
-            // The engine cuts these short, which can leave a password's start.
             || (locator
-                && (text.as_ref())
-                    .is_some_and(|s| passwords.iter().any(|p| ends_with_start_of(s, p))))
+                && (text.as_ref()).is_some_and(|s| {
+                    was_cut(s) && passwords.iter().any(|p| ends_with_start_of(s, p))
+                }))
         {
             *text = None;
         } else {
@@ -1028,7 +1036,7 @@ fn scrub(
             css_field(&mut t.css);
             if let Some(origin) = &mut t.frame {
                 // Hidden or not, the target stays one in a frame.
-                if in_host(origin) || values.origin_contains_value(origin) {
+                if in_lowercase(origin) || values.origin_contains_value(origin) {
                     *origin = SECRET_MARK.to_owned();
                 }
             }
@@ -1042,10 +1050,8 @@ fn scrub(
             }
         }
     };
-    // Its host is lowercase, however a password was typed.
     let address = |url: &mut Option<String>| {
-        let host = url.as_deref().map(crate::origin);
-        if host.is_some_and(|host| in_host(&host)) {
+        if url.as_deref().is_some_and(in_lowercase) {
             *url = Some(SECRET_MARK.to_owned());
         } else {
             input_field(url, false);
@@ -1068,7 +1074,11 @@ fn scrub(
         target(&mut step.target);
         field(&mut step.key, false);
         if let Some(until) = &mut step.until {
-            input_field(&mut until.text, false);
+            if until.kind == "url" {
+                address(&mut until.text);
+            } else {
+                input_field(&mut until.text, false);
+            }
         }
     }
 }

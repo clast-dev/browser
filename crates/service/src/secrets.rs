@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_protocol::{
-    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Snapshot,
-    Untrusted, WorkflowReport,
+    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Untrusted,
+    WorkflowReport,
 };
 
 use crate::decoded::View;
@@ -145,23 +145,29 @@ impl Redactor {
         }))
     }
 
-    /// Hides the values in `url`, whose host is lowercase, however a value was
-    /// typed.
-    pub(crate) fn address(&self, url: &mut String) {
-        // Not in `data:text/html,... http://`, which has no host.
-        let scheme = url.find(':').filter(|at| url[*at..].starts_with("://"));
-        let Some(host) = scheme.map(|at| at + 3) else {
-            return self.str(url);
-        };
-        let path = url[host..].find(['/', '?', '#']);
-        let mut rest = url.split_off(path.map_or(url.len(), |at| host + at));
-        let mut shown = url.split_off(host);
-        if let Some(lowercase) = self.for_host() {
-            lowercase.str(&mut shown);
-        }
-        self.str(&mut rest);
-        *url += &shown;
-        *url += &rest;
+    /// The values also in lowercase, as a host has them, however they were
+    /// typed. An address can hold a host in any part.
+    pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
+        Self::combined(
+            [Some(self), self.for_host().as_deref()]
+                .into_iter()
+                .flatten(),
+        )
+    }
+
+    /// The values also as they are once the engine hid `passwords` in them: an
+    /// earlier password can be a part of a workflow's secret.
+    pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
+        let held = Self::held(passwords.iter());
+        let left = self.values.iter().filter_map(|value| {
+            let mut text = value.text.clone();
+            held.as_ref()?.str(&mut text);
+            (text != value.text && text != SECRET_MARK).then_some(Value {
+                text,
+                matching: value.matching,
+            })
+        });
+        Self::of(self.values.iter().cloned().chain(left))
     }
 
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
@@ -402,12 +408,11 @@ impl Redactor {
     }
 }
 
-/// Hides in a snapshot's page address what the tab's password fields held,
-/// `passwords`, which the engine hides in its text.
-pub(crate) fn hide_address(passwords: &[String], snapshot: &mut Snapshot) {
-    if let Some(held) = Redactor::held(passwords.iter()) {
-        held.address(&mut snapshot.url);
-        held.address(&mut snapshot.content.origin);
+/// Hides in a page's address what the tab's password fields held,
+/// `passwords`.
+pub(crate) fn hide_address(passwords: &[String], url: &mut String) {
+    if let Some(held) = Redactor::held(passwords.iter()).and_then(|r| r.for_address()) {
+        held.str(url);
     }
 }
 
@@ -982,9 +987,8 @@ mod tests {
     }
 
     #[test]
-    fn a_page_address_hides_a_password_in_its_lowercase_host() {
+    fn a_page_address_hides_a_password_in_lowercase_too() {
         let held = ["Hunter22", "12", "Password1"].map(str::to_owned);
-        let r = Redactor::held(held.iter()).unwrap();
         for (url, shown) in [
             ("http://hunter22.test:12/a", "http://[secret].test:12/a"),
             (
@@ -995,15 +999,35 @@ mod tests {
                 "http://a.test/password?q=%48unter22",
                 "http://a.test/password?q=[secret]",
             ),
-            ("about:blank", "about:blank"),
             (
-                "data:text/html,Hunter22 http://a.test",
-                "data:text/html,[secret] http://a.test",
+                "blob:http://hunter22.test/1-2",
+                "blob:http://[secret].test/1-2",
+            ),
+            (
+                "http://a.test?to=http%3A%2F%2Fhunter22.test",
+                "http://a.test?to=http%3A%2F%2F[secret].test",
+            ),
+            (
+                "data:text/html,Hünter Hunter22",
+                "data:text/html,Hünter [secret]",
             ),
         ] {
             let mut s = url.to_owned();
-            r.address(&mut s);
+            hide_address(&held, &mut s);
             assert_eq!(s, shown);
+        }
+    }
+
+    /// The engine hides a password before the service sees the text.
+    #[test]
+    fn a_secret_that_holds_a_password_is_hidden_whole() {
+        let r = redactor(&["test-key-8734"])
+            .over(&["test".to_owned()])
+            .unwrap();
+        for shown in ["[secret]-key-8734", "test-key-8734"] {
+            let mut s = format!("Echo: {shown}, [secret] and key");
+            r.str(&mut s);
+            assert_eq!(s, "Echo: [secret], [secret] and key");
         }
     }
 

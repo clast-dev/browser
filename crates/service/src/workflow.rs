@@ -3,7 +3,7 @@
 //! result instead of a call and a snapshot per action.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::Failure;
 use crate::saved::{Action, Candidate, History, Planned, Post, target_mut};
+use crate::secrets::{self, Redactor};
 
 /// Most steps in one workflow.
 pub(crate) const MAX_STEPS: usize = 64;
@@ -156,6 +157,7 @@ pub(crate) async fn run<C: Context>(
         client,
         items,
         secrets,
+        Redactor::new(secrets),
         observe_snapshot,
         false,
     )
@@ -167,7 +169,8 @@ pub(crate) async fn run<C: Context>(
 /// `client`, the tab's id for clients: its gate, and its drags for a
 /// takeover to stop. `held` is checked before each step and while a step
 /// waits, so a takeover stops the workflow there. Steps that name a secret
-/// send its value from `secrets`, which [`check`] has matched to them.
+/// send its value from `secrets`, which [`check`] has matched to them. What the
+/// steps read hides those and any earlier ones, `known`.
 ///
 /// A saved step finds its element by its candidates, then its post-condition
 /// must hold; one that needs a variable the replay lacks stops the run
@@ -182,6 +185,7 @@ pub(crate) async fn run_planned<C: Context>(
     client: &str,
     items: Vec<Planned>,
     secrets: &BTreeMap<String, SecretValue>,
+    known: Option<Arc<Redactor>>,
     observe_snapshot: &ObserveSnapshot<'_>,
     observe_selectors: bool,
 ) -> Ran {
@@ -195,6 +199,7 @@ pub(crate) async fn run_planned<C: Context>(
         client,
         deadline: Instant::now() + Duration::from_millis(WORKFLOW_DEADLINE_MS),
         secrets,
+        known,
         observe_snapshot,
         selector: (observe_selectors && capabilities.contains(&Capability::Traffic))
             .then(Mutex::default),
@@ -202,8 +207,6 @@ pub(crate) async fn run_planned<C: Context>(
     let total = items.len() as u32;
     let mut ran = Ran::default();
     let mut extract_budget = MAX_EXTRACT_BYTES;
-    // Redacted before the budget cuts it, which could leave part of a value.
-    let redactor = crate::secrets::Redactor::new(secrets);
     for (i, item) in (1..).zip(items) {
         if let Some(selector) = &runner.selector {
             crate::lock(selector).take();
@@ -308,11 +311,7 @@ pub(crate) async fn run_planned<C: Context>(
                 {
                     ran.selectors.push(used);
                 }
-                if let Some((mut url, mut text)) = read {
-                    if let Some(r) = &redactor {
-                        r.str(&mut url);
-                        r.str(&mut text);
-                    }
+                if let Some((url, mut text)) = read {
                     let truncated = text.len() > extract_budget;
                     if truncated {
                         let end = (0..=extract_budget)
@@ -371,6 +370,7 @@ struct Runner<'a, C> {
     client: &'a str,
     deadline: Instant,
     secrets: &'a BTreeMap<String, SecretValue>,
+    known: Option<Arc<Redactor>>,
     observe_snapshot: &'a ObserveSnapshot<'a>,
     selector: Option<Mutex<Option<SelectorUse>>>,
 }
@@ -402,7 +402,8 @@ impl<C: Context> Runner<'_, C> {
         }
     }
 
-    /// Runs one step: for an extract step, the URL and text it read.
+    /// Runs one step: for an extract step, the URL and text it read, without
+    /// the values to hide: a later cut could leave part of one.
     async fn step(&self, step: Step) -> Result<Option<(String, String)>, Failure> {
         match step {
             Step::Extract { target } => {
@@ -413,8 +414,18 @@ impl<C: Context> Runner<'_, C> {
                     .snapshot_root(self.tab, &r)
                     .await
                     .map_err(|e| crate::fail(e.before_input()))?;
+                // Now, as the tab can close before the workflow ends.
+                let passwords = self.ctx.typed_passwords(self.tab).await;
+                let passwords = passwords.map_err(crate::fail)?;
+                let mut url = snap.url;
+                secrets::hide_address(&passwords, &mut url);
                 let text: Vec<String> = quoted(&snap.text).collect();
-                Ok(Some((snap.url, text.join("\n"))))
+                let mut text = text.join("\n");
+                if let Some(known) = self.known.as_ref().and_then(|r| r.over(&passwords)) {
+                    known.str(&mut url);
+                    known.str(&mut text);
+                }
+                Ok(Some((url, text)))
             }
             step => self.act(step).await.map(|()| None),
         }
@@ -1205,6 +1216,7 @@ mod tests {
             "t1",
             items,
             &BTreeMap::new(),
+            None,
             &|_| {},
             false,
         )
@@ -1243,6 +1255,7 @@ mod tests {
             "t1",
             items,
             &BTreeMap::new(),
+            None,
             &|_| {},
             false,
         )

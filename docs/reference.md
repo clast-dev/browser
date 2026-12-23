@@ -1452,7 +1452,8 @@ command replays a [saved workflow](#saved-workflows).
   text, URL and title), in its snapshot evidence (also when fetched later),
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
-  page itself, so `wait` and `assert` can test for an echoed value.
+  page itself, so `wait` and `assert` can test for an echoed value, unless a
+  password field held it too: a snapshot hides that.
 - The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
   `scripts` and `inspect` replies redact the values until the tab closes, as its
   logs keep them. A workflow with
@@ -2632,9 +2633,10 @@ after the field is gone reads `[secret]` too, in names, text and the hosts and
 URLs of the page and its frames, for the last 256 values the tab's password
 fields held. A value of 1 to 3 characters is then hidden only where it is all of a
 text or parameter. The journal hides the same values, also ones no call typed.
-A workflow's `wait`, `assert` and saved steps compare with what a snapshot
-shows, so a text that holds such a value does not match. Tab info and page
-titles outside a snapshot do not hide them. For test accounts,
+A workflow's `text` conditions, and saved steps that find an element by role and
+name, look in the snapshot, so they do not find such a value; `url` conditions
+use the tab's real address. Tab info and page titles outside a snapshot do not
+hide them. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit

@@ -3,7 +3,8 @@
 //! act on get a ref. Each frame has a tree of its own, which shows under the
 //! line of its frame element.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -185,9 +186,11 @@ type Tree<'a> = (HashMap<&'a str, Node<'a>>, Option<&'a str>);
 /// inside it, calling `assign` with the document and backend DOM node id of
 /// every actionable element to get its ref. With `root`, from the node of
 /// that element down instead. `None` when no node of the tree belongs to the
-/// element, or the tree is empty.
+/// element, or the tree is empty. `hidden` is what
+/// [`redact_copied_password_values`] returned.
 pub fn render(
     documents: &[Document],
+    hidden: &Hidden,
     root: Option<(usize, i64)>,
     mut assign: impl FnMut(usize, i64) -> String,
 ) -> Option<String> {
@@ -204,7 +207,11 @@ pub fn render(
             (document, start)
         }
     };
-    let page = Page { documents, trees };
+    let page = Page {
+        documents,
+        hidden,
+        trees,
+    };
     let mut out = String::new();
     walk(&page, document, start, 0, "", &mut assign, &mut out);
     Some(out)
@@ -280,8 +287,9 @@ fn tree(document: &Document) -> Tree<'_> {
 /// Chromium can include an embedded textbox's value in another node's name,
 /// and a page can show what was typed into one of its frames, or into a field
 /// it removed: `held` is what the tab's password fields held so far. Check
-/// every full AX tree before picking the scope and quoting its text.
-pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]) {
+/// every full AX tree before picking the scope and quoting its text. Returns
+/// the values, for [`render`] to hide in the names it puts together.
+pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]) -> Hidden {
     let mut hidden = Hidden::default();
     for document in documents.iter() {
         for node in &document.nodes {
@@ -296,32 +304,46 @@ pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]
         hidden.add(value, MIN_COPIED);
     }
     if hidden.anywhere.is_empty() && hidden.whole.is_empty() {
-        return;
+        return hidden;
     }
     for node in documents.iter_mut().flat_map(|d| &mut d.nodes) {
         for field in ["/name/value", "/value/value"] {
-            if let Some(value) = node.pointer_mut(field)
-                && let Some(redacted) = value.as_str().and_then(|s| hidden.redact(s))
-            {
+            let Some(value) = node.pointer_mut(field) else {
+                continue;
+            };
+            let redacted = match value {
+                Value::String(s) => hidden.redact(s),
+                // A slider or a number field shows it too.
+                Value::Number(n) => hidden.redact(&n.to_string()),
+                _ => None,
+            };
+            if let Some(redacted) = redacted {
                 *value = Value::String(redacted);
             }
         }
     }
     // A page can copy one into the host of a frame, which is lowercase.
-    let hidden = hidden.lowercase();
+    let lowercase = hidden.lowercase();
     for document in documents {
-        if let Some(redacted) = hidden.redact(&document.origin) {
+        if let Some(redacted) = lowercase.redact(&document.origin) {
             document.origin = redacted;
         }
     }
+    hidden
 }
+
+/// How many bytes one snapshot may search for its passwords, each value
+/// counted: a page chooses both, and could hold a thread for seconds. It takes
+/// a few hundred values on a page of hundreds of kilobytes to get there.
+const MAX_SEARCHED: usize = 64 << 20;
 
 /// Password values to hide in page text.
 #[derive(Default)]
-struct Hidden {
+pub struct Hidden {
     anywhere: HashSet<String>,
     /// Hidden only where one is all of a text.
     whole: HashSet<String>,
+    searched: Cell<usize>,
 }
 
 impl Hidden {
@@ -343,26 +365,34 @@ impl Hidden {
         Self {
             anywhere: lower(&self.anywhere),
             whole: lower(&self.whole),
+            searched: self.searched.clone(),
         }
     }
 
-    /// `None` for a text that holds none of the values.
+    /// `None` for a text that holds none of the values. Past
+    /// [`MAX_SEARCHED`], no text shows.
     fn redact(&self, text: &str) -> Option<String> {
         if self.whole.contains(text.trim()) {
             return Some("[secret]".into());
         }
-        let mut matches: Vec<_> = (self.anywhere.iter())
-            // A searcher costs the value's length to set up.
-            .filter(|value| value.len() <= text.len())
-            .flat_map(|value| {
-                text.match_indices(value.as_str())
-                    .map(|(start, value)| (start, start + value.len()))
-            })
-            .collect();
+        // Where a value starts in the text, and where the longest there ends.
+        let mut matches = BTreeMap::new();
+        // A searcher costs the value's length to set up.
+        for value in self.anywhere.iter().filter(|v| v.len() <= text.len()) {
+            let searched = self.searched.get() + text.len();
+            // Once spent, it stays so: a shorter text does not show either.
+            self.searched.set(searched.min(MAX_SEARCHED));
+            if searched > MAX_SEARCHED {
+                return Some("[secret]".into());
+            }
+            for (start, value) in text.match_indices(value.as_str()) {
+                let end = matches.entry(start).or_insert(0);
+                *end = (*end).max(start + value.len());
+            }
+        }
         if matches.is_empty() {
             return None;
         }
-        matches.sort_unstable();
         let mut out = String::new();
         let mut end = 0;
         for (start, stop) in matches {
@@ -406,6 +436,7 @@ fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
 
 struct Page<'a> {
     documents: &'a [Document],
+    hidden: &'a Hidden,
     trees: Vec<Tree<'a>>,
 }
 
@@ -483,6 +514,10 @@ fn walk(
         for c in &node.children {
             add_text(nodes, c, &mut text);
         }
+        // Its parts are clean, but they can be a value together.
+        if let Some(redacted) = page.hidden.redact(&text) {
+            text = redacted;
+        }
         &text
     } else {
         node.name
@@ -552,7 +587,8 @@ mod tests {
             passwords: passwords.clone(),
             ..Document::default()
         };
-        super::render(&[page], root.map(|b| (0, b)), |_, b| assign(b))
+        let hidden = Hidden::default();
+        super::render(&[page], &hidden, root.map(|b| (0, b)), |_, b| assign(b))
     }
 
     #[test]
@@ -585,14 +621,14 @@ mod tests {
         );
         let assign = |document: usize, node: i64| format!("e{document}{node}");
         assert_eq!(
-            super::render(&documents, None, assign).unwrap(),
+            super::render(&documents, &Hidden::default(), None, assign).unwrap(),
             "- document \"shop\"\n  - button \"Send\" [ref=e02]\n  \
              - Iframe \"Pay\" [frame=https://bank.test]\n    - document \"bank\"\n      \
              - button \"Send\" [ref=e12]\n      - Iframe \"Pay\" [frame unread]\n      \
              - Iframe \"Ad\"\n  - Iframe \"Ad\" [frame=null]\n"
         );
         assert_eq!(
-            super::render(&documents, Some((1, 2)), assign).unwrap(),
+            super::render(&documents, &Hidden::default(), Some((1, 2)), assign).unwrap(),
             "- button \"Send\" [in frame=https://bank.test] [ref=e12]\n"
         );
 
@@ -602,8 +638,8 @@ mod tests {
         documents[0].nodes[1]["name"]["value"] = json!("Send Hunter22");
         // A host is lowercase, however the value was typed.
         documents[1].origin = "https://hunter22.test".into();
-        redact_copied_password_values(&mut documents, &[]);
-        let text = super::render(&documents, None, assign).unwrap();
+        let hidden = redact_copied_password_values(&mut documents, &[]);
+        let text = super::render(&documents, &hidden, None, assign).unwrap();
         assert!(
             text.contains("\"Send [secret]\"")
                 && text.contains("[frame=https://[secret].test]")
@@ -611,7 +647,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            super::render(&documents, Some((1, 2)), assign).unwrap(),
+            super::render(&documents, &Hidden::default(), Some((1, 2)), assign).unwrap(),
             "- button \"Send\" [in frame=https://[secret].test] [ref=e12]: \"[secret]\"\n"
         );
     }
@@ -668,8 +704,8 @@ mod tests {
             passwords: HashSet::from([2]),
             ..Document::default()
         }];
-        redact_copied_password_values(&mut page, &[]);
-        let hidden = super::render(&page, Some((0, 1)), |_, b| format!("e{b}"));
+        let hidden = redact_copied_password_values(&mut page, &[]);
+        let hidden = super::render(&page, &hidden, Some((0, 1)), |_, b| format!("e{b}"));
         assert_eq!(
             hidden.as_deref(),
             Some("- button \"Code [secret]\" [ref=e1]\n")
@@ -696,6 +732,44 @@ mod tests {
             redact_copied_password_values(&mut page, &held);
             assert_eq!(page[0].nodes[0]["name"]["value"], shown);
             assert_eq!(page[0].origin, "https://[secret].test:12");
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_number_or_in_a_name_put_together_is_hidden() {
+        let mut page = [Document {
+            nodes: vec![
+                json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2","3","4"],"backendDOMNodeId":1}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"A "}}),
+                json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"card"}}),
+                json!({"nodeId":"4","role":{"value":"slider"},"name":{"value":"Size"},"value":{"value":4711},"backendDOMNodeId":4}),
+            ],
+            draggable: HashSet::from([1]),
+            ..Document::default()
+        }];
+        let hidden = redact_copied_password_values(&mut page, &["A card".into(), "4711".into()]);
+        let text = super::render(&page, &hidden, None, |_, b| format!("e{b}")).unwrap();
+        assert!(
+            text.starts_with("- group \"[secret]\" [draggable]")
+                && text.contains("- slider \"Size\" [ref=e4]: \"[secret]\""),
+            "{text}"
+        );
+    }
+
+    /// A page chooses both the values and the text.
+    #[test]
+    fn a_page_of_repeated_passwords_is_searched_for_a_bounded_time() {
+        let held: Vec<_> = (4..260).map(|n| "a".repeat(n)).collect();
+        let text = json!({"nodeId":"1","role":{"value":"StaticText"},"name":{"value":"a".repeat(1 << 20)}});
+        let other = json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"b".repeat(1 << 10)}});
+        let mut page = [Document {
+            nodes: vec![text, other],
+            ..Document::default()
+        }];
+        let hidden = redact_copied_password_values(&mut page, &held);
+        assert_eq!(hidden.searched.get(), MAX_SEARCHED);
+        for node in &page[0].nodes {
+            assert_eq!(node["name"]["value"], "[secret]");
         }
     }
 
