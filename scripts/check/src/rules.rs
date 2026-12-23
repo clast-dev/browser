@@ -165,8 +165,8 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
             let os = match *krate {
                 "shell" if source.starts_with("shell/watch_window") => NOT_MAC,
                 "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
-                "cli" | "engine" | "engine-chromium" | "engine-firefox" | "engine-hosted"
-                | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
+                "cli" | "engine" | "engine-chromium" | "engine-fake" | "engine-firefox"
+                | "engine-hosted" | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
                 // Builds everywhere, but the Mac shell is most of its callers.
                 "kit" => MAC,
                 _ => MAC | LICENSES,
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn the_macos_tests_workflow_stands_in_for_macos_and_never_for_window() {
         let plan = plan_for(&["crates/shell/src/macos/show.rs"]);
-        let away: Vec<_> = checks(&plan, host(LINUX.0, LINUX.1))
+        let away: Vec<_> = checks(&plan, &programs(), host(LINUX.0, LINUX.1))
             .into_iter()
             .filter_map(|c| Some((c.id, c.elsewhere?)))
             .collect();

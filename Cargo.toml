@@ -73,15 +73,13 @@ debug = "line-tables-only"
 # Preserve parallel codegen when `incremental = false` (e.g. under `sccache`).
 codegen-units = 256
 
-[profile.dev.build-override]
-debug = false
-
 [profile.dev.package."*"]
 debug = false
 
 # Reduce cold Firefox setup before the 60 s attach deadline (hash and unpack on M4: 63 s to 39 s).
 [profile.dev.package.lzma-rust2]
 opt-level = 3
+codegen-units = 16
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

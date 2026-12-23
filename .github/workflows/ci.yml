@@ -156,9 +156,10 @@ jobs:
         timeout-minutes: 10
         run: cargo test --locked --test firefox a_dialog_never_hangs_the_tab -- --exact
 
-      # `cargo test` builds the binaries the tests spawn; a separate
-      # `cargo build` would compile them again without the fake engine.
+      # Reuse the workspace test build and daemon binary compiled above.
       - name: Build and test
+        env:
+          CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}/target/debug/clast-browserd
         run: cargo test --locked
 
       - name: Libraries the downloaded Firefox lacks
@@ -230,6 +231,8 @@ jobs:
         run: .\target\debug\clast-browser.exe serve --install
 
       - name: Build and test
+        env:
+          CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}\target\debug\clast-browserd.exe
         run: cargo test --workspace --exclude clast-browser-bench --locked --no-fail-fast
 
       - name: Drive a page, and keep another account out

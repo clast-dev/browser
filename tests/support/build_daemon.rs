@@ -2,21 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Cargo places test binaries in deps/ or build/<package>/<hash>/out/.
-pub fn profile_dir(exe: &Path) -> Option<&Path> {
-    let dir = exe.parent()?;
-    if dir.ends_with("deps") {
-        return dir.parent();
-    }
-    let build = dir.ancestors().nth(3)?;
-    if dir.ends_with("out") && build.ends_with("build") {
-        return build.parent();
-    }
-    None
-}
-
-/// Prefer an explicit daemon or the one built alongside workspace tests.
-/// Standalone package tests may need to build the sibling binary first.
+/// Returns a copy of `clast-browserd` that later builds leave alone.
+///
+/// Uses `CLAST_TEST_DAEMON_BIN` when a caller (such as CI after
+/// `cargo test --locked --no-run`) vouches for a freshly built binary;
+/// otherwise builds `clast-browserd` via Cargo so standalone package,
+/// single-test and window runs never exercise a stale daemon.
 ///
 /// On macOS every `cargo build` removes and recreates the binary, also when
 /// nothing changed. The copy is only ever replaced by a rename, so two test
@@ -28,17 +19,10 @@ pub fn build_daemon() -> PathBuf {
             if let Some(path) = std::env::var_os("CLAST_TEST_DAEMON_BIN") {
                 return keep(Path::new(&path)).expect("keep CLAST_TEST_DAEMON_BIN");
             }
-            let exe = std::env::current_exe().unwrap();
-            let daemon = profile_dir(&exe)
-                .map(|dir| dir.join(format!("clast-browserd{}", std::env::consts::EXE_SUFFIX)));
             // A build in another process can remove the binary before it is
             // linked; building again brings it back.
             for _ in 0..10 {
-                let kept = match daemon.as_deref().filter(|path| path.is_file()) {
-                    Some(path) => keep(path),
-                    None => keep(&cargo_build()),
-                };
-                match kept {
+                match keep(&cargo_build()) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     kept => return kept.unwrap(),
                 }
