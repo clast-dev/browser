@@ -791,7 +791,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 println!("{}", describe_login_fill(&filled));
             }
             ["select", t] => c.select_tab(&tab(t)).await?,
-            ["receipt", id] => println!("{}", describe_receipt(&c.receipt(id).await?)),
+            ["receipt", id] => println!("{}", describe_receipt(&c.automation().receipt(id).await?)),
             _ => unreachable!("checked by valid()"),
         }
         Ok(())
@@ -848,6 +848,7 @@ async fn replay(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     };
     let tab = o.tab.map(Tab);
     let ran = owner
+        .automation()
         .run_saved(&session, tab.as_ref(), name, o.vars, o.secrets)
         .await;
     let printed = match &ran {
@@ -900,8 +901,10 @@ async fn receipt(
         .evidence
         .iter()
         .find(|e| e.kind == EvidenceKind::Snapshot)
-        && let Ok(Evidence::Snapshot(snapshot)) =
-            owner.session_evidence(session, &handle.handle).await
+        && let Ok(Evidence::Snapshot(snapshot)) = owner
+            .automation()
+            .session_evidence(session, &handle.handle)
+            .await
     {
         println!(
             "snapshot at {}:\n{}",
@@ -1119,6 +1122,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     if let ["journal", "save", session, options @ ..] = args {
         let o = save_options(options).expect("checked by valid()");
         let saved = owner
+            .automation()
             .journal_save(session, o.from, o.to, o.name, o.force)
             .await?;
         println!("{}", saved.path);
@@ -1136,7 +1140,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     }
     let json = args.last() == Some(&"--json");
     if args[1] == "list" {
-        let days = owner.journal_list().await?;
+        let days = owner.automation().journal_list().await?;
         if json {
             std::println!(
                 "{}",
@@ -1153,7 +1157,7 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     let mut cursor = None;
     let mut first = true;
     loop {
-        let (events, next) = owner.journal_show(args[2], cursor).await?;
+        let (events, next) = owner.automation().journal_show(args[2], cursor).await?;
         if json && first {
             print!("[");
         }

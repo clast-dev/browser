@@ -13,9 +13,10 @@
 //! # Ok(()) }
 //! ```
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(feature = "automation")]
+mod automation;
 #[cfg(feature = "browser")]
 mod browser;
 mod endpoint;
@@ -30,6 +31,8 @@ mod site_brief;
 mod start;
 mod unit;
 mod v4;
+#[cfg(feature = "automation")]
+pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
 pub use browser::Browser;
 pub use clast_browser_protocol::settings;
@@ -397,18 +400,6 @@ pub struct TabInfo {
     pub can_go_forward: bool,
 }
 
-/// What [`Client::journal_save`] wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedWorkflow {
-    /// The file, on the service's machine.
-    pub path: String,
-    pub steps: u32,
-    /// The `value_N` variables a replay needs.
-    pub variables: Vec<String>,
-    /// The `secret_N` references a replay needs.
-    pub secrets: Vec<String>,
-}
-
 /// PNG bytes and the tab-local page revision they show.
 #[derive(Debug, Clone)]
 pub struct Screenshot {
@@ -489,14 +480,6 @@ pub struct MessageFilter<'a> {
     pub max_bytes: Option<u64>,
 }
 
-/// Evidence a workflow captured, from [`Client::evidence`].
-#[derive(Debug, Clone)]
-pub enum Evidence {
-    Snapshot(Snapshot),
-    /// PNG bytes of the viewport.
-    Screenshot(Screenshot),
-}
-
 /// The sequential SDK API. Use [Self::connect_negotiated] and
 /// [Self::multiplex] to also run concurrent calls on the connection.
 pub struct Client {
@@ -557,24 +540,12 @@ impl Client {
     /// Sends `action` with the next request, which must be a change
     /// (navigate, click, type, open_tab, workflow...), so the service keeps
     /// a receipt of what became of it. Should the reply be lost, ask any
-    /// connection of the workspace with [`Client::receipt`]. Use a fresh
-    /// [`new_action_id`] per change, and the same id to repeat one after
-    /// [`ReceiptState::NotFound`] (see [`Receipt`]).
+    /// connection of the workspace with `Automation::receipt` (feature
+    /// `automation`). Use a fresh [`new_action_id`] per change, and the same
+    /// id to repeat one after [`ReceiptState::NotFound`] (see [`Receipt`]).
+    /// [`NetworkFilter::since`] also takes the id.
     pub fn set_action(&mut self, action: impl Into<String>) {
         self.action = Some(action.into());
-    }
-
-    /// What became of the change sent with `action`
-    /// ([`ReceiptState::NotFound`] when the workspace never received it in
-    /// the last [`RECEIPT_TTL_MS`]).
-    pub async fn receipt(&mut self, action: &str) -> Result<Receipt> {
-        let op = Op::Receipt {
-            action: action.to_owned(),
-        };
-        match self.request(op).await? {
-            Reply::Receipt(receipt) => Ok(receipt),
-            other => Err(unexpected(other)),
-        }
     }
 
     /// Connect using the sequential v3 protocol.
@@ -825,67 +796,6 @@ impl Client {
     pub async fn history_clear(&mut self, since: Option<u64>) -> Result<()> {
         match self.request(Op::HistoryClear { since }).await? {
             Reply::Done => Ok(()),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: the UTC days and event counts of retained session journals.
-    pub async fn journal_list(&mut self) -> Result<Vec<JournalDay>> {
-        match self.request(Op::JournalList).await? {
-            Reply::JournalList { days } => Ok(days),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: one page of retained events in a session, oldest first.
-    pub async fn journal_show(
-        &mut self,
-        session: &str,
-        cursor: Option<JournalCursor>,
-    ) -> Result<(Vec<JournalEvent>, Option<JournalCursor>)> {
-        match self
-            .request(Op::JournalShow {
-                session: session.to_owned(),
-                cursor,
-            })
-            .await?
-        {
-            Reply::JournalShow { events, next } => Ok((events, next)),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: saves the retained events of `session` from event id
-    /// `from` to `to` as the replayable workflow `name`.
-    pub async fn journal_save(
-        &mut self,
-        session: &str,
-        from: &str,
-        to: &str,
-        name: &str,
-        force: bool,
-    ) -> Result<SavedWorkflow> {
-        match self
-            .request(Op::JournalSave {
-                session: session.to_owned(),
-                from: from.to_owned(),
-                to: to.to_owned(),
-                name: name.to_owned(),
-                force,
-            })
-            .await?
-        {
-            Reply::JournalSaved {
-                path,
-                steps,
-                variables,
-                secrets,
-            } => Ok(SavedWorkflow {
-                path,
-                steps,
-                variables,
-                secrets,
-            }),
             other => Err(unexpected(other)),
         }
     }
@@ -1914,102 +1824,6 @@ impl Client {
                 note_capture,
             }) => Screenshot::decode(png_base64, revision, element, note_capture),
             MultiplexReply::Reply(other) => Err(unexpected(other)),
-        }
-    }
-
-    /// Runs `steps` on the tab in one request, stopping at the first that
-    /// fails and is not optional. A failed step, also one naming an unknown
-    /// tab, is part of the report; an error means no step ran (malformed
-    /// steps, a tab from an earlier browser) or the connection failed.
-    pub async fn workflow(
-        &mut self,
-        tab: &Tab,
-        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
-    ) -> Result<WorkflowReport> {
-        self.workflow_with_secrets(tab, steps, BTreeMap::new())
-            .await
-    }
-
-    /// [`Client::workflow`] with `secrets` that its type, fill and paste
-    /// steps name with [`Text::Secret`]. The report, its evidence, and the
-    /// workspace's events while it runs show each value as `[secret]`, and
-    /// it captures no screenshot.
-    pub async fn workflow_with_secrets(
-        &mut self,
-        tab: &Tab,
-        steps: impl IntoIterator<Item = impl Into<WorkflowStep>>,
-        secrets: BTreeMap<String, SecretValue>,
-    ) -> Result<WorkflowReport> {
-        match self
-            .request(Op::Workflow {
-                tab: tab.0.clone(),
-                steps: steps.into_iter().map(Into::into).collect(),
-                secrets,
-            })
-            .await?
-        {
-            Reply::Workflow(report) => Ok(*report),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Owner only: runs the workflow saved as `name` in workspace `session`
-    /// on the tab (a new one when `None`, named by the report's `tab`),
-    /// without an agent: its report is a [`Client::workflow`]'s. `vars` gives each `value_N` its
-    /// text, `secrets` each `secret_N` its value (shown as `[secret]`
-    /// everywhere, as a workflow's are). A variable left out stops the run at
-    /// the step that needs it, as a failed step.
-    pub async fn run_saved(
-        &mut self,
-        session: &str,
-        tab: Option<&Tab>,
-        name: &str,
-        vars: BTreeMap<String, String>,
-        secrets: BTreeMap<String, SecretValue>,
-    ) -> Result<WorkflowReport> {
-        match self
-            .request(Op::RunSaved {
-                session: session.to_owned(),
-                tab: tab.map(|t| t.0.clone()),
-                name: name.to_owned(),
-                vars,
-                secrets,
-            })
-            .await?
-        {
-            Reply::Workflow(report) => Ok(*report),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    /// Evidence a workflow of this workspace captured, by its handle.
-    pub async fn evidence(&mut self, handle: &str) -> Result<Evidence> {
-        self.evidence_in(None, handle).await
-    }
-
-    /// Owner only: evidence of a replay ([`Client::run_saved`]) in workspace
-    /// `session`, by its handle.
-    pub async fn session_evidence(&mut self, session: &str, handle: &str) -> Result<Evidence> {
-        self.evidence_in(Some(session), handle).await
-    }
-
-    async fn evidence_in(&mut self, session: Option<&str>, handle: &str) -> Result<Evidence> {
-        match self
-            .request(Op::Evidence {
-                handle: handle.to_owned(),
-                session: session.map(str::to_owned),
-            })
-            .await?
-        {
-            Reply::Snapshot(s) => Ok(Evidence::Snapshot(s)),
-            Reply::Screenshot {
-                png_base64,
-                revision,
-                element,
-                note_capture,
-            } => Screenshot::decode(png_base64, revision, element, note_capture)
-                .map(Evidence::Screenshot),
-            other => Err(unexpected(other)),
         }
     }
 

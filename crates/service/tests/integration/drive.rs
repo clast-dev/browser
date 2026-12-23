@@ -1239,7 +1239,12 @@ async fn a_workflow_waits_for_the_cleanup_a_hand_back_could_not_finish() {
     let steps = [Step::Navigate {
         url: "http://fixture.test/refuse-once/next".into(),
     }];
-    env.agent().await.workflow(&tab, steps).await.unwrap();
+    env.agent()
+        .await
+        .automation()
+        .workflow(&tab, steps)
+        .await
+        .unwrap();
     assert_eq!(
         env.lines("drive_up"),
         [format!("drive_up {} -1,-1 0", tab.0)],

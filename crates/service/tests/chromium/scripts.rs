@@ -247,7 +247,11 @@ async fn scripts_are_listed_searched_and_read() {
         until: Condition::Text("loaded late".into()),
         timeout_ms: Some(30_000),
     };
-    let report = c.workflow(&tab, [click, loaded]).await.unwrap();
+    let report = c
+        .automation()
+        .workflow(&tab, [click, loaded])
+        .await
+        .unwrap();
     assert!(report.failed.is_none(), "{report:?}");
     let before = asked.lock().unwrap().len();
     let late = ask(c, &tab, find("/api/late")).await;

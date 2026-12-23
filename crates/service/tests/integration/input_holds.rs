@@ -130,14 +130,22 @@ async fn a_hold_blocks_other_connections_input_but_not_reads_or_the_holders() {
     // Workflow input steps are refused per step; the fake has no input, so
     // the holder's own step gets as far as `unsupported`.
     let step = json!([{ "step": "click", "ref": "e1" }]);
-    let failed = other.workflow(&env.tab, steps(step.clone())).await;
+    let failed = other
+        .automation()
+        .workflow(&env.tab, steps(step.clone()))
+        .await;
     let failed = failed.unwrap().failed.expect("the step was refused");
     assert_eq!((failed.step, failed.error.code), (1, ErrorCode::InputBusy));
-    let own = holder.workflow(&env.tab, steps(step)).await.unwrap();
+    let own = holder
+        .automation()
+        .workflow(&env.tab, steps(step))
+        .await
+        .unwrap();
     assert_eq!(own.failed.unwrap().error.code, ErrorCode::Unsupported);
     let read = json!([{ "step": "assert", "text": "Fake" }]);
     assert!(
         other
+            .automation()
             .workflow(&env.tab, steps(read))
             .await
             .unwrap()
@@ -269,7 +277,7 @@ async fn a_hold_refuses_other_connections_upload_and_chunks_arrive_whole() {
     let action = clast_browser_sdk::new_action_id();
     other.set_action(action.clone());
     other.upload(&env.tab, "e1", &two).await.unwrap();
-    let receipt = holder.receipt(&action).await.unwrap();
+    let receipt = holder.automation().receipt(&action).await.unwrap();
     assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::Done);
     // An upload refused locally sends nothing, and its id goes with it
     // instead of riding on the next request.
@@ -279,7 +287,7 @@ async fn a_hold_refuses_other_connections_upload_and_chunks_arrive_whole() {
         .map(|i| file(&format!("{i}.txt"), "x"))
         .collect();
     assert!(other.upload(&env.tab, "e1", &many).await.is_err());
-    let receipt = other.receipt(&refused).await.unwrap();
+    let receipt = other.automation().receipt(&refused).await.unwrap();
     assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::NotFound);
     let engine: Vec<_> = env.log().into_iter().filter(|l| l.contains("t1")).collect();
     assert_eq!(
@@ -320,6 +328,7 @@ async fn a_dialog_refuses_changes_but_not_its_answer() {
         code(other.key_down(&tab, "Shift").await),
         code(
             other
+                .automation()
                 .workflow(&tab, steps(json!([{ "step": "press", "key": "a" }])))
                 .await,
         ),
@@ -378,6 +387,7 @@ async fn a_workflow_skips_optional_steps_and_names_the_ones_it_never_ran() {
     let mut ws = env.client().await;
     let tab = &env.tab;
     let report = ws
+        .automation()
         .workflow(
             tab,
             steps(json!([
@@ -428,7 +438,7 @@ async fn a_workflow_skips_optional_steps_and_names_the_ones_it_never_ran() {
         { "step": "paste", "text": "x" },
         { "step": "sleep", "ms": 5001 },
     ]));
-    let err = ws.workflow(tab, long).await.unwrap_err();
+    let err = ws.automation().workflow(tab, long).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err}");
     assert!(!env.log().iter().any(|l| l.ends_with(" x")));
 }
@@ -450,6 +460,7 @@ async fn a_workflow_never_shows_its_secrets() {
     // The fake page shows "Fake button" and its dialog says "pressed Enter":
     // with those as the secrets, the page echoes them.
     let report = ws
+        .automation()
         .workflow_with_secrets(
             &env.tab,
             steps(json!([
@@ -473,7 +484,12 @@ async fn a_workflow_never_shows_its_secrets() {
             .all(|e| e.kind == EvidenceKind::Snapshot),
         "no screenshot: {report:?}"
     );
-    let Evidence::Snapshot(snap) = ws.evidence(&report.evidence[0].handle).await.unwrap() else {
+    let Evidence::Snapshot(snap) = ws
+        .automation()
+        .evidence(&report.evidence[0].handle)
+        .await
+        .unwrap()
+    else {
         panic!("a snapshot")
     };
     assert!(
@@ -490,6 +506,7 @@ async fn a_workflow_never_shows_its_secrets() {
     let action = clast_browser_sdk::new_action_id();
     ws.set_action(action.clone());
     let report = ws
+        .automation()
         .workflow_with_secrets(
             &tab,
             steps(json!([{ "step": "press", "key": "Enter" }])),
@@ -506,7 +523,13 @@ async fn a_workflow_never_shows_its_secrets() {
     );
     // Its receipt keeps the step's error as redacted, and a step that
     // opened a dialog is no refusal before dispatch.
-    let receipt = env.client().await.receipt(&action).await.unwrap();
+    let receipt = env
+        .client()
+        .await
+        .automation()
+        .receipt(&action)
+        .await
+        .unwrap();
     assert_eq!(receipt.state, clast_browser_sdk::ReceiptState::Failed);
     assert!(
         receipt.dialog_open && !receipt.before_dispatch,
@@ -522,6 +545,7 @@ async fn a_workflow_never_shows_its_secrets() {
     // A retry while the dialog is open is refused before any step runs,
     // and the refusal names the dialog without the value.
     let err = ws
+        .automation()
         .workflow_with_secrets(
             &tab,
             steps(json!([{ "step": "press", "key": "a" }])),
@@ -538,6 +562,7 @@ async fn a_workflow_never_shows_its_secrets() {
 
     // A step naming a secret the workflow lacks runs nothing.
     let err = ws
+        .automation()
         .workflow_with_secrets(
             &env.tab,
             steps(json!([{ "step": "fill", "selector": "button", "secret": "other" }])),
@@ -558,6 +583,7 @@ async fn a_workflow_stops_at_a_step_that_opens_a_dialog() {
         .await
         .unwrap();
     let report = ws
+        .automation()
         .workflow(
             &tab,
             steps(json!([
@@ -702,7 +728,11 @@ async fn an_armed_picker_releases_holds_and_refuses_agent_input_until_it_ends() 
         Some(ErrorCode::PickerActive)
     );
     let step = json!([{ "step": "type", "ref": "e1", "text": "x" }]);
-    let report = agent.workflow(&env.pending, steps(step)).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&env.pending, steps(step))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::PickerActive);
     // Reads work, and the person who armed it keeps their own input.
     assert!(agent.snapshot(&env.pending).await.is_ok());
@@ -810,7 +840,11 @@ async fn a_held_modifier_cannot_turn_a_press_into_a_refused_chord() {
 
     // The same through a workflow step, which fails before dispatch.
     agent.key_down(&env.tab, "Meta").await.unwrap();
-    let report = agent.workflow(&env.tab, press("c")).await.unwrap();
+    let report = agent
+        .automation()
+        .workflow(&env.tab, press("c"))
+        .await
+        .unwrap();
     assert_eq!(report.failed.unwrap().error.code, ErrorCode::BadRequest);
     // Chords that stay legal with the modifier still go through.
     agent.press(&env.tab, None, "a").await.unwrap();
@@ -955,7 +989,7 @@ async fn a_slow_workflow_press_is_not_merged_with_a_hold_claimed_meanwhile() {
     let tab = env.tab.clone();
     let running = tokio::spawn(async move {
         let step = json!([{ "step": "press", "selector": "button", "key": "v" }]);
-        agent.workflow(&tab, steps(step)).await
+        agent.automation().workflow(&tab, steps(step)).await
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.tab.clone();
@@ -1117,7 +1151,7 @@ async fn a_pick_mid_drag_stops_it_and_a_workflow_drag_too() {
         { "step": "pointer", "ref": "e1", "gesture": { "kind": "drag", "path": path } },
         { "step": "type", "ref": "e1", "text": "never" },
     ]));
-    let running = tokio::spawn(async move { agent.workflow(&tab, workflow).await });
+    let running = tokio::spawn(async move { agent.automation().workflow(&tab, workflow).await });
     env.saw("pointer_move t2 2,0").await;
 
     person.pick_start(&env.pending).await.unwrap();
@@ -1378,7 +1412,7 @@ async fn a_workflow_refuses_held_gestures_before_any_step_runs() {
             { "step": "pointer", "ref": "e1", "gesture": gesture },
         ]));
         assert_eq!(
-            code(agent.workflow(&env.tab, workflow).await),
+            code(agent.automation().workflow(&env.tab, workflow).await),
             Some(ErrorCode::BadRequest)
         );
     }
@@ -1395,7 +1429,11 @@ async fn a_click_while_the_button_is_down_is_refused_in_calls_and_workflows() {
         json!([{ "step": "click", "ref": "e1" }]),
         json!([{ "step": "pointer", "ref": "e1", "gesture": { "kind": "hover", "x": 1, "y": 1 } }]),
     ] {
-        let report = agent.workflow(&env.tab, steps(step)).await.unwrap();
+        let report = agent
+            .automation()
+            .workflow(&env.tab, steps(step))
+            .await
+            .unwrap();
         let failed = report.failed.expect("the step was refused");
         assert_eq!((failed.step, failed.error.code), (1, ErrorCode::BadRequest));
     }

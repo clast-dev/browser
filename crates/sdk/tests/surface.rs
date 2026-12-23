@@ -62,10 +62,13 @@ const CORE: &[&str] = &[
     "subscribe",
     "pick_start",
     "pick_cancel",
+    // The action id of the next change: receipts (`automation`) and the
+    // network cursor (`inspect`) both name a change by it.
+    "set_action",
 ];
 
 /// Handles of the optional modules, one per Cargo feature.
-const MODULES: &[&str] = &["browser", "inspect", "recording", "signin"];
+const MODULES: &[&str] = &["automation", "browser", "inspect", "recording", "signin"];
 
 /// Still flat on `Client`. Each later slice of #535 moves its methods into a
 /// module and deletes them here; nothing new is added.
@@ -90,16 +93,12 @@ const NOT_YET_MOVED: &[&str] = &[
     "drive_popups",
     "edit_note",
     "end_session",
-    "evidence",
     "focused",
     "follow_up_note",
     "hand_back",
     "history",
     "history_clear",
     "history_delete",
-    "journal_list",
-    "journal_save",
-    "journal_show",
     "list_dev_servers",
     "list_grants",
     "list_joinable",
@@ -112,7 +111,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "pair",
     "peer_pid",
     "pick_clip",
-    "receipt",
     "reopen_note",
     "reply_note",
     "report_context",
@@ -122,12 +120,9 @@ const NOT_YET_MOVED: &[&str] = &[
     "resolve_note",
     "revive_session",
     "revoke_grant",
-    "run_saved",
     "send_notes",
     "send_tab_notes",
-    "session_evidence",
     "session_tabs",
-    "set_action",
     "set_joinable",
     "set_note_markers",
     "set_note_markers_outlined",
@@ -138,8 +133,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "usage",
     "watch",
     "watched_dialog",
-    "workflow",
-    "workflow_with_secrets",
     "working_project",
 ];
 

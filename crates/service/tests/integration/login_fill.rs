@@ -975,6 +975,7 @@ async fn the_password_appears_in_no_reply_event_snapshot_journal_or_listing() {
     env.service.flush_journal().await;
     let mut owner = env.client(&env.owner).await;
     let (events, _) = owner
+        .automation()
         .journal_show(&window.grant.workspace, None)
         .await
         .unwrap();

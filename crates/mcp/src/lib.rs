@@ -1771,7 +1771,10 @@ impl Session {
                     .expect("parse_call checked the steps");
                 let secrets = secrets_arg(args);
                 let total = steps.len();
-                let report = c.workflow_with_secrets(&tab, steps, secrets).await;
+                let report = c
+                    .automation()
+                    .workflow_with_secrets(&tab, steps, secrets)
+                    .await;
                 main.capture(c);
                 vec![text_item(workflow_text(&tab, total, &report?))]
             }
@@ -1811,6 +1814,7 @@ impl Session {
                 };
                 let runner = owner.as_mut().unwrap_or(&mut *c);
                 let ran = runner
+                    .automation()
                     .run_saved(&session, tab.as_ref(), arg("name"), vars, secrets_arg(args))
                     .await;
                 // The replay's own notice and identity, before the evidence
@@ -1824,12 +1828,12 @@ impl Session {
                 vec![text_item(text)]
             }
             "receipt" => {
-                let receipt = c.receipt(arg("action")).await;
+                let receipt = c.automation().receipt(arg("action")).await;
                 main.capture(c);
                 vec![text_item(describe_receipt(&receipt?))]
             }
             "evidence" => {
-                let evidence = c.evidence(arg("handle")).await;
+                let evidence = c.automation().evidence(arg("handle")).await;
                 main.capture(c);
                 match evidence? {
                     Evidence::Snapshot(snap) => vec![text_item(format!(
@@ -2134,7 +2138,10 @@ async fn replay_text(runner: &mut Client, session: &str, report: &WorkflowReport
         .find(|e| e.kind == EvidenceKind::Snapshot);
     if report.failed.is_some()
         && let Some(handle) = snapshot
-        && let Ok(Evidence::Snapshot(snap)) = runner.session_evidence(session, &handle.handle).await
+        && let Ok(Evidence::Snapshot(snap)) = runner
+            .automation()
+            .session_evidence(session, &handle.handle)
+            .await
     {
         out.push_str(&format!(
             "\nsnapshot at {}:\n{}",

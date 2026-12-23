@@ -312,14 +312,21 @@ async fn a_tab_shows_the_joined_agent_that_last_acted_until_its_grant_ends() {
     let unknown = second.reload(&Tab("t999".into())).await;
     assert_eq!(code(unknown), ErrorCode::UnknownTab);
     // Nor does a call that is refused: the next mark is the reload's.
-    let refused = second.workflow(&a, Vec::<Step>::new()).await;
+    let refused = second.automation().workflow(&a, Vec::<Step>::new()).await;
     assert_eq!(code(refused), ErrorCode::BadRequest);
-    let read = second.workflow(&a, [Step::Sleep { ms: 1 }]).await;
+    let read = second
+        .automation()
+        .workflow(&a, [Step::Sleep { ms: 1 }])
+        .await;
     assert!(read.unwrap().failed.is_none());
     // A workflow refused at its first step answers with a report.
     shown.host.take_over(&a).await.unwrap();
     let url = "http://fixture.test/b".into();
-    let report = second.workflow(&a, [Step::Navigate { url }]).await.unwrap();
+    let report = second
+        .automation()
+        .workflow(&a, [Step::Navigate { url }])
+        .await
+        .unwrap();
     let refused = report.failed.unwrap().error.code;
     assert_eq!(refused, ErrorCode::UnderHumanControl);
     shown.host.hand_back(&a).await.unwrap();
@@ -1198,7 +1205,11 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             .await
             .unwrap();
         env.service.flush_journal().await;
-        let (journal, _) = owner.journal_show(session, None).await.unwrap();
+        let (journal, _) = owner
+            .automation()
+            .journal_show(session, None)
+            .await
+            .unwrap();
         let drivers: Vec<_> = journal
             .iter()
             .filter(|event| event.op == "drive")
@@ -1639,7 +1650,7 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
             ErrorCode::Forbidden
         );
         assert_eq!(
-            code(agent.receipt("fixture-action").await),
+            code(agent.automation().receipt("fixture-action").await),
             ErrorCode::Forbidden
         );
         assert_eq!(
@@ -1768,6 +1779,7 @@ async fn takeover_and_stop_sharing_apply_to_a_running_tab_agent() {
     let (journal, _) = env
         .client(&env.owner)
         .await
+        .automation()
         .journal_show(&grant.workspace, None)
         .await
         .unwrap();
