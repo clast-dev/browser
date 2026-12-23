@@ -9,11 +9,13 @@
 	if (location.search === '?poll') {
 		// Tries to open a tab every 100 ms; only user activation lets it.
 		setInterval(() => window.open('popup-target.html?late') && log('late', true), 100);
-		// Removes the buttons without input, so their refs go stale.
-		setTimeout(() => document.querySelectorAll('button').forEach((b) => b.remove()), 3000);
+		// A resize, which is no user input, removes the buttons, so their
+		// refs go stale.
+		addEventListener('resize', () => document.querySelectorAll('button').forEach((b) => b.remove()));
 	} else {
 		log('load', window.open('popup-target.html?load'));
 	}
 </script>
 <button onclick="log('one', window.open('popup-target.html?one')); log('two', window.open('popup-target.html?two'))">Open two</button>
 <button onclick="log('sized', window.open('popup-target.html?sized', '', 'width=320,height=240'))">Open sized</button>
+<button onfocus="log('focus', window.open('popup-target.html?focus'))">Open on focus</button>

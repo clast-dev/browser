@@ -881,11 +881,20 @@ impl FirefoxContext {
         operation: &str,
         argument: Value,
     ) -> Result<T> {
+        self.dom_as(context, operation, argument, false).await
+    }
+
+    /// [`Self::dom`], with user activation as [`Self::evaluate_as`] gives it.
+    async fn dom_as<T: for<'de> Deserialize<'de>>(
+        &self,
+        context: &str,
+        operation: &str,
+        argument: Value,
+        activated: bool,
+    ) -> Result<T> {
         let function = dom_function();
         let call = format!("({function})({operation:?}, {argument})");
-        let json = self
-            .evaluate_as(context, call, operation == "click")
-            .await?;
+        let json = self.evaluate_as(context, call, activated).await?;
         from_page_json(&json).map_err(|e| engine(format!("invalid page script result: {e}")))
     }
 
@@ -897,13 +906,25 @@ impl FirefoxContext {
     }
 
     async fn input(&self, context: &str, r: &str, operation: &str, argument: Value) -> Result<()> {
+        self.input_as(context, r, operation, argument, false).await
+    }
+
+    /// [`Self::input`], with user activation as [`Self::evaluate_as`] gives it.
+    async fn input_as(
+        &self,
+        context: &str,
+        r: &str,
+        operation: &str,
+        argument: Value,
+        activated: bool,
+    ) -> Result<()> {
         let (number, issued) = self.number(context, r)?;
         let mut argument = argument;
         argument
             .as_array_mut()
             .expect("an argument list")
             .insert(0, number.into());
-        match self.dom(context, operation, argument).await? {
+        match self.dom_as(context, operation, argument, activated).await? {
             InputResult::Ok => Ok(()),
             InputResult::Stale => Err(stale(r, issued)),
             InputResult::Hidden => Err(EngineError::NotInteractable(
@@ -1159,9 +1180,15 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         self.unless_dialog(&context, async {
             // The click's user activation comes before its script runs, so
-            // check the element without one first.
-            self.input(&context, r, "reach", json!([])).await?;
-            self.input(&context, r, "click", json!([])).await
+            // an element that is gone or has no box gets none; the click
+            // then reports why. The check moves no focus, so the page's
+            // focus handlers run in the click, with the activation.
+            let (number, _) = self.number(&context, r)?;
+            let measure = format!("({ELEMENT_BOX})({number})");
+            let found = from_page_json::<BoxResult>(&self.evaluate(&context, measure).await?);
+            let activated = matches!(found, Ok(BoxResult::Ok { .. }));
+            self.input_as(&context, r, "click", json!([]), activated)
+                .await
         })
         .await
     }

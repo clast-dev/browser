@@ -819,6 +819,7 @@ async fn a_page_opens_one_tab_per_input_and_none_on_load() {
     assert!(page.content.text.contains("load: refused."), "{page:?}");
     let two = ref_of(&page.content.text, "Open two");
     let sized = ref_of(&page.content.text, "Open sized");
+    let on_focus = ref_of(&page.content.text, "Open on focus");
     let one_round = "one: opened. two: refused. ";
     let sized_round = "sized: opened. ";
 
@@ -828,10 +829,15 @@ async fn a_page_opens_one_tab_per_input_and_none_on_load() {
     wait_for_log(&mut ws, &opener, &format!("{one_round}{one_round}")).await;
     ws.click(&opener, &sized).await.unwrap();
     wait_for_log(&mut ws, &opener, &format!("{one_round}{sized_round}")).await;
-    ws.press(&opener, Some(&sized), "Enter").await.unwrap();
+    // No ref: the key goes to what has the focus, still the button.
+    ws.press(&opener, None, "Enter").await.unwrap();
     wait_for_log(&mut ws, &opener, &format!("{sized_round}{sized_round}")).await;
+    // A person's click focuses the button with the activation, so its focus
+    // handler may open a tab.
+    ws.click(&opener, &on_focus).await.unwrap();
+    wait_for_log(&mut ws, &opener, &format!("{sized_round}focus: opened. ")).await;
 
-    let expected = ["?one", "?one", "?sized", "?sized"];
+    let expected = ["?one", "?one", "?sized", "?sized", "?focus"];
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let tabs = ws.list_tabs().await.unwrap();
@@ -842,7 +848,7 @@ async fn a_page_opens_one_tab_per_input_and_none_on_load() {
             .collect();
         let done = queries.iter().zip(expected).all(|(q, e)| q.ends_with(e));
         if (popups.len() == expected.len() && done) || Instant::now() >= deadline {
-            assert_eq!(tabs.len(), 5, "{tabs:?}");
+            assert_eq!(tabs.len(), 6, "{tabs:?}");
             assert!(done, "{tabs:?}");
             for popup in popups {
                 assert_eq!(popup.opener.as_ref(), Some(&opener), "{popup:?}");
@@ -863,9 +869,10 @@ async fn a_stale_click_lets_the_page_open_no_tab() {
     let tab = ws.open_tab(Some(&url)).await.unwrap();
     let page = ws.snapshot(&tab).await.unwrap();
     let button = ref_of(&page.content.text, "Open two");
-    // The page removes its buttons 3 s after it loads. A new snapshot would
-    // refuse the old ref before the engine sees it, so wait instead.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // A resize removes the buttons. A new snapshot would refuse the old
+    // ref before the engine sees it, so the click is the next call.
+    let viewport = clast_browser_sdk::Viewport::new(640, 480, 1.0);
+    ws.set_viewport(&tab, Some(viewport)).await.unwrap();
     let stale = ws.click(&tab, &button).await.unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::StaleRef), "{stale:?}");
     // The page tries to open a tab every 100 ms.
