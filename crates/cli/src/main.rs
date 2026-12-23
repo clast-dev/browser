@@ -146,9 +146,9 @@ use std::process::ExitCode;
 
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole, Origin,
-    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, Viewport,
-    WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt,
-    parse_workspace_engine, settings, workspace_engine_from_env,
+    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
+    WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine,
+    settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, describe_inspected, describe_messages,
@@ -445,6 +445,7 @@ fn takes_action(args: &[&str]) -> bool {
         Some(
             &("open"
                 | "navigate"
+                | "viewport"
                 | "click"
                 | "type"
                 | "press"
@@ -1516,6 +1517,7 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_sdk::Viewport;
 
     /// #612: `viewport` takes a preset, `WxH[@S]` or `reset`.
     #[test]

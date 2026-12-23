@@ -1598,6 +1598,18 @@ impl Session {
         if name == "claim_shared_tab" {
             return self.claim_shared_tab(arg("code")).await;
         }
+        // Refused before connecting, so its action id stays unset.
+        let viewport = match name {
+            "set_viewport" => {
+                clast_browser_sdk::parse_viewport(arg("viewport")).map_err(|message| {
+                    Error::Service(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message,
+                    })
+                })?
+            }
+            _ => None,
+        };
         let tab = Tab(arg("tab").to_owned());
         let (claimed, endpoint, token) = (
             Arc::clone(&self.claimed),
@@ -1827,13 +1839,6 @@ impl Session {
                 }
             }
             "set_viewport" => {
-                let viewport =
-                    clast_browser_sdk::parse_viewport(arg("viewport")).map_err(|message| {
-                        Error::Service(ErrorBody {
-                            code: ErrorCode::BadRequest,
-                            message,
-                        })
-                    })?;
                 let done = c.set_viewport(&tab, viewport).await;
                 main.capture(c);
                 done?;
@@ -2675,7 +2680,7 @@ fn help(topic: &str) -> Option<String> {
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "viewport" => format!(
-            "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
+            "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
             viewport_presets()
         ),
         "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),

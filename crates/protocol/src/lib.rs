@@ -156,6 +156,15 @@ pub fn parse_viewport(arg: &str) -> Result<Option<Viewport>, String> {
     viewport_choice(None, Some(width), Some(height), scale, None)
 }
 
+/// `viewport` as [`parse_viewport`] reads it: `WIDTHxHEIGHT@RATIO`, or
+/// `reset` for `None`.
+pub fn viewport_text(viewport: Option<Viewport>) -> String {
+    match viewport {
+        Some(v) => format!("{}x{}@{}", v.width, v.height, v.scale),
+        None => "reset".into(),
+    }
+}
+
 /// The preset named `name`, if any.
 pub fn viewport_preset(name: &str) -> Option<Viewport> {
     VIEWPORT_PRESETS
@@ -2891,6 +2900,9 @@ pub struct JournalEvent {
     pub accept: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<JournalStep>>,
+    /// A `set_viewport`'s viewport as [`viewport_text`] writes it (#612).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<String>,
     /// The saved workflow a `run_saved` event ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -2946,6 +2958,9 @@ pub struct JournalStep {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<JournalCondition>,
+    /// A `set_viewport` step's viewport as [`viewport_text`] writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<String>,
 }
 
 /// The condition of a workflow `wait` or `assert` step. A `visible` or
@@ -3672,6 +3687,15 @@ impl TryFrom<RawStep> for WorkflowStep {
     }
 }
 
+/// A field that is there: an explicit `null` is an error, not an omission.
+fn present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(de).map(Some)
+}
+
 /// Every field any step takes, for strict decoding into [`Step`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3691,10 +3715,15 @@ struct RawStep {
     option: Option<String>,
     ms: Option<u64>,
     timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     preset: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     width: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     height: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     scale: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
     reset: Option<bool>,
     /// Taken by [`WorkflowStep`]; a bare [`Step`] refuses it.
     optional: Option<bool>,
@@ -6328,6 +6357,8 @@ mod tests {
             r#"{"step":"set_viewport","width":10,"height":10,"scale":0}"#,
             r#"{"step":"set_viewport","reset":false}"#,
             r#"{"step":"set_viewport"}"#,
+            r#"{"step":"set_viewport","preset":"phone","width":null}"#,
+            r#"{"step":"set_viewport","preset":null,"reset":true}"#,
             r#"{"step":"navigate","url":"u","preset":"phone"}"#,
         ] {
             assert!(step(bad).is_err(), "{bad}");

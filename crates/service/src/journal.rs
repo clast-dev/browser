@@ -524,6 +524,7 @@ impl Pending {
             file_count: None,
             accept: None,
             steps: None,
+            viewport: None,
             name: None,
             agent: None,
             outcome: JournalOutcome::Done,
@@ -545,7 +546,10 @@ impl Pending {
             Op::Drive { .. } => "drive",
             Op::DriveEnd { .. } => "drive_end",
             Op::WatchedDialog { .. } => "watched_dialog",
-            Op::SetViewport { .. } => "set_viewport",
+            Op::SetViewport { viewport, .. } => {
+                event.viewport = Some(clast_browser_protocol::viewport_text(*viewport));
+                "set_viewport"
+            }
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps
@@ -807,6 +811,7 @@ fn step(
         ms: None,
         timeout_ms: None,
         until: None,
+        viewport: None,
     };
     match step {
         Step::Navigate { url } => out.url = journal_url(url, full_urls),
@@ -823,6 +828,9 @@ fn step(
             out.unit = Some(*unit);
         }
         Step::Sleep { ms } => out.ms = Some(*ms),
+        Step::SetViewport { size, .. } => {
+            out.viewport = Some(clast_browser_protocol::viewport_text(*size));
+        }
         Step::Wait { until, timeout_ms } => {
             out.until = Some(journal_condition(until));
             out.timeout_ms = *timeout_ms;
