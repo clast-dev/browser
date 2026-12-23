@@ -44,6 +44,36 @@ async fn raw_script_with(
 }
 
 #[tokio::test]
+async fn page_script_refuses_large_primitive_strings_and_recovers() {
+    let service = Service::start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test())
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    for source in ["'x'.repeat(8 << 20)", "throw 'x'.repeat(8 << 20)"] {
+        let error = agent
+            .automation()
+            .run_page_script(&tab, source, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        let result = agent
+            .automation()
+            .run_page_script(&tab, "6 * 7", None)
+            .await
+            .unwrap();
+        assert_eq!(result.content.text, "42");
+    }
+}
+
+#[tokio::test]
 async fn page_script_raw_clients_need_the_private_agent_and_its_lease() {
     let service = Service::start().await;
     let mut owner = Client::connect(&service.socket, &service.owner_token())
@@ -247,6 +277,18 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         serde_json::from_str::<Value>(&nested.content.text).unwrap(),
         json!({"list": ["Bramble Vale", {"ok": true}]})
     );
+    agent
+        .automation()
+        .run_page_script(
+            &tab,
+            "globalThis.rejectFixture = () => Promise.reject(Error('fictional-callback-detail')); void 0",
+            None,
+        )
+        .await
+        .unwrap();
+    let reply = raw_script_with(&service, &grant.token, &tab, "rejectFixture()", None).await;
+    assert_eq!(reply["ok"]["outcome"], "rejected", "{reply}");
+    assert_eq!(reply["ok"]["text"], "Error: fictional-callback-detail");
     assert_eq!(
         agent
             .automation()
@@ -280,7 +322,15 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
         ),
         ("Promise.resolve(undefined)", "undefined", ""),
         ("null", "returned", "null"),
-        ("let =", "threw", "SyntaxError:"),
+        ("NaN", "returned", "null"),
+        ("-0", "returned", "0"),
+        ("throw null", "threw", "null"),
+        ("throw 42n", "threw", "42"),
+        (
+            "let = /* fictional-syntax-source */",
+            "threw",
+            "SyntaxError:",
+        ),
         ("throw Symbol('sample')", "threw", "Symbol(sample)"),
     ] {
         let reply = raw_script_with(&service, &grant.token, &tab, source, None).await;
@@ -295,11 +345,13 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
             assert_eq!(text, expected);
         }
         assert!(!text.contains("clast-internal"), "{reply}");
+        assert!(!text.contains("fictional-syntax-source"), "{reply}");
     }
     for source in [
         "const x = {}; x.self = x; x",
         "(() => {})",
         "Symbol('sample')",
+        "42n",
     ] {
         let error = agent
             .automation()
@@ -395,9 +447,11 @@ async fn page_script_returns_marked_json_and_keeps_source_and_result_out_of_the_
     let console = serde_json::to_string(&console).unwrap();
     for hidden in [
         "fictional-source-marker",
+        "fictional-syntax-source",
         "Bramble Vale",
         "fictional-thrown-detail",
         "fictional-rejected-detail",
+        "fictional-callback-detail",
         "fictional-token",
     ] {
         assert!(!journal.contains(hidden), "{journal}");

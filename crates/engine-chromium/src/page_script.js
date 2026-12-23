@@ -1,11 +1,8 @@
-async (source, limit, sourceUrl) => {
-    const evaluate = eval;
-    const stringify = JSON.stringify;
-    const toString = String;
-    const isError = Error.isError;
+async function (object, limit, thrown) {
+    "use strict";
     const unavailable = "[exception detail unavailable]";
     // Count UTF-8 bytes using primitive indexing. The page can replace encoders
-    // and prototype methods before the wrapper starts.
+    // and prototype methods before this function starts.
     const bounded = parts => {
         let text = "";
         let bytes = 0;
@@ -32,6 +29,8 @@ async (source, limit, sourceUrl) => {
     };
     const detail = reason => {
         try {
+            const toString = String;
+            const isError = Error.isError;
             if (!isError(reason)) return bounded([toString(reason)]);
             const { name, message } = reason;
             const label = name === undefined ? "Error" : toString(name);
@@ -41,20 +40,16 @@ async (source, limit, sourceUrl) => {
             return unavailable;
         }
     };
-    // Test the same string compilation path without running the supplied source.
+    if (thrown) return "!" + detail(object);
+    let stringify;
     try {
-        evaluate("");
+        stringify = JSON.stringify;
     } catch {
-        return "policy";
+        return "invalid";
     }
     let value;
     try {
-        value = evaluate(source + "\n//# sourceURL=" + sourceUrl);
-    } catch (reason) {
-        return "!" + detail(reason);
-    }
-    try {
-        value = await value;
+        value = await object;
     } catch (reason) {
         return "?" + detail(reason);
     }

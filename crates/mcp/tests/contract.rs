@@ -1156,6 +1156,18 @@ fn ref_of(snapshot: &str, needle: &str) -> String {
 }
 
 #[tokio::test]
+async fn page_script_help_explains_await_and_document_lifetime() {
+    let state = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::start(state.path()).await;
+    let help = mcp
+        .ok("browser_help", json!({ "topic": "run_page_script" }))
+        .await;
+    assert!(help.contains("Use top-level await directly"), "{help}");
+    assert!(help.contains("Navigation clears bindings"), "{help}");
+    assert!(help.contains("awaited rejection"), "{help}");
+}
+
+#[tokio::test]
 async fn lists_the_tools() {
     let browser = browser().await;
     let mut mcp = Mcp::start(browser.state.path()).await;

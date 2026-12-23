@@ -151,7 +151,7 @@ async fn run_page_script_returns_marked_json_through_cli_and_mcp() {
     assert!(stdout(&result).starts_with("returned\n"));
 
     let reply = browser.mcp("run_page_script", json!({
-        "tab": tab, "source": "Promise.resolve([document.querySelector('#who').value, null])"
+        "tab": tab, "source": "await Promise.resolve([document.querySelector('#who').value, null])"
     })).await;
     assert_ne!(reply["isError"], true, "{reply}");
     let text = reply["content"][0]["text"].as_str().unwrap();

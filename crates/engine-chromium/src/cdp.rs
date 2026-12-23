@@ -158,7 +158,20 @@ impl Cdp {
         params: Value,
         on_late: Late,
     ) -> Reply {
-        self.call_inner(session, method, params, Some(on_late), self.timeout)
+        self.call_creating_within(session, method, params, on_late, self.timeout)
+            .await
+    }
+
+    /// Like [`Cdp::call_creating`], with its own deadline.
+    pub async fn call_creating_within(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        on_late: Late,
+        timeout: Duration,
+    ) -> Reply {
+        self.call_inner(session, method, params, Some(on_late), timeout)
             .await
     }
 

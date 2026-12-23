@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use clast_browser_engine::{Context, Engine, EngineError, PageScriptValue, TabId};
+use clast_browser_engine::{Chord, Context, Engine, EngineError, PageScriptValue, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -74,8 +74,10 @@ async fn strict_page(policy: &'static str) {
                     "text/javascript",
                     r#"
                     document.querySelector('#check').onclick = () => {
-                        try { eval("document.title = 'allowed'"); }
-                        catch { document.title = 'blocked'; }
+                        let blocked = [];
+                        try { eval("0"); } catch { blocked.push("eval"); }
+                        try { Function("return 0")(); } catch { blocked.push("Function"); }
+                        document.title = blocked.join(" ");
                     };
                     document.title = 'ready';
                 "#,
@@ -103,17 +105,69 @@ async fn strict_page(policy: &'static str) {
     tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .unwrap();
-    let error = context
-        .run_page_script(&tab, "document.title = 'ran'", TEST_LIMIT)
+    for (source, expected) in [
+        (
+            "document.querySelector('#check').dataset.state = 'tested'; 1",
+            "1",
+        ),
+        (
+            "await Promise.resolve(document.querySelector('#check').dataset.state)",
+            r#""tested""#,
+        ),
+        ("Promise.resolve({ok: true})", r#"{"ok":true}"#),
+        ("null", "null"),
+        (
+            "document.querySelector('#check').click(); document.title",
+            r#""eval Function""#,
+        ),
+        (
+            "({toJSON() { document.querySelector('#check').click(); return document.title; }})",
+            r#""eval Function""#,
+        ),
+        ("document.title = 'ran'", r#""ran""#),
+    ] {
+        let (_, value) = context
+            .run_page_script(&tab, source, TEST_LIMIT)
+            .await
+            .unwrap();
+        let expected = serde_json::from_str::<serde_json::Value>(expected).unwrap();
+        assert!(
+            matches!(&value, PageScriptValue::Returned(value) if *value == expected),
+            "{policy}, {source}: {value:?}"
+        );
+    }
+    for (source, expected) in [
+        ("throw Error('fixture error')", "Error: fixture error"),
+        (
+            "await Promise.reject('fixture rejection')",
+            "fixture rejection",
+        ),
+        (
+            "await Promise.reject(Error('fixture error'))",
+            "Error: fixture error",
+        ),
+        ("eval('0')", "EvalError:"),
+        ("Function('return 0')()", "EvalError:"),
+    ] {
+        let (_, value) = context
+            .run_page_script(&tab, source, TEST_LIMIT)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&value, PageScriptValue::Threw(detail) if detail.starts_with(expected)),
+            "{policy}, {source}: {value:?}"
+        );
+    }
+    let (_, value) = context
+        .run_page_script(&tab, "Promise.reject('fixture rejection')", TEST_LIMIT)
         .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("blocked by the page's script policy"),
-        "{error}"
-    );
-    assert_eq!(context.tab_info(&tab).await.unwrap().title, "ready");
+        .unwrap();
+    assert!(matches!(value, PageScriptValue::Rejected(detail) if detail == "fixture rejection"));
+    let (_, value) = context
+        .run_page_script(&tab, "void 0", TEST_LIMIT)
+        .await
+        .unwrap();
+    assert!(matches!(value, PageScriptValue::Undefined));
     let snap = context.snapshot(&tab).await.unwrap().text;
     let button = snap
         .lines()
@@ -130,7 +184,7 @@ async fn strict_page(policy: &'static str) {
     let waiting = async {
         loop {
             let title = context.tab_info(&tab).await.unwrap().title;
-            if title != "ready" {
+            if title != "ran" {
                 return title;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -139,8 +193,58 @@ async fn strict_page(policy: &'static str) {
     let title = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .unwrap();
-    assert_eq!(title, "blocked", "{policy}");
+    assert_eq!(title, "eval Function", "{policy}");
     server.abort();
+}
+
+#[tokio::test]
+async fn page_script_bindings_survive_calls_until_navigation() {
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(None).await.unwrap();
+    assert_number(&context, &tab, "const fixture = 4; fixture", 4).await;
+    assert_number(&context, &tab, "fixture", 4).await;
+    assert_number(&context, &tab, "const fixture = 7; fixture", 7).await;
+    context.navigate(&tab, "about:blank").await.unwrap();
+    let (_, value) = context
+        .run_page_script(&tab, "typeof fixture", TEST_LIMIT)
+        .await
+        .unwrap();
+    assert!(matches!(value, PageScriptValue::Returned(value) if value == "undefined"));
+}
+
+#[tokio::test]
+async fn page_script_serializes_calls_in_the_same_tab() {
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(None).await.unwrap();
+    let first = context.run_page_script(
+        &tab,
+        "document.title = 'waiting'; await new Promise(resolve => document.onkeydown = resolve); document.title = 'done'",
+        TEST_LIMIT,
+    );
+    let queued = async {
+        while context.tab_info(&tab).await.unwrap().title != "waiting" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let next = context.run_page_script(&tab, "document.title", TEST_LIMIT);
+        tokio::pin!(next);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut next)
+                .await
+                .is_err()
+        );
+        context
+            .press(&tab, None, &"Enter".parse::<Chord>().unwrap())
+            .await
+            .unwrap();
+        let (_, value) = next.await.unwrap();
+        assert!(matches!(value, PageScriptValue::Returned(value) if value == "done"));
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first, queued)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -150,8 +254,10 @@ async fn page_script_recovers_after_sync_async_and_idle_timeouts() {
     let other = context.open_tab(None).await.unwrap();
     for source in [
         "for (;;) {}",
-        "(async () => { await new Promise(resolve => setTimeout(resolve, 10)); for (;;) {} })()",
+        "await new Promise(resolve => setTimeout(resolve, 10)); document.title = 'resumed'; for (;;) {}",
+        "await new Promise(() => {})",
         "new Promise(() => {})",
+        "({toJSON() { for (;;) {} }})",
     ] {
         let run = context.run_page_script(&tab, source, Duration::from_millis(150));
         let error = tokio::time::timeout(Duration::from_secs(3), run)
@@ -163,6 +269,9 @@ async fn page_script_recovers_after_sync_async_and_idle_timeouts() {
             "{source}: {error}"
         );
         assert_number(&context, &tab, "1", 1).await;
+        if source.contains("document.title") {
+            assert_eq!(context.tab_info(&tab).await.unwrap().title, "resumed");
+        }
         context.navigate(&tab, "about:blank").await.unwrap();
         assert_number(&context, &tab, "2", 2).await;
         assert_number(&context, &other, "3", 3).await;
@@ -175,6 +284,7 @@ async fn page_script_bounds_replies_and_interrupts_on_navigation() {
     let tab = context.open_tab(None).await.unwrap();
     for source in [
         "'a'.repeat(1 << 20)",
+        "'\\n'.repeat(8192)",
         "Promise.resolve({deep: ['a'.repeat(1 << 20)]})",
     ] {
         let error = context
@@ -187,13 +297,13 @@ async fn page_script_bounds_replies_and_interrupts_on_navigation() {
     context
         .run_page_script(
             &tab,
-            "JSON.stringify = () => 'a'.repeat(1 << 20); 1",
+            "JSON.stringify = () => 'a'.repeat(1 << 20); void 0",
             TEST_LIMIT,
         )
         .await
         .unwrap();
     let error = context
-        .run_page_script(&tab, "42", TEST_LIMIT)
+        .run_page_script(&tab, "({answer: 42})", TEST_LIMIT)
         .await
         .unwrap_err()
         .to_string();

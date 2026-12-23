@@ -935,12 +935,13 @@ Start a [private test workspace](#unattended-runs) and open a Chromium tab.
 Call MCP's `run_page_script` with `tab` and `source`, or use the CLI.
 
 ```sh
-clast-browser run-page-script t1 'Promise.resolve({title: document.title})' --timeout-ms 1000
+clast-browser run-page-script t1 'await Promise.resolve({title: document.title})' --timeout-ms 1000
 ```
 
 The browser runs the script in the current document's main frame and awaits
-its completion value. To use `await`, wrap it in an async function, for example
-`(async () => await Promise.resolve(document.title))()`.
+its completion value. Use top-level `await` directly. Bindings such as `const`
+remain available to later calls in the same document. Navigating to a new
+document clears them.
 
 The CLI and MCP print the outcome followed by the untrusted content marker.
 Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
@@ -949,8 +950,8 @@ Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
 | --- | --- | --- | --- |
 | `returned` | JSON, including `null` | 0 | omitted |
 | `undefined` | Empty | 0 | omitted |
-| `threw` | Exception detail, including JavaScript syntax errors | 1 | true |
-| `rejected` | Rejection detail | 1 | true |
+| `threw` | Exception detail, including syntax errors and top-level `await` rejections | 1 | true |
+| `rejected` | Rejection detail from a promise returned as the completion value | 1 | true |
 
 Exception and rejection details contain the error name and message, or the
 string form of the thrown value. Chromium limits the detail to 2 KiB and
@@ -961,25 +962,28 @@ and MCP reports it with `isError: true`.
 Source is limited to 32 KiB. The optional time limit is `timeout_ms` in MCP
 and both SDK clients and `--timeout-ms` in the CLI. It defaults to 5000 ms
 and accepts whole numbers from 100 through 30000 ms. Chromium can take a
-short time to clean up after the deadline. A result over 16,384 UTF-16
-code units of serialized JSON is refused in the renderer. The service
-also limits the final JSON to 64 KiB after redaction. Navigation or lost
+short time to clean up after the deadline. Chromium refuses object and
+promise results above 16,384 UTF-16 code units of serialized JSON in the renderer.
+Chromium sends primitive strings from direct evaluation whole, so the daemon
+rejects returned or thrown strings above the limit on arrival.
+The service also limits the final JSON to 64 KiB after redaction. Navigation or lost
 control ends the call. Changes already made and work independently
 started by the script, such as timers and network requests, can outlive
 the call. The tab can take another call after cleanup.
+On the pinned Chromium build, a non-returning error accessor can stall
+Chromium while it formats debugger metadata. The call times out and the tab
+can remain unresponsive.
 
-Pages whose Content Security Policy or Trusted Types enforcement blocks
-string evaluation refuse the call with `page script blocked by the page's
-script policy (CSP or Trusted Types)`. The page's policy remains in effect.
+The page's Content Security Policy and Trusted Types enforcement stay in
+effect, including for `eval` and `Function` calls made by the script or page callbacks.
 
 Page code can read or change the DOM, page globals, accessible cookies and
 web storage, and anything else available to the page under its origin's
 browser permissions. It can send requests using a test account's sign-in.
-Use test accounts and fixture values. A page can alter serialization,
-transform or send values it can read, and see the supplied source by
-overriding `eval`. The usual credential and known-secret filters apply to
-results and exception details. The journal records the operation without
-its source, result or exception detail.
+Use test accounts and fixture values. A page can alter how objects and promise
+results are serialized and can transform or send values it can read. The usual
+credential and known-secret filters apply to results and exception details.
+The journal records the operation without its source, result or exception detail.
 A script that writes a value to the page or sends it over the network
 creates ordinary page activity. Shells can retain command arguments.
 
