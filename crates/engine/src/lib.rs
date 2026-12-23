@@ -16,6 +16,7 @@ pub mod drive_script;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod geometry;
+pub mod hidden;
 mod keys;
 mod page_json;
 pub mod passwords;

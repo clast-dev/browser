@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
@@ -3379,7 +3380,7 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
-        let mut values = snapshot::Hidden::default();
+        let mut values = Hidden::default();
         if !show_revealed_passwords {
             // Read after the documents: a value the page copied was reported
             // before it.

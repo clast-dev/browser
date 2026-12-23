@@ -943,10 +943,9 @@ fn scrub(
     // it, has a variable that is found there.
     let as_typed = |p: &String| values.typed(&p.to_ascii_lowercase()) && secrets::norm(p) == *p;
     let untyped = passwords.iter().filter(|p| !as_typed(p));
-    let hidden = secrets::Redactor::combined(
-        (secrets.into_iter()).chain(secrets::Redactor::held(untyped).as_deref()),
-    )
-    .and_then(|all| all.for_host());
+    let untyped = secrets::Redactor::held(untyped).and_then(|r| r.for_host());
+    let secrets_there = secrets.and_then(|s| s.for_address());
+    let hidden = secrets::Redactor::combined(secrets_there.iter().chain(&untyped).map(|r| &**r));
     // A host is lowercase, however a value was typed.
     let in_lowercase = |url: &str| {
         let mut shown = url.to_owned();
@@ -1775,14 +1774,21 @@ mod tests {
 
     #[test]
     fn an_address_hides_a_password_whose_start_was_typed() {
-        let journal = Journal::new(Path::new("/unused"), &[]);
+        let mut journal = Journal::new(Path::new("/unused"), &[]);
+        Arc::get_mut(&mut journal.settings).unwrap().full_urls = true;
         for (typed, password, shown) in [
             // The user name is the start of the password.
             (["hunter", "Hunter22"], "Hunter22", SECRET_MARK),
             (["hunter", "other"], "Hunter22", SECRET_MARK),
             (["hunter", " hunter22 "], " hunter22 ", SECRET_MARK),
+            // A short one is all of a parameter.
+            (["hunter", "other"], "A1", SECRET_MARK),
             // Typed as the host has it, it is a replay's variable.
-            (["hunter", "hunter22"], "hunter22", "https://{value_2}.test"),
+            (
+                ["hunter", "hunter22"],
+                "hunter22",
+                "https://{value_2}.test/",
+            ),
         ] {
             let session = Session::default();
             for value in typed {
@@ -1790,7 +1796,10 @@ mod tests {
             }
             let op = Op::Navigate {
                 tab: "t1".into(),
-                url: "https://hunter22.test/".into(),
+                url: match password {
+                    "A1" => "https://a.test/?pin=A1&n=2".into(),
+                    _ => "https://hunter22.test/".into(),
+                },
             };
             let mut pending =
                 Pending::new(&journal, &session, "w1", Some("t1"), &op, None, None).unwrap();
@@ -1809,7 +1818,11 @@ mod tests {
             tab: "t1".into(),
             r#ref: "e1".into(),
         };
-        for (label, kept) in [("12 items", "12 items"), ("12", SECRET_MARK)] {
+        for (label, kept) in [
+            ("12 items", "12 items"),
+            ("12\" display", "12\" display"),
+            ("12", SECRET_MARK),
+        ] {
             let mut pending =
                 Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
             pending.describe(Described {

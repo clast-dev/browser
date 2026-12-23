@@ -3,8 +3,9 @@
 //! act on get a ref. Each frame has a tree of its own, which shows under the
 //! line of its frame element.
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+
+use clast_browser_engine::hidden::{Hidden, MIN_COPIED};
 
 use serde_json::{Value, json};
 
@@ -47,11 +48,6 @@ const FRAMES: &[&str] = &["Iframe", "IframePresentational"];
 /// Where the name a draggable element gets from its text is cut, as in
 /// WebKit's `page_dom.js`.
 const MAX_TEXT_NAME: usize = 256;
-
-/// The shortest earlier password that is hidden inside a longer text. Shorter,
-/// it would take letters off ordinary text for as long as the tab is open: the
-/// rule of the service's replies about traffic.
-const MIN_COPIED: usize = 4;
 
 struct Node<'a> {
     role: &'a str,
@@ -303,7 +299,7 @@ pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]
     for value in held {
         hidden.add(value, MIN_COPIED);
     }
-    if hidden.anywhere.is_empty() && hidden.whole.is_empty() {
+    if hidden.is_empty() {
         return hidden;
     }
     for node in documents.iter_mut().flat_map(|d| &mut d.nodes) {
@@ -330,86 +326,6 @@ pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]
         }
     }
     hidden
-}
-
-/// How many bytes one snapshot may search for its passwords, each value
-/// counted: a page chooses both, and could hold a thread for seconds. It takes
-/// a few hundred values on a page of hundreds of kilobytes to get there.
-const MAX_SEARCHED: usize = 64 << 20;
-
-/// Password values to hide in page text.
-#[derive(Default)]
-pub struct Hidden {
-    anywhere: HashSet<String>,
-    /// Hidden only where one is all of a text.
-    whole: HashSet<String>,
-    searched: Cell<usize>,
-}
-
-impl Hidden {
-    /// Hides `value` inside a longer text if it has `min` characters.
-    fn add(&mut self, value: &str, min: usize) {
-        // Accessible names collapse whitespace in embedded values.
-        let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-        for form in [value.to_owned(), normalized] {
-            if form.chars().nth(min - 1).is_some() {
-                self.anywhere.insert(form);
-            } else if !form.is_empty() {
-                self.whole.insert(form);
-            }
-        }
-    }
-
-    fn lowercase(&self) -> Self {
-        let lower = |all: &HashSet<String>| all.iter().map(|v| v.to_ascii_lowercase()).collect();
-        Self {
-            anywhere: lower(&self.anywhere),
-            whole: lower(&self.whole),
-            searched: self.searched.clone(),
-        }
-    }
-
-    /// `None` for a text that holds none of the values. Past
-    /// [`MAX_SEARCHED`], no text shows.
-    fn redact(&self, text: &str) -> Option<String> {
-        if self.whole.contains(text.trim()) {
-            return Some("[secret]".into());
-        }
-        // Where a value starts in the text, and where the longest there ends.
-        let mut matches = BTreeMap::new();
-        // A searcher costs the value's length to set up.
-        for value in self.anywhere.iter().filter(|v| v.len() <= text.len()) {
-            let searched = self.searched.get() + text.len();
-            // Once spent, it stays so: a shorter text does not show either.
-            self.searched.set(searched.min(MAX_SEARCHED));
-            if searched > MAX_SEARCHED {
-                return Some("[secret]".into());
-            }
-            for (start, value) in text.match_indices(value.as_str()) {
-                let end = matches.entry(start).or_insert(0);
-                *end = (*end).max(start + value.len());
-            }
-        }
-        if matches.is_empty() {
-            return None;
-        }
-        // A mark that is there stays as it is, also for the password `secret`.
-        for (start, mark) in text.match_indices("[secret]") {
-            let end = matches.entry(start).or_insert(0);
-            *end = (*end).max(start + mark.len());
-        }
-        let mut out = String::new();
-        let mut end = 0;
-        for (start, stop) in matches {
-            if start >= end {
-                out.push_str(&text[end..start]);
-                out.push_str("[secret]");
-            }
-            end = end.max(stop);
-        }
-        out.push_str(&text[end..]);
-        Some(out)
-    }
 }
 
 /// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
@@ -789,23 +705,6 @@ mod tests {
                 && text.contains("- slider \"Size\" [ref=e4]: \"[secret]\""),
             "{text}"
         );
-    }
-
-    /// A page chooses both the values and the text.
-    #[test]
-    fn a_page_of_repeated_passwords_is_searched_for_a_bounded_time() {
-        let held: Vec<_> = (4..260).map(|n| "a".repeat(n)).collect();
-        let text = json!({"nodeId":"1","role":{"value":"StaticText"},"name":{"value":"a".repeat(1 << 20)}});
-        let other = json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"b".repeat(1 << 10)}});
-        let mut page = [Document {
-            nodes: vec![text, other],
-            ..Document::default()
-        }];
-        let hidden = redact_copied_password_values(&mut page, &held);
-        assert_eq!(hidden.searched.get(), MAX_SEARCHED);
-        for node in &page[0].nodes {
-            assert_eq!(node["name"]["value"], "[secret]");
-        }
     }
 
     #[test]

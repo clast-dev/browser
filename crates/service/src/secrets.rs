@@ -12,6 +12,8 @@ use clast_browser_protocol::{
     WorkflowReport,
 };
 
+use clast_browser_engine::hidden::{self, Hidden};
+
 use crate::decoded::View;
 use crate::lock;
 
@@ -65,10 +67,23 @@ struct Value {
 enum Matching {
     Workflow,
     Password,
-    /// A password in what a page shows, where only the whole value counts: the
-    /// label `Password` is also the start of `Password1`.
+    /// A password in an address, where only the whole value counts: a path can
+    /// be the start of one.
+    Parameter,
+    /// A password in what a page shows: like `Parameter`, as the label
+    /// `Password` is also the start of `Password1`, but a short one only where
+    /// it is all of the text.
     Held,
     Credential,
+}
+
+impl Matching {
+    fn in_address(self) -> Self {
+        match self {
+            Self::Held => Self::Parameter,
+            other => other,
+        }
+    }
 }
 
 const HEAD: usize = 4;
@@ -141,37 +156,45 @@ impl Redactor {
     pub(crate) fn for_host(&self) -> Option<Arc<Self>> {
         Self::of(self.values.iter().map(|value| Value {
             text: value.text.to_ascii_lowercase(),
-            matching: value.matching,
+            matching: value.matching.in_address(),
         }))
     }
 
     /// The values also in lowercase, as a host has them, however they were
     /// typed. An address can hold a host in any part.
     pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
-        Self::combined(
-            [Some(self), self.for_host().as_deref()]
-                .into_iter()
-                .flatten(),
-        )
+        let values = self.values.iter().map(|value| Value {
+            text: value.text.clone(),
+            matching: value.matching.in_address(),
+        });
+        let lowercase = self.for_host();
+        let lowercase = lowercase.iter().flat_map(|r| r.values.iter().cloned());
+        Self::of(values.chain(lowercase))
     }
 
-    /// The values also as they are once the engine hid `passwords` in them: an
-    /// earlier password can be a part of a workflow's secret.
+    /// The values also as an engine leaves them once it hid `passwords` in
+    /// them: an earlier password can be a part of a workflow's secret.
     pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
-        // In a frame's origin the engine hides them in lowercase.
-        let held = Self::held(passwords.iter());
-        let lowercase = held.as_ref().and_then(|r| r.for_host());
-        let spelled = self.values.iter().flat_map(|value| {
-            [value.text.clone(), value.text.to_ascii_lowercase()].map(|text| (text, value.matching))
+        // It hides a short one inside a text only while the field is there, and
+        // all of them in lowercase in a frame's origin.
+        let engine = [1, hidden::MIN_COPIED].map(|min| {
+            let mut hidden = Hidden::default();
+            passwords.iter().for_each(|p| hidden.add(p, min));
+            hidden
         });
-        let left = spelled.flat_map(|(spelled, matching)| {
-            [&held, &lowercase].map(|hidden| {
-                let mut text = spelled.clone();
-                hidden.as_ref()?.str(&mut text);
-                (text != spelled && text != SECRET_MARK).then_some(Value { text, matching })
+        let lowercase = engine.each_ref().map(Hidden::lowercase);
+        let left = self.values.iter().flat_map(|value| {
+            let spelled = [value.text.clone(), value.text.to_ascii_lowercase()];
+            let left = spelled.iter().flat_map(|text| {
+                (engine.iter().chain(&lowercase)).filter_map(|hidden| hidden.redact(text))
+            });
+            let left = left.filter(|text| text != SECRET_MARK);
+            left.map(|text| Value {
+                text,
+                matching: value.matching,
             })
+            .collect::<Vec<_>>()
         });
-        let left = left.flatten();
         Self::of(self.values.iter().cloned().chain(left))
     }
 
@@ -183,9 +206,12 @@ impl Redactor {
         let mut filter = vec![0; (1 << 16) / 64];
         let mut whole = HashMap::new();
         for (i, Value { text, matching }) in values.iter().enumerate() {
-            let password = matches!(matching, Matching::Password | Matching::Held);
+            let password = matches!(
+                matching,
+                Matching::Password | Matching::Parameter | Matching::Held
+            );
             if password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
-                // Sorted: `Password`, which hides more, comes first.
+                // Sorted: one that hides more comes first.
                 whole.entry(text.clone()).or_insert(*matching);
                 continue;
             }
@@ -294,7 +320,7 @@ impl Redactor {
                         }
                         let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
                         if !long
-                            || *matching == Matching::Held
+                            || matches!(matching, Matching::Parameter | Matching::Held)
                             || !is_cut(&s[end..], *matching == Matching::Password)
                         {
                             continue;
@@ -316,9 +342,11 @@ impl Redactor {
                 let Some(matching) = value.and_then(|v| self.whole.get(v)) else {
                     continue;
                 };
-                // A space ends a value in a request, but not a page's label.
-                let label = *matching == Matching::Held && s[end..].starts_with(' ');
-                if !label && ends_value(&s[end..]) {
+                let ends = match matching {
+                    Matching::Held => at == 0 && end == s.len(),
+                    _ => ends_value(&s[end..]),
+                };
+                if ends {
                     found.push(at..end);
                 }
             }
@@ -1045,6 +1073,24 @@ mod tests {
         let mut origin = "http://[secret]-key-8734.test".to_owned();
         typed.str(&mut origin);
         assert_eq!(origin, "http://[secret].test");
+        // However the engine hid them: also a short one still in its field,
+        // and never an encoded one.
+        for (secret, password, shown) in [
+            ("12 bluebird", "12", "[secret] bluebird"),
+            ("blue 12 bird", "12", "blue [secret] bird"),
+            ("bluebird 12", "12", "bluebird [secret]"),
+            (
+                "Hunter22-%48unter22-key",
+                "Hunter22",
+                "[secret]-%48unter22-key",
+            ),
+        ] {
+            let r = redactor(&[secret]).over(&[password.to_owned()]).unwrap();
+            for mut s in [secret.to_owned(), shown.to_owned()] {
+                r.str(&mut s);
+                assert_eq!(s, "[secret]");
+            }
+        }
         let r = secret.over(&held).unwrap();
         for shown in ["[secret]-key-8734", "test-key-8734"] {
             let mut s = format!("Echo: {shown}, [secret] and key");
