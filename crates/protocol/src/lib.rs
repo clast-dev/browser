@@ -5689,6 +5689,9 @@ pub enum PageScriptOutcome {
     Undefined,
     Threw,
     Rejected,
+    /// An outcome this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl PageScriptOutcome {
@@ -5698,6 +5701,7 @@ impl PageScriptOutcome {
             Self::Undefined => "undefined",
             Self::Threw => "threw",
             Self::Rejected => "rejected",
+            Self::Unknown => "unknown",
         }
     }
 

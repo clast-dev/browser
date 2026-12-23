@@ -509,3 +509,43 @@ async fn page_script_in_flight_is_interrupted_by_takeover() {
         "5"
     );
 }
+
+#[tokio::test]
+async fn a_takeover_waits_until_a_cancelled_page_script_is_cleaned_up() {
+    let service = Service::start().await;
+    let base = fixtures().await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test())
+        .await
+        .unwrap();
+    let agent = Client::connect_negotiated(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut host = Client::connect(&service.socket, &grant.host_token)
+        .await
+        .unwrap();
+    let tab = host.open_tab(None).await.unwrap();
+    // Only a crash of the page ends this one, about two seconds after the
+    // client gives up.
+    let source = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
+    let run = agent
+        .multiplex()
+        .unwrap()
+        .run_page_script(&tab, source, None);
+    tokio::time::timeout(Duration::from_millis(500), run)
+        .await
+        .unwrap_err();
+    host.browser().take_over(&tab).await.unwrap();
+    let url = format!("{base}/workflow.html");
+    host.navigate(&tab, &url).await.unwrap();
+    // A crash that comes late would empty the page the person just loaded.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), host.snapshot(&tab))
+        .await
+        .expect("the page answers")
+        .unwrap();
+    assert!(snapshot.url.ends_with("/workflow.html"));
+}

@@ -939,9 +939,13 @@ clast-browser run-page-script t1 'await Promise.resolve({title: document.title})
 ```
 
 The browser runs the script in the current document's main frame and awaits
-its completion value. Use top-level `await` directly. Bindings such as `const`
-remain available to later calls in the same document. Navigating to a new
-document clears them.
+its completion value, which is that of the last expression: write it without
+`return`, and put an object literal in parentheses. Use top-level `await`
+directly. Values follow `JSON.stringify`, so a DOM node gives `{}` and `NaN`
+gives `null`. Bindings such as `const` remain available to later calls in the
+same document. Navigating to a new document clears them. While the tab loads
+another document, a script waits for it within its time limit and runs there
+once it is parsed.
 
 The CLI and MCP print the outcome followed by the untrusted content marker.
 Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
@@ -967,12 +971,15 @@ promise results above 16,384 UTF-16 code units of serialized JSON in the rendere
 Chromium sends primitive strings from direct evaluation whole, so the daemon
 rejects returned or thrown strings above the limit on arrival.
 The service also limits the final JSON to 64 KiB after redaction. Navigation or lost
-control ends the call. Changes already made and work independently
-started by the script, such as timers and network requests, can outlive
-the call. The tab can take another call after cleanup.
+control ends the call and stops code that is running. It does not undo
+changes or cancel what the page still waits for: code after an unsettled
+`await`, timers and network requests can run later, also while a person
+controls the tab. Navigate to drop them. The tab can take another call after
+cleanup.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out, the service closes the tab's page,
-and the message says to navigate, which loads a page again.
+returns is one. The call then times out and the service closes the tab's
+page, along with any page that shares its process, such as a popup and its
+opener. The message says to navigate, which loads a page again.
 
 The page's Content Security Policy and Trusted Types enforcement stay in
 effect, including for `eval` and `Function` calls made by the script or page callbacks.
@@ -983,14 +990,15 @@ browser permissions. It can send requests using a test account's sign-in.
 Use test accounts and fixture values. A page can alter how objects and promise
 results are serialized and can transform or send values it can read. The usual
 credential and known-secret filters apply to results and exception details.
-The journal records the operation without its source, result or exception detail.
+The journal records the operation without its source, result or exception detail,
+and as `done` also when the script threw or rejected.
 A script that writes a value to the page or sends it over the network
 creates ordinary page activity. Shells can retain command arguments.
 
 Only the private workspace's agent can run page scripts. Shared tabs and
-personal workspaces are refused, as are tabs under human control. Check for
-`run_page_script` in the workspace capabilities. Engines without it answer
-`unsupported`. Use [Scripts](#scripts) to inspect existing page code.
+personal workspaces are refused, as are tabs under human control. `run_page_script` in
+the workspace capabilities says that the engine can do it, and every
+workspace on that engine lists it. Engines without it answer `unsupported`. Use [Scripts](#scripts) to inspect existing page code.
 
 ## Snapshots and refs
 

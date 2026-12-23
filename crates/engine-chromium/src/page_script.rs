@@ -6,12 +6,15 @@ use std::time::Duration;
 use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
+use tokio::time::Instant;
 
 use crate::{InUse, Shared, cdp, evidence::cut};
 
 const MAX_JSON_UNITS: usize = 16 << 10;
 const MAX_EXCEPTION_BYTES: usize = 2 << 10;
 const NO_DETAIL: &str = "[exception detail unavailable]";
+const TOO_LARGE: &str =
+    "result or thrown value is too large; the limit is 16384 UTF-16 code units of JSON";
 const BAD_RESULT: &str = "result is not JSON-serializable";
 const PROBE_TIME: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(1);
@@ -30,6 +33,20 @@ pub(super) async fn run(
         () = reply.closed() => return,
         turn = tab.page_script.lock() => turn,
     };
+    let deadline = Instant::now() + timeout;
+    if tab.revision.opening() {
+        let parsed = tokio::select! {
+            () = reply.closed() => return,
+            parsed = tokio::time::timeout_at(deadline, next_document(&engine, &tab)) => parsed,
+        };
+        if parsed.is_err() {
+            let _ = reply.send(Err(EngineError::Timeout(
+                "page script; the page is still loading another document".into(),
+            )));
+            return;
+        }
+    }
+    let timeout = deadline.saturating_duration_since(Instant::now());
     let revision = tab.revision.get();
     let mut events = engine.cdp.subscribe();
     let committed = async {
@@ -72,6 +89,18 @@ pub(super) async fn run(
     if let Some(result) = result {
         let _ = reply.send(if crashed { Err(unstoppable()) } else { result });
     }
+}
+
+/// Waits for the document the tab is loading, and until it is parsed.
+/// Chromium holds back every command to the page before that document shows.
+async fn next_document(engine: &Shared, tab: &InUse) {
+    const PARSED: &str = "document.readyState === 'loading' && new Promise((done) => \
+         document.addEventListener('DOMContentLoaded', () => done(), { once: true }))";
+    tab.revision.settled().await;
+    let session = Some(tab.session.as_str());
+    let wait = internal_eval(PARSED.to_owned(), true, false);
+    // A document that goes away meanwhile is for the evaluation to report.
+    let _ = engine.cdp.call(session, "Runtime.evaluate", wait).await;
 }
 
 async fn evaluate(
@@ -162,7 +191,7 @@ async fn serialize_object(
     match output {
         Some("undefined") => Ok(PageScriptValue::Undefined),
         Some("invalid") => Err(script_error(BAD_RESULT)),
-        Some("large") => Err(script_error("result is too large")),
+        Some("large") => Err(script_error(TOO_LARGE)),
         Some(value) if value.starts_with('!') => Ok(PageScriptValue::Threw(value[1..].to_owned())),
         Some(value) if value.starts_with('?') => {
             Ok(PageScriptValue::Rejected(value[1..].to_owned()))
@@ -214,7 +243,7 @@ fn primitive(remote: &Value, thrown: bool) -> Result<PageScriptValue> {
 
 fn check_size(text: &str) -> Result<()> {
     if text.encode_utf16().take(MAX_JSON_UNITS + 1).count() > MAX_JSON_UNITS {
-        return Err(script_error("result is too large"));
+        return Err(script_error(TOO_LARGE));
     }
     Ok(())
 }
@@ -311,6 +340,12 @@ fn call_error(error: cdp::CdpError) -> EngineError {
 async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
+    let here = || {
+        tab.revision.get() == revision
+            // No answer is no sign of a busy page while another one loads.
+            && !tab.revision.opening()
+            && tab.revision.dialog().borrow().is_none()
+    };
     // A pending promise alone leaves the renderer able to answer this probe.
     let busy = async |within| {
         let probe = json!({
@@ -318,14 +353,12 @@ async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool
             "silent": true,
             "allowUnsafeEvalBlockedByCSP": false,
         });
-        tab.revision.get() == revision
-            && tab.revision.dialog().borrow().is_none()
+        here()
             && cdp
                 .call_within(session, "Runtime.evaluate", probe, within)
                 .await
                 .is_err_and(|error| error.timed_out)
-            && tab.revision.get() == revision
-            && tab.revision.dialog().borrow().is_none()
+            && here()
     };
     // Terminating an idle isolate can interrupt its next evaluation.
     if !busy(PROBE_TIME).await {
@@ -358,12 +391,11 @@ async fn stop_busy_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool
                     break;
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => break,
+                Err(RecvError::Closed) => std::future::pending().await,
             }
         }
     };
-    let _ = tokio::time::timeout(CRASH_TIME, crashed).await;
-    true
+    tokio::time::timeout(CRASH_TIME, crashed).await.is_ok()
 }
 
 fn timed_out() -> EngineError {
@@ -372,7 +404,8 @@ fn timed_out() -> EngineError {
 
 fn unstoppable() -> EngineError {
     EngineError::Timeout(
-        "page script; the page could not be stopped and was closed, navigate to load it again"
+        "page script; the page could not be stopped, so it and any page sharing its process, \
+         such as a popup, was closed; navigate to load it again"
             .into(),
     )
 }

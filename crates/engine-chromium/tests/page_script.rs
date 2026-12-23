@@ -4,7 +4,7 @@ use clast_browser_engine::{Chord, Context, Engine, EngineError, PageScriptValue,
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 async fn context() -> (Chromium, ChromiumContext) {
@@ -327,4 +327,83 @@ async fn page_script_bounds_replies_and_interrupts_on_navigation() {
     let error = result.unwrap_err();
     assert!(matches!(error, EngineError::Interrupted(_)), "{error}");
     assert_number(&context, &tab, "4", 4).await;
+}
+
+/// Serves `/` at once, `/slow` as a page after a second and any other path as
+/// an empty 204 answer after a second.
+async fn slow_pages() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 2048];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let answer = if request.starts_with("GET / ") {
+                    "200 OK\r\ncontent-type: text/html\r\ncontent-length: 20\r\n\r\n<title>first</title>"
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if request.starts_with("GET /slow ") {
+                        "200 OK\r\ncontent-type: text/html\r\ncontent-length: 19\r\n\r\n<title>slow</title>"
+                    } else {
+                        "204 No Content\r\n\r\n"
+                    }
+                };
+                let answer = answer.replacen("\r\n", "\r\nconnection: close\r\n", 1);
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 {answer}").as_bytes())
+                    .await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn page_script_waits_for_a_document_that_is_loading() {
+    let base = slow_pages().await;
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(Some(&base)).await.unwrap();
+    assert_number(&context, &tab, "location.href = '/slow'; 1", 1).await;
+    while !context.opening(&tab).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    let short = context
+        .run_page_script(&tab, "document.title", Duration::from_millis(200))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(short.contains("still loading another document"), "{short}");
+    let limit = Duration::from_secs(5);
+    let (_, title) = context
+        .run_page_script(&tab, "document.title", limit)
+        .await
+        .unwrap();
+    assert!(matches!(title, PageScriptValue::Returned(title) if title == "slow"));
+}
+
+#[tokio::test]
+async fn page_script_ended_by_a_slow_navigation_leaves_the_page_alone() {
+    let base = slow_pages().await;
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(Some(&base)).await.unwrap();
+    let limit = Duration::from_secs(5);
+    // The answer is empty, so the document that ran the script stays.
+    let source = "globalThis.kept = 6; location.href = '/empty'; new Promise(() => {})";
+    let error = context
+        .run_page_script(&tab, source, limit)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Interrupted(_)), "{error}");
+    let (_, kept) = context.run_page_script(&tab, "kept", limit).await.unwrap();
+    assert!(matches!(kept, PageScriptValue::Returned(kept) if kept == 6));
+    // A loop that also navigates ends with the document it runs in.
+    let source = "location.href = '/slow'; for (;;) {}";
+    let _ = context
+        .run_page_script(&tab, source, Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    let (_, value) = context.run_page_script(&tab, "7", limit).await.unwrap();
+    assert!(matches!(value, PageScriptValue::Returned(value) if value == 7));
 }

@@ -4950,6 +4950,9 @@ impl<E: Engine> Service<E> {
                         "a pick is already running in tab {client}"
                     ))));
                 }
+                ws.wait_page_script_idle(&TabId(tab.clone()))
+                    .await
+                    .map_err(fail)?;
                 let live = Some((ws, TabId(tab.clone())));
                 release_locked(entry, live, &client, holds::Only::Any).await;
                 let armed = entry.events.pickers.arm(conn, &client);
@@ -8615,6 +8618,9 @@ async fn take_tab<C: Context>(
         return Ok(());
     }
     let raw = TabId(tab);
+    // A script whose client cancelled it or went away is still being stopped,
+    // which can end the tab's page.
+    ws.wait_page_script_idle(&raw).await.map_err(fail)?;
     release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
     // Free records of tabs that are gone (closed by the page, or in an
     // earlier browser) go, so they never pile up.
