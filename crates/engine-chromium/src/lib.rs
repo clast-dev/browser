@@ -2735,13 +2735,16 @@ impl Shared {
         }
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
+        // Kept before the call: a reply lost after Chromium applied it must
+        // not leave the old values for the next call or a restore to send.
+        // Every call sends the whole list, so a retry converges on this.
+        *tab.media.lock().unwrap_or_else(|e| e.into_inner()) = next;
         self.call_any(
             tab,
             "Emulation.setEmulatedMedia",
             json!({ "features": features }),
         )
         .await?;
-        *tab.media.lock().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
 

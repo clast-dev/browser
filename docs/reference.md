@@ -923,6 +923,12 @@ a feature keeps its current setting. `default` follows the browser's
 underlying preference for that feature. Check `workspace_capabilities` for
 `emulate_media`. Other engines return `unsupported`.
 
+The override reaches the page and its frames, a cross-site frame included.
+`matchMedia` answers the new value at once; the page's `change` listeners run
+on its next frame, which a tab in the background gets later, so read a page
+that reacts to them with a workflow `wait` step rather than at once. Journal
+events record the call, but `journal save` cannot replay it yet.
+
 ## Snapshots and refs
 
 A snapshot is the page's accessibility tree as indented lines. Elements an
@@ -2824,7 +2830,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | --- | --- |
 | `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
 | `tab_info`, `snapshot`, `inspect`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
-| `close_tab`, `navigate`, `set_viewport`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
+| `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
 | `upload_start`, `upload_chunk`, `upload_discard` | Stage or discard an upload on the caller's connection. |
 | `open_tab`, `select_tab`, `pick_start`, `pick_cancel`, `request_human` | Forbidden. A page can still open a descendant. |
