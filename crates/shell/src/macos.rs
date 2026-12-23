@@ -1356,6 +1356,9 @@ impl Shell {
     /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.recording.stop();
+        // A restart or a lost connection ends every share and its code.
+        self.sharing = None;
+        self.drop_share_notice(None);
         if error.is_some() {
             self.restarting = false;
             if let Some(ui) = &mut self.settings {
@@ -1932,7 +1935,6 @@ impl Shell {
                 return;
             }
             Update::Disconnected(error) => {
-                self.sharing = None;
                 self.close_viewer(window, cx);
                 self.disconnect(Some(error), window, cx);
                 self.sync_joins(None, window, cx);
@@ -2025,6 +2027,12 @@ impl Shell {
         }
         self.drop_save_offer_of_closed_tab();
         self.drop_fill_offers_of_closed_tabs(&before);
+        // Closing a tab revokes its code: the paste notice goes with it.
+        if let Some(tab) = self.share_notice_tab.clone()
+            && !self.frame.tabs().iter().any(|row| row.tab == tab)
+        {
+            self.drop_share_notice(Some(&tab));
+        }
         if !selected {
             self.refresh_address_suggestions(window, cx);
         }

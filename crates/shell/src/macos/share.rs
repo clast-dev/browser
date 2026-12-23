@@ -142,33 +142,44 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A reply from an ended connection names that workspace's tabs.
-        if self.sharing.as_ref().map(|sharing| sharing.conn) != Some(conn) {
+        // A reply from an ended or restarting connection names that
+        // workspace's tabs, and its codes no longer work.
+        if self.share_conn() != Some(conn) {
             return;
         }
         match reply {
             ShareReply::Menu { tab, at, shared } => {
                 return self.show_tab_menu(tab, at, shared, window, cx);
             }
+            // A tab that closed meanwhile took its code along.
+            ShareReply::Copied { tab, .. } if !self.frame.tabs().iter().any(|r| r.tab == tab) => {
+                return;
+            }
             ShareReply::Copied { tab, code } => {
                 copy_token(&NSPasteboard::generalPasteboard(), &share_text(&code));
                 self.notice = Some(self.share_notice().into());
                 self.share_notice_tab = Some(tab);
             }
-            ShareReply::Stopped(tab) => {
-                if self.share_notice_tab.as_ref() == Some(&tab)
-                    && self
-                        .notice
-                        .as_deref()
-                        .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice))
-                {
-                    self.notice = None;
-                    self.share_notice_tab = None;
-                }
-            }
+            ShareReply::Stopped(tab) => self.drop_share_notice(Some(&tab)),
             ShareReply::Failed(message) => self.error = Some(message),
         }
         cx.notify();
+    }
+
+    /// Takes the paste notice down if it names `tab`'s code, or any code
+    /// when `tab` is `None`.
+    pub(super) fn drop_share_notice(&mut self, tab: Option<&Tab>) {
+        let named = tab.is_none_or(|tab| self.share_notice_tab.as_ref() == Some(tab));
+        let showing = self
+            .notice
+            .as_deref()
+            .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice));
+        if named && showing {
+            self.notice = None;
+        }
+        if named {
+            self.share_notice_tab = None;
+        }
     }
 
     /// The warning the first Copy for Agent shows, and a short note after.
