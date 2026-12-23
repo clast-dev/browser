@@ -2073,7 +2073,8 @@ A person pins a note on an element, an agent fixes it and answers with a
 capture, and the person resolves it. The SDK has every step; the MCP server
 gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
 
-1. `Client::create_note(tab, ref, revision, text, screenshot)` pins a draft on
+1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
+   `unstable-notes`) pins a draft on
    an element from the snapshot or picker at the tab's current revision
    (`stale_ref` if the revision differs), optionally with a PNG of the element.
    Drafts stay private to the person until sent.
@@ -2124,7 +2125,7 @@ With `image: "answer"`, omit `round` for the latest answer or pass an earlier
 round number for its PNG. If a capture is unavailable, read the answer text
 in `notes`. SDK callers can read earlier captures with `note_round_image`.
 
-With the `markers` capability, `Client::set_note_markers(tab, note_ids)`
+With the `markers` capability, `Client::notes().set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists
 `drawn` for badges in view, `hidden` for connected anchors without a visible
 badge, `missing` for notes without a resolved live anchor on their page, and
@@ -2134,7 +2135,7 @@ returning `stale_revision` on a second race. Hosted WebKit draws the badges
 in a native view and clears them on navigation. See
 [view hosting](view-hosting.md) for geometry limits and compatibility.
 
-An agent can claim a tab's notes. `Client::note_claims(holder)` turns a
+An agent can claim a tab's notes. `NoteClaims::open(client, holder)` turns a
 connection into that agent's claims (`holder` names it to the person) and
 returns `NoteClaims`: `claim(tab)`, `release(tab)` and `next()`. One
 connection holds a tab at a time; another's claim or release answers `claimed`

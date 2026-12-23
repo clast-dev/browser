@@ -96,10 +96,11 @@ async fn line(lines: &mut Lines<BufReader<ChildStdout>>, within: Duration) -> St
 async fn send(person: &mut Client, tab: &Tab) -> String {
     let revision = person.tab_info(tab).await.unwrap().revision;
     let note = person
+        .notes()
         .create_note(tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     note.note
 }
 
@@ -132,15 +133,27 @@ async fn watch_prints_the_open_notes_then_each_note_sent() {
         let got = line(&mut lines, Duration::from_secs(1)).await;
         assert_eq!(got, format!("note\t{note}\t{}\topen\t2", tab.0));
     }
-    person.edit_note(&before, 2, "make it green").await.unwrap();
+    person
+        .notes()
+        .edit_note(&before, 2, "make it green")
+        .await
+        .unwrap();
     assert_eq!(
         line(&mut lines, Duration::from_secs(1)).await,
         format!("note\t{before}\t{}\topen\t3", tab.0)
     );
 
     // Saving unchanged text and acknowledging the request do not wake the watch.
-    person.edit_note(&before, 3, "make it green").await.unwrap();
-    person.acknowledge_note_at(&before, 3).await.unwrap();
+    person
+        .notes()
+        .edit_note(&before, 3, "make it green")
+        .await
+        .unwrap();
+    person
+        .notes()
+        .acknowledge_note_at(&before, 3)
+        .await
+        .unwrap();
     let next = send(&mut person, &tab).await;
     let got = line(&mut lines, Duration::from_secs(1)).await;
     assert_eq!(got, format!("note\t{next}\t{}\topen\t2", tab.0));
@@ -302,7 +315,11 @@ async fn watch_reconnect_shows_only_the_new_request_revision_in_the_same_workspa
     let _ = proxy.await;
     #[cfg(unix)]
     std::fs::remove_file(&socket).unwrap();
-    person.edit_note(&edited, 2, "make it green").await.unwrap();
+    person
+        .notes()
+        .edit_note(&edited, 2, "make it green")
+        .await
+        .unwrap();
     let proxy = relay(&socket, service);
     assert_eq!(
         line(&mut lines, Duration::from_secs(5)).await,

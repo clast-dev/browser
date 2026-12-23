@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
-    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, NoteClaims, Notice, Op, ProfileHost,
-    Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, Watch, WatchFrame,
+    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, Notice, Op, ProfileHost, Reply,
+    ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, Watch, WatchFrame,
     WorkspaceCapabilities, reply_result, unexpected,
 };
 
@@ -212,13 +212,15 @@ impl MultiplexClient {
     }
 
     /// Open the connection's note claims stream. Claims last until it ends.
-    pub async fn note_claims(&self, holder: &str) -> Result<NoteClaims> {
+    /// Feature `unstable-notes`.
+    #[cfg(feature = "unstable-notes")]
+    pub async fn note_claims(&self, holder: &str) -> Result<super::NoteClaims> {
         let op = Op::NoteClaims {
             holder: holder.to_owned(),
         };
         let (stream, reply) = self.open(op, StreamKind::ReliableEvents).await?;
         expect_done(reply)?;
-        Ok(NoteClaims::multiplexed(stream))
+        Ok(super::NoteClaims::multiplexed(stream))
     }
 
     /// Owner only. Register as the profile host until this stream ends.

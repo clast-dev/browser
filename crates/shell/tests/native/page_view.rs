@@ -1372,7 +1372,7 @@ async fn notes_follow_the_active_tab(
     let id = note.clone();
     agent = runtime
         .spawn(async move {
-            let current = agent.list_notes(false).await.unwrap();
+            let current = agent.notes().list_notes(false).await.unwrap();
             assert_eq!(current.len(), 1);
             assert_eq!(current[0].note, id);
             assert_eq!(current[0].text, "Inspect the counter title");
@@ -1400,17 +1400,20 @@ async fn notes_follow_the_active_tab(
         .spawn(async move {
             assert!(
                 agent
+                    .notes()
                     .acknowledge_note_at(&id, waiting_revision)
                     .await
                     .is_err()
             );
             assert!(
                 agent
+                    .notes()
                     .answer_note_at(&id, waiting_revision, "Old request")
                     .await
                     .is_err()
             );
             let latest = agent
+                .notes()
                 .list_notes(false)
                 .await
                 .unwrap()
@@ -1420,6 +1423,7 @@ async fn notes_follow_the_active_tab(
             assert_eq!(latest.request_revision, Some(revision));
             assert_eq!(latest.text, "Inspect the heading after reload");
             agent
+                .notes()
                 .acknowledge_note_at(&id, latest.request_revision.unwrap())
                 .await
                 .unwrap();
@@ -1464,6 +1468,7 @@ async fn notes_follow_the_active_tab(
         .spawn(async move {
             assert!(
                 agent
+                    .notes()
                     .list_notes(false)
                     .await
                     .unwrap()
@@ -1471,6 +1476,7 @@ async fn notes_follow_the_active_tab(
                     .all(|note| note.note != follow_up)
             );
             agent
+                .notes()
                 .answer_note_at(&id, revision, "Removed the counter heading")
                 .await
                 .unwrap();
@@ -1553,6 +1559,7 @@ async fn notes_follow_the_active_tab(
     agent = runtime
         .spawn(async move {
             let item = agent
+                .notes()
                 .list_notes(false)
                 .await
                 .unwrap()
@@ -1562,6 +1569,7 @@ async fn notes_follow_the_active_tab(
             assert_eq!(item.tab, first.0);
             assert_eq!(item.status, NoteStatus::Answered);
             agent
+                .notes()
                 .answer_note_at(&id, revision, "Restored the counter heading")
                 .await
                 .unwrap();
@@ -1987,7 +1995,7 @@ async fn note_round_history(
     let observed = first.clone();
     agent = runtime
         .spawn(async move {
-            assert_eq!(agent.list_notes(false).await.unwrap(), [observed]);
+            assert_eq!(agent.notes().list_notes(false).await.unwrap(), [observed]);
             agent
         })
         .await
@@ -2018,14 +2026,16 @@ async fn note_round_history(
     let request = pending.clone();
     agent = runtime
         .spawn(async move {
-            let current = agent.list_notes(false).await.unwrap();
+            let current = agent.notes().list_notes(false).await.unwrap();
             assert_eq!(current, std::slice::from_ref(&request));
             let revision = request.request_revision.unwrap();
             agent
+                .notes()
                 .acknowledge_note_at(&request.note, revision)
                 .await
                 .unwrap();
             agent
+                .notes()
                 .answer_note_at(&request.note, revision, "Confirmed the purple heading")
                 .await
                 .unwrap();
@@ -2067,7 +2077,7 @@ async fn note_round_history(
     capture_note_state(cx, &native, "note-history-linked-draft").await;
     agent = runtime
         .spawn(async move {
-            assert_eq!(agent.list_notes(false).await.unwrap(), [answered]);
+            assert_eq!(agent.notes().list_notes(false).await.unwrap(), [answered]);
             agent
         })
         .await
@@ -2883,10 +2893,8 @@ async fn claimed_notes_show_their_holder(
     let claimed = tab.clone();
     let mut claims = runtime
         .spawn(async move {
-            let mut claims = Client::connect(socket, &token)
-                .await
-                .unwrap()
-                .note_claims("native test agent")
+            let agent = Client::connect(socket, &token).await.unwrap();
+            let mut claims = clast_browser_sdk::NoteClaims::open(agent, "native test agent")
                 .await
                 .unwrap();
             claims.claim(&claimed).await.unwrap();

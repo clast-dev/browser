@@ -24,6 +24,8 @@ browser = []
 inspect = []
 recording = []
 signin = []
+# Unstable: changes without notice until notes leave the SDK.
+unstable-notes = []
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

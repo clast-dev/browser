@@ -291,6 +291,7 @@ async fn pin(client: &mut Client, tab: &Tab) -> clast_browser_sdk::Note {
         .split_once("[ref=")
         .unwrap();
     client
+        .notes()
         .create_note(
             tab,
             reference.trim_end_matches(']'),
@@ -318,8 +319,8 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
         let before = client.tab_info(&first).await.unwrap();
         // A resolved note does not protect this tab from idling.
         let note = pin(&mut client, &first).await;
-        client.send_notes().await.unwrap();
-        client.resolve_note(&note.note).await.unwrap();
+        client.notes().send_notes().await.unwrap();
+        client.notes().resolve_note(&note.note).await.unwrap();
         let local = client
             .open_tab(Some(&format!("http://127.0.0.1:{port}/dev")))
             .await
@@ -329,7 +330,7 @@ async fn idle_tab_keeps_still_and_metadata_and_wakes_on_click(
             .await
             .unwrap();
         pin(&mut client, &notes).await;
-        client.send_notes().await.unwrap();
+        client.notes().send_notes().await.unwrap();
         let media = client
             .open_tab(Some(&format!("http://{address}/media")))
             .await

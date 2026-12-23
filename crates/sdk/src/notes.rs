@@ -1,0 +1,232 @@
+//! Notes a person pins on a page for the workspace's agents (feature
+//! `unstable-notes`). Unstable: this module changes without notice until
+//! notes leave the SDK (#535).
+
+use crate::{
+    Client, MarkerOutline, Note, NoteClaims, NoteImage, NoteMarkers, Op, Reply, Result, Screenshot,
+    StreamTransport, Tab, unexpected,
+};
+
+impl Client {
+    /// Creates, sends, answers and shows notes.
+    pub fn notes(&mut self) -> Notes<'_> {
+        Notes(self)
+    }
+}
+
+/// Works with the workspace's notes; from [`Client::notes`]. Each call uses
+/// the handle up: `client.notes().list_notes(..)`.
+///
+/// Unstable (feature `unstable-notes`): this changes without notice until
+/// notes leave the SDK.
+pub struct Notes<'a>(&'a mut Client);
+
+impl NoteClaims {
+    /// Opens one agent's note claims stream on `client`'s connection under
+    /// `holder`, the name the person sees. Needs the `events` capability.
+    pub async fn open(mut client: Client, holder: &str) -> Result<NoteClaims> {
+        if let Some(mux) = client.stream_client()? {
+            return mux.note_claims(holder).await;
+        }
+        let holder = holder.to_owned();
+        client.done(Op::NoteClaims { holder }).await?;
+        Ok(NoteClaims::new(StreamTransport::V3(
+            client.into_sequential(),
+        )))
+    }
+}
+
+impl Notes<'_> {
+    /// Pins a draft note on the element behind `r`, a ref from the tab's
+    /// snapshot or picker at `revision`. With `screenshot`, the service
+    /// keeps a PNG of the element ([`NoteImage::Pinned`]). Agents see the
+    /// note only after [`Notes::send_notes`].
+    pub async fn create_note(
+        self,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+    ) -> Result<Note> {
+        self.note(Op::NoteCreate {
+            tab: tab.0.clone(),
+            r#ref: r.to_owned(),
+            revision,
+            text: text.to_owned(),
+            screenshot,
+        })
+        .await
+    }
+
+    /// Sends every draft note to the workspace's agents; returns them.
+    pub async fn send_notes(self) -> Result<Vec<Note>> {
+        self.notes(Op::NoteSend { tab: None }).await
+    }
+
+    /// Sends only the drafts pinned on `tab`; returns them.
+    pub async fn send_tab_notes(self, tab: &Tab) -> Result<Vec<Note>> {
+        self.notes(Op::NoteSend {
+            tab: Some(tab.0.clone()),
+        })
+        .await
+    }
+
+    /// The workspace's notes, oldest first. Only the host can include
+    /// drafts created by the host, even when `drafts` is true.
+    pub async fn list_notes(self, drafts: bool) -> Result<Vec<Note>> {
+        self.notes(Op::NoteList {
+            drafts,
+            revisions: true,
+        })
+        .await
+    }
+
+    /// Save exactly the draft or waiting request the person read.
+    pub async fn edit_note(self, note: &str, request_revision: u64, text: &str) -> Result<Note> {
+        self.note(Op::NoteEdit {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Preserve unsent edits as a separate draft on the original target.
+    pub async fn follow_up_note(self, note: &str, text: &str) -> Result<Note> {
+        self.note(Op::NoteFollowUp {
+            note: note.into(),
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Pick up this revision before acting. Refresh the list on a conflict.
+    pub async fn acknowledge_note_at(self, note: &str, request_revision: u64) -> Result<Note> {
+        self.note(Op::NoteAckAt {
+            note: note.into(),
+            request_revision,
+        })
+        .await
+    }
+
+    /// Answer only the revision picked up by the agent.
+    pub async fn answer_note_at(
+        self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+    ) -> Result<Note> {
+        self.note(Op::NoteAnswerAt {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Shows this set of notes on the tab. Pass an empty slice to clear it.
+    pub async fn set_note_markers(self, tab: &Tab, note_ids: &[String]) -> Result<NoteMarkers> {
+        self.set_note_markers_outlined(tab, note_ids, None).await
+    }
+
+    /// Like [`Notes::set_note_markers`], and also outlines one element: a
+    /// note's, or the one a pick returned while its note is written.
+    pub async fn set_note_markers_outlined(
+        self,
+        tab: &Tab,
+        note_ids: &[String],
+        outline: Option<MarkerOutline>,
+    ) -> Result<NoteMarkers> {
+        match self
+            .0
+            .request(Op::SetNoteMarkers {
+                tab: tab.0.clone(),
+                note_ids: note_ids.to_vec(),
+                outline,
+            })
+            .await?
+        {
+            Reply::NoteMarkers(markers) => Ok(markers),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Compatibility path for older daemons or a legacy-locked request.
+    pub async fn acknowledge_note(self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteAck { note }).await
+    }
+
+    /// Answers with a capture of the note's element at the tab's current
+    /// revision; [`NoteAnswer::element_missing`](crate::NoteAnswer::element_missing)
+    /// when it is gone.
+    pub async fn answer_note(self, note: &str, text: &str) -> Result<Note> {
+        let (note, text) = (note.to_owned(), text.to_owned());
+        self.note(Op::NoteAnswer { note, text }).await
+    }
+
+    pub async fn resolve_note(self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteResolve { note }).await
+    }
+
+    /// Opens the note again; it keeps its last answer.
+    pub async fn reopen_note(self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteReopen { note }).await
+    }
+
+    /// Publish a reply only if the answered request is still current.
+    pub async fn reply_note(self, note: &str, request_revision: u64, text: &str) -> Result<Note> {
+        self.note(Op::NoteReply {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+        })
+        .await
+    }
+
+    /// Fetch an archived answer by its one-based round number.
+    pub async fn note_round_image(self, note: &str, round: u64) -> Result<Screenshot> {
+        self.capture(Op::NoteRoundImage {
+            note: note.into(),
+            round,
+        })
+        .await
+    }
+
+    pub async fn note_image(self, note: &str, image: NoteImage) -> Result<Screenshot> {
+        self.capture(Op::NoteImage {
+            note: note.into(),
+            image,
+        })
+        .await
+    }
+
+    async fn capture(self, op: Op) -> Result<Screenshot> {
+        match self.0.request(op).await? {
+            Reply::Screenshot {
+                png_base64,
+                revision,
+                element,
+                note_capture,
+            } => Screenshot::decode(png_base64, revision, element, note_capture),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn note(self, op: Op) -> Result<Note> {
+        match self.0.request(op).await? {
+            Reply::Note(note) => Ok(*note),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn notes(self, op: Op) -> Result<Vec<Note>> {
+        match self.0.request(op).await? {
+            Reply::Notes { notes } => Ok(notes),
+            other => Err(unexpected(other)),
+        }
+    }
+}

@@ -1143,19 +1143,20 @@ async fn sending_one_tab_leaves_the_other_tabs_drafts() {
         let tab = ws.open_tab(Some(url)).await.unwrap();
         let revision = ws.tab_info(&tab).await.unwrap().revision;
         let note = ws
+            .notes()
             .create_note(&tab, "e1", revision, "make it blue", false)
             .await
             .unwrap();
         drafts.push((tab, note.note));
     }
-    let sent = ws.send_tab_notes(&drafts[1].0).await.unwrap();
+    let sent = ws.notes().send_tab_notes(&drafts[1].0).await.unwrap();
     assert_eq!(
         sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
         [&drafts[1].1]
     );
-    let open = ws.list_notes(false).await.unwrap();
+    let open = ws.notes().list_notes(false).await.unwrap();
     assert_eq!(open.len(), 1, "the first tab's draft stays with the person");
-    let rest = ws.send_notes().await.unwrap();
+    let rest = ws.notes().send_notes().await.unwrap();
     assert_eq!(
         rest.iter().map(|n| &n.note).collect::<Vec<_>>(),
         [&drafts[0].1]
@@ -1180,26 +1181,29 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
         .unwrap();
     let page = person.snapshot(&tab).await.unwrap();
     let draft = person
+        .notes()
         .create_note(&tab, "e1", page.revision, "original", false)
         .await
         .unwrap();
     let id = &draft.note;
     let edited = person
+        .notes()
         .edit_note(id, draft.request_revision.unwrap(), "private edit")
         .await
         .unwrap();
-    assert!(person.list_notes(false).await.unwrap().is_empty());
-    let published = person.send_notes().await.unwrap().remove(0);
+    assert!(person.notes().list_notes(false).await.unwrap().is_empty());
+    let published = person.notes().send_notes().await.unwrap().remove(0);
     let revision = published.request_revision.unwrap();
     assert_ne!(published.request_revision, edited.request_revision);
     assert!(
         person
+            .notes()
             .edit_note(id, edited.request_revision.unwrap(), "late draft")
             .await
             .is_err()
     );
-    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
-    assert!(person.acknowledge_note(id).await.is_err());
+    assert!(!person.notes().list_notes(false).await.unwrap()[0].legacy_locked);
+    assert!(person.notes().acknowledge_note(id).await.is_err());
     let mut host = tokio::io::BufReader::new(
         clast_browser_os::local::Stream::connect(&running.socket)
             .await
@@ -1215,7 +1219,7 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     host.read_line(&mut replies).await.unwrap();
     host.read_line(&mut replies).await.unwrap();
     assert!(replies.contains("private edit"));
-    assert!(!person.list_notes(false).await.unwrap()[0].legacy_locked);
+    assert!(!person.notes().list_notes(false).await.unwrap()[0].legacy_locked);
     let mut raw = tokio::io::BufReader::new(
         clast_browser_os::local::Stream::connect(&running.socket)
             .await
@@ -1233,12 +1237,18 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     line.clear();
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("private edit"), "{line}");
-    let locked = person.list_notes(false).await.unwrap().remove(0);
+    let locked = person.notes().list_notes(false).await.unwrap().remove(0);
     assert!(locked.legacy_locked);
     assert_eq!(locked.status, NoteStatus::Open);
-    assert!(person.edit_note(id, revision, "too late").await.is_err());
     assert!(
-        person.acknowledge_note(id).await.is_err(),
+        person
+            .notes()
+            .edit_note(id, revision, "too late")
+            .await
+            .is_err()
+    );
+    assert!(
+        person.notes().acknowledge_note(id).await.is_err(),
         "another reader did not receive this revision"
     );
     let ack = json!({"type":"request","id":2,"op":{"op":"note_ack","note":id}});
@@ -1249,8 +1259,8 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     line.clear();
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("acknowledged"), "{line}");
-    person.resolve_note(id).await.unwrap();
-    person.reopen_note(id).await.unwrap();
+    person.notes().resolve_note(id).await.unwrap();
+    person.notes().reopen_note(id).await.unwrap();
     let late = json!({"type":"request","id":3,"op":{"op":"note_ack","note":id}});
     raw.get_mut()
         .write_all(format!("{late}\n").as_bytes())
@@ -1260,14 +1270,14 @@ async fn legacy_delivery_locks_only_published_text_and_never_acknowledges_it() {
     raw.read_line(&mut line).await.unwrap();
     assert!(line.contains("note_state"), "{line}");
     assert_eq!(
-        person.list_notes(false).await.unwrap()[0].status,
+        person.notes().list_notes(false).await.unwrap()[0].status,
         NoteStatus::Open
     );
-    let follow = person.follow_up_note(id, "unsent").await.unwrap();
+    let follow = person.notes().follow_up_note(id, "unsent").await.unwrap();
     assert_eq!(follow.status, NoteStatus::Draft);
     assert!(!follow.legacy_locked);
     assert_eq!(follow.tab, draft.tab);
-    assert_eq!(person.list_notes(false).await.unwrap().len(), 1);
+    assert_eq!(person.notes().list_notes(false).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1280,22 +1290,36 @@ async fn a_save_notifies_once_and_pickup_freezes_the_exact_request() {
         .unwrap();
     let page = client.snapshot(&tab).await.unwrap();
     let draft = client
+        .notes()
         .create_note(&tab, "e1", page.revision, "a", false)
         .await
         .unwrap();
     let id = &draft.note;
-    let sent = client.send_notes().await.unwrap().remove(0);
+    let sent = client.notes().send_notes().await.unwrap().remove(0);
     assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
     let before = sent.request_revision.unwrap();
-    let saved = client.edit_note(id, before, "b").await.unwrap();
+    let saved = client.notes().edit_note(id, before, "b").await.unwrap();
     assert_eq!(saved.revision, page.revision);
     let current = saved.request_revision.unwrap();
     assert_eq!(current, before + 1);
-    assert_eq!(client.edit_note(id, current, "b").await.unwrap(), saved);
-    assert!(client.edit_note(id, before, "c").await.is_err());
-    assert!(client.acknowledge_note_at(id, before).await.is_err());
-    client.acknowledge_note_at(id, current).await.unwrap();
-    assert!(client.edit_note(id, current, "c").await.is_err());
+    assert_eq!(
+        client.notes().edit_note(id, current, "b").await.unwrap(),
+        saved
+    );
+    assert!(client.notes().edit_note(id, before, "c").await.is_err());
+    assert!(
+        client
+            .notes()
+            .acknowledge_note_at(id, before)
+            .await
+            .is_err()
+    );
+    client
+        .notes()
+        .acknowledge_note_at(id, current)
+        .await
+        .unwrap();
+    assert!(client.notes().edit_note(id, current, "c").await.is_err());
     assert_eq!(next_note(&mut events).await, (id.clone(), NoteStatus::Open));
     assert_eq!(
         next_note(&mut events).await,
@@ -1311,17 +1335,18 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
     let revision = ws.tab_info(&tab).await.unwrap().revision;
 
     let note = ws
+        .notes()
         .create_note(&tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
     assert_eq!(note.status, NoteStatus::Draft);
     assert_eq!(note.element.text, "- button \"Fake button\"");
     assert_eq!(note.element.origin, "http://fixture.test");
-    assert_eq!(ws.list_notes(false).await.unwrap(), []);
-    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(ws.notes().list_notes(false).await.unwrap(), []);
+    let err = ws.notes().acknowledge_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
 
-    let sent = ws.send_notes().await.unwrap();
+    let sent = ws.notes().send_notes().await.unwrap();
     assert_eq!(sent.len(), 1);
     // The first note event is the send: creating the draft sent none.
     assert_eq!(
@@ -1329,6 +1354,7 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
         (note.note.clone(), NoteStatus::Open)
     );
     let acked = ws
+        .notes()
         .acknowledge_note_at(&note.note, sent[0].request_revision.unwrap())
         .await
         .unwrap();
@@ -1337,24 +1363,27 @@ async fn drafts_wake_no_agent_until_the_person_sends_them() {
         next_note(&mut events).await,
         (note.note.clone(), NoteStatus::Acknowledged)
     );
-    let resolved = ws.resolve_note(&note.note).await.unwrap();
+    let resolved = ws.notes().resolve_note(&note.note).await.unwrap();
     assert_eq!(resolved.status, NoteStatus::Resolved);
-    let err = ws.resolve_note(&note.note).await.unwrap_err();
+    let err = ws.notes().resolve_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::NoteState), "{err}");
 
     // A ref of another revision, or one the page never had, pins nothing.
     let err = ws
+        .notes()
         .create_note(&tab, "e1", revision + 1, "x", false)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::StaleRef), "{err}");
     let err = ws
+        .notes()
         .create_note(&tab, "e9", revision, "x", false)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownRef), "{err}");
     // The fake engine takes no screenshots, so it cannot keep one.
     let err = ws
+        .notes()
         .create_note(&tab, "e1", revision, "x", true)
         .await
         .unwrap_err();
@@ -1384,24 +1413,29 @@ async fn notes_stay_in_their_workspace_and_expire_with_its_context() {
     let tab = ws.open_tab(Some("http://fixture.test/a")).await.unwrap();
     let revision = ws.tab_info(&tab).await.unwrap().revision;
     let note = ws
+        .notes()
         .create_note(&tab, "e1", revision, "fix", false)
         .await
         .unwrap();
-    ws.send_notes().await.unwrap();
+    ws.notes().send_notes().await.unwrap();
 
-    assert_eq!(other.list_notes(true).await.unwrap(), []);
-    let err = other.acknowledge_note(&note.note).await.unwrap_err();
+    assert_eq!(other.notes().list_notes(true).await.unwrap(), []);
+    let err = other
+        .notes()
+        .acknowledge_note(&note.note)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
     assert_eq!(
-        ws.list_notes(false).await.unwrap().len(),
+        ws.notes().list_notes(false).await.unwrap().len(),
         1,
         "still the owner's"
     );
 
     assert!(service.exit_ignoring_sessions(Duration::ZERO).await);
-    assert_eq!(ws.list_notes(true).await.unwrap(), []);
+    assert_eq!(ws.notes().list_notes(true).await.unwrap(), []);
     assert_eq!(ws.take_notice(), Some(Notice::Restarted));
-    let err = ws.acknowledge_note(&note.note).await.unwrap_err();
+    let err = ws.notes().acknowledge_note(&note.note).await.unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::UnknownNote), "{err}");
 }
 
@@ -1417,7 +1451,9 @@ async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
         .await
         .unwrap();
     let connect = || Client::connect(&running.socket, &grant.token);
-    let claims = async |holder: &str| connect().await.unwrap().note_claims(holder).await;
+    let claims = async |holder: &str| {
+        clast_browser_sdk::NoteClaims::open(connect().await.unwrap(), holder).await
+    };
     let mut person = connect().await.unwrap();
     let (tab, other, kept) = (
         person
@@ -1460,13 +1496,14 @@ async fn one_connection_claims_a_tabs_notes_until_it_lets_go() {
     let mut pin = async |t: &Tab| {
         let revision = person.tab_info(t).await.unwrap().revision;
         person
+            .notes()
             .create_note(t, "e1", revision, "make it blue", false)
             .await
             .unwrap()
     };
     pin(&other).await;
     let note = pin(&tab).await;
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     let heard = tokio::time::timeout(Duration::from_secs(5), first.next())
         .await
         .unwrap()
@@ -1512,7 +1549,9 @@ async fn the_workspace_hears_who_claims_a_tabs_notes() {
     let mut person = connect().await.unwrap();
     let tab = person.open_tab(None).await.unwrap();
     let mut events = connect().await.unwrap().subscribe().await.unwrap();
-    let mut claims = connect().await.unwrap().note_claims("agent").await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(connect().await.unwrap(), "agent")
+        .await
+        .unwrap();
     let mut next_claim = async || loop {
         let event = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
@@ -1568,10 +1607,8 @@ async fn a_browser_exit_closes_each_claimed_tab_for_its_claimant() {
         .unwrap();
     let mut person = Client::connect(&socket, &grant.token).await.unwrap();
     let tab = person.open_tab(None).await.unwrap();
-    let mut claims = Client::connect(&socket, &grant.token)
-        .await
-        .unwrap()
-        .note_claims("agent")
+    let agent = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(agent, "agent")
         .await
         .unwrap();
     claims.claim(&tab).await.unwrap();
@@ -1606,10 +1643,10 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
         .open_tab(Some("http://fixture.test/a"))
         .await
         .unwrap();
-    let mut claims = Client::connect(&running.socket, &grant.token)
+    let agent = Client::connect(&running.socket, &grant.token)
         .await
-        .unwrap()
-        .note_claims("agent")
+        .unwrap();
+    let mut claims = clast_browser_sdk::NoteClaims::open(agent, "agent")
         .await
         .unwrap();
     claims.claim(&tab).await.unwrap();
@@ -1617,10 +1654,11 @@ async fn a_change_before_a_close_reaches_the_claimant_before_the_close() {
     // Neither is read until both happened.
     let revision = person.tab_info(&tab).await.unwrap().revision;
     let note = person
+        .notes()
         .create_note(&tab, "e1", revision, "make it blue", false)
         .await
         .unwrap();
-    person.send_notes().await.unwrap();
+    person.notes().send_notes().await.unwrap();
     person.close_tab(&tab).await.unwrap();
 
     let mut heard = Vec::new();

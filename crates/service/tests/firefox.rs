@@ -291,82 +291,119 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     let page = ws.snapshot(&tab).await.unwrap();
     let button = ref_of(&page.content.text, "Add one");
     let note = ws
+        .notes()
         .create_note(&tab, &button, page.revision, "Check the button", true)
         .await
         .unwrap();
     assert_eq!(note.status, NoteStatus::Draft);
     let original = ws
+        .notes()
         .note_image(&note.note, NoteImage::Pinned)
         .await
         .unwrap()
         .png;
     assert!(original.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let sent = ws.send_tab_notes(&tab).await.unwrap()[0]
+    let sent = ws.notes().send_tab_notes(&tab).await.unwrap()[0]
         .request_revision
         .unwrap();
-    ws.edit_note(&note.note, sent, "Check the revised button")
+    ws.notes()
+        .edit_note(&note.note, sent, "Check the revised button")
         .await
         .unwrap();
-    let stale = ws.acknowledge_note_at(&note.note, sent).await.unwrap_err();
+    let stale = ws
+        .notes()
+        .acknowledge_note_at(&note.note, sent)
+        .await
+        .unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::NoteState));
-    let latest = ws.list_notes(false).await.unwrap().remove(0);
+    let latest = ws.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(latest.text, "Check the revised button");
     let current = latest.request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, current).await.unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, current)
+        .await
+        .unwrap();
     let answered = ws
+        .notes()
         .answer_note_at(&note.note, current, "Checked")
         .await
         .unwrap();
     assert_eq!(answered.status, NoteStatus::Answered);
     assert!(!answered.answer.unwrap().element_missing);
-    let returned = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    let returned = ws
+        .notes()
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap();
     assert!(returned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
     let reply = ws
+        .notes()
         .reply_note(&note.note, current, "Check once more")
         .await
         .unwrap();
     assert_eq!(reply.status, NoteStatus::Open);
-    let next = ws.list_notes(false).await.unwrap().remove(0);
+    let next = ws.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(next, reply);
     assert_eq!(next.history[0].text, "Check the revised button");
     assert_eq!(
-        ws.note_round_image(&note.note, 1).await.unwrap().png,
+        ws.notes()
+            .note_round_image(&note.note, 1)
+            .await
+            .unwrap()
+            .png,
         returned.png
     );
     let revision = next.request_revision.unwrap();
-    ws.acknowledge_note_at(&note.note, revision).await.unwrap();
+    ws.notes()
+        .acknowledge_note_at(&note.note, revision)
+        .await
+        .unwrap();
     let page = ws.snapshot(&tab).await.unwrap();
     ws.click(&tab, &ref_of(&page.content.text, "Add one"))
         .await
         .unwrap();
-    ws.answer_note_at(&note.note, revision, "Checked again")
+    ws.notes()
+        .answer_note_at(&note.note, revision, "Checked again")
         .await
         .unwrap();
-    let second = ws.note_image(&note.note, NoteImage::Answer).await.unwrap();
+    let second = ws
+        .notes()
+        .note_image(&note.note, NoteImage::Answer)
+        .await
+        .unwrap();
     assert_ne!(returned.png, second.png);
-    let reopened = ws.reopen_note(&note.note).await.unwrap();
+    let reopened = ws.notes().reopen_note(&note.note).await.unwrap();
     assert_eq!(reopened.round, Some(3));
     assert_eq!(
         reopened.history[1].answer.as_ref().unwrap().text,
         "Checked again"
     );
     assert_eq!(
-        ws.note_round_image(&note.note, 2).await.unwrap().png,
+        ws.notes()
+            .note_round_image(&note.note, 2)
+            .await
+            .unwrap()
+            .png,
         second.png
     );
     assert_eq!(
-        ws.note_round_image(&note.note, 1).await.unwrap().png,
+        ws.notes()
+            .note_round_image(&note.note, 1)
+            .await
+            .unwrap()
+            .png,
         returned.png
     );
     assert_eq!(
-        ws.note_image(&note.note, NoteImage::Pinned)
+        ws.notes()
+            .note_image(&note.note, NoteImage::Pinned)
             .await
             .unwrap()
             .png,
         original
     );
     assert_eq!(
-        ws.resolve_note(&note.note).await.unwrap().status,
+        ws.notes().resolve_note(&note.note).await.unwrap().status,
         NoteStatus::Resolved
     );
 }
