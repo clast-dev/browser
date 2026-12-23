@@ -233,10 +233,12 @@ fn report_sockets_on_buffer_space_panic() {
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if info
-                .payload_as_str()
-                .is_some_and(|text| text.contains("ERR_NO_BUFFER_SPACE"))
-            {
+            let payload = info.payload();
+            let text = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied());
+            if text.is_some_and(|text| text.contains("ERR_NO_BUFFER_SPACE")) {
                 eprintln!("{}", socket_report());
             }
             previous(info);
