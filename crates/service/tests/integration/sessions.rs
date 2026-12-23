@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use clast_browser_engine::fake::{FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{
-    BrowserMode, Client, ErrorCode, Provenance, SessionInfo, SessionState, WorkspaceGrant,
-    WorkspaceOptions,
+    BrowserMode, Client, ErrorCode, HumanReason, Provenance, SessionInfo, SessionState,
+    WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -571,4 +571,67 @@ async fn a_settled_mcp_auto_session_reports_when_it_ends() {
     let explicit = env.session(&explicit.workspace).await.unwrap();
     assert_eq!(explicit.state, SessionState::Settled);
     assert_eq!(explicit.ends_ms, None);
+}
+
+/// #610: a private test workspace's key never reaches another session, its
+/// agents never reach the person, and it is never hosted.
+#[tokio::test]
+async fn a_private_test_workspace_stays_apart_and_never_asks_for_the_person() {
+    let mut env = start().await;
+    let private = || WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test();
+    let personal = env
+        .owner
+        .create_keyed_workspace("key-a", WorkspaceOptions::default())
+        .await
+        .unwrap();
+    let made = env
+        .owner
+        .create_keyed_workspace("key-a", private())
+        .await
+        .unwrap();
+    assert_ne!(
+        made.workspace, personal.workspace,
+        "a matching key of a session made without private_test is not resumed"
+    );
+    let again = env
+        .owner
+        .create_keyed_workspace("key-a", private())
+        .await
+        .unwrap();
+    assert_eq!(
+        again.workspace, made.workspace,
+        "it resumes as a private one"
+    );
+    let resumed = env.owner.resume_session("key-a").await.unwrap().unwrap();
+    assert_eq!(
+        resumed.workspace, personal.workspace,
+        "the plain key keeps its own session"
+    );
+    assert!(env.session(&made.workspace).await.unwrap().private_test);
+    assert!(!env.session(&personal.workspace).await.unwrap().private_test);
+
+    let mut agent = Client::connect(&env.socket, &made.token).await.unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    let human = agent.request_human(&tab, HumanReason::Login, None).await;
+    assert_eq!(code(human), ErrorCode::Forbidden);
+    let signin = agent
+        .signin()
+        .request_site_signin("example.com", None)
+        .await;
+    assert_eq!(code(signin), ErrorCode::Forbidden);
+    let fill = agent.signin().fill_login(&tab, "e1").await;
+    assert_eq!(code(fill), ErrorCode::Forbidden);
+    assert!(
+        env.session(&made.workspace)
+            .await
+            .unwrap()
+            .human_requests
+            .is_empty()
+    );
+
+    let hosted = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted).private_test())
+        .await;
+    assert_eq!(code(hosted), ErrorCode::BadRequest);
 }

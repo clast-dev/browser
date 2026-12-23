@@ -39,6 +39,34 @@ pub fn parse_workspace_engine(
     }
 }
 
+/// The engine of an unattended client's private test workspace (#610):
+/// `flag`, else `CLAST_BROWSER_ENGINE`, else headless Chromium, also for
+/// `auto`. Never the service's saved engine or a hosted one.
+pub fn unattended_engine(
+    flag: Option<&str>,
+    env: Option<&str>,
+) -> std::result::Result<WorkspaceEngine, String> {
+    let named = flag
+        .or(env.filter(|v| !v.is_empty()))
+        .filter(|v| *v != "auto");
+    Ok(parse_workspace_engine(named)?.unwrap_or(WorkspaceEngine::Chromium))
+}
+
+/// Whether `CLAST_BROWSER_UNATTENDED` asks for an unattended client
+/// (#610): set, and neither empty nor `0`.
+pub fn unattended_from_env() -> bool {
+    std::env::var_os("CLAST_BROWSER_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// A configured token that is not a private test workspace's.
+#[cfg(feature = "browser")]
+fn not_private() -> Error {
+    Error::Service(crate::ErrorBody {
+        code: crate::ErrorCode::Forbidden,
+        message: "CLAST_BROWSER_TOKEN does not name a private test workspace, so an unattended client will not use it; unset it, or set it from `clast-browser workspace --unattended`".into(),
+    })
+}
+
 /// Resolves an engine flag and the calling process's environment. With
 /// neither set, the service looks up the saved default at workspace creation.
 pub fn workspace_engine_from_env(
@@ -288,6 +316,42 @@ impl Endpoint {
         }
         let grant = self.owner().await?.resume_session(session_key).await?;
         Ok(grant.map(|g| g.token))
+    }
+
+    /// The token of a private test workspace for an unattended client
+    /// (#610). It never joins a window, resumes a session made without
+    /// `private_test` or waits for anyone: a configured token must name a
+    /// private test workspace, else the call fails at once. Without one it
+    /// makes (or, with `session_key`, resumes) a private test workspace on
+    /// `engine`, which ends on its own once no agent has used it for
+    /// `sessions.keep_settled`.
+    #[cfg(feature = "browser")]
+    pub async fn unattended_token(
+        &self,
+        session_key: Option<&str>,
+        engine: WorkspaceEngine,
+    ) -> Result<String> {
+        if let Some(token) = &self.token {
+            let client = Client::connect(&self.socket, token).await?;
+            let crate::Role::Workspace { workspace } = client.role() else {
+                return Err(not_private());
+            };
+            let sessions = self.list_sessions().await?;
+            return if sessions
+                .iter()
+                .any(|s| &s.id == workspace && s.private_test)
+            {
+                Ok(token.clone())
+            } else {
+                Err(not_private())
+            };
+        }
+        let options = WorkspaceOptions::new(engine).private_test().auto_cleanup();
+        let mut owner = self.owner().await?;
+        Ok(match session_key {
+            Some(key) => owner.create_keyed_workspace(key, options).await?.token,
+            None => owner.create_workspace_on(options).await?.token,
+        })
     }
 
     /// The token an app acting for the person uses: the configured host

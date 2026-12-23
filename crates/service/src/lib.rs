@@ -614,6 +614,8 @@ impl Drop for Counted<'_> {
 struct WorkspaceEntry<C> {
     id: String,
     show_revealed_passwords: bool,
+    /// A private test workspace (#610): nothing in it reaches the person.
+    private_test: bool,
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
@@ -3153,6 +3155,7 @@ impl<E: Engine> Service<E> {
                     provenance,
                     session_key,
                     show_revealed_passwords,
+                    private_test,
                 },
             ) => {
                 let created = self.create_keyed_workspace(
@@ -3160,11 +3163,16 @@ impl<E: Engine> Service<E> {
                     provenance,
                     session_key,
                     show_revealed_passwords.unwrap_or_default(),
+                    private_test.unwrap_or_default(),
                 );
                 return (created.await, None);
             }
             (Grant::Owner, Op::ResumeSession { session_key }) => {
-                let resumed = resume(&mut *self.grants.write().await, &digest(&session_key));
+                let resumed = resume(
+                    &mut *self.grants.write().await,
+                    &digest(&session_key),
+                    false,
+                );
                 let unknown = || err(ErrorCode::UnknownSession, "no session has that key");
                 let Some((reply, startup)) = resumed else {
                     return (Err(unknown()), None);
@@ -3528,6 +3536,17 @@ impl<E: Engine> Service<E> {
         }
         if host_only && *access != Access::Host {
             let denied = forbidden("only the workspace's host token may do this");
+            return (Err(denied), None);
+        }
+        if ws.private_test
+            && matches!(
+                op,
+                Op::RequestSiteSignin { .. } | Op::FillLogin { .. } | Op::RequestHuman { .. }
+            )
+        {
+            let denied = forbidden(
+                "a private test workspace never takes the person's sign-in or asks for the person; sign in with a test account in the page",
+            );
             return (Err(denied), None);
         }
         if matches!(op, Op::RequestSiteSignin { .. })
@@ -6052,7 +6071,7 @@ impl<E: Engine> Service<E> {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
-        self.create_keyed_workspace(engine, provenance, None, false)
+        self.create_keyed_workspace(engine, provenance, None, false, false)
             .await
     }
 
@@ -6062,9 +6081,16 @@ impl<E: Engine> Service<E> {
         provenance: Option<Provenance>,
         session_key: Option<String>,
         show_revealed_passwords: bool,
+        private_test: bool,
     ) -> Result<Reply, ErrorBody> {
         let _active = Active::enter(&self.activity);
-        let key = session_key.as_deref().map(digest);
+        if private_test && engine == Some(WorkspaceEngine::Hosted) {
+            let refused = "a private test workspace is the service's own, never hosted by an app";
+            return Err(err(ErrorCode::BadRequest, refused));
+        }
+        let key = session_key
+            .as_deref()
+            .map(|key| private_key(key, private_test));
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session.
         let mut keyed = None;
@@ -6075,7 +6101,7 @@ impl<E: Engine> Service<E> {
                 return Err(err(ErrorCode::BadRequest, refused));
             }
             let mut grants = self.grants.write().await;
-            if let Some((reply, startup)) = resume(&mut grants, key) {
+            if let Some((reply, startup)) = resume(&mut grants, key, private_test) {
                 drop(grants);
                 started(startup).await?;
                 return Ok(reply);
@@ -6149,6 +6175,7 @@ impl<E: Engine> Service<E> {
         let entry = Arc::new(WorkspaceEntry {
             hosted,
             show_revealed_passwords,
+            private_test,
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             startup: tokio::sync::watch::channel(match engine {
@@ -6307,6 +6334,7 @@ impl<E: Engine> Service<E> {
         WorkspaceEntry {
             id,
             show_revealed_passwords: false,
+            private_test: false,
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
@@ -6588,6 +6616,7 @@ impl<E: Engine> Service<E> {
                     mode: Some(browser.mode),
                     open_tabs: tabs.open().to_vec(),
                     space: w.space.clone(),
+                    private_test: w.private_test,
                 }
             })
             .collect();
@@ -9971,6 +10000,17 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// A session key's digest. A private test workspace's keys live apart
+/// (#610): its key never resumes a person's or another agent's session,
+/// and [`Op::ResumeSession`] never reaches it.
+fn private_key(key: &str, private_test: bool) -> [u8; 32] {
+    if private_test {
+        Sha256::digest(format!("private-test\0{key}").as_bytes()).into()
+    } else {
+        digest(key)
+    }
+}
+
 /// The active or settled workspace made for session key digest `key`, with
 /// one more agent token (#926); `None` when there is none. Earlier tokens
 /// keep working, so a process of the same harness session that is still
@@ -9978,11 +10018,15 @@ fn digest(token: &str) -> [u8; 32] {
 fn resume<W>(
     grants: &mut HashMap<[u8; 32], Grant<W>>,
     key: &[u8; 32],
+    private_test: bool,
 ) -> Option<(Reply, tokio::sync::watch::Receiver<Startup>)> {
-    // A workspace that failed to start is not resumable.
-    let entry = workspaces(grants)
-        .into_iter()
-        .find(|w| w.session.resumable(key) && !matches!(*w.startup.borrow(), Some(Err(_))))?;
+    // A workspace that failed to start is not resumable, and a private test
+    // workspace resumes only as one (#610).
+    let entry = workspaces(grants).into_iter().find(|w| {
+        w.session.resumable(key)
+            && w.private_test == private_test
+            && !matches!(*w.startup.borrow(), Some(Err(_)))
+    })?;
     let startup = entry.startup.subscribe();
     let token = random_hex();
     let workspace = entry.id.clone();

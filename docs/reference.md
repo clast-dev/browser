@@ -706,6 +706,47 @@ between untrusted-page-content markers.
 - Firefox (Linux): add `--engine firefox` (or set `CLAST_BROWSER_ENGINE=firefox`),
   as in `claude mcp add browser -- clast-browser mcp --engine firefox`.
 
+### Unattended runs
+
+On a machine nobody watches, a prompt to join a window waits forever.
+`clast-browser mcp --unattended` (or `CLAST_BROWSER_UNATTENDED=1`) never
+asks: it works in a private test workspace or fails at once with an error
+that says what to change. Interactive startup stays as above.
+
+- It never joins a window, uses a kept CLI grant, resumes a session made
+  without the option, works in a project's own space or claims a shared tab.
+  `CLAST_BROWSER_MODE` or `--mode` with it is an error.
+- A private test workspace runs headless Chromium unless `--engine` or
+  `CLAST_BROWSER_ENGINE` names `chromium`, `webkit` or `firefox` (`auto`
+  still means Chromium). An engine this host cannot run fails at once.
+- With a harness session id it is that session's private workspace, so a
+  restarted MCP server or the next CLI command reaches the same tabs.
+  `create_workspace{private_test: true}` keeps these keys apart: they never
+  resume another session, and `resume_session` never reaches them.
+- Its agents can never ask for the person or for their sign-ins:
+  `request_human`, `request_site_signin` and `fill_login` are `forbidden`
+  for as long as the workspace lives. Sign in with a test account in the
+  page. A `hosted` private test workspace is `bad_request`.
+- `CLAST_BROWSER_TOKEN` is used only when it names a private test
+  workspace; any other token is `forbidden`.
+- `sessions list` in the protocol marks it `private_test`. It ends on its
+  own once no agent has used it for `sessions.keep_settled`, like any
+  workspace the MCP server made; `clast-browser sessions end ID` ends it now.
+
+From a shell, make one and export its token, then run commands with it:
+
+```sh
+eval "$(clast-browser workspace --unattended)"   # or --unattended --engine firefox
+export CLAST_BROWSER_UNATTENDED=1
+clast-browser open http://127.0.0.1:8000/        # prints t1
+clast-browser snapshot t1                        # the same private tab
+```
+
+Under a harness that sets a session id (`T3CODE_THREAD_ID`,
+`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`), `CLAST_BROWSER_UNATTENDED=1`
+alone is enough; without one or a token the command fails and names
+`workspace --unattended`.
+
 An MCP server keeps the build it started with. When the service is a newer
 build, the server's instructions and its first tool result name both builds
 and say what to do: restart the server, or connect the agent again when it is

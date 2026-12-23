@@ -94,6 +94,9 @@ enum WorkspaceChoice {
     /// The project's own space in the visible browser, not the person's
     /// window.
     OwnSpace,
+    /// A private test workspace on this engine, or a clear error: never a
+    /// join, a resumed session or a wait for the person (#610).
+    Unattended(WorkspaceEngine),
 }
 
 enum VisibleJoin {
@@ -147,16 +150,47 @@ pub fn serve_on(engine: Option<&str>) -> std::process::ExitCode {
 /// [`serve_on`] with an optional visible mode flag, ahead of
 /// `CLAST_BROWSER_MODE`.
 pub fn serve_with_options(engine: Option<&str>, mode: Option<&str>) -> std::process::ExitCode {
+    serve_unattended(engine, mode, false)
+}
+
+/// [`serve_with_options`], unattended with `--unattended` or
+/// `CLAST_BROWSER_UNATTENDED` (#610): a private test workspace or an error.
+pub fn serve_unattended(
+    engine: Option<&str>,
+    mode: Option<&str>,
+    unattended: bool,
+) -> std::process::ExitCode {
     let engine_env = std::env::var("CLAST_BROWSER_ENGINE").ok();
     let mode_env = std::env::var_os("CLAST_BROWSER_MODE");
     let mode_env = mode_env.as_deref().map(|value| value.to_string_lossy());
-    match selected_workspace(engine, engine_env.as_deref(), mode, mode_env.as_deref()) {
+    let chosen = if unattended || clast_browser_sdk::unattended_from_env() {
+        unattended_workspace(engine, engine_env.as_deref(), mode, mode_env.as_deref())
+    } else {
+        selected_workspace(engine, engine_env.as_deref(), mode, mode_env.as_deref())
+    };
+    match chosen {
         Ok(choice) => serve_workspace(choice),
         Err(e) => {
             eprintln!("clast-browser-mcp: {e}");
             std::process::ExitCode::from(2)
         }
     }
+}
+
+/// An unattended server's workspace: a mode that shows the person's
+/// browser conflicts with it.
+fn unattended_workspace(
+    engine: Option<&str>,
+    engine_env: Option<&str>,
+    mode: Option<&str>,
+    mode_env: Option<&str>,
+) -> Result<WorkspaceChoice, String> {
+    if let Some(mode) = mode.or(mode_env.filter(|v| !v.is_empty())) {
+        return Err(format!(
+            "unattended runs in a private test workspace, so it cannot be combined with {mode} mode; unset CLAST_BROWSER_MODE or drop --mode"
+        ));
+    }
+    clast_browser_sdk::unattended_engine(engine, engine_env).map(WorkspaceChoice::Unattended)
 }
 
 fn selected_workspace(
@@ -1331,6 +1365,19 @@ impl Session {
             return Ok(token.value.clone());
         }
 
+        // Unattended: a private test workspace or an error, before any
+        // join, resume or wait (#610).
+        if let WorkspaceChoice::Unattended(engine) = self.workspace_choice {
+            let token = self
+                .endpoint
+                .unattended_token(self.session_key.as_deref(), engine)
+                .await?;
+            *slot = Some(token.clone().into());
+            self.minted
+                .store(self.endpoint.token.is_none(), Ordering::Relaxed);
+            return Ok(token);
+        }
+
         // A restarted MCP server of the same harness session gets its
         // session back (#926). Not resuming is never fatal: without the
         // owner token (an agent that may only join) or with a service from
@@ -1357,6 +1404,7 @@ impl Session {
                 VisibleJoin::Headless(reason) => (Some(WorkspaceEngine::Chromium), Some(reason)),
             },
             WorkspaceChoice::Headless(engine) => (Some(engine), None),
+            WorkspaceChoice::Unattended(_) => unreachable!("answered above"),
             WorkspaceChoice::Default(engine) => {
                 // Keep the pairing socket in the call so cancellation withdraws the request.
                 let mut pairing = Client::pair(&self.endpoint.socket).await?;
@@ -1525,6 +1573,12 @@ impl Session {
         let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
         // Before connecting: it must not join or create a workspace first.
         if name == "claim_shared_tab" {
+            if matches!(self.workspace_choice, WorkspaceChoice::Unattended(_)) {
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Forbidden,
+                    message: "an unattended server works only in its private test workspace, never in a tab a person shared".into(),
+                }));
+            }
             return self.claim_shared_tab(arg("code")).await;
         }
         let tab = Tab(arg("tab").to_owned());
@@ -2790,4 +2844,31 @@ fn mcp_mode_flag_wins_and_takes_visible_or_own_space() {
     assert!(selected_workspace(None, None, None, Some("bad")).is_err());
     assert!(selected_workspace(Some("auto"), None, Some("visible"), None).is_err());
     assert!(selected_workspace(Some("auto"), None, None, Some("visible")).is_err());
+}
+
+/// #610: unattended defaults to headless Chromium, also for `auto`, keeps
+/// an explicit private engine, and refuses a mode that shows a window.
+#[test]
+fn unattended_takes_chromium_or_the_named_engine_and_no_mode() {
+    use WorkspaceChoice::Unattended;
+
+    assert_eq!(
+        unattended_workspace(None, None, None, None),
+        Ok(Unattended(WorkspaceEngine::Chromium))
+    );
+    assert_eq!(
+        unattended_workspace(Some("auto"), Some("webkit"), None, Some("")),
+        Ok(Unattended(WorkspaceEngine::Chromium))
+    );
+    assert_eq!(
+        unattended_workspace(None, Some("firefox"), None, None),
+        Ok(Unattended(WorkspaceEngine::Firefox))
+    );
+    assert_eq!(
+        unattended_workspace(Some("webkit"), Some("firefox"), None, None),
+        Ok(Unattended(WorkspaceEngine::Webkit))
+    );
+    assert!(unattended_workspace(None, None, Some("visible"), None).is_err());
+    assert!(unattended_workspace(None, None, None, Some("own-space")).is_err());
+    assert!(unattended_workspace(Some("gecko"), None, None, None).is_err());
 }

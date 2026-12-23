@@ -4,10 +4,11 @@
 //!
 //! ```text
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
-//! clast-browser mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
+//! clast-browser mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser workspace --show-revealed-passwords  # test accounts only
+//! eval "$(clast-browser workspace --unattended)"  # a private test workspace, never a prompt
 //! clast-browser claim [CODE]            # export line for a tab shared with Copy for Agent; CODE or stdin
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser navigate TAB URL
@@ -105,7 +106,11 @@
 //! Browser window once the person allows it there, and keeps that grant for
 //! later runs (see join.rs); with no window open it fails rather than act in
 //! a new, empty workspace. `CLAST_BROWSER_MODE=own-space` asks for its
-//! project's own space there instead of the window. `workspace` and `config` need neither. Paths come
+//! project's own space there instead of the window. With
+//! `CLAST_BROWSER_UNATTENDED=1` it never joins or prompts: it acts only in a
+//! private test workspace, the one `CLAST_BROWSER_TOKEN` names or else the
+//! harness session's own, and fails at once otherwise (#610).
+//! `workspace` and `config` need neither. Paths come
 //! from `clast_browser_sdk::Endpoint`.
 //!
 //! `config` reads the running service's settings with the owner token; with
@@ -151,7 +156,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -170,7 +175,17 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(first) if first == "mcp" => {
-            let args: Vec<_> = raw.collect();
+            let mut args: Vec<_> = raw.collect();
+            let before = args.len();
+            args.retain(|a| a != "--unattended");
+            let unattended = match before - args.len() {
+                0 => false,
+                1 => true,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
             let (engine, mode) = match args.as_slice() {
                 [] => (None, None),
                 [flag, engine] if flag == "--engine" => (Some(engine), None),
@@ -187,7 +202,7 @@ fn main() -> ExitCode {
             };
             let engine = engine.map(|v| v.to_string_lossy());
             let mode = mode.map(|v| v.to_string_lossy());
-            clast_browser_mcp::serve_with_options(engine.as_deref(), mode.as_deref())
+            clast_browser_mcp::serve_unattended(engine.as_deref(), mode.as_deref(), unattended)
         }
         _ => verbs(),
     }
@@ -550,16 +565,28 @@ fn inspected(options: &[&str]) -> Option<(Target, Option<u32>, Option<u64>)> {
     Some((target, depth, max_bytes))
 }
 
-fn workspace_options(args: &[&str]) -> Option<(Option<WorkspaceEngine>, bool)> {
-    let (engine, show) = match args {
-        [] => (None, false),
-        ["--engine", engine] => (Some(*engine), false),
-        ["--show-revealed-passwords"] => (None, true),
-        ["--engine", engine, "--show-revealed-passwords"]
-        | ["--show-revealed-passwords", "--engine", engine] => (Some(*engine), true),
-        _ => return None,
-    };
-    Some((parse_workspace_engine(engine).ok()?, show))
+/// `workspace`'s options: `--engine` once, then one of
+/// `--show-revealed-passwords` and `--unattended` (#610).
+#[derive(Debug, Default, PartialEq)]
+struct WorkspaceArgs<'a> {
+    engine: Option<&'a str>,
+    show: bool,
+    unattended: bool,
+}
+
+fn workspace_options<'a>(args: &[&'a str]) -> Option<WorkspaceArgs<'a>> {
+    let mut out = WorkspaceArgs::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match *arg {
+            "--engine" if out.engine.is_none() => out.engine = Some(rest.next()?),
+            "--show-revealed-passwords" if !out.show && !out.unattended => out.show = true,
+            "--unattended" if !out.show && !out.unattended => out.unattended = true,
+            _ => return None,
+        }
+    }
+    parse_workspace_engine(out.engine).ok()?;
+    Some(out)
 }
 
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
@@ -614,6 +641,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     // Copying the tab was the person's approval: no prompt (#565).
     // Without CODE it reads the code from stdin, out of the process list.
     if let ["claim", code @ ..] = args {
+        if clast_browser_sdk::unattended_from_env() {
+            return Err(Error::Protocol(
+                "an unattended run works only in a private test workspace, never in a tab a person shared".into(),
+            )
+            .into());
+        }
         let mut line = String::new();
         let code = match code {
             [code] => *code,
@@ -633,7 +666,23 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Ok(());
     }
     if let ["workspace", options @ ..] = args {
-        let (engine, show) = workspace_options(options).expect("checked by valid()");
+        let options = workspace_options(options).expect("checked by valid()");
+        if options.unattended {
+            let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
+            let engine = clast_browser_sdk::unattended_engine(options.engine, env.as_deref())
+                .map_err(Error::Protocol)?;
+            endpoint.ensure_service().await?;
+            // Always a new one: a configured token is not reused here.
+            let fresh = Endpoint {
+                token: None,
+                ..endpoint
+            };
+            let token = fresh.unattended_token(None, engine).await?;
+            println!("export CLAST_BROWSER_TOKEN={token}");
+            return Ok(());
+        }
+        let engine = parse_workspace_engine(options.engine).map_err(Error::Protocol)?;
+        let show = options.show;
         let engine = workspace_engine_from_env(engine)?;
         endpoint.ensure_service().await?;
         let token = if show {
@@ -654,10 +703,37 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         let options = watch::options(options).expect("checked by valid()");
         return Ok(watch::run(&endpoint, &options).await?);
     }
+    // Unattended (#610): a private test workspace, never a join or a kept
+    // grant. Without a token, the harness session's own private one, so
+    // the next command reaches the same tabs.
+    let unattended = clast_browser_sdk::unattended_from_env();
+    let token = if unattended {
+        if std::env::var_os("CLAST_BROWSER_MODE").is_some_and(|m| !m.is_empty()) {
+            return Err(Error::Protocol(
+                "an unattended run works in a private test workspace, so unset CLAST_BROWSER_MODE"
+                    .into(),
+            )
+            .into());
+        }
+        endpoint.ensure_service().await?;
+        let key = clast_browser_sdk::session_key(|name| std::env::var(name).ok());
+        if endpoint.token.is_none() && key.is_none() {
+            return Err(Error::Protocol(
+                "an unattended run needs CLAST_BROWSER_TOKEN from `clast-browser workspace --unattended`, so every command reaches the same private test workspace".into(),
+            )
+            .into());
+        }
+        let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
+        let engine =
+            clast_browser_sdk::unattended_engine(None, env.as_deref()).map_err(Error::Protocol)?;
+        Some(endpoint.unattended_token(key.as_deref(), engine).await?)
+    } else {
+        None
+    };
     // Without a token, the visible shell's workspace by the person's
     // approval (#952); never a new, empty headless one. A service that
     // cannot start has no shell to join either.
-    let token = match endpoint.token.clone() {
+    let token = match token.or_else(|| endpoint.token.clone()) {
         Some(token) => {
             endpoint.ensure_service().await?;
             token
@@ -1324,6 +1400,41 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #610: `--unattended` takes an engine, never revealed passwords.
+    #[test]
+    fn workspace_takes_unattended_with_an_engine() {
+        let unattended = WorkspaceArgs {
+            unattended: true,
+            ..WorkspaceArgs::default()
+        };
+        assert_eq!(workspace_options(&["--unattended"]), Some(unattended));
+        assert_eq!(
+            workspace_options(&["--unattended", "--engine", "firefox"]),
+            Some(WorkspaceArgs {
+                engine: Some("firefox"),
+                unattended: true,
+                ..WorkspaceArgs::default()
+            })
+        );
+        assert_eq!(
+            workspace_options(&["--engine", "chromium", "--show-revealed-passwords"]),
+            Some(WorkspaceArgs {
+                engine: Some("chromium"),
+                show: true,
+                ..WorkspaceArgs::default()
+            })
+        );
+        assert_eq!(workspace_options(&[]), Some(WorkspaceArgs::default()));
+        for bad in [
+            &["--unattended", "--show-revealed-passwords"][..],
+            &["--unattended", "--unattended"],
+            &["--engine", "gecko", "--unattended"],
+            &["--engine"],
+        ] {
+            assert_eq!(workspace_options(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn run_and_save_options_take_each_flag_once() {

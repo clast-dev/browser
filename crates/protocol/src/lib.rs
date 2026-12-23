@@ -1586,6 +1586,13 @@ pub enum Op {
         /// Absent or false keeps them hidden. Use only with test accounts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_revealed_passwords: Option<bool>,
+        /// A private test workspace (#610) for an unattended client: never
+        /// a hosted one, and its agents can never ask for the person
+        /// ([`Op::RequestHuman`]), a site sign-in ([`Op::RequestSiteSignin`])
+        /// or a saved login ([`Op::FillLogin`]). Its `session_key` names only
+        /// private test workspaces, so it never resumes another session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_test: Option<bool>,
     },
     /// Owner only: the active or settled workspace made with `session_key`,
     /// with one more agent token; earlier ones keep working (#926). An unknown,
@@ -2891,6 +2898,10 @@ pub struct SessionInfo {
     /// removes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Made as a private test workspace ([`Op::CreateWorkspace`]'s
+    /// `private_test`, #610).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_test: bool,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -6198,6 +6209,7 @@ mod tests {
                 provenance: None,
                 session_key: None,
                 show_revealed_passwords: None,
+                private_test: None,
             }
         );
         assert_eq!(serde_json::to_string(&op).unwrap(), plain);
@@ -6206,6 +6218,7 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&chromium).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"chromium"}"#);
@@ -6215,6 +6228,7 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: Some(true),
+            private_test: None,
         };
         let line = serde_json::to_string(&test_workspace).unwrap();
         assert_eq!(
@@ -6222,11 +6236,22 @@ mod tests {
             r#"{"op":"create_workspace","engine":"chromium","show_revealed_passwords":true}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), test_workspace);
+        let private = Op::CreateWorkspace {
+            engine: None,
+            provenance: None,
+            session_key: None,
+            show_revealed_passwords: None,
+            private_test: Some(true),
+        };
+        let line = serde_json::to_string(&private).unwrap();
+        assert_eq!(line, r#"{"op":"create_workspace","private_test":true}"#);
+        assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), private);
         let hosted = Op::CreateWorkspace {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"hosted"}"#);
@@ -6236,6 +6261,7 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&firefox).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"firefox"}"#);
@@ -6245,6 +6271,7 @@ mod tests {
             provenance: None,
             session_key: None,
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&webkit).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","engine":"webkit"}"#);
@@ -6730,6 +6757,7 @@ mod tests {
             provenance: Some(Provenance::McpAuto),
             session_key: None,
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&auto).unwrap();
         assert_eq!(line, r#"{"op":"create_workspace","provenance":"mcp_auto"}"#);
@@ -6739,6 +6767,7 @@ mod tests {
             provenance: Some(Provenance::McpAuto),
             session_key: Some("k1".into()),
             show_revealed_passwords: None,
+            private_test: None,
         };
         let line = serde_json::to_string(&keyed).unwrap();
         assert_eq!(
@@ -6791,6 +6820,7 @@ mod tests {
             mode: None,
             open_tabs: Vec::new(),
             space: None,
+            private_test: false,
         };
         let reply = Reply::Sessions {
             sessions: vec![info.clone()],
@@ -6810,6 +6840,14 @@ mod tests {
             serde_json::json!(["t1", "t3"])
         );
         assert_eq!(serde_json::to_value(&headless).unwrap()["mode"], "headless");
+        let private = SessionInfo {
+            private_test: true,
+            ..headless
+        };
+        assert_eq!(
+            serde_json::to_value(&private).unwrap()["private_test"],
+            true
+        );
     }
 
     /// `request_human` sends only what it sets; a resolve needs no reason.

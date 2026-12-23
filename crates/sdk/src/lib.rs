@@ -76,7 +76,8 @@ pub use clast_browser_protocol::{
     SiteBrief,
 };
 pub use endpoint::{
-    Endpoint, HostedTokens, parse_workspace_engine, session_key, workspace_engine_from_env,
+    Endpoint, HostedTokens, parse_workspace_engine, session_key, unattended_engine,
+    unattended_from_env, workspace_engine_from_env,
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
@@ -342,6 +343,7 @@ pub struct WorkspaceOptions {
     engine: Option<WorkspaceEngine>,
     auto_cleanup: bool,
     show_revealed_passwords: bool,
+    private_test: bool,
 }
 
 impl WorkspaceOptions {
@@ -366,12 +368,20 @@ impl WorkspaceOptions {
         self
     }
 
+    /// A private test workspace (#610): its agents never reach the person,
+    /// and a session key resumes only another private test workspace.
+    pub fn private_test(mut self) -> Self {
+        self.private_test = true;
+        self
+    }
+
     fn into_op(self, session_key: Option<&str>) -> Op {
         Op::CreateWorkspace {
             engine: self.engine,
             provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
             session_key: session_key.map(str::to_owned),
             show_revealed_passwords: self.show_revealed_passwords.then_some(true),
+            private_test: self.private_test.then_some(true),
         }
     }
 }
@@ -2414,6 +2424,13 @@ mod tests {
                 firefox,
                 Some("key"),
                 r#"{"op":"create_workspace","engine":"firefox","provenance":"mcp_auto","session_key":"key"}"#,
+            ),
+            (
+                WorkspaceOptions::new(WorkspaceEngine::Chromium)
+                    .private_test()
+                    .auto_cleanup(),
+                Some("key"),
+                r#"{"op":"create_workspace","engine":"chromium","provenance":"mcp_auto","session_key":"key","private_test":true}"#,
             ),
         ];
         for (options, session_key, expected) in cases {
