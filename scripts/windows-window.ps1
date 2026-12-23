@@ -161,19 +161,37 @@ function Icon {
   }
 }
 
-# Opens the icon's menu and returns its entries. Windows keeps a new icon
-# behind the arrow, in a panel that may be open still.
-function Menu {
-  foreach ($try in 1, 2) {
+# Where the icon is once it stops moving, as the panel behind the arrow opens
+# or closes.
+function SettledIcon {
+  $until = (Get-Date).AddSeconds(3)
+  do {
     $at = Icon
+    Start-Sleep -Milliseconds 250
+    if ($at -and $at -eq (Icon)) { return $at }
+  } while ((Get-Date) -lt $until)
+  Icon
+}
+
+# Opens the icon's menu and returns its entries. Windows keeps a new icon
+# behind the arrow, in a panel that may be open still. Clicking the arrow
+# opens a closed panel and closes an open one, so it is clicked only while
+# the icon is behind it.
+function Menu {
+  foreach ($try in 1..3) {
+    $at = SettledIcon
     [Desk]::RightClick($at.X, $at.Y)
     Start-Sleep -Milliseconds 700
     $text = [Desk]::MenuText()
     if ($text -match 'Quit Clast Browser') { return $text }
     [Desk]::Press(0x1B)
-    [Desk]::Click($script:arrow.X, $script:arrow.Y)
-    Start-Sleep 1
+    Start-Sleep -Milliseconds 300
+    if ((SettledIcon) -eq $script:arrow) {
+      [Desk]::Click($script:arrow.X, $script:arrow.Y)
+      Start-Sleep 1
+    }
   }
+  Check 'the menu opens' $false "no Quit entry after 3 tries, at ${at}: $text"
 }
 
 function CloseWindow {
