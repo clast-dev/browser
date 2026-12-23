@@ -241,23 +241,35 @@ pub struct Check {
     pub elsewhere: Option<&'static str>,
 }
 
+fn words(command: &str) -> Vec<String> {
+    command.split(' ').map(str::to_owned).collect()
+}
+
 fn check(id: &'static str, elsewhere: Option<&'static str>, commands: &[&str]) -> Check {
     Check {
         id,
         elsewhere,
-        commands: commands
-            .iter()
-            .map(|c| c.split(' ').map(str::to_owned).collect())
-            .collect(),
+        commands: commands.iter().map(|c| words(c)).collect(),
     }
 }
 
 const FMT: &str = "cargo fmt --all --check";
 const CLIPPY: &str = "cargo clippy --all-targets --locked -- -D warnings";
-/// `--all-targets` skips `test = false` targets, so the window programs are
-/// linted by name. The shell never sees the `*`, so it needs no quotes here.
-const CLIPPY_TESTS: &str = "cargo clippy --locked --test * -- -D warnings";
 const TEST: &str = "cargo test --locked";
+
+/// `--all-targets` skips `test = false` targets, so lint only the discovered
+/// window programs by name instead of re-checking every integration test.
+fn clippy_tests(programs: &[Program]) -> Option<Vec<String>> {
+    if programs.is_empty() {
+        return None;
+    }
+    let mut command: Vec<String> = ["cargo", "clippy", "--locked"].map(str::to_owned).into();
+    for program in programs {
+        command.extend(["--test".to_owned(), program.name.clone()]);
+    }
+    command.extend(["--", "-D", "warnings"].map(str::to_owned));
+    Some(command)
+}
 
 pub fn window_tests<'a>(programs: impl IntoIterator<Item = &'a String>, host: Host) -> Check {
     let mut command: Vec<String> = ["cargo", "test", "--locked", "--no-fail-fast"]
@@ -274,24 +286,34 @@ pub fn window_tests<'a>(programs: impl IntoIterator<Item = &'a String>, host: Ho
 }
 
 /// The checks `plan` needs, marked with where to run the ones `host` cannot.
-pub fn checks(plan: &Plan, host: Host) -> Vec<Check> {
+pub fn checks(plan: &Plan, programs: &[Program], host: Host) -> Vec<Check> {
     if plan.files.is_empty() {
         return Vec::new();
     }
     // The SDK and the service use Unix sockets.
     let unix = (host.os == "windows").then_some("Linux or macOS (CI runs it on Linux)");
+    let mut lint_commands = vec![words(CLIPPY)];
+    if let Some(cmd) = clippy_tests(programs) {
+        lint_commands.push(cmd);
+    }
     let mut checks = vec![
         check("fmt", None, &[FMT]),
-        check("lint", unix, &[CLIPPY, CLIPPY_TESTS]),
+        Check {
+            id: "lint",
+            elsewhere: unix,
+            commands: lint_commands.clone(),
+        },
         check("test", unix, &[TEST]),
     ];
     // On a Mac, `lint` and `test` already cover the macOS code.
     if plan.mac && host.os != "macos" {
-        checks.push(check(
-            "macos",
-            Some("a Mac, or with the macOS tests workflow"),
-            &[CLIPPY, CLIPPY_TESTS, TEST],
-        ));
+        let mut macos_commands = lint_commands;
+        macos_commands.push(words(TEST));
+        checks.push(Check {
+            id: "macos",
+            elsewhere: Some("a Mac, or with the macOS tests workflow"),
+            commands: macos_commands,
+        });
     }
     if plan.linux && host.os != "linux" {
         checks.push(check("linux", Some("Linux; CI runs it"), &[CLIPPY, TEST]));
@@ -361,7 +383,7 @@ mod tests {
         plan: &Plan,
         on: (&'static str, &'static str),
     ) -> (Vec<&'static str>, Vec<&'static str>) {
-        let (here, away): (Vec<_>, Vec<_>) = checks(plan, host(on.0, on.1))
+        let (here, away): (Vec<_>, Vec<_>) = checks(plan, &programs(), host(on.0, on.1))
             .into_iter()
             .partition(|c| c.elsewhere.is_none());
         (
@@ -619,6 +641,50 @@ mod tests {
 
     #[test]
     fn no_change_needs_no_check() {
-        assert!(checks(&plan_for(&[]), host(MAC_HOST.0, MAC_HOST.1)).is_empty());
+        assert!(checks(&plan_for(&[]), &programs(), host(MAC_HOST.0, MAC_HOST.1)).is_empty());
+    }
+
+    #[test]
+    fn lint_narrows_clippy_tests_to_discovered_programs() {
+        let plan = plan_for(&["crates/shell/src/macos.rs"]);
+        let sample = vec![
+            Program {
+                krate: "service".to_owned(),
+                name: "embedded_view".to_owned(),
+            },
+            Program {
+                krate: "shell".to_owned(),
+                name: "menu_bar".to_owned(),
+            },
+        ];
+        let expected_tests: Vec<String> = [
+            "cargo",
+            "clippy",
+            "--locked",
+            "--test",
+            "embedded_view",
+            "--test",
+            "menu_bar",
+            "--",
+            "-D",
+            "warnings",
+        ]
+        .map(str::to_owned)
+        .into();
+
+        let with_programs = checks(&plan, &sample, host(LINUX.0, LINUX.1));
+        let lint = with_programs.iter().find(|c| c.id == "lint").unwrap();
+        assert_eq!(lint.commands, vec![words(CLIPPY), expected_tests.clone()]);
+        let macos = with_programs.iter().find(|c| c.id == "macos").unwrap();
+        assert_eq!(
+            macos.commands,
+            vec![words(CLIPPY), expected_tests, words(TEST)]
+        );
+
+        let without_programs = checks(&plan, &[], host(LINUX.0, LINUX.1));
+        let lint = without_programs.iter().find(|c| c.id == "lint").unwrap();
+        assert_eq!(lint.commands, vec![words(CLIPPY)]);
+        let macos = without_programs.iter().find(|c| c.id == "macos").unwrap();
+        assert_eq!(macos.commands, vec![words(CLIPPY), words(TEST)]);
     }
 }
