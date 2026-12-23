@@ -27,7 +27,7 @@
 //!
 //! | Feature          | Handle                  | What it holds                                                     |
 //! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
-//! | `browser`        | `client.browser()`      | The person's side: watch, drive and take over a tab, settings, sessions, history, spaces, who joins |
+//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open` |
 //! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
 //! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
 //! | `automation`     | `client.automation()`   | Workflows, saved workflows, the journal and action receipts       |
