@@ -146,7 +146,8 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{
-    SetupCookie, SetupInfo, SetupItem, SetupKind, SetupScript, SetupStorage, TestSetup,
+    SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupScript, SetupStorage,
+    TestSetup,
 };
 pub use clast_browser_protocol::{
     VIEWPORT_PRESETS, ViewportPreset, parse_viewport, viewport_choice, viewport_preset,

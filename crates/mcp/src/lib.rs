@@ -34,8 +34,8 @@ use clast_browser_sdk::{
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
+use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
-use clast_browser_sdk::{SetupItem, describe_test_setup};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
@@ -602,8 +602,6 @@ const CHANGE_TOOLS: &[&str] = &[
     "test_setup",
 ];
 
-const SETUP_FORM: &str = "argument add must be one cookie, local_storage, session_storage or script, such as {\"script\":{\"source\":\"window.ready = true\"}}; see browser_help test_setup";
-
 /// The arguments of each tool, besides a change's `action`.
 fn signature(tool: &str) -> Option<&'static [Arg]> {
     Some(match tool {
@@ -763,7 +761,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             // The parser's own words could quote a value or a source.
             Kind::Setup => {
                 let item = serde_json::from_value::<SetupItem>(value.clone());
-                item.map_err(|_| SETUP_FORM)?
+                item.map_err(|_| format!("argument {key} must be {SETUP_ITEM_FORM}"))?
                     .checked()
                     .map_err(|why| format!("argument {key}: {why}"))?;
                 true
@@ -1918,7 +1916,7 @@ impl Session {
                 let automation = c.automation();
                 let changed = if let Some(item) = args.get("add") {
                     let item = serde_json::from_value(item.clone())
-                        .map_err(|_| Error::Protocol(SETUP_FORM.into()))?;
+                        .map_err(|_| Error::Protocol(SETUP_ITEM_FORM.into()))?;
                     automation.add_test_setup(&tab, item).await
                 } else if let Some(id) = args.get("remove").and_then(Value::as_str) {
                     automation.remove_test_setup(&tab, Some(id)).await
@@ -2881,7 +2879,7 @@ fn tools() -> Value {
                 "tab": tab,
             }), &["name"]),
         },
-        { "name": "test_setup", "description": "Give a tab cookies, web storage or a script before its next page starts, in a private test workspace. Without add, remove or clear: list what waits. browser_help test_setup.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object" }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
+        { "name": "test_setup", "description": "Give a tab cookies, web storage or a script before its next page starts, in a private test workspace. add is {cookie: {origin, name, value}}, {local_storage or session_storage: {origin, items}} or {script: {source}}. Without add, remove or clear: list what waits. browser_help test_setup.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object" }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
         { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },

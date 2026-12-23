@@ -14,6 +14,10 @@ pub const MAX_SETUP_ITEMS: usize = 32;
 /// Most bytes of values, or of source, in one item.
 pub const MAX_SETUP_BYTES: usize = 256 << 10;
 
+/// What a [`SetupItem`] looks like as JSON, for one that is not: the
+/// parser's own words could quote a value or a source.
+pub const SETUP_ITEM_FORM: &str = r#"one JSON object with one of these keys (? is optional, other names are refused): "cookie": {origin, name, value, domain?, path?, secure?, http_only?, same_site? ("strict", "lax" or "none"), expires? (Unix seconds)}; "local_storage" or "session_storage": {origin, items: {"key": "text"}}; "script": {source, origin?}. For example {"script":{"source":"window.ready = true"}}"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupItem {
@@ -302,6 +306,26 @@ mod tests {
 
     fn checked(item: Value) -> Result<SetupItem, String> {
         serde_json::from_value::<SetupItem>(item).unwrap().checked()
+    }
+
+    #[test]
+    fn the_form_names_every_field() {
+        let origin = "http://127.0.0.1";
+        for item in [
+            json!({ "cookie": {
+                "origin": origin, "name": "n", "value": "v", "domain": "127.0.0.1", "path": "/",
+                "secure": true, "http_only": true, "same_site": "lax", "expires": 1,
+            } }),
+            json!({ "local_storage": { "origin": origin, "items": { "k": "v" } } }),
+            json!({ "session_storage": { "origin": origin, "items": { "k": "v" } } }),
+            json!({ "script": { "source": "1", "origin": origin } }),
+        ] {
+            let (kind, fields) = item.as_object().unwrap().iter().next().unwrap();
+            for name in fields.as_object().unwrap().keys().chain([kind]) {
+                assert!(SETUP_ITEM_FORM.contains(name), "{name}");
+            }
+            assert!(checked(item).is_ok());
+        }
     }
 
     #[test]

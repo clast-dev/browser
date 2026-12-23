@@ -972,7 +972,8 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   to `window` what the page should see. The page's content security policy does
   not stop them. The `scripts` tool does not list them.
 - **Unloaded tabs** are not loaded for a change: what waits applies when the tab
-  loads again.
+  loads again. If that load is given up, its page has 10 seconds to end the script
+  it is in; storage that one writes later can be written once more.
 - **Removal** ends what waits. A cookie,
   storage that was written and the page a script already ran in stay as they are.
   Ids are not reused.
@@ -995,8 +996,10 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 Replies about setup show origins, storage keys and source sizes, never a value or
 a source; an error names only its kind and line. The journal records only that
 setup was added or removed, and hides cookie and storage values where a later
-event would show one whole; so does the browsing history, if it records agents. A part of one, such as a token inside stored JSON, it
-does not know. Page code can read and send everything set up here, and a snapshot
+event would show one whole; so does the browsing history, if it records agents.
+One shorter than four bytes, such as `2`, is hidden only where no letter or
+digit touches it. A part of a value, such as a token inside stored JSON, they do
+not know. Page code can read and send everything set up here, and a snapshot
 shows what the page shows: use test credentials.
 
 ## Snapshots and refs

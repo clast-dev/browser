@@ -112,13 +112,13 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     // The script fails here; its message is for `console` alone. The page
     // shows a value set up, and the journal keeps the name of what is clicked.
     let page = format!(
-        "data:text/html,<title>x</title><button>Copy {KEY}</button><button>Checkout-{PIN}</button>"
+        "data:text/html,<title>x</title><button>Copy {KEY}</button><button>PIN{PIN}</button>"
     );
     agent.navigate(&tab, &page).await.unwrap();
     let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
     let button = ref_of(&snapshot, "button \"Copy fixture-key-4711\" [ref=");
     agent.click(&tab, &button).await.unwrap();
-    let button = ref_of(&snapshot, "button \"Checkout-482913\" [ref=");
+    let button = ref_of(&snapshot, "button \"PIN482913\" [ref=");
     agent.click(&tab, &button).await.unwrap();
     let listed = agent.automation().list_test_setup(&tab).await.unwrap();
     let [storage, script] = &listed.items[..] else {

@@ -31,6 +31,10 @@ const MIN_PASSWORD: usize = 4;
 // tokens. Eight bytes is also the minimum for learning unnamed cookies.
 pub(crate) const MIN_CREDENTIAL_BYTES: usize = 8;
 
+/// The same for a value of a test setup, which can be a PIN that the page
+/// shows right after a word.
+const MIN_SETUP_BYTES: usize = 4;
+
 /// The values one workflow's results must not show. Each value is also
 /// matched as snapshots render it: with whitespace runs collapsed and
 /// trimmed, and JSON-escaped, as they quote names and values; as a form
@@ -98,8 +102,8 @@ impl Redactor {
         }))
     }
 
-    /// For what test setup gave a page. A short value can be an ordinary word
-    /// as well as a PIN: it counts where no letter or digit touches it.
+    /// For what test setup gave a page. One shorter than [`MIN_SETUP_BYTES`],
+    /// such as `2` or `en`, counts only where no letter or digit touches it.
     pub(crate) fn setup<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
         Self::of(values.flat_map(|v| written(v)).map(|text| Value {
             text,
@@ -249,13 +253,12 @@ impl Redactor {
                         return found;
                     }
                     if matches!(matching, Matching::Credential | Matching::Setup) {
-                        let joins: &[u8] = match matching {
-                            Matching::Credential => b"_-",
-                            _ => b"",
+                        let (anywhere, joins): (_, &[u8]) = match matching {
+                            Matching::Credential => (MIN_CREDENTIAL_BYTES, b"_-"),
+                            _ => (MIN_SETUP_BYTES, b""),
                         };
                         if end - at != text.len()
-                            || (text.len() < MIN_CREDENTIAL_BYTES
-                                && !whole_token(b, at, end, joins))
+                            || (text.len() < anywhere && !whole_token(b, at, end, joins))
                         {
                             continue;
                         }
@@ -940,6 +943,15 @@ mod tests {
         let before = s.clone();
         r.str(&mut s);
         assert_eq!(s, before, "ordinary text stays");
+    }
+
+    #[test]
+    fn a_setup_value_is_hidden_beside_a_letter_unless_it_is_tiny() {
+        let values = ["482913".to_owned(), "2".to_owned()];
+        let r = Redactor::setup(values.iter()).unwrap();
+        let mut text = "PIN482913x, page2, step 2".to_owned();
+        r.str(&mut text);
+        assert_eq!(text, "PIN[secret]x, page2, step [secret]");
     }
 
     #[test]

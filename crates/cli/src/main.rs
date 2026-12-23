@@ -158,8 +158,8 @@ use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, describe_inspected, describe_messages,
     describe_network, describe_request,
 };
+use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
-use clast_browser_sdk::{SetupItem, describe_test_setup};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
@@ -676,11 +676,7 @@ fn setup_item(json: &str) -> Result<SetupItem, Error> {
         "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io)?,
         json => json.to_owned(),
     };
-    // The parser's own words could quote a value or a source.
-    let form = |_| {
-        "a setup item is JSON with one cookie, local_storage, session_storage or script, such as {\"script\":{\"source\":\"window.ready = true\"}}"
-            .to_owned()
-    };
+    let form = |_| format!("a setup item is {SETUP_ITEM_FORM}");
     let item = serde_json::from_str::<SetupItem>(&json).map_err(form);
     item.and_then(SetupItem::checked).map_err(Error::Protocol)
 }
