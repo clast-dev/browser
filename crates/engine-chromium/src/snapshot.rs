@@ -393,6 +393,11 @@ impl Hidden {
         if matches.is_empty() {
             return None;
         }
+        // A mark that is there stays as it is, also for the password `secret`.
+        for (start, mark) in text.match_indices("[secret]") {
+            let end = matches.entry(start).or_insert(0);
+            *end = (*end).max(start + mark.len());
+        }
         let mut out = String::new();
         let mut end = 0;
         for (start, stop) in matches {
@@ -769,7 +774,15 @@ mod tests {
             draggable: HashSet::from([1]),
             ..Document::default()
         }];
-        let hidden = redact_copied_password_values(&mut page, &["A card".into(), "4711".into()]);
+        let held = ["A card", "4711", "secret"].map(str::to_owned);
+        let hidden = redact_copied_password_values(&mut page, &held);
+        // A value can be a part of the mark.
+        for (text, shown) in [
+            ("secret-key", "[secret]-key"),
+            ("[secret]-key secret", "[secret]-key [secret]"),
+        ] {
+            assert_eq!(hidden.redact(text).as_deref(), Some(shown));
+        }
         let text = super::render(&page, &hidden, None, |_, b| format!("e{b}")).unwrap();
         assert!(
             text.starts_with("- group \"[secret]\" [draggable]")

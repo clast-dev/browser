@@ -51,7 +51,7 @@ pub(crate) struct Redactor {
     short: Vec<usize>,
     /// Password values too short to look for in any text: hidden only where
     /// one is all of a parameter or a string.
-    whole: HashSet<String>,
+    whole: HashMap<String, Matching>,
     whole_lengths: Vec<usize>,
 }
 
@@ -161,16 +161,17 @@ impl Redactor {
         // In a frame's origin the engine hides them in lowercase.
         let held = Self::held(passwords.iter());
         let lowercase = held.as_ref().and_then(|r| r.for_host());
-        let left = [held, lowercase].into_iter().flatten().flat_map(|hidden| {
-            self.values.iter().filter_map(move |value| {
-                let mut text = value.text.clone();
-                hidden.str(&mut text);
-                (text != value.text && text != SECRET_MARK).then_some(Value {
-                    text,
-                    matching: value.matching,
-                })
+        let spelled = self.values.iter().flat_map(|value| {
+            [value.text.clone(), value.text.to_ascii_lowercase()].map(|text| (text, value.matching))
+        });
+        let left = spelled.flat_map(|(spelled, matching)| {
+            [&held, &lowercase].map(|hidden| {
+                let mut text = spelled.clone();
+                hidden.as_ref()?.str(&mut text);
+                (text != spelled && text != SECRET_MARK).then_some(Value { text, matching })
             })
         });
+        let left = left.flatten();
         Self::of(self.values.iter().cloned().chain(left))
     }
 
@@ -180,11 +181,12 @@ impl Redactor {
         values.dedup();
         let mut heads: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
         let mut filter = vec![0; (1 << 16) / 64];
-        let mut whole = HashSet::new();
+        let mut whole = HashMap::new();
         for (i, Value { text, matching }) in values.iter().enumerate() {
             let password = matches!(matching, Matching::Password | Matching::Held);
             if password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
-                whole.insert(text.clone());
+                // Sorted: `Password`, which hides more, comes first.
+                whole.entry(text.clone()).or_insert(*matching);
                 continue;
             }
             let head = &text.as_bytes()[..text.len().min(HEAD)];
@@ -200,7 +202,7 @@ impl Redactor {
                 .collect::<Vec<_>>()
         };
         let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
-        let whole_lengths = lengths(&mut whole.iter().map(String::len));
+        let whole_lengths = lengths(&mut whole.keys().map(String::len));
         (!values.is_empty()).then(|| {
             Arc::new(Self {
                 values,
@@ -311,7 +313,12 @@ impl Redactor {
             }
             for end in self.whole_lengths.iter().map(|n| at + n) {
                 let value = s.get(at..end);
-                if value.is_some_and(|v| self.whole.contains(v)) && ends_value(&s[end..]) {
+                let Some(matching) = value.and_then(|v| self.whole.get(v)) else {
+                    continue;
+                };
+                // A space ends a value in a request, but not a page's label.
+                let label = *matching == Matching::Held && s[end..].starts_with(' ');
+                if !label && ends_value(&s[end..]) {
                     found.push(at..end);
                 }
             }
@@ -1033,8 +1040,11 @@ mod tests {
         let mut url = "http://test-key-8734.test/".to_owned();
         hide_address(&held[..1], Some(&*secret), &mut url);
         assert_eq!(url, "http://[secret].[secret]/");
-        // `Test` hides it in a frame's lowercase host.
-        assert!(secret.over(&held[..1]).unwrap().values.len() > secret.values.len());
+        // As the engine hides `test` in a frame's lowercase host.
+        let typed = redactor(&["Test-key-8734"]).over(&held[1..]).unwrap();
+        let mut origin = "http://[secret]-key-8734.test".to_owned();
+        typed.str(&mut origin);
+        assert_eq!(origin, "http://[secret].test");
         let r = secret.over(&held).unwrap();
         for shown in ["[secret]-key-8734", "test-key-8734"] {
             let mut s = format!("Echo: {shown}, [secret] and key");

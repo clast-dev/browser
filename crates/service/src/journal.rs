@@ -1800,6 +1800,28 @@ mod tests {
         }
     }
 
+    /// It is all of the second label, and only starts the first.
+    #[test]
+    fn a_short_password_no_call_typed_leaves_other_labels() {
+        let journal = Journal::new(Path::new("/unused"), &[]);
+        let session = Session::default();
+        let click = Op::Click {
+            tab: "t1".into(),
+            r#ref: "e1".into(),
+        };
+        for (label, kept) in [("12 items", "12 items"), ("12", SECRET_MARK)] {
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+            pending.describe(Described {
+                label: Some(label.into()),
+                ..Described::default()
+            });
+            pending.hide(vec!["12".into()]);
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            assert_eq!(event.target.unwrap().label.as_deref(), Some(kept));
+        }
+    }
+
     #[test]
     fn a_described_target_keeps_its_label_and_drops_text_with_a_typed_value() {
         let journal = Journal::new(Path::new("/unused"), &[]);
