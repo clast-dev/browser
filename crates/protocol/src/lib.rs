@@ -164,7 +164,7 @@ pub fn monotonic_now_ms() -> Option<u64> {
     #[cfg(unix)]
     {
         #[cfg(target_os = "macos")]
-        let clock = libc::CLOCK_UPTIME_RAW;
+        let clock = libc::CLOCK_UPTIME_RAW_BROKEN;
         #[cfg(not(target_os = "macos"))]
         let clock = libc::CLOCK_MONOTONIC;
         let mut now = libc::timespec {
