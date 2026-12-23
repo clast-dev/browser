@@ -224,6 +224,56 @@ fn listening_tcp(pids: &[u32]) -> Vec<String> {
         .collect()
 }
 
+/// #595: a fixture navigation sometimes fails with `ERR_NO_BUFFER_SPACE`
+/// (Winsock `WSAENOBUFS`). Twenty sampled CI runs never caught it, so a test
+/// that panics with it prints the machine's sockets while they still exist.
+#[cfg(windows)]
+fn report_sockets_on_buffer_space_panic() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info
+                .payload_as_str()
+                .is_some_and(|text| text.contains("ERR_NO_BUFFER_SPACE"))
+            {
+                eprintln!("{}", socket_report());
+            }
+            previous(info);
+        }));
+    });
+}
+
+#[cfg(windows)]
+fn socket_report() -> String {
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program).args(args).output().map_or_else(
+            |e| format!("{program}: {e}"),
+            |out| String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let mut states = std::collections::BTreeMap::<String, usize>::new();
+    let mut owners = std::collections::BTreeMap::<String, usize>::new();
+    for row in run("netstat", &["-ano", "-p", "TCP"]).lines() {
+        if let ["TCP", _, _, state, pid] = row.split_whitespace().collect::<Vec<_>>()[..] {
+            *states.entry(state.to_owned()).or_default() += 1;
+            *owners.entry(pid.to_owned()).or_default() += 1;
+        }
+    }
+    let mut owners: Vec<_> = owners.into_iter().collect();
+    owners.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    owners.truncate(5);
+    let udp = run("netstat", &["-ano", "-p", "UDP"])
+        .lines()
+        .filter(|row| row.trim_start().starts_with("UDP"))
+        .count();
+    let ports = run("netsh", &["int", "ipv4", "show", "dynamicport", "tcp"]);
+    format!(
+        "#595 sockets: TCP by state {states:?}; TCP by owning PID {owners:?}; UDP {udp}; {}",
+        ports.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn listening_tcp(pids: &[u32]) -> Vec<String> {
     let list: Vec<_> = pids.iter().map(u32::to_string).collect();
@@ -244,6 +294,8 @@ fn fixture_dir() -> &'static Path {
 
 /// Serves `browser/fixtures/` on 127.0.0.1; returns the base URL.
 async fn fixtures() -> String {
+    #[cfg(windows)]
+    report_sockets_on_buffer_space_panic();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
