@@ -22,7 +22,8 @@ pub mod passwords;
 pub mod popup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, OverlayItem, OverlayPlacement, Viewport,
+    AnchorMatch, Capability, ColorScheme, MediaFeatures, OverlayItem, OverlayPlacement,
+    ReducedMotion, Viewport,
 };
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -791,6 +792,8 @@ pub struct Carried {
     pub tabs: Vec<(TabId, TabInfo, u64)>,
     /// Explicit viewports to restore before their tabs load.
     pub viewports: Vec<(TabId, Viewport)>,
+    /// Media overrides to restore before their tabs load.
+    pub media: Vec<(TabId, MediaFeatures)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -1473,6 +1476,16 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, viewport);
         async { Err(EngineError::Unsupported(Capability::SetViewport)) }
+    }
+
+    /// Sets or clears the supplied media overrides on one tab.
+    fn emulate_media(
+        &self,
+        tab: &TabId,
+        features: MediaFeatures,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, features);
+        async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
     }
 
     /// Goes to the previous history entry and waits for the page.

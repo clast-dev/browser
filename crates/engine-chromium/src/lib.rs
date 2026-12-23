@@ -30,13 +30,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{
-    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason,
+    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
     DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, InspectedPlace, Located, Messages, NetworkRequest, PageScripts,
-    PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SiteData,
-    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest,
+    PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
+    RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
+    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
     anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
@@ -73,6 +73,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
     Capability::SetViewport,
+    Capability::EmulateMedia,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -745,6 +746,7 @@ struct Parked {
     /// back before the page's scripts run when it loads again.
     session_storage: Option<SessionStorage>,
     viewport: Option<Viewport>,
+    media: MediaFeatures,
 }
 
 /// A page's sessionStorage items and the top-level origin they belong to.
@@ -1030,6 +1032,8 @@ struct Tab {
     /// screenshots.
     scaled: std::sync::Mutex<Option<Scaled>>,
     sizing: Mutex<ViewportSizing>,
+    /// The confirmed media overrides. Changes hold `busy` through the CDP reply.
+    media: std::sync::Mutex<MediaFeatures>,
     /// The CSS size a person's view gave the tab
     /// ([`ChromiumContext::set_view`]), which its window takes back
     /// once a density override ends.
@@ -1443,7 +1447,7 @@ impl Shared {
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let _restoring = restoring.lock().await;
-        let (info, log, loading, session_storage, viewport) = match self
+        let (info, log, loading, session_storage, viewport, media) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
                 Slot::Unloaded(p) => Ok((
@@ -1452,6 +1456,7 @@ impl Shared {
                     p.loading.clone(),
                     p.session_storage.clone(),
                     p.viewport,
+                    p.media,
                 )),
             })
             .await?
@@ -1482,6 +1487,9 @@ impl Shared {
         let fresh = Arc::new(fresh);
         if let Some(viewport) = viewport {
             self.override_viewport(&fresh, Some(viewport)).await?;
+        }
+        if !media.is_empty() {
+            self.override_media(&fresh, media).await?;
         }
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
@@ -1613,6 +1621,7 @@ impl Shared {
                 closing: true,
                 session_storage: None,
                 viewport: tab.sizing.get_mut().explicit,
+                media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -2175,6 +2184,7 @@ impl Shared {
             after_dialog: Default::default(),
             scaled: std::sync::Mutex::new(None),
             sizing: Mutex::default(),
+            media: Default::default(),
             view_size: std::sync::Mutex::new(None),
             resized: Default::default(),
             pressed: AtomicBool::default(),
@@ -2751,6 +2761,53 @@ impl Shared {
             *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
             tab.restyled.notify_one();
         }
+        Ok(())
+    }
+
+    async fn override_media(&self, tab: &Tab, update: MediaFeatures) -> Result<()> {
+        let current = *tab.media.lock().unwrap_or_else(|e| e.into_inner());
+        let next = MediaFeatures {
+            color_scheme: update
+                .color_scheme
+                .or(current.color_scheme)
+                .filter(|value| *value != ColorScheme::Default),
+            reduced_motion: update
+                .reduced_motion
+                .or(current.reduced_motion)
+                .filter(|value| *value != ReducedMotion::Default),
+        };
+        // CDP replaces the full list and clears features left out of it.
+        let mut features = Vec::new();
+        match next.color_scheme {
+            Some(ColorScheme::Dark) => {
+                features.push(json!({"name": "prefers-color-scheme", "value": "dark"}))
+            }
+            Some(ColorScheme::Light) => {
+                features.push(json!({"name": "prefers-color-scheme", "value": "light"}))
+            }
+            Some(ColorScheme::Default) | None => {}
+        }
+        match next.reduced_motion {
+            Some(ReducedMotion::Reduce) => {
+                features.push(json!({"name": "prefers-reduced-motion", "value": "reduce"}))
+            }
+            Some(ReducedMotion::NoPreference) => {
+                features.push(json!({"name": "prefers-reduced-motion", "value": "no-preference"}))
+            }
+            Some(ReducedMotion::Default) | None => {}
+        }
+        refuse_open(&tab.revision.dialog())?;
+        clast_browser_engine::may_start()?;
+        // Kept before the call: a reply lost after Chromium applied it must
+        // not leave the old values for the next call or a restore to send.
+        // Every call sends the whole list, so a retry converges on this.
+        *tab.media.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        self.call_any(
+            tab,
+            "Emulation.setEmulatedMedia",
+            json!({ "features": features }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -4655,19 +4712,28 @@ impl Context for ChromiumContext {
         let mut tabs = Vec::with_capacity(listed.len());
         let mut session_storage = Vec::new();
         let mut viewports = Vec::new();
+        let mut media = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport) = match registry.get(&id.0) {
+            let (next_ref, viewport, overrides) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
                     }
-                    (p.refs.next, p.viewport)
+                    (p.refs.next, p.viewport, p.media)
                 }
-                Some(Slot::Live(t)) => (t.refs.lock().await.next, t.sizing.lock().await.explicit),
+                Some(Slot::Live(t)) => {
+                    let next_ref = t.refs.lock().await.next;
+                    let viewport = t.sizing.lock().await.explicit;
+                    let overrides = *t.media.lock().unwrap_or_else(|e| e.into_inner());
+                    (next_ref, viewport, overrides)
+                }
                 None => continue,
             };
             if let Some(viewport) = viewport {
                 viewports.push((id.clone(), viewport));
+            }
+            if !overrides.is_empty() {
+                media.push((id.clone(), overrides));
             }
             tabs.push((id, info, next_ref));
         }
@@ -4677,6 +4743,7 @@ impl Context for ChromiumContext {
         Ok(Carried {
             tabs,
             viewports,
+            media,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -4700,10 +4767,12 @@ impl Context for ChromiumContext {
                 .collect();
         let mut registry = self.tabs.lock().await;
         let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
+        let mut media: HashMap<_, _> = carried.media.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
             let viewport = viewports.remove(&id);
+            let media = media.remove(&id).unwrap_or_default();
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
@@ -4728,6 +4797,7 @@ impl Context for ChromiumContext {
                 closing: false,
                 session_storage,
                 viewport,
+                media,
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
         }
@@ -4984,6 +5054,25 @@ impl Context for ChromiumContext {
             clast_browser_engine::checking_start(
                 move || check.run(),
                 engine.override_viewport(&tab, viewport),
+            )
+            .await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
+    async fn emulate_media(&self, tab: &TabId, features: MediaFeatures) -> Result<()> {
+        clast_browser_engine::may_start()?;
+        let tab = self.tab(tab).await?;
+        let busy = tab.busy.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // Keep the tab's turn and record the confirmed values if the caller leaves.
+        tokio::spawn(async move {
+            let _busy = busy;
+            clast_browser_engine::checking_start(
+                move || check.run(),
+                engine.override_media(&tab, features),
             )
             .await
         })
@@ -7564,6 +7653,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_overrides_survive_unloading_and_context_replacement() {
+        const PAGE: &str = concat!(
+            "data:text/html,<title>initial</title><script>",
+            "document.title = [matchMedia('(prefers-color-scheme: dark)').matches, ",
+            "matchMedia('(prefers-reduced-motion: reduce)').matches].join('/')",
+            "</script>"
+        );
+        let (chromium, context) = launched().await;
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        context
+            .emulate_media(
+                &tab,
+                MediaFeatures {
+                    color_scheme: Some(ColorScheme::Dark),
+                    reduced_motion: Some(ReducedMotion::Reduce),
+                },
+            )
+            .await
+            .unwrap();
+        context.navigate(&tab, PAGE).await.unwrap();
+        let other = context.open_tab(None).await.unwrap();
+        assert!(context.live_tab(&tab).await.unwrap().is_none());
+        context.close_tab(&other).await.unwrap();
+        context.reload(&tab).await.unwrap();
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "true/true");
+
+        let carried = context.carry().await.unwrap();
+        let replacement = chromium.create_context().await.unwrap();
+        replacement.adopt_unloaded(carried).await.unwrap();
+        replacement.reload(&tab).await.unwrap();
+        assert_eq!(replacement.tab_info(&tab).await.unwrap().title, "true/true");
+    }
+
+    #[tokio::test]
     async fn a_recording_follows_only_its_visible_element_and_trusted_pointer() {
         const PAGE: &str = "data:text/html,<body style='background:blue;min-height:1800px'>\
             <button style='position:absolute;top:200px;left:100px;width:80px;height:60px;\
@@ -8500,6 +8624,7 @@ mod tests {
                 closing: true,
                 session_storage: None,
                 viewport: None,
+                media: MediaFeatures::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -9381,6 +9506,7 @@ mod tests {
                 closing: true,
                 session_storage: None,
                 viewport: None,
+                media: MediaFeatures::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()

@@ -53,6 +53,7 @@ const CORE: &[&str] = &[
     "reload",
     "stop",
     "set_viewport",
+    "emulate_media",
     // Input and dialogs.
     "click",
     "type_text",

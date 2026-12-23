@@ -561,6 +561,7 @@ impl Pending {
                 event.viewport = Some(clast_browser_protocol::viewport_text(*viewport));
                 "set_viewport"
             }
+            Op::EmulateMedia { .. } => "emulate_media",
             Op::Workflow { steps, .. } => {
                 event.steps = Some(
                     steps

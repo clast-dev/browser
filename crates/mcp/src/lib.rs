@@ -31,7 +31,7 @@ use clast_browser_sdk::{
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
-use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason};
+use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
@@ -502,6 +502,12 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         .flatten();
     let checked = match action {
         Some(a) if !a.is_string() => Err("argument action must be a string".to_owned()),
+        _ if name == "emulate_media"
+            && rest.get("color_scheme").is_none()
+            && rest.get("reduced_motion").is_none() =>
+        {
+            Err("give color_scheme or reduced_motion".to_owned())
+        }
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
@@ -555,6 +561,8 @@ const TAB: Arg = ("tab", Kind::Str, true);
 const NOTE: Arg = ("note", Kind::Str, true);
 const REQUEST_REVISION: Arg = ("request_revision", Kind::Count, false);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
+const COLOR_SCHEMES: &[&str] = &["dark", "light", "default"];
+const REDUCED_MOTIONS: &[&str] = &["reduce", "no-preference", "default"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
 const HUMAN_REASONS: &[&str] = &["login", "captcha", "confirm", "other"];
@@ -565,6 +573,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "open",
     "navigate",
     "set_viewport",
+    "emulate_media",
     "click",
     "type",
     "press",
@@ -667,6 +676,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "site_brief" => &[TAB],
         "tabs" => &[],
         "set_viewport" => &[TAB, ("viewport", Kind::Str, true)],
+        "emulate_media" => &[
+            TAB,
+            ("color_scheme", Kind::OneOf(COLOR_SCHEMES), false),
+            ("reduced_motion", Kind::OneOf(REDUCED_MOTIONS), false),
+        ],
         "workflow" => &[
             TAB,
             ("steps", Kind::Steps, true),
@@ -1852,6 +1866,17 @@ impl Session {
                     state(c, &tab, &mut broken).await
                 ))]
             }
+            "emulate_media" => {
+                let features = serde_json::from_value::<MediaFeatures>(args.clone())
+                    .expect("media arguments checked before connect");
+                let done = c.emulate_media(&tab, features).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "tab {} media preferences updated",
+                    tab.0
+                ))]
+            }
             "tabs" => {
                 let tabs = c.list_tabs().await;
                 main.capture(c);
@@ -2657,9 +2682,10 @@ const HELP_TOPICS: &[&str] = &[
 /// `request_site_signin` (#162), 13 KiB since `fill_login`, 13.5 KiB since
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
-/// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612).
+/// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
+/// 17 KiB since `emulate_media` (#613).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 16 * 1024 + 512;
+const TOOLS_BUDGET: usize = 17 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2703,6 +2729,15 @@ fn tools() -> Value {
         }
         schema(props, required)
     };
+    let mut media = schema(
+        json!({
+            "tab": tab,
+            "color_scheme": { "enum": COLOR_SCHEMES },
+            "reduced_motion": { "enum": REDUCED_MOTIONS }
+        }),
+        &["tab"],
+    );
+    media["anyOf"] = json!([{"required": ["color_scheme"]}, {"required": ["reduced_motion"]}]);
     // Shapes are checked by the server, which names what is wrong; the
     // reference lives in browser_help.
     let gesture = json!({ "type": "object", "properties": { "kind": { "enum": ["click", "hover", "drag", "wheel", "scroll_into_view", "down", "move", "up"] } }, "required": ["kind"] });
@@ -2748,6 +2783,11 @@ fn tools() -> Value {
             "name": "set_viewport",
             "description": "Set a tab's CSS size and pixel ratio: viewport is a preset, WxH[@ratio] or reset. See browser_help viewport.",
             "inputSchema": schema(json!({ "tab": tab, "viewport": string }), &["tab", "viewport"])
+        },
+        {
+            "name": "emulate_media",
+            "description": "Set a Chromium tab's color scheme or reduced motion. Give at least one. Use default to clear an override.",
+            "inputSchema": media
         },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },

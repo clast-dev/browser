@@ -12,9 +12,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
-    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, Notice, Op, Reply, ReplyIdentity,
-    Result, Role, Screenshot, Subscription, Tab, Viewport, WatchFrame, WorkspaceCapabilities,
-    reply_result, unexpected,
+    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, MediaFeatures, Notice, Op, Reply,
+    ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, WatchFrame,
+    WorkspaceCapabilities, reply_result, unexpected,
 };
 #[cfg(feature = "browser")]
 use super::{ProfileHost, Watch};
@@ -176,6 +176,17 @@ impl MultiplexClient {
             .request(Op::SetViewport {
                 tab: tab.0.clone(),
                 viewport,
+            })
+            .await?;
+        expect_done(response.result?)
+    }
+
+    /// Set or clear media overrides on one tab. At least one feature must be supplied.
+    pub async fn emulate_media(&self, tab: &Tab, features: MediaFeatures) -> Result<()> {
+        let response = self
+            .request(Op::EmulateMedia {
+                tab: tab.0.clone(),
+                features,
             })
             .await?;
         expect_done(response.result?)

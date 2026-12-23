@@ -115,7 +115,10 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
-pub use clast_browser_protocol::{Capability, Op, Reply, Viewport, WorkspaceCapabilities};
+pub use clast_browser_protocol::{
+    Capability, ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport,
+    WorkspaceCapabilities,
+};
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
@@ -1144,6 +1147,15 @@ impl Client {
         self.done(Op::SetViewport {
             tab: tab.0.clone(),
             viewport,
+        })
+        .await
+    }
+
+    /// Set or clear media overrides on one tab. At least one feature must be supplied.
+    pub async fn emulate_media(&mut self, tab: &Tab, features: MediaFeatures) -> Result<()> {
+        self.done(Op::EmulateMedia {
+            tab: tab.0.clone(),
+            features,
         })
         .await
     }

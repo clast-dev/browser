@@ -13,6 +13,7 @@
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser viewport TAB PRESET|WIDTHxHEIGHT[@RATIO]|reset  # one tab's CSS size and ratio
 //! clast-browser viewport-presets         # name, kind, WIDTHxHEIGHT@RATIO
+//! clast-browser media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default]
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
@@ -145,10 +146,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole, Origin,
-    Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport,
-    WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine,
-    settings, workspace_engine_from_env,
+    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
+    MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
+    WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt,
+    parse_workspace_engine, settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, describe_inspected, describe_messages,
@@ -159,7 +160,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -313,6 +314,7 @@ fn valid(args: &[&str]) -> bool {
             | ["select", _]
             | ["viewport", _, _]
             | ["viewport-presets"]
+            | ["media", _, ..]
             | ["receipt", _]
             | ["config", "list"]
             | ["config", "get", _]
@@ -446,6 +448,7 @@ fn takes_action(args: &[&str]) -> bool {
             &("open"
                 | "navigate"
                 | "viewport"
+                | "media"
                 | "click"
                 | "type"
                 | "press"
@@ -623,6 +626,41 @@ fn console_options(options: &[&str]) -> Option<(Option<Level>, bool)> {
     Some((level, json))
 }
 
+fn media_options(options: &[&str]) -> Result<MediaFeatures, Error> {
+    let mut features = MediaFeatures::default();
+    let mut args = options.iter().copied();
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| Error::Protocol(format!("{flag} needs a value")))?;
+        match flag {
+            "--color-scheme" if features.color_scheme.is_none() => {
+                features.color_scheme = Some(
+                    serde_json::from_value(value.into())
+                        .map_err(|why| Error::Protocol(format!("{flag}: {why}")))?,
+                );
+            }
+            "--reduced-motion" if features.reduced_motion.is_none() => {
+                features.reduced_motion = Some(
+                    serde_json::from_value(value.into())
+                        .map_err(|why| Error::Protocol(format!("{flag}: {why}")))?,
+                );
+            }
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "unknown or repeated media option {flag}"
+                )));
+            }
+        }
+    }
+    if features.is_empty() {
+        return Err(Error::Protocol(
+            "give --color-scheme or --reduced-motion".into(),
+        ));
+    }
+    Ok(features)
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -647,6 +685,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     if let ["viewport", _, choice] = args {
         clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
     }
+    let media = match args {
+        ["media", _, options @ ..] => media_options(options)?,
+        _ => MediaFeatures::default(),
+    };
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
@@ -961,6 +1003,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
                 c.set_viewport(&tab(t), viewport).await?;
             }
+            ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
             ["close", t] => c.close_tab(&tab(t)).await?,
             ["request-human", t, "--resolved"] => c.resolve_human(&tab(t)).await?,
             ["request-human", t, reason, detail @ ..] => {
@@ -1542,6 +1585,45 @@ mod tests {
         for bad in ["watch", "500x", "x400", "500x400@", "500x400@5", "0x10"] {
             assert!(clast_browser_sdk::parse_viewport(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn media_takes_one_or_both_preferences() {
+        use clast_browser_sdk::{ColorScheme, ReducedMotion};
+
+        assert_eq!(
+            media_options(&["--color-scheme", "default"]).unwrap(),
+            MediaFeatures {
+                color_scheme: Some(ColorScheme::Default),
+                reduced_motion: None,
+            }
+        );
+        assert_eq!(
+            media_options(&[
+                "--reduced-motion",
+                "no-preference",
+                "--color-scheme",
+                "dark"
+            ])
+            .unwrap(),
+            MediaFeatures {
+                color_scheme: Some(ColorScheme::Dark),
+                reduced_motion: Some(ReducedMotion::NoPreference),
+            }
+        );
+        for bad in [
+            &[][..],
+            &["--color-scheme"],
+            &["--color-scheme", "sepia"],
+            &["--reduced-motion", "off"],
+            &["--media", "print"],
+            &["--reduced-motion", "reduce", "--reduced-motion", "default"],
+        ] {
+            assert!(media_options(bad).is_err(), "{bad:?}");
+        }
+        let args = ["media", "t1", "--reduced-motion", "default"];
+        assert!(valid(&args));
+        assert!(takes_action(&args));
     }
 
     /// #610: `--unattended` takes an engine, never revealed passwords.

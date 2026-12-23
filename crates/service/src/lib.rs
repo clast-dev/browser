@@ -3647,6 +3647,15 @@ impl<E: Engine> Service<E> {
                 None,
             );
         }
+        if matches!(&op, Op::EmulateMedia { features, .. } if features.is_empty()) {
+            return (
+                Err(err(
+                    ErrorCode::BadRequest,
+                    "give color_scheme or reduced_motion",
+                )),
+                None,
+            );
+        }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
         }
@@ -4326,6 +4335,12 @@ impl<E: Engine> Service<E> {
             }
             Op::SetViewport { tab, viewport } => {
                 ws.set_viewport(&TabId(tab), viewport).await.map_err(fail)?;
+                Ok(Reply::Done)
+            }
+            Op::EmulateMedia { tab, features } => {
+                ws.emulate_media(&TabId(tab), features)
+                    .await
+                    .map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::Back { tab } => {
@@ -7993,6 +8008,7 @@ impl TabScope<'_> {
             | Op::CloseTab { .. }
             | Op::Navigate { .. }
             | Op::SetViewport { .. }
+            | Op::EmulateMedia { .. }
             | Op::Back { .. }
             | Op::Forward { .. }
             | Op::Reload { .. }
@@ -9587,6 +9603,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::CloseTab { tab }
         | Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
+        | Op::EmulateMedia { tab, .. }
         | Op::Back { tab }
         | Op::Forward { tab }
         | Op::Reload { tab }
@@ -9708,6 +9725,7 @@ fn needs_page(op: &Op) -> Option<&str> {
     match op {
         Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
+        | Op::EmulateMedia { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::PickedAnchor { tab, .. }
@@ -9903,6 +9921,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => Capability::Drive,
         Op::Navigate { .. } => Capability::Navigate,
         Op::SetViewport { .. } => Capability::SetViewport,
+        Op::EmulateMedia { .. } => Capability::EmulateMedia,
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
         }
