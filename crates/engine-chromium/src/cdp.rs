@@ -16,6 +16,8 @@ use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::evidence::Log;
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub session: Option<String>,
@@ -96,6 +98,7 @@ struct Tracked {
     /// The main frame loads: a document on its way, or the one it shows.
     loading: Arc<AtomicBool>,
     dialog: watch::Sender<Option<Shown>>,
+    log: Arc<Mutex<Log>>,
     passwords: Arc<Mutex<Passwords>>,
 }
 
@@ -247,14 +250,17 @@ impl Cdp {
     /// Count commits in the pipe reader before later replies are delivered.
     /// A lagging broadcast subscriber must never miss a revision.
     /// Follows the session's open dialog the same way: [`Revision::dialog`].
-    /// Values typed into password fields go to `passwords`, and only there.
+    /// Records the session's events into `log` the same way, so a call that
+    /// waited for a load finds its document's response (#575). Values typed
+    /// into password fields go to the log's `passwords`, and only there.
     pub fn track_revision(
         &self,
         session: &str,
         main: &str,
         initial: u64,
-        passwords: Arc<Mutex<Passwords>>,
+        log: Arc<Mutex<Log>>,
     ) -> Revision {
+        let passwords = lock(&log).passwords.clone();
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
         let opening = Opening::new(watch::channel(None).0);
@@ -265,6 +271,7 @@ impl Cdp {
             opening: opening.clone(),
             loading: loading.clone(),
             dialog,
+            log,
             passwords,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
@@ -795,9 +802,11 @@ fn read_loop(
                 tracked.opening.send_replace(None);
                 tracked.loading.store(false, Ordering::Relaxed);
             }
+            let mut log = None;
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
             {
+                log = Some(tracked.log.clone());
                 let in_main = params["frameId"] == tracked.main.as_str();
                 match method.as_str() {
                     "Page.frameStartedNavigating" if in_main => {
@@ -851,6 +860,9 @@ fn read_loop(
                 None => Some(params),
             };
             if let Some(params) = params {
+                if let Some(log) = log {
+                    lock(&log).record(&method, &params);
+                }
                 let _ = events.send(Event {
                     session,
                     method,
@@ -1320,6 +1332,70 @@ mod tests {
         assert!(!after("Network.loadingFailed", json!({"requestId": "L2"})));
         assert!(tab.loading(), "the page before still loads");
         assert!(!loading("Page.frameStoppedLoading"));
+    }
+
+    /// #575: the reader records a response before it delivers the load
+    /// that ends a wait, so the caller that waited lists its status.
+    #[test]
+    fn a_response_is_in_the_log_before_the_load_that_follows_it_is_delivered() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let log = Arc::<Mutex<Log>>::default();
+        let _tab = cdp.track_revision("S1", "T", 1, log.clone());
+        let mut delivered = events.subscribe();
+        let url = "http://a/";
+        let mut wire = Vec::new();
+        for (session, method, params) in [
+            (
+                "S1",
+                "Network.requestWillBeSent",
+                json!({"requestId": "R", "type": "Document", "request": {"url": url}}),
+            ),
+            (
+                "S2",
+                "Network.responseReceived",
+                json!({"requestId": "R", "response": {"status": 500}}),
+            ),
+            (
+                "S1",
+                "Network.responseReceived",
+                json!({"requestId": "R", "response": {"status": 200}}),
+            ),
+            ("S1", "Page.frameStoppedLoading", json!({"frameId": "T"})),
+        ] {
+            let msg = json!({"sessionId": session, "method": method, "params": params});
+            wire.extend(msg.to_string().into_bytes());
+            wire.push(0);
+        }
+        let reader = {
+            let (pending, routes, revisions) = (
+                cdp.pending.clone(),
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+            );
+            let events = events.clone();
+            std::thread::spawn(move || {
+                read_loop(
+                    std::io::Cursor::new(wire),
+                    pending,
+                    events,
+                    routes,
+                    revisions,
+                )
+            })
+        };
+        loop {
+            let event = delivered.blocking_recv().unwrap();
+            if event.method == "Page.frameStoppedLoading" {
+                break;
+            }
+        }
+        let status = lock(&log).latest_to(url).and_then(|r| r.status);
+        assert_eq!(
+            status,
+            Some(200),
+            "another session's response is not this tab's"
+        );
+        reader.join().unwrap();
     }
 
     /// The reader keeps each session's open dialog, so a subscriber that

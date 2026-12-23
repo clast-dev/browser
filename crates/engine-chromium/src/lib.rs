@@ -939,9 +939,9 @@ struct Tab {
     /// that work outliving its call (a chord's key events) keeps holding it.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
-    /// Console and network evidence, filled by `recorder`.
+    /// Console and network evidence, filled by the pipe reader for as long
+    /// as `revision` lives.
     log: Arc<std::sync::Mutex<evidence::Log>>,
-    recorder: tokio::task::AbortHandle,
     /// Sends the tab's events ([`events::watch`]).
     watcher: tokio::task::AbortHandle,
     /// False once closed; the watcher sends only under this lock while true.
@@ -1113,7 +1113,6 @@ impl Drop for InUse {
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        self.recorder.abort();
         self.watcher.abort();
         // A closed tab's recording is discarded with its unfinished file.
         if let Some(r) = self.recording.get_mut().take() {
@@ -2044,21 +2043,10 @@ impl Shared {
                 str_field(&attached, "sessionId")?
             }
         };
-        let passwords = log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .passwords
-            .clone();
-        let revision = self
-            .cdp
-            .track_revision(&session, target, initial_revision, passwords);
-        // Subscribed before the domains are enabled, so no early event is lost.
-        let recorder = tokio::spawn(evidence::record(
-            self.cdp.subscribe(),
-            session.clone(),
-            Arc::clone(&log),
-        ))
-        .abort_handle();
+        // Tracked before the domains are enabled, so no early event is lost.
+        let revision =
+            self.cdp
+                .track_revision(&session, target, initial_revision, Arc::clone(&log));
         let open = Arc::new(std::sync::Mutex::new(true));
         let watch = events::watch(
             self.cdp.subscribe(),
@@ -2099,7 +2087,6 @@ impl Shared {
             busy: Arc::default(),
             loading: navigation::Loading::default(),
             log,
-            recorder,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
             frozen: Mutex::default(),
@@ -5823,7 +5810,7 @@ impl Context for ChromiumContext {
             runtime.spawn(discard_trace(cdp, session));
         });
         // Streamed through `IO.read` at the end instead of as events, which
-        // would flood the event channel every tab's recorder shares.
+        // would flood the pipe reader and the event channel all tabs share.
         let started = self
             .cdp
             .call_creating(
