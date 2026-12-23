@@ -2452,8 +2452,16 @@ impl Shared {
                 }
             };
             tokio::pin!(opened);
+            // Keys whose press was held back: they get no release either.
+            let mut unpressed = HashSet::new();
             for event in events {
-                if (failed.is_some() || leaving) && event["type"] != "keyUp" {
+                let code = event["code"].as_str().unwrap_or_default().to_owned();
+                if event["type"] == "keyUp" {
+                    if unpressed.contains(&code) {
+                        continue;
+                    }
+                } else if failed.is_some() || leaving {
+                    unpressed.insert(code);
                     continue;
                 }
                 if leaving {
@@ -2468,6 +2476,7 @@ impl Shared {
                     && let Err(e) = this.focus_reaches(tab, r, element).await
                 {
                     failed = Some(e);
+                    unpressed.insert(code);
                     continue;
                 }
                 let sent = cdp.call(Some(&session), "Input.dispatchKeyEvent", event);
@@ -5355,6 +5364,14 @@ impl Context for ChromiumContext {
             .map_err(|e| EngineError::Engine(format!("invalid describe result: {e}")))
     }
 
+    async fn frame_of(&self, tab: &TabId, r: &str) -> Result<Option<String>> {
+        let tab = self.tab(tab).await?;
+        let mut refs = tab.refs.lock().await;
+        refs.enter(tab.revision.get());
+        let element = refs.resolve(r)?;
+        Ok(element.frame.map(|frame| frame.origin().to_owned()))
+    }
+
     async fn inspect(
         &self,
         tab: &TabId,
@@ -5405,13 +5422,12 @@ impl Context for ChromiumContext {
         }
         let mut inspected = parse_inspected(&json?, target)?;
         if framed && let Some(inspected) = &mut inspected {
-            // The script took the frame's document for the page's, which its
-            // selectors do not reach.
+            // The script took the frame's document for the page's, which the
+            // selectors it found do not reach.
             inspected.place = InspectedPlace::Frame;
             for candidate in &mut inspected.candidates {
                 candidate.unique = false;
             }
-            inspected.url = str_field(&self.main_frame(&tab).await?, "url")?;
         }
         Ok(inspected)
     }

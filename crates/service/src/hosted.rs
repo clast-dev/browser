@@ -116,6 +116,7 @@ impl<C: Context> Context for Ctx<C> {
         locate(tab: &TabId, selector: &str) -> Option<Located>;
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;
+        frame_of(tab: &TabId, r: &str) -> Option<String>;
         inspect(tab: &TabId, target: &InspectTarget, options: &InspectOptions) -> Option<Inspected>;
         live_selector_count(tab: &TabId, selector: &str, origin: &str) -> Option<u32>;
         hold_live_tab(tab: &TabId) -> Option<Box<dyn Send>>;

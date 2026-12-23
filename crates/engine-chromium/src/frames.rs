@@ -7,7 +7,7 @@
 //! id, and is stale once the frame shows another.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clast_browser_engine::{EngineError, Result};
@@ -94,6 +94,8 @@ pub(crate) struct FrameDocument {
     session: String,
     /// The frame element, in the document around it.
     element: Element,
+    /// Known once the document was read, before any ref names it.
+    origin: OnceLock<String>,
 }
 
 /// An element by its backend DOM node id, and the frame it is in; none for
@@ -107,6 +109,11 @@ pub(crate) struct Element {
 impl FrameDocument {
     pub(crate) fn loader(&self) -> &str {
         &self.loader
+    }
+
+    /// `scheme://host:port`, or `null` for one with no origin of its own.
+    pub(crate) fn origin(&self) -> &str {
+        self.origin.get().map_or("null", String::as_str)
     }
 }
 
@@ -294,6 +301,7 @@ impl Shared {
             frame,
             session,
             element,
+            origin: OnceLock::new(),
         });
         // Any node: only its document counts.
         let within = Element {
@@ -301,7 +309,8 @@ impl Shared {
             frame: Some(frame.clone()),
         };
         let mut document = self.document(tab, &within, show_revealed_passwords).await?;
-        // The tree's is that of the URL: a `srcdoc` frame has the page's.
+        // The frame tree has only the URL's: a `srcdoc` frame has the one of
+        // the page around it.
         let origin = json!({
             "expression": "origin",
             "contextId": self.world_of(tab, &within).await?,
@@ -312,6 +321,7 @@ impl Shared {
             .frame_call(tab, session, "Runtime.evaluate", origin)
             .await?;
         document.origin = str_field(&origin["result"], "value")?;
+        let _ = frame.origin.set(document.origin.clone());
         Ok((document, frame))
     }
 
@@ -593,6 +603,7 @@ mod tests {
                 loader: loader.into(),
                 session: "S".into(),
                 element: Element::from(1),
+                origin: OnceLock::new(),
             })),
         }
     }

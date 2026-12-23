@@ -109,6 +109,9 @@ async fn frames_follow_the_scope_and_the_tabs_access() {
         found.path
     );
 
+    // Marked as the frame's content, not the page's.
+    assert_eq!(found.origin, format!("http://localhost:{port}"));
+
     // A session without the tab, then the tab's own while a person drives.
     let mut other = service.workspace().await;
     let refused = [

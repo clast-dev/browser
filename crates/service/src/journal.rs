@@ -680,6 +680,11 @@ impl Pending {
         target.test_id = test_id;
     }
 
+    /// Says that the change's target is in a frame document of `origin`.
+    pub(crate) fn in_frame(&mut self, origin: String) {
+        self.event.target.get_or_insert_default().frame = Some(origin);
+    }
+
     pub(crate) fn finish(
         self,
         session: &Session,
@@ -971,6 +976,17 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             // Page-controlled and cut short, as label and text are.
             input_field(&mut t.test_id, true);
             css_field(&mut t.css);
+            if let Some(origin) = &mut t.frame {
+                // A host is lowercase. Hidden or not, the target stays one in
+                // a frame.
+                let plain = origin.clone();
+                if let Some(redactor) = secrets.and_then(|s| s.for_host()) {
+                    redactor.str(origin);
+                }
+                let mut shown = (*origin == plain).then_some(plain);
+                input_field(&mut shown, true);
+                *origin = shown.unwrap_or_else(|| SECRET_MARK.to_owned());
+            }
             // A ref alone names no element a replay can find.
             if (JournalTarget {
                 r#ref: None,
@@ -1742,6 +1758,25 @@ mod tests {
         });
         let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
         assert_eq!(event.target, None, "{:?}", event.target);
+
+        // No snapshot was kept: the engine says the target is in a frame. A
+        // typed value in the origin is hidden, the frame is not.
+        for (origin, shown) in [
+            ("https://pay.test", "https://pay.test"),
+            ("https://fictional-typed-value.test", SECRET_MARK),
+        ] {
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+            pending.describe(Described {
+                test_id: Some("go".into()),
+                ..Described::default()
+            });
+            pending.in_frame(origin.into());
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            let target = event.target.unwrap();
+            assert_eq!(target.test_id.as_deref(), Some("go"));
+            assert_eq!(target.frame.as_deref(), Some(shown));
+        }
     }
 
     #[test]

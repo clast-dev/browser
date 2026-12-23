@@ -31,6 +31,7 @@ fn form(name: &str, more: &str) -> String {
              fetch('/sent?{name}=' + field.value) }};\
          for (const type of ['mousedown', 'keydown', 'input'])\
              addEventListener(type, (e) => e.isTrusted && say(type), true);\
+         addEventListener('keyup', (e) => e.key === 'b' && say('keyup'), true);\
          </script>{more}"
     )
 }
@@ -264,7 +265,15 @@ async fn acts_alone(isolated: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(found.tree.tag, "input");
-        assert_eq!(found.url, page);
+        let own = |path| format!("http://localhost:{port}/{path}");
+        let url = match name {
+            "Top" => page.clone(),
+            "Cross" => own("cross"),
+            _ => format!("{page}{}", name.to_lowercase()),
+        };
+        assert_eq!(found.url, url);
+        let frame = context.frame_of(&tab, &field).await.unwrap();
+        assert_eq!(frame.is_some(), name != "Top", "{frame:?}");
         assert_eq!(found.place == InspectedPlace::Frame, name != "Top");
         // A selector run on the page finds the page's own field.
         assert_eq!(found.candidates.iter().any(|c| c.unique), name == "Top");
