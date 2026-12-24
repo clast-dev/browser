@@ -250,6 +250,11 @@ pub enum Error {
     /// tab fail with [`ErrorCode::DialogOpen`] until then.
     #[error("the call opened a {:?} dialog", .0.kind)]
     DialogOpened(Box<Dialog>),
+    /// The `clast-browser` to start the service from is missing, too old,
+    /// does not run on this machine or speaks another protocol. The message
+    /// names the file and the fix.
+    #[error("{0}")]
+    Binary(String),
 }
 
 impl Error {

@@ -109,6 +109,11 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   as `clast-browser serve`; any other gets the flags alone. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
   with no state dir (only `CLAST_BROWSER_SOCKET` and a token) never starts
   one.
+- A `clast-browser` that is missing, too old to have `serve`, does not run on
+  this machine or speaks another protocol fails with an error that names the
+  file and the fix (`Error::Binary` in the SDK). To choose one, set
+  `CLAST_BROWSERD`, or call `Endpoint::ensure_service_with` with its path.
+  A running service that can serve the client is kept instead.
 - Before connecting, a client asks the socket for the service's protocol
   range and build. A service of another build that holds no session is
   stopped and replaced. One with sessions, active or settled (but for a
