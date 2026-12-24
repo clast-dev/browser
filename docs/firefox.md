@@ -72,7 +72,8 @@ We may download and run the official build. Checked on 2026-11-28:
 Open, list and close tabs; navigate; snapshot (also of one element);
 click, type, fill, press and choose a `<select>` option by ref; viewport,
 full-page and element screenshots; console and network logs; page dialogs; a
-person's [watch and takeover](#a-person-at-the-tab). Every other operation answers
+person's [watch and takeover](#a-person-at-the-tab) and
+[element pick](reference.md#element-picker). Every other operation answers
 `unsupported`.
 
 - Snapshots and ref actions run hosted WebKit's DOM projection
