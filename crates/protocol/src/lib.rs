@@ -1764,6 +1764,15 @@ pub enum Op {
         /// settled, creating another answers [`Reply::Resumed`] for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_key: Option<String>,
+        /// How long to wait in line, in milliseconds, up to
+        /// [`MAX_SESSION_WAIT`], while the service is at its limit of
+        /// sessions or memory (#628). Absent, or once the wait is over, it
+        /// answers [`ErrorCode::OverBudget`]. Hanging up, or cancelling the
+        /// request on a [`v4`] connection, leaves the line. A `hosted`
+        /// workspace never waits. A service from before #628 has no limits
+        /// and ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
         /// Show revealed password fields in snapshot replies for this workspace.
         /// Absent or false keeps them hidden. Use only with test accounts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1784,6 +1793,9 @@ pub enum Op {
         engine: Option<WorkspaceEngine>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_key: Option<String>,
+        /// As in [`Op::CreateWorkspace`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     /// Owner only: the active or settled workspace made with `session_key`,
     /// with one more agent token; earlier ones keep working (#926). An unknown,
@@ -1802,6 +1814,9 @@ pub enum Op {
     /// sessions live in the service's memory only: a restart of the
     /// service ends them, with their cookies and storage.
     ListSessions,
+    /// Owner only: the requests for a workspace that wait in line
+    /// (`wait_ms` of [`Op::CreateWorkspace`]), as [`Reply::Waiting`].
+    ListWaiting,
     /// Owner only: one session's open tabs as [`Reply::Tabs`], in the
     /// order they were opened. Does not start or wake its browser.
     ListSessionTabs {
@@ -3145,6 +3160,21 @@ pub struct SessionInfo {
     /// Made by [`Op::CreatePrivateWorkspace`] (#610).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_test: bool,
+}
+
+/// The longest a request for a workspace waits in line (`wait_ms` of
+/// [`Op::CreateWorkspace`]).
+pub const MAX_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A request for a workspace that waits, as [`Op::ListWaiting`] reports it:
+/// the first in line first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitingSession {
+    /// Since when, in Unix milliseconds.
+    pub since_ms: u64,
+    /// The limit that holds it back, or the requests ahead of it. Empty
+    /// until the service first checked.
+    pub reason: String,
 }
 
 /// The colors the service gives sessions (#907): Okabe-Ito based, so they
@@ -4858,6 +4888,9 @@ pub enum Reply {
     Sessions {
         sessions: Vec<SessionInfo>,
     },
+    Waiting {
+        waiting: Vec<WaitingSession>,
+    },
     DevServers {
         projects: Vec<DevServerProject>,
     },
@@ -5688,6 +5721,59 @@ pub struct Snapshot {
     /// `root`, or raise `depth`, to see them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u64,
+    /// Names this snapshot in a later call's [`SnapshotScope::since`]. Only
+    /// for a call with `since`, and absent when the snapshot cannot be compared with
+    /// ([`WholeReason::Truncated`], [`WholeReason::TooLarge`]). It holds for
+    /// the same tab, client and scope until the page navigates or newer
+    /// baselines take its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// How `content` relates to the baseline the call named. Absent for a
+    /// call that named none: `content` is the whole snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<Compared>,
+}
+
+/// The `since` of a first snapshot, which has no baseline yet.
+pub const SNAPSHOT_START: &str = "start";
+
+/// What a snapshot's `content` holds after a call with a baseline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "content", rename_all = "snake_case")]
+pub enum Compared {
+    /// Only what changed, as a unified diff without context lines, empty for
+    /// no change. Line numbers count the lines of the two whole snapshots,
+    /// and a hunk's heading is the line that contains it. A line that is not
+    /// there kept its ref; the ref of a `-` line without the same ref on a
+    /// `+` line is gone from the snapshot.
+    Changes { removed: u64, added: u64 },
+    /// The whole snapshot, which replaces the baseline.
+    Whole { reason: WholeReason },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a call with a baseline got the whole snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WholeReason {
+    /// The baseline expired, or is of another tab or client.
+    UnknownBaseline,
+    /// The tab shows another document: every earlier ref is stale.
+    Navigated,
+    /// The baseline has another scope.
+    OtherScope,
+    /// Not whole: `max_items` or the engine cut lines off the end, so changes
+    /// would name lines that only moved past it.
+    Truncated,
+    /// The snapshot is too large to keep.
+    TooLarge,
+    /// It hides a password that the baseline may show.
+    Password,
+    /// The whole snapshot is shorter than its changes.
+    Shorter,
+    #[serde(other)]
+    Unknown,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -5714,6 +5800,12 @@ pub struct SnapshotScope {
     /// At most this many lines, in document order, after the other limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u32>,
+    /// Only what changed after the snapshot with this [`Snapshot::baseline`],
+    /// taken with the same other limits, or [`SNAPSHOT_START`] for a whole
+    /// snapshot and a first baseline. [`Snapshot::compared`] says what came
+    /// back. A service from before #627 ignores it and names no baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 impl SnapshotScope {
@@ -5852,6 +5944,9 @@ pub enum ErrorCode {
     Timeout,
     /// Loading a tab would pass the workspace's cap on loaded tabs, and
     /// every loaded tab is in use, so none could be unloaded to make room.
+    /// Also a new workspace past the service's limit of sessions or memory,
+    /// at once or after its `wait_ms` ([`Op::CreateWorkspace`]); the
+    /// message names the limit, and no workspace was made.
     OverBudget,
     /// The service's engine does not implement this operation.
     Unsupported,
@@ -6631,6 +6726,7 @@ mod tests {
                 engine: None,
                 provenance: None,
                 session_key: None,
+                wait_ms: None,
                 show_revealed_passwords: None,
             }
         );
@@ -6639,6 +6735,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Chromium),
             provenance: None,
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&chromium).unwrap();
@@ -6648,6 +6745,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Chromium),
             provenance: None,
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: Some(true),
         };
         let line = serde_json::to_string(&test_workspace).unwrap();
@@ -6659,11 +6757,12 @@ mod tests {
         let private = Op::CreatePrivateWorkspace {
             engine: Some(WorkspaceEngine::Chromium),
             session_key: Some("k".into()),
+            wait_ms: Some(1500),
         };
         let line = serde_json::to_string(&private).unwrap();
         assert_eq!(
             line,
-            r#"{"op":"create_private_workspace","engine":"chromium","session_key":"k"}"#
+            r#"{"op":"create_private_workspace","engine":"chromium","session_key":"k","wait_ms":1500}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), private);
         let hello = ClientMessage::PrivateHello {
@@ -6677,6 +6776,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Hosted),
             provenance: None,
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&hosted).unwrap();
@@ -6686,6 +6786,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Firefox),
             provenance: None,
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&firefox).unwrap();
@@ -6695,6 +6796,7 @@ mod tests {
             engine: Some(WorkspaceEngine::Webkit),
             provenance: None,
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&webkit).unwrap();
@@ -7180,6 +7282,7 @@ mod tests {
             engine: None,
             provenance: Some(Provenance::McpAuto),
             session_key: None,
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&auto).unwrap();
@@ -7189,6 +7292,7 @@ mod tests {
             engine: None,
             provenance: Some(Provenance::McpAuto),
             session_key: Some("k1".into()),
+            wait_ms: None,
             show_revealed_passwords: None,
         };
         let line = serde_json::to_string(&keyed).unwrap();

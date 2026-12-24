@@ -12,6 +12,7 @@
 //! none answers: `clast-browser serve --socket <socket> --state-dir <state dir>`.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
@@ -57,6 +58,25 @@ pub fn unattended_engine(
 /// (#610): set, and neither empty nor `0`.
 pub fn unattended_from_env() -> bool {
     std::env::var_os("CLAST_BROWSER_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// How long an unattended client waits in line for its private test
+/// workspace (#628): `CLAST_BROWSER_SESSION_WAIT`, such as `5m`. `None`,
+/// also for `off`: it does not wait.
+pub fn session_wait_from_env() -> Result<Option<Duration>> {
+    match std::env::var("CLAST_BROWSER_SESSION_WAIT") {
+        Ok(text) if !text.is_empty() => session_wait(&text).map_err(Error::Protocol),
+        _ => Ok(None),
+    }
+}
+
+fn session_wait(text: &str) -> std::result::Result<Option<Duration>, String> {
+    match crate::settings::parse_time(text) {
+        Ok(wait) if wait.is_none_or(|w| w <= crate::MAX_SESSION_WAIT) => Ok(wait),
+        _ => Err(format!(
+            "CLAST_BROWSER_SESSION_WAIT wants a time up to 1h, such as 90s or 5m, or off; got {text:?}"
+        )),
+    }
 }
 
 /// The private test workspace `client` reaches runs `engine`, when its
@@ -338,7 +358,10 @@ impl Endpoint {
     /// private test workspace, else the call fails at once. Without one it
     /// makes (or, with `session_key`, resumes) a private test workspace on
     /// `engine`, which ends on its own once no agent has used it for
-    /// `sessions.keep_settled`.
+    /// `sessions.keep_settled`. While the service is at its limit of
+    /// sessions or memory it fails at once, or waits in line as long as
+    /// [`session_wait_from_env`] says (#628); dropping the call leaves the
+    /// line.
     #[cfg(feature = "browser")]
     pub async fn unattended_token(
         &self,
@@ -354,9 +377,13 @@ impl Endpoint {
             }
             return Ok(token.clone());
         }
-        let options = WorkspaceOptions::new(engine.unwrap_or(WorkspaceEngine::Chromium))
+        let mut options = WorkspaceOptions::new(engine.unwrap_or(WorkspaceEngine::Chromium))
             .private_test()
             .auto_cleanup();
+        let wait = session_wait_from_env()?;
+        if let Some(wait) = wait {
+            options = options.wait_for_room(wait);
+        }
         let mut owner = self.owner().await?;
         // A service from before #610 refuses the operation outright.
         let made = match session_key {
@@ -366,7 +393,16 @@ impl Endpoint {
                 .map(|g| g.token),
             None => owner.create_workspace_on(options).await.map(|g| g.token),
         };
-        made.map_err(crate::private_refusal)
+        made.map_err(|e| match crate::private_refusal(e) {
+            Error::Service(mut full)
+                if full.code == crate::ErrorCode::OverBudget && wait.is_none() =>
+            {
+                full.message
+                    .push_str("; set CLAST_BROWSER_SESSION_WAIT=5m to wait in line");
+                Error::Service(full)
+            }
+            e => e,
+        })
     }
 
     /// The private test workspace `workspace` runs `eng configured host
@@ -431,6 +467,13 @@ impl Endpoint {
     #[cfg(feature = "browser")]
     pub async fn list_sessions(&self) -> Result<Vec<crate::SessionInfo>> {
         self.owner().await?.browser().list_sessions().await
+    }
+
+    /// The requests for a workspace that wait in line, read with the owner
+    /// token (`Browser::waiting_sessions`).
+    #[cfg(feature = "browser")]
+    pub async fn waiting_sessions(&self) -> Result<Vec<crate::WaitingSession>> {
+        self.owner().await?.browser().waiting_sessions().await
     }
 
     /// One session's open tabs, read with the owner token.

@@ -17,22 +17,22 @@ const CREDENTIALS: &[&str] = &[
     "fixture-bundle-key",
 ];
 
-struct Service {
+pub(crate) struct Service {
     child: Child,
-    _state: tempfile::TempDir,
-    client: Client,
+    state: tempfile::TempDir,
+    host_token: String,
+    pub(crate) client: Client,
 }
 
 impl Service {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
-        let dir = state.path().join("state");
         let child = Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
             .arg("--socket")
             .arg(&socket)
             .arg("--state-dir")
-            .arg(&dir)
+            .arg(state.path().join("state"))
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -45,18 +45,36 @@ impl Service {
             assert!(Instant::now() < deadline, "clast-browserd did not start");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let owner = std::fs::read_to_string(dir.join("owner-token")).unwrap();
+        let (client, host_token) = Self::client_of(state.path()).await;
+        Self {
+            child,
+            state,
+            host_token,
+            client,
+        }
+    }
+
+    /// A client of a workspace of its own.
+    pub(crate) async fn another_client(&self) -> Client {
+        Self::client_of(self.state.path()).await.0
+    }
+
+    /// The person's app in the first client's workspace.
+    pub(crate) async fn app(&self) -> Client {
+        let socket = self.state.path().join("browser.sock");
+        Client::connect(&socket, &self.host_token).await.unwrap()
+    }
+
+    async fn client_of(state: &std::path::Path) -> (Client, String) {
+        let socket = state.join("browser.sock");
+        let owner = std::fs::read_to_string(state.join("state/owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
         let grant = owner
             .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
         let client = Client::connect(&socket, &grant.token).await.unwrap();
-        Self {
-            child,
-            _state: state,
-            client,
-        }
+        (client, grant.host_token)
     }
 }
 

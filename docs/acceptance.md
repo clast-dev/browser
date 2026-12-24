@@ -80,6 +80,18 @@ merging, including changes from dependency updates.
 | Submit an inline workflow | Serve `fixtures/` on loopback and open a Chromium tab in a CLI workspace | File and standard input produce equivalent reports and evidence. A failed assertion leaves the later click unrun. Malformed input runs no steps. | `inline_workflow_file_and_stdin_match_mcp_and_keep_partial_results` | Run navigation, fill, click, wait and extract against `workflow.html`. Run again with a failing assertion before the click and check stdout and the exit status. | `crates/cli/src/workflow.rs`, `crates/cli/src/main.rs` |
 | Read a tab's console independently | Open two tabs and load `crates/cli/tests/fixtures/cli-console.html` in one | The log includes exceptions and rejections in order. Filtering applies to that tab, terminal controls are escaped, secrets are redacted and a restricted tab grant is refused. | `tab_console_orders_filters_and_redacts_messages_for_that_tab`, `claim_prints_a_token_for_the_shared_tab_only` | Check `console --tab TAB` and `--min-level warning --json` after the workflow, then read the empty tab. | `crates/cli/src/main.rs`, `crates/cli/src/terminal.rs`, `crates/cli/tests/fixtures/cli-console.html` |
 
+## Snapshot changes
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Read only what an action changed | Open `snapshot-since.html` in a Chromium workspace and take a snapshot with `since` set to `start` | After Add, Drop, Lock and Swap, the diff applied to the first snapshot equals a fresh one and is under a twentieth of its size. The new Cancel button works by its ref, the removed ones are refused. An unchanged page answers `no changes`. A reload, other options, `max_items`, another tab and another workspace each get the whole snapshot with the reason. | `the_changes_turn_the_baseline_into_the_page`, `a_baseline_serves_one_page_scope_tab_and_client`, `the_cli_and_mcp_share_a_baseline` | Do the same with `snapshot TAB --since` and with MCP's `since`, and use a baseline of one in the other. | `crates/service/src/baselines.rs`, `crates/service/src/scope.rs`, `crates/protocol/src/lib.rs`, `crates/sdk/src/lib.rs`, `crates/mcp/src/lib.rs`, `crates/cli/src/main.rs`, `crates/service/tests/chromium/snapshot-since.html` |
+
+## Session and memory limits
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Wait for a session | Start the service with `--max-sessions 1` and make a workspace with `clast-browser workspace --unattended`. Ask for two more with `CLAST_BROWSER_SESSION_WAIT=5m` | Both wait and `sessions waiting` lists them in order with the reason. Ending the first session starts the first request, and ending that one the second. A request without the variable fails at once with `over_budget`. Ctrl-C and a cancelled MCP call leave the line. | `crates/service/tests/integration/admission.rs`, `crates/cli/tests/integration/session_limits.rs` | While requests wait, open a page and take a snapshot in the running session. Then start the service with a `--max-memory` between the totals `stats` reports without and with a loaded page: a second session is refused while the page is loaded and starts once that session has ended. | `crates/service/src/admission.rs`, `crates/service/src/daemon.rs`, `crates/sdk/src/endpoint.rs`, `crates/cli/src/main.rs` |
+
 ## Crashed page
 
 | Journey | Start | Success signal | Test | Service check | Paths |

@@ -362,7 +362,8 @@ pub enum Parsed {
     Text,
 }
 
-fn parse_bytes(text: &str) -> Result<u64, String> {
+/// A positive size: bytes, or with `KiB`, `MiB` or `GiB`.
+pub fn parse_bytes(text: &str) -> Result<u64, String> {
     let split = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
@@ -453,7 +454,7 @@ pub fn parse_ports(text: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
 }
 
 /// `500ms`, `90s`, `10m`, `24h`, `2d` → that duration; `off` → never.
-fn parse_time(text: &str) -> Result<Option<Duration>, String> {
+pub fn parse_time(text: &str) -> Result<Option<Duration>, String> {
     let bad = || format!("wants a time like 500ms, 90s, 10m, 24h or 2d, or off; got {text:?}");
     if text == "off" {
         return Ok(None);
@@ -478,7 +479,7 @@ fn parse_time(text: &str) -> Result<Option<Duration>, String> {
 }
 
 /// A whole number of at least 1, or `off`.
-fn parse_count(text: &str) -> Result<Option<usize>, String> {
+pub fn parse_count(text: &str) -> Result<Option<usize>, String> {
     if text == "off" {
         return Ok(None);
     }

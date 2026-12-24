@@ -1,0 +1,29 @@
+<!doctype html>
+<title>Jobs</title>
+<main>
+  <h1>Jobs</h1>
+  <button id="add">Add</button>
+  <button id="drop">Drop</button>
+  <button id="lock">Lock</button>
+  <button id="swap">Swap</button>
+  <button id="send">Send</button>
+  <ul id="jobs"></ul>
+</main>
+<script>
+  const jobs = document.getElementById("jobs");
+  const byId = (id) => document.getElementById(id);
+  const row = (n) => {
+    const li = document.createElement("li");
+    li.innerHTML = `Job ${n} <a href="#job-${n}">Open ${n}</a> <button>Cancel ${n}</button>`;
+    return li;
+  };
+  for (let n = 1; n <= 200; n++) jobs.append(row(n));
+  byId("add").onclick = () => jobs.children[99].after(row("new"));
+  byId("drop").onclick = () => jobs.children[4].remove();
+  byId("lock").onclick = () => (byId("send").disabled = true);
+  // The same text on another element.
+  byId("swap").onclick = () => jobs.children[149].replaceWith(row(jobs.children[149].querySelector("a").textContent.slice(5)));
+  document.addEventListener("click", (e) => {
+    if (e.target.textContent === "Cancel new") document.querySelector("h1").textContent = "Cancelled new";
+  });
+</script>

@@ -4,6 +4,7 @@
 //! below. Cargo compiles only the files listed here; `scripts/check` fails on
 //! one without a line.
 
+mod admission;
 mod deprecated;
 mod drive;
 mod fake_engine;

@@ -352,6 +352,69 @@ take effect when the daemon next starts. The shell reads
 show their current file values, as they do for the `search` and `history`
 keys, which have no flag or variable. See [Agent cursor](agent-cursor.md).
 
+### Limits on sessions and memory
+
+A service can hold back new sessions when the machine is busy. Both limits
+are off unless you set them, as flags of `clast-browser serve` or as
+variables in the environment of the process that starts the service. A flag
+wins over its variable. They have no key in `settings.toml`, and `config`
+does not list them.
+
+| Flag | Variable | Value |
+| --- | --- | --- |
+| `--max-sessions` | `CLAST_BROWSER_MAX_SESSIONS` | The most sessions at once: a whole number of at least 1, or `off` |
+| `--max-memory` | `CLAST_BROWSER_MAX_MEMORY` | New sessions start only below this much memory: bytes, or a number with `KiB`, `MiB` or `GiB`, or `off` |
+
+Any other value refuses the start with `config_invalid`, naming the flag or
+the variable. An empty variable counts as unset.
+
+- **What counts as a session:** each active workspace the service runs for an
+  agent, private test workspaces included, and each `ending` one until its
+  browser is gone. A session whose client is gone keeps its place until it
+  settles (`sessions.settle_after`) or someone ends it. When the agent of a
+  settled session comes back or someone revives it, it runs again even past the
+  limit. Windows of the Clast Browser app and projects' own spaces never count
+  and never wait.
+- **What counts as memory:** the service itself, the Chromium processes each
+  running browser lists, and Firefox processes the service started. These are
+  the processes `stats` totals, measured the same way (`Pss` + `SwapPss` on
+  Linux, the physical footprint on macOS). WebKit runs in the Mac app and is
+  not counted. A process that reports nothing counts as 0, so the total can
+  be too low.
+- **Not a reservation:** a new Chromium session has no browser until its first
+  call needs one, so several can start before the memory in use rises. Set
+  `--max-sessions` as well to bound that. Firefox starts with its session.
+- **No reading:** where the system does not report the memory of a process
+  (Windows), the service refuses to start with `--max-memory`. If a reading
+  fails later, no session starts until one succeeds. It fails when a Chromium
+  takes more than 5 s to start or close and list its processes.
+- **Running sessions** are never ended or unloaded to make room. The
+  [cap on loaded tabs](#settings) (`--max-loaded-tabs`) works within each
+  session as before.
+
+At a limit, `create_workspace` and `create_private_workspace` answer
+`over_budget` and name the limit, such as `sessions running: 2 of at most 2`
+or `memory in use: 4210 MiB, and the limit is 4096 MiB`. Reading the memory
+of running browsers usually takes about a second, so with `--max-memory` the
+answer does too. Resuming a session by its key needs no place.
+
+To wait instead, send `wait_ms` (1 to 3600000), or in the SDK use
+`WorkspaceOptions::wait_for_room`. Requests start in the order they came, and
+one that does not wait never goes ahead of one already in line. After
+`wait_ms` the answer is `over_budget` with the last reason. A client leaves
+the line by hanging up or, on a protocol 4 connection, by cancelling the
+request. When the service stops, requests in line end at once, with `engine`
+or a closed connection. A service from before these limits ignores `wait_ms`
+and starts the session. `list_waiting` (owner only) and the CLI show who
+waits, first to last:
+
+```sh
+clast-browser sessions waiting      # since (Unix milliseconds) and reason
+```
+
+Of the MCP server and the CLI, only [unattended runs](#unattended-runs) can wait,
+with `CLAST_BROWSER_SESSION_WAIT`. Other runs fail at once.
+
 ## Sessions
 
 Every workspace is a session. `list_sessions` (owner only) shows each one's
@@ -753,6 +816,11 @@ that says what to change. Interactive startup stays as above.
 - `sessions list` in the protocol marks it `private_test`. It ends on its
   own once no agent has used it for `sessions.keep_settled`, like any
   workspace the MCP server made; `clast-browser sessions end ID` ends it now.
+- At the service's [limit of sessions or memory](#limits-on-sessions-and-memory)
+  it fails at once with `over_budget`. Set `CLAST_BROWSER_SESSION_WAIT` to a
+  time up to `1h`, such as `5m`, to wait in line that long (`off` does not
+  wait). The CLI then says on standard error what holds the line back. Ctrl-C,
+  or cancelling the MCP call, leaves the line.
 
 From a shell, make one and export its token, then run commands with it:
 
@@ -1168,6 +1236,60 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 
 The reply's `omitted` counts the lines the scope left out of the root's
 subtree.
+
+#### Only what changed
+
+`since` returns the changes since an earlier snapshot instead of the whole tree
+(`SnapshotScope::since`, MCP `snapshot`'s `since`,
+`clast-browser snapshot TAB --since start|BASELINE`). The first call passes
+`start` and gets the whole snapshot with a `baseline`. A later call passes that
+baseline and gets the changes with a baseline of their own:
+
+```text
+$ clast-browser snapshot t1 --since 33c419ce
+url: https://shop.example/cart
+changes: -3 +1 lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot.
+baseline: a74144f9
+@@ -8,1 +8,1 @@ main
+-    - button "Send" [ref=e5]
++    - button "Send" [disabled] [ref=e5]
+@@ -30,2 +29,0 @@ list "Cart"
+-      - listitem
+-        - button "Remove tea" [ref=e15]
+```
+
+(The untrusted-content markers around the diff are left out here.)
+
+- It is a unified diff without context lines. Line numbers count the lines of the
+  two snapshots. The text after the second `@@`, if any, is the element around
+  the change, and for one without a name also the first control in it, such as
+  `listitem with link "Green tea"`.
+- A line it does not name is as before, with the same ref. A ref that only `-`
+  lines name is gone from the snapshot. An element replaced by one that looks
+  the same shows as a `-` and a `+` line with different refs.
+- An unchanged page answers `no changes in what this snapshot covers` and keeps
+  the baseline: with `interactive` or `depth`, other lines may have changed. Any
+  number of calls can name the same baseline, for example after a lost reply.
+
+When a baseline does not serve, the reply is a plain snapshot and says why
+(`Snapshot::compared`). A `ref` or selector that names nothing any more fails as
+it does without `since`.
+
+| Reason | What happened |
+| --- | --- |
+| `unknown_baseline` | It expired, or is of another tab or client |
+| `navigated` | The tab shows another document, so every earlier ref is stale |
+| `other_scope` | It was taken with other options |
+| `truncated` | `max_items`, or the engine's own limit on WebKit and Firefox, cut lines off the end. The reply has no baseline: narrow it with `depth`, `interactive` or an element instead |
+| `too_large` | The snapshot has more than 8 MiB of text. The reply has no baseline |
+| `password` | It hides a password that the baseline may show: the tab's password fields held something new, or other lines of the page are masked now, also ones the options leave out |
+| `shorter` | The whole snapshot is shorter than its changes |
+
+A workspace keeps the 32 baselines used last and at most 8 MiB of their text, in
+memory. They end with their tab, and when its browser exits or sleeps. The
+person's app, each grant and the workspace's own token have baselines of their
+own. A service from before this option answers with the whole snapshot and names
+no baseline.
 
 ### HTML and selectors
 
@@ -3143,7 +3265,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
-| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
+| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection lists joinable workspaces, opens

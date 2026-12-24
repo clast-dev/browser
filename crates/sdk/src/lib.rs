@@ -45,6 +45,7 @@
 //! [`host`].
 
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(feature = "anchors")]
 mod anchors;
@@ -88,8 +89,8 @@ pub use clast_browser_protocol::{
 #[cfg(feature = "compare")]
 pub use compare::{ChangedRectangle, ScreenshotComparison, compare_screenshots};
 pub use endpoint::{
-    Endpoint, HostedTokens, parse_workspace_engine, session_key, unattended_engine,
-    unattended_from_env, workspace_engine_from_env,
+    Endpoint, HostedTokens, parse_workspace_engine, session_key, session_wait_from_env,
+    unattended_engine, unattended_from_env, workspace_engine_from_env,
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
@@ -133,6 +134,7 @@ pub use clast_browser_protocol::{
     WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
+pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
@@ -157,6 +159,7 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+pub use clast_browser_protocol::{MAX_SESSION_WAIT, WaitingSession};
 pub use clast_browser_protocol::{
     PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
     PageScriptOutcome, PageScriptResult,
@@ -374,6 +377,7 @@ pub struct WorkspaceOptions {
     auto_cleanup: bool,
     show_revealed_passwords: bool,
     private_test: bool,
+    wait_ms: Option<u64>,
 }
 
 impl WorkspaceOptions {
@@ -405,6 +409,15 @@ impl WorkspaceOptions {
         self
     }
 
+    /// Waits in line up to `wait`, at most [`MAX_SESSION_WAIT`], while the
+    /// service is at its limit of sessions or memory, instead of failing at
+    /// once with [`ErrorCode::OverBudget`] (#628). To leave the line, drop
+    /// the client that asks.
+    pub fn wait_for_room(mut self, wait: Duration) -> Self {
+        self.wait_ms = Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        self
+    }
+
     /// A private test workspace is always `mcp_auto`; it never shows
     /// revealed passwords.
     fn into_op(self, session_key: Option<&str>) -> Op {
@@ -412,12 +425,14 @@ impl WorkspaceOptions {
             return Op::CreatePrivateWorkspace {
                 engine: self.engine,
                 session_key: session_key.map(str::to_owned),
+                wait_ms: self.wait_ms,
             };
         }
         Op::CreateWorkspace {
             engine: self.engine,
             provenance: (self.auto_cleanup || session_key.is_some()).then_some(Provenance::McpAuto),
             session_key: session_key.map(str::to_owned),
+            wait_ms: self.wait_ms,
             show_revealed_passwords: self.show_revealed_passwords.then_some(true),
         }
     }
@@ -1229,6 +1244,7 @@ impl Client {
 
     /// Part of the tab's snapshot: a subtree, a depth, only controls, or
     /// at most so many lines. [`Snapshot::omitted`] counts what was left out.
+    /// With [`SnapshotScope::since`], only what changed.
     pub async fn snapshot_scoped(&mut self, tab: &Tab, scope: SnapshotScope) -> Result<Snapshot> {
         let op = Op::Snapshot {
             tab: tab.0.clone(),
@@ -2196,6 +2212,50 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     }
     lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
+}
+
+/// What the reply to a snapshot with [`SnapshotScope::since`] holds and the
+/// baseline for the next one, as lines before its content. The MCP adapter and
+/// the CLI both print it.
+pub fn describe_compared(s: &Snapshot) -> String {
+    let content = match s.compared {
+        None if s.baseline.is_none() => {
+            "whole snapshot, no baseline: this service is too old for since".to_owned()
+        }
+        None => "whole snapshot".to_owned(),
+        Some(Compared::Changes {
+            removed: 0,
+            added: 0,
+        }) => "no changes in what this snapshot covers".to_owned(),
+        Some(Compared::Changes { removed, added }) => format!(
+            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot."
+        ),
+        Some(Compared::Whole { reason }) => match reason {
+            WholeReason::UnknownBaseline => {
+                "whole snapshot: that baseline expired, or is of another tab or client"
+            }
+            WholeReason::Navigated => {
+                "whole snapshot: the page navigated, so every earlier ref is stale"
+            }
+            WholeReason::OtherScope => "whole snapshot: that baseline has other options",
+            WholeReason::Truncated => {
+                "not compared, no baseline: this snapshot is cut at its item limit, not whole. Raise the limit, or narrow it with depth, interactive or an element"
+            }
+            WholeReason::TooLarge => "whole snapshot, no baseline: it is too large to compare",
+            WholeReason::Password => {
+                "whole snapshot: it hides a password that the baseline may show"
+            }
+            WholeReason::Shorter => "whole snapshot: it is shorter than its changes",
+            WholeReason::Unknown => "whole snapshot: it could not be compared",
+        }
+        .to_owned(),
+        Some(Compared::Unknown) => {
+            "the service compared this in a way this version does not know".to_owned()
+        }
+    };
+    let baseline = s.baseline.as_ref();
+    let baseline = baseline.map_or(String::new(), |id| format!("baseline: {id}\n"));
+    format!("{content}\n{baseline}")
 }
 
 /// An inspected element: its selectors, then its HTML, between
