@@ -107,6 +107,9 @@ const ABORTED: &str = "net::ERR_ABORTED";
 /// The failure of a request that [`Log::drop_certificate`] is about.
 const DROPPED: &str = "net::ERR_ABORTED: Chromium dropped its certificate check while a page or frame loaded; load it again";
 
+/// The failure of a request that [`Log::worker_ended`] is about.
+const WORKER_ENDED: &str = "the worker ended before Chromium reported that its script ran";
+
 /// A listed request and its number, counted from 1.
 struct Entry {
     number: u64,
@@ -120,6 +123,10 @@ struct Entry {
     /// The script a dedicated worker starts with. Its page hears of the answer
     /// only by the headers on the wire.
     worker: bool,
+    /// Its status or failure is what became of its worker
+    /// ([`Log::worker_ran`], [`Log::worker_ended`]), which may be known before
+    /// Chromium's word on the answer.
+    assumed: bool,
 }
 
 /// What Chromium asked about a certificate. The browser asks, but a page's own
@@ -302,6 +309,7 @@ impl Log {
             frame,
             refused: None,
             worker: false,
+            assumed: false,
         });
     }
 
@@ -740,11 +748,19 @@ impl Log {
                 }
             }
             "Network.responseReceivedExtraInfo" => {
-                let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
+                let Some(id) = str_at(p, "/requestId") else {
                     return;
                 };
-                if !e.worker || e.request.status.is_some() {
+                let found = self.requests.iter_mut().rev().find(|e| e.request.id == id);
+                let Some(e) = found else {
                     return;
+                };
+                if !e.worker || (e.request.status.is_some() && !e.assumed) {
+                    return;
+                }
+                if std::mem::take(&mut e.assumed) && e.request.failure.take().is_some() {
+                    let failed = self.exchanges.iter_mut().rev().find(|x| x.id == id);
+                    failed.into_iter().for_each(|x| x.failure = None);
                 }
                 let status = &p["statusCode"];
                 let header = |name: &str| {
@@ -788,6 +804,7 @@ impl Log {
                 };
                 // Answered: its certificate does not end it any more.
                 e.refused = None;
+                e.assumed = false;
                 let r = &mut e.request;
                 r.status = p
                     .pointer("/response/status")
@@ -805,9 +822,56 @@ impl Log {
                     .unwrap_or("failed");
                 if let Some(e) = self.latest(id) {
                     e.request.failure = Some(bounded(reason));
+                    e.assumed = false;
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Notes that the worker whose script this request is for has its answer.
+    /// That can be an error, but a `blob:` or `data:` URL has none to give: one
+    /// that cannot be read starts no worker.
+    pub fn worker_started(&mut self, id: &str) {
+        let url = self.latest(id).map(|e| e.request.url.as_str());
+        if url.is_some_and(|url| url.starts_with("blob:") || url.starts_with("data:")) {
+            self.worker_ran(id);
+        }
+    }
+
+    /// Notes that the worker whose script this request is for ran it, or found
+    /// an error in it. Without an answer on the wire it came from the cache, a service worker, a
+    /// `blob:` or a `data:` URL. Chromium takes only a script that came with a
+    /// status from 200 to 299, and does not say which.
+    pub fn worker_ran(&mut self, id: &str) {
+        self.assume(
+            "Network.responseReceived",
+            json!({ "requestId": id, "response": { "status": 200 } }),
+        );
+    }
+
+    /// Notes that this worker is gone. When nothing else was heard, its script
+    /// failed without the network, or it closed so soon that Chromium did not
+    /// get to report that it ran.
+    pub fn worker_ended(&mut self, id: &str) {
+        self.assume(
+            "Network.loadingFailed",
+            json!({ "requestId": id, "errorText": WORKER_ENDED }),
+        );
+    }
+
+    /// Records an event Chromium did not send, for a worker's script that has
+    /// no answer. The headers on the wire may still come and correct it.
+    fn assume(&mut self, method: &str, event: Value) {
+        let id = str_at(&event, "/requestId").unwrap_or_default();
+        let open =
+            |e: &&mut Entry| e.worker && e.request.status.is_none() && e.request.failure.is_none();
+        if self.latest(id).filter(open).is_none() {
+            return;
+        }
+        self.record(method, &event);
+        if let Some(e) = self.latest(id) {
+            e.assumed = true;
         }
     }
 
@@ -1445,6 +1509,65 @@ mod tests {
         log.record("Network.responseReceivedExtraInfo", &away);
         let entries = log.traffic(None).recorded.entries;
         assert_eq!((entries.len(), entries[0].status), (1, Some(302)));
+    }
+
+    /// What became of the worker counts only while there is no answer.
+    #[test]
+    fn a_workers_script_without_an_answer_goes_by_its_worker() {
+        let mut log = Log::default();
+        let worker = |id: &str| {
+            json!({"requestId": id, "type": "Script", "loaderId": "",
+                "request": {"url": "http://a/w.js", "headers": {}}})
+        };
+        for id in ["ran", "ended", "both", "late", "gone", "wire", "failed"] {
+            log.record("Network.requestWillBeSent", &worker(id));
+            log.worker_started(id);
+        }
+        for (id, url) in [("blob", "blob:http://a/1"), ("data", "data:,1")] {
+            let mut own = worker(id);
+            own["request"]["url"] = url.into();
+            log.record("Network.requestWillBeSent", &own);
+            log.worker_started(id);
+            log.worker_ended(id);
+        }
+        let wire = |id: &str| {
+            json!({"requestId": id, "statusCode": 404,
+                "headers": {"content-type": "text/plain"}})
+        };
+        log.record("Network.responseReceivedExtraInfo", &wire("wire"));
+        for id in ["ran", "both", "late", "wire"] {
+            log.worker_ran(id);
+        }
+        for id in ["ended", "both", "gone", "wire", "failed", "unknown"] {
+            log.worker_ended(id);
+        }
+        let failed = json!({"requestId": "failed", "errorText": "net::ERR_FAILED"});
+        log.record("Network.loadingFailed", &failed);
+        for id in ["late", "gone", "failed"] {
+            log.record("Network.responseReceivedExtraInfo", &wire(id));
+        }
+        let entries = log.traffic(None).recorded.entries;
+        let listed = entries.iter();
+        let listed: Vec<_> = listed.map(|r| (r.status, r.failure.as_deref())).collect();
+        let expected = [
+            (Some(200), None),
+            (None, Some(WORKER_ENDED)),
+            (Some(200), None),
+            (Some(404), None),
+            (Some(404), None),
+            (Some(404), None),
+            (Some(404), Some("net::ERR_FAILED")),
+            (Some(200), None),
+            (Some(200), None),
+        ];
+        assert_eq!(listed, expected);
+        for r in &entries {
+            let details = log.details(&r.id).unwrap();
+            assert_eq!(
+                (details.steps[0].status, &details.failure),
+                (r.status, &r.failure)
+            );
+        }
     }
 
     /// While the tab has rules, the worker's session tells of the answer too.
