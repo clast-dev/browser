@@ -782,7 +782,9 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
         }
     }
 
-    // One that ends in its first moments has run all the same.
+    // One that ends in its first moments has run all the same. Chromium may
+    // not attach to it any more and report nothing: it then stays pending
+    // (#788), and never reads failed.
     let before = page.context.network(&page.tab).await.unwrap().entries.len();
     let short = "const url = URL.createObjectURL(new Blob(['postMessage(0)']));
         for (let i = 0; i < 100; i++) {
@@ -794,8 +796,13 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
     assert_eq!(page.run(short).await, "all ran");
     let requests = page.context.network(&page.tab).await.unwrap().entries;
     assert_eq!(requests.len(), before + 100);
-    let wrong = requests[before..].iter().find(|r| r.status != Some(200));
+    let new = &requests[before..];
+    let wrong = new
+        .iter()
+        .find(|r| r.failure.is_some() || !matches!(r.status, None | Some(200)));
     assert!(wrong.is_none(), "{wrong:?}");
+    let pending = new.iter().filter(|r| r.status.is_none()).count();
+    assert!(pending < 50, "{pending} stay pending");
 
     let asked = |path| page.requests(path).len();
     let asked = ["/kept.js", "/lost.js", "/made.js", "/unmade.js"].map(asked);
