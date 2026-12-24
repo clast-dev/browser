@@ -17,12 +17,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use clast_browser_engine::{
     Area as EngineArea, Capability, Chord, Context, Dialog, DialogKind as EngineDialogKind, Driven,
-    Engine, EngineError, TabId,
+    Engine, EngineError, TabEventKind, TabId,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
 use clast_browser_engine_hosted::HostedContext;
 use clast_browser_protocol::{
-    Area, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest, monotonic_now_ms,
+    Area, Bounds, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest,
+    monotonic_now_ms,
 };
 use clast_browser_sdk::host::{
     Host, HostCall, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
@@ -369,6 +370,7 @@ impl Session {
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let revision = self.publish(&call.tab, deadline).await?;
+        self.publish_picks(&call.tab).await?;
         // A page that opened a dialog as it loaded is an open tab.
         let failed = matches!(&result, Err(e) if !matches!(e, EngineError::DialogOpened(_)));
         // The service reads the answer from the dialogs it was told of, so it
@@ -510,6 +512,8 @@ impl Session {
                     },
                 }
             }
+            HostOp::PickStart => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
+            HostOp::PickCancel => ctx.pick_cancel(&page).await.map(|()| HostResult::Done)?,
             HostOp::Viewport => {
                 let [width, height] = ctx.viewport(&page).await?;
                 HostResult::Viewport { width, height }
@@ -702,6 +706,37 @@ impl Session {
                 let within = tokio::time::Instant::now() + self.publish_within();
                 self.publish(&name, within).await?;
             }
+            self.publish_picks(&name).await?;
+        }
+        Ok(())
+    }
+
+    /// Tells the service how the tab's picks ended.
+    async fn publish_picks(&mut self, name: &str) -> clast_browser_sdk::Result<()> {
+        let Some(tab) = self.tabs.get(name) else {
+            return Ok(());
+        };
+        for end in self.context.pick_ends(&tab.page).unwrap_or_default() {
+            let event = match end {
+                TabEventKind::Picked {
+                    r#ref,
+                    bounds: b,
+                    revision,
+                    anchor,
+                } => HostEvent::Picked {
+                    r#ref,
+                    bounds: Bounds {
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
+                    },
+                    revision,
+                    anchor,
+                },
+                _ => HostEvent::PickCancelled,
+            };
+            self.sender.event(name, event).await?;
         }
         Ok(())
     }
@@ -893,7 +928,6 @@ fn missing(op: &HostOp) -> Capability {
         HostOp::UploadChunk { .. } | HostOp::Upload { .. } | HostOp::UploadDiscard { .. } => {
             Capability::Upload
         }
-        HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
         HostOp::SetMarkers { .. } => Capability::Markers,
         HostOp::SetOverlay { .. } | HostOp::ClearOverlay { .. } => Capability::Overlay,
         HostOp::FindAnchor { .. } => Capability::Anchor,

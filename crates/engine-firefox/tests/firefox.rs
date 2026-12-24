@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level, Popup, TabId,
+    Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level, Popup,
+    TabEventKind, TabId,
 };
 use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
@@ -1214,4 +1215,116 @@ async fn composed_text_follows_its_field_and_ends_with_a_dropped_commit() {
     loads(&context, &tab, true, true).await;
     send(&context, &tab, DriveInput::Text("kana".into())).await;
     titled(&context, &tab, "2").await;
+}
+
+/// How the tab's pick ended.
+async fn pick_end(context: &FirefoxContext, tab: &TabId) -> TabEventKind {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut ends = context.pick_ends(tab).unwrap();
+        if let Some(end) = ends.pop() {
+            assert!(ends.is_empty(), "one result for a pick: {ends:?}, {end:?}");
+            assert!(!context.picking(tab).await.unwrap());
+            return end;
+        }
+        assert!(std::time::Instant::now() < deadline, "the pick did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_person_picks_an_element_and_the_page_gets_no_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("picked-heading.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+    let remove = ref_of(&page.text, r#"button "Remove heading""#);
+
+    // The heading, which no snapshot numbers, inside a link.
+    context.pick_start(&tab).await.unwrap();
+    let again = context.pick_start(&tab).await.unwrap_err();
+    assert!(matches!(again, EngineError::Busy(_)), "{again}");
+    let started = std::time::Instant::now();
+    press(&context, &tab, [40.0, 25.0], 1).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a press the picker takes is not waited for: {:?}",
+        started.elapsed()
+    );
+    let TabEventKind::Picked {
+        r#ref: heading,
+        bounds,
+        revision,
+        anchor,
+    } = pick_end(&context, &tab).await
+    else {
+        panic!("the click did not pick");
+    };
+    assert_eq!(revision, page.revision);
+    assert!(bounds.width > 100.0 && bounds.height > 10.0, "{bounds:?}");
+    assert!(anchor.is_some_and(|a| a.contains("Count: 0")));
+    let now = context.tab_info(&tab).await.unwrap();
+    assert!(
+        !now.url.contains('#'),
+        "the link stays inactive: {}",
+        now.url
+    );
+    let picked = context.snapshot_root(&tab, &heading).await.unwrap();
+    assert!(picked.text.contains("Count: 0"), "{}", picked.text);
+
+    // The button by the ref the snapshot gave it, with its click kept.
+    context.pick_start(&tab).await.unwrap();
+    let TabEventKind::Picked { r#ref, .. } = ({
+        press(&context, &tab, [40.0, 58.0], 1).await;
+        pick_end(&context, &tab).await
+    }) else {
+        panic!("the click did not pick");
+    };
+    assert_eq!(r#ref, remove);
+    let page = context.snapshot(&tab).await.unwrap();
+    assert!(page.text.contains("Count: 0"), "{}", page.text);
+    assert!(context.console(&tab).await.unwrap().entries.is_empty());
+
+    // The page takes input again.
+    context.click(&tab, &remove).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+    assert!(!page.text.contains("Count: 0"), "{}", page.text);
+    let gone = context.click(&tab, &heading).await.unwrap_err();
+    assert!(matches!(gone, EngineError::StaleRef(_)), "{gone}");
+}
+
+#[tokio::test]
+async fn a_pick_ends_with_escape_a_cancel_and_the_page() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("counter.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let cancelled = |end| assert!(matches!(end, TabEventKind::PickCancelled), "{end:?}");
+
+    context.pick_start(&tab).await.unwrap();
+    send(&context, &tab, DriveInput::Key("Escape".parse().unwrap())).await;
+    cancelled(pick_end(&context, &tab).await);
+
+    context.pick_start(&tab).await.unwrap();
+    context.pick_cancel(&tab).await.unwrap();
+    cancelled(pick_end(&context, &tab).await);
+    context.pick_cancel(&tab).await.unwrap();
+
+    context.pick_start(&tab).await.unwrap();
+    context
+        .navigate(&tab, &fixture("picked-heading.html"))
+        .await
+        .unwrap();
+    cancelled(pick_end(&context, &tab).await);
+    context.navigate(&tab, &url).await.unwrap();
+
+    // A start cut short leaves no pick and no overlay that takes a click.
+    let start = context.pick_start(&tab);
+    let cut = tokio::time::timeout(Duration::from_millis(1), start).await;
+    assert!(cut.is_err(), "the start was not cut short");
+    assert!(!context.picking(&tab).await.unwrap());
+    press(&context, &tab, [40.0, 90.0], 1).await;
+    until(&context, &tab, "Count: 1").await;
+    assert!(context.pick_ends(&tab).unwrap().is_empty());
 }

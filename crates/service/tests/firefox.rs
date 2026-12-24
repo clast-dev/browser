@@ -408,6 +408,92 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     );
 }
 
+/// The owner at the tab picks what no snapshot numbers, for a note on it. A
+/// client that leaves ends its pick.
+#[tokio::test]
+async fn a_person_picks_an_element_in_firefox_for_a_note() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let client = || Client::connect(&service.socket, &grant.token);
+    let mut events = client().await.unwrap().subscribe().await.unwrap();
+    let mut ws = client().await.unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/picked-heading.html")))
+        .await
+        .unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let remove = ref_of(&snap.content.text, "Remove heading");
+
+    ws.pick_start(&tab).await.unwrap();
+    let again = ws.pick_start(&tab).await.unwrap_err();
+    assert_eq!(again.code(), Some(ErrorCode::Busy), "{again}");
+    let mut person = owner().await.unwrap();
+    let click = |x, y| DriveInput::Click { x, y, count: 1 };
+    person
+        .browser()
+        .drive(&grant.workspace, &tab, click(40.0, 25.0))
+        .await
+        .unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events).await
+    else {
+        panic!("the click did not pick");
+    };
+    assert_ne!(r#ref, remove);
+    let note = ws
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Check the heading", true)
+        .await
+        .unwrap();
+    assert_eq!(note.r#ref, r#ref);
+    assert!(note.screenshot);
+    person
+        .browser()
+        .drive_end(&grant.workspace, &tab)
+        .await
+        .unwrap();
+
+    ws.pick_start(&tab).await.unwrap();
+    ws.pick_cancel(&tab).await.unwrap();
+    let ended = pick_result(&mut events).await;
+    assert!(matches!(ended, Event::PickCancelled { .. }), "{ended:?}");
+
+    ws.pick_start(&tab).await.unwrap();
+    drop(ws);
+    let ended = pick_result(&mut events).await;
+    assert!(matches!(ended, Event::PickCancelled { .. }), "{ended:?}");
+    let mut ws = client().await.unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("Count: 0"), "{page}");
+    ws.click(&tab, &ref_of(&page, "Remove heading"))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(!page.contains("Count: 0"), "{page}");
+}
+
+/// The next result of a pick.
+async fn pick_result(events: &mut clast_browser_sdk::Subscription) -> Event {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event = events.next().await.unwrap().expect("the events go on");
+            if matches!(event, Event::Picked { .. } | Event::PickCancelled { .. }) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("a pick result in time")
+}
+
 /// Two harness processes with one session key, started together, both get
 /// a Firefox that is up: the second does not outrun the first's startup.
 #[tokio::test]

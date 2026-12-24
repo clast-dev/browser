@@ -8,7 +8,8 @@
 //! never sees its state. Clicks and typing are DOM-dispatched from that
 //! sandbox, as on hosted WebKit; key presses and a person's input to a
 //! watched tab (`drive.rs`) are BiDi input actions.
-//! Page dialogs are reported and answered (`dialogs.rs`).
+//! Page dialogs are reported and answered (`dialogs.rs`), and a person can
+//! pick an element (`pick.rs`).
 //! Everything else answers [`EngineError::Unsupported`].
 
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +23,7 @@ use base64::Engine as _;
 use clast_browser_engine::{
     ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog, DriveInput, Driven,
     Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT,
-    Screenshot, SelectedOption, TabId, TabInfo, Viewport, from_page_json,
+    Screenshot, SelectedOption, TabEventKind, TabId, TabInfo, Viewport, from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ mod bidi;
 mod dialogs;
 mod download;
 mod drive;
+mod pick;
 
 use bidi::{Bidi, engine};
 use dialogs::{Shown, shown_of};
@@ -80,6 +82,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Network,
     Capability::Drive,
     Capability::Dialogs,
+    Capability::Pick,
 ];
 
 /// What BiDi events change: per browsing context, the tab's page and logs.
@@ -140,6 +143,9 @@ struct Page {
     swallowing: bool,
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
+    picking: Option<pick::Picking>,
+    /// How the tab's picks ended, until [`FirefoxContext::pick_ends`].
+    pick_ends: Vec<TabEventKind>,
 }
 
 #[derive(Default)]
@@ -178,6 +184,13 @@ impl Page {
         self.opening
             .take_if(|opening| ended == Some(&opening.navigation))
             .is_some()
+    }
+
+    fn issue(&mut self, numbers: Range<u64>) {
+        if self.issued.len() == ISSUED_HISTORY {
+            self.issued.pop_front();
+        }
+        self.issued.push_back(numbers);
     }
 
     fn was_issued(&self, number: u64) -> bool {
@@ -405,6 +418,8 @@ const EVENTS: &[&str] = &[
     "browsingContext.userPromptOpened",
     "browsingContext.userPromptClosed",
     "log.entryAdded",
+    // What a script reports through a channel it was given.
+    "script.message",
     "network.beforeRequestSent",
     // Headers arrive here, so a stream that never completes still has
     // its status.
@@ -418,7 +433,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Applies one BiDi event to the tab it names; whether that changed its
-/// document, its dialog or what it loads. Only top-level browsing
+/// document, its dialog or what it loads, or ended its pick. Only top-level browsing
 /// contexts are tabs; a frame's console and network entries and its dialogs go
 /// to its tab, and its navigations change nothing there.
 fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
@@ -486,8 +501,9 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             // that they loaded.
             page.unfinished = !page.url.starts_with("about:");
             page.opening = None;
-            // A dialog cannot outlive its document.
+            // Neither can outlive its document.
             page.dialog.send_replace(None);
+            page.cancel_pick();
             return true;
         }
         "browsingContext.navigationStarted" if top_level => {
@@ -514,6 +530,9 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         }
         "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" if top_level => {
             page.url = p["url"].as_str().unwrap_or_default().to_owned();
+        }
+        "script.message" if top_level && p["channel"] == pick::CHANNEL => {
+            return page.picked(&p["data"]);
         }
         "log.entryAdded" => {
             let level = match p["level"].as_str() {
@@ -809,7 +828,7 @@ impl FirefoxContext {
             .map(|(id, _)| id.clone())
     }
 
-    /// Resolves once a [`Status`] changed.
+    /// Resolves once a [`Status`] changed or a pick ended.
     pub async fn changed(&self) {
         self.changes.notified().await;
     }
@@ -961,6 +980,15 @@ impl FirefoxContext {
         Ok(())
     }
 
+    /// The first of `count` ref numbers no page has.
+    fn reserve_refs(&self, count: u64) -> Result<u64> {
+        let first = self.next_ref.fetch_add(count, Ordering::Relaxed);
+        if first > MAX_JS_INTEGER - count {
+            return Err(engine("page reference space exhausted"));
+        }
+        Ok(first)
+    }
+
     async fn snapshot_of(
         &self,
         tab: &TabId,
@@ -972,10 +1000,7 @@ impl FirefoxContext {
         let root = root
             .map(|r| self.number(&context, r).map(|n| (r, n)))
             .transpose()?;
-        let first = self.next_ref.fetch_add(REF_BATCH, Ordering::Relaxed);
-        if first > MAX_JS_INTEGER - REF_BATCH {
-            return Err(engine("page reference space exhausted"));
-        }
+        let first = self.reserve_refs(REF_BATCH)?;
         let argument = json!([
             first,
             root.map(|(_, (number, _))| number),
@@ -997,10 +1022,7 @@ impl FirefoxContext {
         if projection.issued > 0 {
             let mut tabs = lock(&self.tabs);
             if let Some(page) = tabs.0.get_mut(&context) {
-                if page.issued.len() == ISSUED_HISTORY {
-                    page.issued.pop_front();
-                }
-                page.issued.push_back(first..first + projection.issued);
+                page.issue(first..first + projection.issued);
             }
         }
         Ok(PageSnapshot {
@@ -1285,6 +1307,20 @@ impl Context for FirefoxContext {
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_input(tab, input, true).await
+    }
+
+    /// The result waits at [`FirefoxContext::pick_ends`]: this engine has no
+    /// event stream.
+    async fn pick_start(&self, tab: &TabId) -> Result<()> {
+        self.start_pick(tab).await
+    }
+
+    async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
+        self.end_pick(tab).await
+    }
+
+    async fn picking(&self, tab: &TabId) -> Result<bool> {
+        self.page(&self.context(tab)?, |page| page.picking.is_some())
     }
 
     async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
