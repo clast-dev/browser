@@ -256,18 +256,35 @@ const WATCH_PASSWORD_FIELDS: &str = "(() => {
 
 /// What tells password fields in every document of a session: a binding and
 /// a script that report their values, so that replies about traffic can hide
-/// them, and a script that marks the fields for snapshots and fill. `now`
-/// reports from the documents already there too.
-fn password_setup(now: bool) -> [(&'static str, Value); 3] {
-    let script = |source: &str, world: &str, now: bool| {
-        let params = json!({ "source": source, "worldName": world, "runImmediately": now });
-        ("Page.addScriptToEvaluateOnNewDocument", params)
-    };
+/// them, and a script that marks the fields for snapshots and fill.
+fn password_setup() -> [(&'static str, Value); 3] {
     let binding = json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD });
     [
         ("Runtime.addBinding", binding),
-        script(passwords::WATCH, passwords::WORLD, now),
-        script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
+        document_script(passwords::WATCH, passwords::WORLD, true),
+        document_script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
+    ]
+}
+
+/// Runs `source` in the isolated `world` of every later document, and of those
+/// already there when `now`. Once in each, however often it is asked for: a
+/// world has one such script.
+fn document_script(source: &str, world: &str, now: bool) -> (&'static str, Value) {
+    let source = format!(
+        "if (globalThis.__clastRanIn !== document) {{ globalThis.__clastRanIn = document; {source} }}"
+    );
+    let params = json!({ "source": source, "worldName": world, "runImmediately": now });
+    ("Page.addScriptToEvaluateOnNewDocument", params)
+}
+
+/// What a tab that a page opened needs again once it shows its first page. It
+/// starts with an empty document, and a page of the same site takes over that
+/// one's window: Chromium then runs no script for the new document.
+fn first_page_scripts() -> [(&'static str, Value); 3] {
+    [
+        document_script(events::TITLE_WATCH, events::TITLE_WORLD, true),
+        document_script(passwords::WATCH, passwords::WORLD, true),
+        document_script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
     ]
 }
 
@@ -2658,7 +2675,7 @@ impl Shared {
         if let Some((_, tabs)) = &mut *self.traced_lock() {
             tabs.push(held(&tab.log));
         }
-        let [report_passwords, watch_passwords, mark_passwords] = password_setup(false);
+        let [report_passwords, watch_passwords, mark_passwords] = password_setup();
         let mut setup = vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -2668,10 +2685,7 @@ impl Shared {
                 "Runtime.addBinding",
                 json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
             ),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
-            ),
+            document_script(events::TITLE_WATCH, events::TITLE_WORLD, false),
             report_passwords,
             watch_passwords,
             mark_passwords,
@@ -2696,6 +2710,7 @@ impl Shared {
             setup.extend(certificates::ask());
         }
         if paused.is_some() {
+            tab.revision.first_page_later();
             // A page held before its first script answers nothing until it
             // runs, and runs once told to: send everything, resume last,
             // then wait for the replies.

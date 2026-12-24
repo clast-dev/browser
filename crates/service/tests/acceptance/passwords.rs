@@ -64,6 +64,8 @@ async fn serve() -> u16 {
                          <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?opened', 'other')\">Open</button>\
                          <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?left'); window.close()\">Leave</button>\
                          <button onclick=\"window.open('/telling')\">Twin</button>\
+                         <button onclick=\"window.open('http://b.localhost:{port}/telling')\">Stranger</button>\
+                         <button onclick=\"document.title = 'T ' + c.value; this.textContent = 'Named'\">Name</button>\
                          <button onclick=\"location = '/working?q=' + c.value\">Go</button>"
                     ),
                     path if path.starts_with("/working") => "<title>Work</title>\
@@ -775,8 +777,6 @@ async fn a_trace_hides_a_password_of_another_tab_of_its_site() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    // What is typed in the first page of an opened tab is not known yet.
-    agent.reload(&twin).await.unwrap();
     let text = shows(agent, &twin, "\"Code\"").await;
     let field = ref_of(&text, "textbox \"Code\"");
     agent.fill(&twin, &field, PASSWORD).await.unwrap();
@@ -920,4 +920,38 @@ async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes
         .await
         .unwrap();
     assert!(note.url.contains("?q=Hunter22"), "{note:?}");
+}
+
+/// Of the page's site, which takes over the window of the tab's empty first
+/// document, and of another one.
+#[tokio::test]
+async fn the_first_page_of_an_opened_tab_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/telling");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    for (button, host) in [("Twin", "a"), ("Stranger", "b")] {
+        press(agent, &tab, button).await.unwrap();
+        let url = format!("http://{host}.localhost:{port}/telling");
+        let opened = loop {
+            let mut tabs = agent.list_tabs().await.unwrap().into_iter();
+            if let Some(opened) = tabs.find(|t| t.tab != tab && t.url == url) {
+                break opened.tab;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let text = shows(agent, &opened, "\"Code\"").await;
+        let field = ref_of(&text, "textbox \"Code\"");
+        agent.fill(&opened, &field, PASSWORD).await.unwrap();
+        press(agent, &opened, "Name").await.unwrap();
+        // The title comes from a script in the page too.
+        shows(agent, &opened, "Named").await;
+        let info = agent.tab_info(&opened).await.unwrap();
+        assert_eq!(info.title.text, "T [secret]", "{host}");
+        press(agent, &opened, "Go").await.unwrap();
+        shows(agent, &opened, "\"Work\"").await;
+        let info = agent.tab_info(&opened).await.unwrap();
+        assert!(info.url.ends_with("/working?q=[secret]"), "{}", info.url);
+        agent.close_tab(&opened).await.unwrap();
+    }
 }
