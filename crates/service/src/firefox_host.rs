@@ -369,7 +369,12 @@ impl Session {
         }
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
-        let revision = self.publish(&call.tab, deadline).await?;
+        let publish_by = match call.call {
+            // Ends a pick on a busy page too, whose title cannot be read.
+            HostOp::PickCancel => deadline.min(tokio::time::Instant::now() + self.publish_within()),
+            _ => deadline,
+        };
+        let revision = self.publish(&call.tab, publish_by).await?;
         self.publish_picks(&call.tab).await?;
         // A page that opened a dialog as it loaded is an open tab.
         let failed = matches!(&result, Err(e) if !matches!(e, EngineError::DialogOpened(_)));

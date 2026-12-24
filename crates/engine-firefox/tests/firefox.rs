@@ -1354,7 +1354,12 @@ async fn a_pick_on_a_busy_page_ends_at_once_and_none_starts_behind_a_dialog() {
     context.pick_start(&tab).await.unwrap();
     let wheel = DriveInput::Wheel([50.0, 200.0], [0.0, 1.0]);
     send(&context, &tab, wheel).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    loop {
+        let read = tokio::time::timeout(Duration::from_millis(200), context.tab_info(&tab));
+        if read.await.is_err() {
+            break;
+        }
+    }
     let asked = std::time::Instant::now();
     context.pick_cancel(&tab).await.unwrap();
     assert!(

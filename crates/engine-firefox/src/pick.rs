@@ -43,13 +43,14 @@ const START: &str = "(id, makePicker, project, anchor, report) => {
     globalThis.clastPick = { id, cancel: pick.cancel };
 }";
 
+/// A number only this document's sandbox has.
+const DOCUMENT: &str = "String(globalThis.clastDocument ??= Math.random())";
+
 /// A running pick. Its id is the ref number kept for an element that has
 /// none yet.
 pub(crate) struct Picking {
     id: u64,
     revision: u64,
-    /// The sandbox that holds the overlay, once it is installed.
-    realm: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +144,6 @@ struct Starting<'a> {
     tab: &'a FirefoxContext,
     context: &'a str,
     id: u64,
-    realm: Option<String>,
     done: bool,
 }
 
@@ -156,9 +156,7 @@ impl Drop for Starting<'_> {
             page.picking.take_if(|pick| pick.id == self.id);
             page.pick_ends.retain(|(id, _)| *id != self.id);
         }
-        if let Some(realm) = &self.realm {
-            self.tab.send_removal(realm, self.id);
-        }
+        self.tab.send_removal(self.context, self.id);
     }
 }
 
@@ -169,33 +167,32 @@ impl FirefoxContext {
         let mut tabs = lock(&self.tabs);
         let page = tabs.0.get_mut(&context);
         let ends = page.map_or_else(Vec::new, |page| std::mem::take(&mut page.pick_ends));
+        drop(tabs);
+        for (id, end) in &ends {
+            // A new document ended the pick, and its overlay may have come in
+            // that document. One that is gone stays gone.
+            if matches!(end, TabEventKind::PickCancelled) {
+                self.send_removal(&context, *id);
+            }
+        }
         Ok(ends.into_iter().map(|(_, end)| end).collect())
     }
 
     pub(crate) async fn start_pick(&self, tab: &TabId) -> Result<()> {
         let context = &self.context(tab)?;
         // No click reaches the overlay behind a dialog.
-        match self
-            .unless_dialog(context, self.install_pick(context))
+        self.unless_dialog(context, self.install_pick(tab, context))
             .await
-        {
-            // Firefox names a document that is gone as it does a tab.
-            Err(EngineError::UnknownTab(_)) => {
-                self.context(tab)?;
-                Err(engine("the page changed as the picker started; retry"))
-            }
-            started => started,
-        }
     }
 
-    async fn install_pick(&self, context: &str) -> Result<()> {
+    async fn install_pick(&self, tab: &TabId, context: &str) -> Result<()> {
         let id = self.reserve_refs(1)?;
         {
             let mut tabs = lock(&self.tabs);
             let page = tabs
                 .0
                 .get_mut(context)
-                .ok_or_else(|| EngineError::UnknownTab(self.tab_of(context)))?;
+                .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))?;
             if page.picking.is_some() {
                 let why = "a pick is already running on this tab";
                 return Err(EngineError::Busy(why.into()));
@@ -203,31 +200,23 @@ impl FirefoxContext {
             page.picking = Some(Picking {
                 id,
                 revision: page.revision,
-                realm: None,
             });
         }
         let mut starting = Starting {
             tab: self,
             context,
             id,
-            realm: None,
             done: false,
         };
         // Firefox runs a script again in the next document when the page is
-        // replaced under it. One sent to this document's sandbox by its realm
-        // fails instead, so no overlay lands where its removal does not.
-        let params = json!({
-            "expression": "''",
-            "target": { "context": context, "sandbox": SANDBOX },
-            "awaitPromise": false,
-        });
-        let answer = self.call("script.evaluate", params, CALL).await?;
-        let realm = answer["realm"]
-            .as_str()
-            .ok_or_else(|| engine("script.evaluate gave no realm"))?;
-        starting.realm = Some(realm.to_owned());
+        // replaced under it, and the overlay must not come in that one.
+        let document = self.evaluate(context, DOCUMENT.to_owned()).await?;
         let install = format!(
-            "(report) => {{ ({START})({id}, ({}), ({}), ({}), report); }}",
+            "(report) => {{
+                if (globalThis.clastDocument !== {document} || globalThis.clastEnded >= {id}) return false;
+                ({START})({id}, ({}), ({}), ({}), report);
+                return true;
+            }}",
             picker_expression(),
             dom_function(),
             anchor_expression(),
@@ -235,26 +224,18 @@ impl FirefoxContext {
         let params = json!({
             "functionDeclaration": install,
             "arguments": [{ "type": "channel", "value": { "channel": CHANNEL } }],
-            "target": { "realm": realm },
+            "target": { "context": context, "sandbox": SANDBOX },
             "awaitPromise": false,
             "resultOwnership": "none",
         });
         let started = self.call("script.callFunction", params, CALL).await?;
+        if started["result"]["value"] == false {
+            return Err(engine("the page changed as the picker started; retry"));
+        }
         if started["type"] != "success" {
             return Err(engine("the picker did not start"));
         }
         starting.done = true;
-        let runs = {
-            let mut tabs = lock(&self.tabs);
-            let page = tabs.0.get_mut(context);
-            let pick = page.and_then(|page| page.picking.as_mut());
-            pick.filter(|pick| pick.id == id)
-                .map(|pick| pick.realm = Some(realm.to_owned()))
-                .is_some()
-        };
-        if !runs {
-            self.send_removal(realm, id);
-        }
         Ok(())
     }
 
@@ -265,38 +246,36 @@ impl FirefoxContext {
         let ended = {
             let mut tabs = lock(&self.tabs);
             tabs.0.get_mut(context).and_then(|page| {
-                let pick = page.picking.take()?;
-                page.pick_ends.push((pick.id, TabEventKind::PickCancelled));
-                Some(pick)
+                let id = page.picking.as_ref()?.id;
+                page.end_pick(TabEventKind::PickCancelled);
+                Some(id)
             })
         };
-        let Some(pick) = ended else { return Ok(()) };
+        let Some(id) = ended else { return Ok(()) };
         self.changes.notify_one();
-        // A start still under way removes its overlay itself.
-        if let Some(realm) = pick.realm {
-            let removed = self.remove_overlay(&realm, pick.id);
-            let _ = tokio::time::timeout(FRAME_WITHIN, removed).await;
-        }
+        let removed = self.remove_overlay(context, id);
+        let _ = tokio::time::timeout(FRAME_WITHIN, removed).await;
         Ok(())
     }
 
     /// Has the overlay removed without waiting for it.
-    fn send_removal(&self, realm: &str, id: u64) {
+    fn send_removal(&self, context: &str, id: u64) {
         if tokio::runtime::Handle::try_current().is_ok() {
             // The first poll sends it.
-            let _ = self.remove_overlay(realm, id).now_or_never();
+            let _ = self.remove_overlay(context, id).now_or_never();
         }
     }
 
-    async fn remove_overlay(&self, realm: &str, id: u64) -> Result<Value> {
-        let cancel = format!("if (globalThis.clastPick?.id === {id}) clastPick.cancel();");
-        let params = json!({
-            "expression": cancel,
-            "target": { "realm": realm },
-            "awaitPromise": false,
-            "resultOwnership": "none",
-        });
-        self.bidi.call("script.evaluate", params, CALL).await
+    /// Removes pick `id`'s overlay, also one that is still to come.
+    async fn remove_overlay(&self, context: &str, id: u64) -> Result<String> {
+        let remove = format!(
+            "(() => {{
+                globalThis.clastEnded = Math.max(globalThis.clastEnded ?? 0, {id});
+                if (globalThis.clastPick?.id === {id}) clastPick.cancel();
+                return '';
+            }})()"
+        );
+        self.evaluate(context, remove).await
     }
 }
 
@@ -354,20 +333,39 @@ mod tests {
         (context, tab, calls, say)
     }
 
-    /// The install call of a start whose realm request is answered with `realm`.
+    /// What Firefox is asked next.
+    async fn next(calls: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+        let within = std::time::Duration::from_secs(10);
+        let call = tokio::time::timeout(within, calls.recv()).await;
+        call.expect("a call in time").unwrap()
+    }
+
+    /// The install call of a start, whose question for the document is
+    /// answered.
     async fn installs(
         calls: &mut mpsc::UnboundedReceiver<Value>,
         say: &mpsc::UnboundedSender<Value>,
-        realm: &str,
     ) -> Value {
-        let asked = calls.recv().await.unwrap();
-        let result = json!({ "type": "success", "realm": realm, "result": {} });
-        say.send(json!({ "type": "success", "id": asked["id"], "result": result }))
+        let asked = next(calls).await;
+        say.send(answer(&asked, json!({ "type": "string", "value": "0.5" })))
             .unwrap();
-        let install = calls.recv().await.unwrap();
+        let install = next(calls).await;
         assert_eq!(install["method"], "script.callFunction");
-        assert_eq!(install["params"]["target"], json!({ "realm": realm }));
         install
+    }
+
+    fn answer(call: &Value, value: Value) -> Value {
+        let result = json!({ "type": "success", "realm": "r", "result": value });
+        json!({ "type": "success", "id": call["id"], "result": result })
+    }
+
+    /// The pick whose overlay the next call removes.
+    async fn removed(calls: &mut mpsc::UnboundedReceiver<Value>) -> u64 {
+        let call = next(calls).await;
+        assert_eq!(call["method"], "script.evaluate");
+        let script = call["params"]["expression"].as_str().unwrap();
+        let (_, id) = script.split_once("clastPick?.id === ").expect(script);
+        id.split(')').next().unwrap().parse().unwrap()
     }
 
     #[tokio::test]
@@ -378,25 +376,21 @@ mod tests {
         // Dropped while Firefox installs the overlay.
         tokio::select! {
             started = context.start_pick(&tab) => panic!("{started:?}"),
-            _ = installs(&mut calls, &say, "r1") => {}
+            _ = installs(&mut calls, &say) => {}
         }
-        let removal = calls.recv().await.unwrap();
-        assert_eq!(removal["params"]["target"], json!({ "realm": "r1" }));
-        let cancel = removal["params"]["expression"].as_str().unwrap();
-        assert!(cancel.contains("=== 1) clastPick.cancel()"), "{cancel}");
+        assert_eq!(removed(&mut calls).await, 1);
         assert!(!running());
 
         // The page is replaced meanwhile. The caller hears of that from the
         // error alone: an event could end the pick it starts next.
+        let commit = json!({ "context": "top", "url": "https://a.test/" });
+        let method = "browsingContext.navigationCommitted";
+        let commit = json!({ "type": "event", "method": method, "params": commit });
         let replaced = async {
-            let install = installs(&mut calls, &say, "r2").await;
-            let commit = json!({ "context": "top", "url": "https://a.test/" });
-            let method = "browsingContext.navigationCommitted";
-            say.send(json!({ "type": "event", "method": method, "params": commit }))
-                .unwrap();
-            say.send(json!({ "type": "error", "id": install["id"],
-                "error": "no such frame", "message": "Realm with id r2 not found" }))
-                .unwrap();
+            let install = installs(&mut calls, &say).await;
+            say.send(commit.clone()).unwrap();
+            let refused = json!({ "type": "boolean", "value": false });
+            say.send(answer(&install, refused)).unwrap();
         };
         let (started, ()) = tokio::join!(context.start_pick(&tab), replaced);
         assert!(
@@ -405,16 +399,33 @@ mod tests {
         );
         assert!(!running());
         assert!(context.pick_ends(&tab).unwrap().is_empty());
+        assert_eq!(removed(&mut calls).await, 2);
+
+        // The commit is heard of only after the start: the overlay may be in
+        // the new document.
+        let installed = async {
+            let install = installs(&mut calls, &say).await;
+            let done = json!({ "type": "boolean", "value": true });
+            say.send(answer(&install, done)).unwrap();
+        };
+        let (started, ()) = tokio::join!(context.start_pick(&tab), installed);
+        started.unwrap();
+        say.send(commit.clone()).unwrap();
+        while running() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let ends = context.pick_ends(&tab).unwrap();
+        assert!(
+            matches!(ends[..], [TabEventKind::PickCancelled]),
+            "{ends:?}"
+        );
+        assert_eq!(removed(&mut calls).await, 3);
     }
 
     #[test]
     fn an_element_of_a_replaced_document_is_not_reported_as_picked() {
         let mut page = Page {
-            picking: Some(Picking {
-                id: 7,
-                revision: 0,
-                realm: None,
-            }),
+            picking: Some(Picking { id: 7, revision: 0 }),
             ..Page::default()
         };
         let result = json!({ "kind": "pick", "x": 0, "y": 0, "width": 1, "height": 1 });

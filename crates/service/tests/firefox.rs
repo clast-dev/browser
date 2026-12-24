@@ -492,6 +492,58 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
     assert!(more.await.is_err(), "one result for a pick");
 }
 
+/// A page that never answers again holds up neither the cancel of its pick
+/// nor a pick in a tab of another site.
+#[tokio::test]
+async fn a_hung_page_holds_up_no_pick_in_firefox() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let client = || Client::connect(&service.socket, &token);
+    let mut events = client().await.unwrap().subscribe().await.unwrap();
+    let mut ws = client().await.unwrap();
+    // Another site has a process of its own.
+    let other = base.replace("127.0.0.1", "localhost");
+    let fine = ws
+        .open_tab(Some(&format!("{other}/counter.html")))
+        .await
+        .unwrap();
+    let hung = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&hung).await.unwrap().content.text;
+    ws.click(&hung, &ref_of(&page, r#"button "Hang""#))
+        .await
+        .unwrap();
+    ws.pick_start(&hung).await.unwrap();
+    // The page hangs 200 ms after the click.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let asked = Instant::now();
+    ws.pick_cancel(&hung).await.unwrap();
+    let ended = pick_result(&mut events).await;
+    assert_eq!(
+        ended,
+        Event::PickCancelled {
+            tab: hung.0.clone()
+        }
+    );
+    ws.pick_start(&fine).await.unwrap();
+    ws.pick_cancel(&fine).await.unwrap();
+    let ended = pick_result(&mut events).await;
+    assert_eq!(
+        ended,
+        Event::PickCancelled {
+            tab: fine.0.clone()
+        }
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "the hung page held them up: {:?}",
+        asked.elapsed()
+    );
+}
+
 /// The next result of a pick.
 async fn pick_result(events: &mut clast_browser_sdk::Subscription) -> Event {
     tokio::time::timeout(Duration::from_secs(20), async {
