@@ -4568,9 +4568,7 @@ impl Service {
                         })?)
                     }
                 };
-                // Before the snapshot, so it knows no password that the text
-                // still shows.
-                let known = match scope.since {
+                let before = match scope.since {
                     Some(_) => ws.typed_passwords(&tab).await.map_err(fail)?,
                     None => Vec::new(),
                 };
@@ -4591,8 +4589,9 @@ impl Service {
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
                 let mut url = snap.url;
+                let mut passwords = Vec::new();
                 if !entry.show_revealed_passwords {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                     secrets::hide_address(&passwords, None, &mut url);
                 }
                 let answer = match scope.since.take() {
@@ -4610,7 +4609,7 @@ impl Service {
                         };
                         let events = entry.events.clone();
                         let comparing = tokio::task::spawn_blocking(move || {
-                            let hidden = baselines::hidden(&known, &snap.text);
+                            let hidden = baselines::hidden([&before, &passwords], &snap.text);
                             events.baselines.answer(&since, of, scoped, hidden)
                         });
                         comparing.await.map_err(|e| {

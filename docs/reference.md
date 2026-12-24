@@ -1215,7 +1215,7 @@ it does without `since`.
 | `password` | It hides a password that the baseline may show: the tab's password fields held something new, or other lines of the page are masked now, also ones the options leave out |
 | `shorter` | The whole snapshot is shorter than its changes |
 
-A workspace keeps its newest 32 baselines and at most 8 MiB of their text, in
+A workspace keeps the 32 baselines used last and at most 8 MiB of their text, in
 memory. They end with their tab, and when its browser exits or sleeps. The
 person's app, each grant and the workspace's own token have baselines of their
 own. A service from before this option answers with the whole snapshot and names

@@ -11,7 +11,7 @@ use clast_browser_protocol::{Compared, SECRET_MARK, SNAPSHOT_START, SnapshotScop
 
 use crate::{lock, random_hex, scope};
 
-/// A workspace keeps its newest baselines, at most this many and at most
+/// A workspace keeps the baselines used last, at most this many and at most
 /// this much text.
 const MAX_KEPT: usize = 32;
 const MAX_BYTES: usize = 8 << 20;
@@ -41,10 +41,10 @@ struct Baseline {
 }
 
 /// Stands for what a snapshot hides: what the tab's password fields held,
-/// read before the snapshot, and the masked lines of all of it. Another one
-/// may mask a value that the baseline shows, also outside the scope, and not
-/// every engine says what its password fields held.
-pub(crate) fn hidden(passwords: &[String], snapshot: &str) -> u64 {
+/// before and after the snapshot, as a fill can end in between, and the masked
+/// lines of all of it. Another one may mask a value that the baseline shows,
+/// also outside the scope, and not every engine says what its fields held.
+pub(crate) fn hidden(passwords: [&[String]; 2], snapshot: &str) -> u64 {
     let mut state = std::hash::DefaultHasher::new();
     passwords.hash(&mut state);
     let masked = snapshot.lines().filter(|line| line.contains(SECRET_MARK));
@@ -356,7 +356,8 @@ mod tests {
     fn a_password_hidden_since_never_shows_in_a_removed_line() {
         let kept = Baselines::default();
         let shows = page(1..=20) + "  - text \"hunter22\"\n  - textbox \"Code\": \"hunter22\"\n";
-        let none = hidden(&[], &shows);
+        let held = ["hunter22".to_owned()];
+        let none = hidden([&[], &[]], &shows);
         let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), scoped(&shows), none);
         let id = answer.baseline.unwrap();
         // Chromium says what a password field held, whether or not the text
@@ -365,8 +366,10 @@ mod tests {
         let gone = page(1..=20);
         let masked = shows.replace("hunter22", SECRET_MARK);
         for now in [
-            hidden(&["hunter22".to_owned()], &gone),
-            hidden(&[], &masked),
+            hidden([&held, &held], &gone),
+            // Filled while the snapshot was taken.
+            hidden([&[], &held], &gone),
+            hidden([&[], &[]], &masked),
         ] {
             let answer = kept.answer(&id, shown("t1", 1), scoped(&gone), now);
             assert_eq!(reason(&answer), Some(WholeReason::Password));
