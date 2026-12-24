@@ -7255,10 +7255,12 @@ fn decode_frame(frame: &Value) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
-/// Writes screencast frames into `movie` until `stop` fires or the frames
-/// end, then finishes it as `file`. Each frame is acknowledged first:
-/// Chromium sends the next one only after that, which bounds what waits in
-/// memory. The recording counts from when the screencast started.
+/// Writes screencast frames into `movie` until `stop` fires, then finishes
+/// it as `file`. A `stop` dropped unsent, with its closed tab, discards the
+/// movie: the tab's abort can come too late to keep it from finishing. Each
+/// frame is acknowledged first: Chromium sends the next one only after that,
+/// which bounds what waits in memory. The recording counts from when the
+/// screencast started.
 async fn record(
     cdp: Arc<Cdp>,
     session: String,
@@ -7272,11 +7274,11 @@ async fn record(
         let frame = tokio::select! {
             // Frames already queued are kept before the stop is seen.
             biased;
-            frame = frames.rx.recv() => match frame {
-                Some(frame) => frame,
-                None => break,
+            Some(frame) = frames.rx.recv() => frame,
+            stopped = &mut stop => match stopped {
+                Ok(()) => break,
+                Err(_) => return Err(EngineError::Engine("recording: the tab closed".into())),
             },
-            _ = &mut stop => break,
         };
         let at = start.elapsed();
         if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
@@ -8658,6 +8660,45 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// #664: a recorder that outlives the abort of its closed tab, in the
+    /// middle of a frame, finds the stop gone. Only a sent stop keeps the
+    /// movie.
+    #[tokio::test]
+    async fn a_recorder_whose_tab_is_gone_discards_its_movie() {
+        let (_chromium, context) = launched().await;
+        let dir = tempfile::tempdir().unwrap();
+        let record_until = async |file: &str, end: fn(tokio::sync::oneshot::Sender<()>)| {
+            let file = dir.path().join(file);
+            let mut movie = movie::Movie::create(&file, MAX_RECORDING).unwrap();
+            // The headers of a 1x1 JPEG.
+            let jpeg = b"\xFF\xD8\xFF\xC0\0\x0B\x08\0\x01\0\x01\x01\0\0\0\xFF\xD9";
+            movie.push(jpeg, Duration::ZERO).unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            end(stop);
+            record(
+                context.cdp.clone(),
+                "none".into(),
+                (
+                    context.cdp.route("none", "Page.screencastFrame"),
+                    Arc::default(),
+                ),
+                movie,
+                (file, Instant::now()),
+                stopped,
+            )
+            .await
+        };
+        let kept = record_until("kept.mov", |stop| stop.send(()).unwrap()).await;
+        assert_eq!(kept.unwrap().frames, 1);
+        let gone = record_until("gone.mov", drop).await;
+        assert!(gone.is_err(), "{gone:?}");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["kept.mov"]);
     }
 
     /// #682: a page that closes itself sends one `Closed` and leaves the

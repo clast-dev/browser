@@ -3630,7 +3630,8 @@ async fn a_touched_tab_stays_frozen_and_an_untouched_one_unloads() {
     let kept = ws.snapshot(&touched).await.unwrap().content.text;
     assert_eq!(ws.take_notice(), None, "touched: frozen, still loaded");
     assert!(kept.contains("Clicks: 1"), "{kept}");
-    assert!(heading_of(&kept).contains("Freezes: 1"), "{kept}");
+    // More than once if a loaded host took over a second to send the click.
+    assert!(!heading_of(&kept).contains("Freezes: 0"), "{kept}");
     ws.snapshot(&untouched).await.unwrap();
     assert!(
         matches!(ws.take_notice(), Some(Notice::Reloaded { .. })),
