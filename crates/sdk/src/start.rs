@@ -28,9 +28,9 @@
 //! `CLAST_BROWSERD` names the daemon; by default it is the running
 //! executable when that is `clast-browser`, so client and service are one
 //! build, else `clast-browserd` or `clast-browser` next to it, else
-//! `clast-browser` on `PATH`, else `clast-browserd` there. A daemon named
-//! `clast-browser` starts as `clast-browser serve`; any other, such as the
-//! old `clast-browserd`, gets the flags alone.
+//! `clast-browser` on `PATH`, else `clast-browserd` there. It starts as
+//! `clast-browser serve`, whatever its file is called; only a name that
+//! starts with `clast-browserd`, the old daemon's, gets the flags alone.
 //! `CLAST_BROWSER_AUTOSTART=off` turns starting off. A daemon that is
 //! missing, too old or of another protocol fails with [`Error::Binary`].
 //!
@@ -42,6 +42,7 @@
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
 
 use std::fs::TryLockError;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -225,7 +226,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     let build = installed
         .clone()
         .or_else(|| resolve(daemon))
-        .and_then(|exe| exe_build(&exe));
+        .and_then(|exe| build_of(&exe));
     let build = build.as_deref();
     match probe(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
@@ -511,18 +512,39 @@ fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
     }
 }
 
-/// The arguments before the daemon's flags: `serve` for `clast-browser`,
-/// none for a daemon of its own, such as the old `clast-browserd`.
+/// Whether `exe` is the old daemon: an app can bundle either binary under a
+/// longer name, such as `clast-browser-x86_64`.
+fn is_legacy(exe: &Path) -> bool {
+    let name = exe.file_name().unwrap_or_default().to_ascii_lowercase();
+    name.as_encoded_bytes().starts_with(LEGACY.as_bytes())
+}
+
+/// The arguments before the daemon's flags: `serve`, whatever name
+/// `clast-browser` has, but none for the old `clast-browserd`.
 pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
-    if is_service(daemon) { &["serve"] } else { &[] }
+    if is_legacy(daemon) { &[] } else { &["serve"] }
+}
+
+/// The [`exe_build`] of the program `daemon` runs. A script's own file says
+/// nothing about that: the npm package's stands beside its `clast-browser`,
+/// and what another one runs is not known.
+fn build_of(daemon: &Path) -> Option<String> {
+    let mut start = [0; 2];
+    let read = std::fs::File::open(daemon).and_then(|mut file| file.read_exact(&mut start));
+    if read.is_err() || &start != b"#!" {
+        return exe_build(daemon);
+    }
+    let script = std::fs::canonicalize(daemon).ok()?;
+    let binary = script.with_file_name(file_name(SERVICE));
+    exe_build(&binary).filter(|_| binary != script)
 }
 
 /// How to give the client a `clast-browser` it can start.
 const FIX: &str = "install a current clast-browser (https://github.com/clast-dev/browser#readme), or name one with CLAST_BROWSERD or Endpoint::ensure_service_with";
 
-/// `daemon` as an absolute path, once it is there and, when it is a
-/// `clast-browser` other than this process, runs here and knows `serve`: it
-/// answers `--version`, or a usage that names `serve`.
+/// `daemon` as an absolute path, once it is there and, unless it is the old
+/// `clast-browserd` or this process, runs here and knows `serve`: it answers
+/// `--version`, or a usage that names `serve`.
 pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
     let Some(exe) = resolve(daemon) else {
         let named = daemon.components().count() > 1;
@@ -533,7 +555,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         )));
     };
     let exe = std::path::absolute(exe)?;
-    if !is_service(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
+    if is_legacy(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
         return Ok(exe);
     }
     let mut version = tokio::process::Command::new(&exe);
@@ -545,8 +567,10 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         Ok(Ok(out)) if out.status.success() => return Ok(exe),
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
+            // The old daemon's usage names `serve` too, which it does not take.
+            let daemon = err.contains("unknown argument");
             match out.status.code() {
-                Some(2) if err.contains("clast-browser serve") => return Ok(exe),
+                Some(2) if err.contains("clast-browser serve") && !daemon => return Ok(exe),
                 Some(2) => "is too old to run the browser service".to_owned(),
                 _ => {
                     let line = err.lines().next().unwrap_or_default();
@@ -943,8 +967,30 @@ mod tests {
         );
         assert_eq!(serve_args(&cli), ["serve"]);
         assert!(serve_args(&legacy).is_empty());
-        let shouted = Path::new("CLAST-BROWSER.EXE");
-        assert_eq!(serve_args(shouted).is_empty(), !cfg!(windows));
+        for renamed in ["CLAST-BROWSER.EXE", "clast-browser-x86_64", "browser"] {
+            assert_eq!(serve_args(Path::new(renamed)), ["serve"], "{renamed}");
+        }
+        for old in ["CLAST-BROWSERD.EXE", "clast-browserd-x86_64"] {
+            assert!(serve_args(Path::new(old)).is_empty(), "{old}");
+        }
+    }
+
+    /// #722: the npm package has a script on `PATH`, newer than the binary
+    /// beside it.
+    #[test]
+    fn a_script_has_the_build_of_the_binary_beside_it_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join(file_name(SERVICE));
+        std::fs::write(&binary, "binary").unwrap();
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(build_of(&binary), exe_build(&binary));
+        assert_eq!(build_of(&script), exe_build(&binary));
+        assert!(build_of(&script).is_some());
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        assert_eq!(build_of(&binary), None, "runs who knows what");
+        std::fs::remove_file(&binary).unwrap();
+        assert_eq!(build_of(&script), None);
     }
 
     /// An app that embeds the SDK has another build id than the installed
