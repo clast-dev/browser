@@ -2206,7 +2206,8 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
             move |cx: &mut AsyncApp| {
                 cx.read_entity(shell, |shell, _| {
                     let row = shell.frame().tabs().iter().find(|t| t.tab == tab)?;
-                    ((row.notes_holder.is_some(), row.held_by_you) == want).then_some(())
+                    let claimed = shell.frame().notes().holder(&tab).is_some();
+                    ((claimed, row.held_by_you) == want).then_some(())
                 })
             }
         };
