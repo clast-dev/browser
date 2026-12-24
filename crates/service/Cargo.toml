@@ -7,9 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "clast-browserd"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 clast-browser-engine.workspace = true
@@ -31,7 +35,7 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-clast-browser-engine = { workspace = true, features = ["fake"] }
+clast-browser-engine-fake.workspace = true
 clast-browser-sdk = { workspace = true, features = ["anchors", "automation", "browser", "inspect", "overlay", "recording", "signin", "unstable-notes"] }
 png.workspace = true
 rcgen.workspace = true

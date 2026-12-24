@@ -2,7 +2,8 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 
-use clast_browser_engine::{Engine, fake::DrivingEngine};
+use clast_browser_engine::Engine;
+use clast_browser_engine_fake::DrivingEngine;
 use clast_browser_sdk::{
     Area, Client, Error, ErrorCode, Event, MultiplexClient, MultiplexReply, Op, Reply,
     Subscription, Watch,

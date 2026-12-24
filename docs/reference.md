@@ -44,7 +44,8 @@ commands in this reference from the repository root.
 | Crate                    | Role                                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
-| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
+| `crates/engine`          | The portable engine trait over browser contexts and capability declarations.                              |
+| `crates/engine-fake`     | In-memory engine for tests.                                                                              |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
 | `crates/engine-firefox`  | Pinned Firefox on Linux: download and SHA-256 check, WebDriver BiDi ([docs](firefox.md)).             |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
@@ -1571,7 +1572,8 @@ command replays a [saved workflow](#saved-workflows).
   text, URL and title), in its snapshot evidence (also when fetched later),
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
-  page itself, so `wait` and `assert` can test for an echoed value.
+  page itself, so `wait` and `assert` can test for an echoed value, unless a
+  password field held it too: a snapshot hides that.
 - The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
   `scripts` and `inspect` replies redact the values until the tab closes, as its
   logs keep them. A workflow with
@@ -2073,8 +2075,9 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root, or one a
-  script sets and sends without any input to the page.
+- a password in a closed shadow root, one that came filled in an open shadow
+  root and nobody edited, or one a script sets and sends without any input to
+  the page.
 
 It also hides some harmless values, such as a paging token.
 
@@ -2748,7 +2751,15 @@ On an identifier-first sign-in, call `fill_login` on the username field, then
 on the password field of the next page: the person is asked once and the
 second fill uses the same login. Only the Mac app's profile windows declare `fill_login`. Its
 Snapshots hide password values, including fields the browser marked as
-passwords before the page revealed them. For test accounts,
+passwords before the page revealed them. On Chromium, a copy the page keeps
+after the field is gone reads `[secret]` too, in names, text and the hosts and
+URLs of the page and its frames, for the last 256 values the tab's password
+fields held. A value of 1 to 3 characters is then hidden only where it is all of a
+text or parameter. The journal hides the same values, also ones no call typed.
+A workflow's `text` conditions, and saved steps that find an element by role and
+name, look in the snapshot, so they do not find such a value; `url` conditions
+use the tab's real address. Tab info and page titles outside a snapshot do not
+hide them. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
@@ -3042,11 +3053,11 @@ The window tests open real windows, so plain `cargo test` leaves them out;
 [AGENTS.md](../AGENTS.md#gates) says when a change needs them. `--help` after
 `--` lists the command's options.
 
-Run the suite as one `cargo test` from the repository root. The fake engine is a
-dev-dependency feature of `service`, `cli` and `mcp`, so a separate
-`cargo build`, or `cargo test -p` on a crate without that dev-dependency
-(`view`, the engines), builds the engine and every crate above it again
-without it: several GB more per worktree.
+Run the suite as one `cargo test` from the repository root. Workspace members
+enable different subsets of `clast-browser-sdk` and `tokio` features, so
+running `cargo test -p` on one crate builds a separate feature set and adds
+disk and compile overhead per worktree; filter with `cargo test --locked --test <name>`
+from the root instead.
 
 `crates/service/tests/integration/fake_engine.rs` runs the SDK, socket and service against
 the in-memory fake engine; `crates/service/tests/integration/hosted.rs` does the same for

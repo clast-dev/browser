@@ -7,9 +7,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::{DrivingEngine, FakeEngine};
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use clast_browser_engine_fake::{DrivingEngine, FakeEngine};
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, Event, JoinEnd, ProfileHost, Subscription, Tab, WorkspaceEngine, WorkspaceGrant,
@@ -276,7 +276,7 @@ struct PairingFixture {
     state: tempfile::TempDir,
     socket: PathBuf,
     owner: Client,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
 }
 
 struct ShownWorkspace {
@@ -1803,7 +1803,7 @@ async fn an_explicit_socket_and_token_need_no_home() {
 /// the project, then returns the copied and refused counts.
 #[tokio::test]
 async fn request_site_signin_copies_through_the_profile_host() {
-    use clast_browser_engine::fake::{CookieEngine, FakeJars};
+    use clast_browser_engine_fake::{CookieEngine, FakeJars};
     use clast_browser_sdk::{SigninScope, SiteCookie};
 
     let state = tempfile::tempdir().unwrap();
@@ -1894,7 +1894,7 @@ async fn request_site_signin_copies_through_the_profile_host() {
 /// answers `[secret]` with no password anywhere in what the agent sees.
 #[tokio::test]
 async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
-    use clast_browser_engine::fake::{FakeLogins, LoginEngine};
+    use clast_browser_engine_fake::{FakeLogins, LoginEngine};
     use clast_browser_sdk::{JoinScope, SigninScope};
 
     const PASSWORD: &str = "mcp-password-5e90";
@@ -4499,4 +4499,23 @@ async fn run_saved_reports_the_identity_of_the_replays_own_tab() {
     assert_ne!(replay["result"]["isError"], true, "{replay}");
     assert!(incarnation(&first).is_string(), "{first}");
     assert_ne!(incarnation(&replay), incarnation(&first), "{replay}");
+}
+
+#[test]
+fn the_old_name_serves_and_points_to_the_new_one() {
+    let state = tempfile::tempdir().unwrap();
+    // Closed stdin: the server starts and ends at once.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_clast-browser-mcp"))
+        .env_remove("CLAST_BROWSER_TOKEN")
+        .env_remove("CLAST_BROWSER_SOCKET")
+        .env("CLAST_BROWSER_STATE_DIR", state.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("deprecated; run `clast-browser mcp`"),
+        "{stderr}"
+    );
 }

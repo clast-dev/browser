@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::{FakeLogins, LoginEngine};
+use clast_browser_engine_fake::{FakeLogins, LoginEngine};
 use clast_browser_sdk::{
     Client, ErrorCode, Event, JoinEnd, JoinScope, LoginField, LoginFill, ProfileHost, SigninKind,
     SigninScope, Subscription, Tab, WorkspaceGrant,
@@ -24,7 +24,7 @@ const GRACE: &str = "grace-password-91bc";
 struct Env {
     socket: PathBuf,
     owner: String,
-    service: Arc<Service<LoginEngine>>,
+    service: Arc<Service>,
     logins: FakeLogins,
     dir: tempfile::TempDir,
 }

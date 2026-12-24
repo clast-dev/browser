@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 

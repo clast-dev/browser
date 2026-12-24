@@ -17,6 +17,7 @@ clast-browser-protocol = { path = "crates/protocol" }
 clast-browser-avatar = { path = "crates/avatar" }
 clast-browser-cursor = { path = "crates/cursor" }
 clast-browser-engine = { path = "crates/engine" }
+clast-browser-engine-fake = { path = "crates/engine-fake" }
 clast-browser-engine-chromium = { path = "crates/engine-chromium" }
 clast-browser-engine-firefox = { path = "crates/engine-firefox" }
 clast-browser-engine-hosted = { path = "crates/engine-hosted" }
@@ -71,6 +72,8 @@ zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate
 # none. Raise `debug` locally when you need a debugger in a crate.
 [profile.dev]
 debug = "line-tables-only"
+# Preserve parallel codegen when `incremental = false` (e.g. under `sccache`).
+codegen-units = 256
 
 [profile.dev.package."*"]
 debug = false
@@ -78,6 +81,7 @@ debug = false
 # Reduce cold Firefox setup before the 60 s attach deadline (hash and unpack on M4: 63 s to 39 s).
 [profile.dev.package.lzma-rust2]
 opt-level = 3
+codegen-units = 16
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

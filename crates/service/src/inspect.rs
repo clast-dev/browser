@@ -9,7 +9,9 @@ use clast_browser_engine::{
     Context, EngineError, InspectOptions, InspectTarget, Inspected as Found, InspectedCandidate,
     InspectedChild, InspectedKind, InspectedNode, InspectedPlace, TabId,
 };
-use clast_browser_protocol::{ElementPlace, FindBy, Inspected, SelectorCandidate, SelectorMatches};
+use clast_browser_protocol::{
+    ElementPlace, FindBy, Inspected, SECRET_MARK, SelectorCandidate, SelectorMatches,
+};
 
 use crate::secrets::Redactor;
 use crate::{redact, scope, traffic};
@@ -187,7 +189,8 @@ pub(crate) fn reply(
     let mut candidates: Vec<_> = found.candidates.into_iter().map(candidate).collect();
     candidates.extend(role);
     candidates.retain(|c| match &c.by {
-        FindBy::Role { name, .. } => shown(name),
+        // From a snapshot, which hides values itself.
+        FindBy::Role { name, .. } => !name.contains(SECRET_MARK) && shown(name),
         FindBy::TestId { selector }
         | FindBy::Id { selector }
         | FindBy::Attribute { selector }

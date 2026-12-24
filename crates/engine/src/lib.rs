@@ -14,9 +14,9 @@ use std::time::Duration;
 
 pub mod certificate_hosts;
 pub mod drive_script;
-#[cfg(feature = "fake")]
-pub mod fake;
+mod dyn_engine;
 pub mod geometry;
+pub mod hidden;
 mod keys;
 mod page_json;
 pub mod passwords;
@@ -28,6 +28,7 @@ pub use clast_browser_protocol::{
     MediaFeatures, OverlayItem, OverlayPlacement, ReducedMotion, SetupCookie, SetupItem,
     SetupScript, SetupStorage, TestSetup, Viewport,
 };
+pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
 
@@ -2272,7 +2273,8 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// The values the tab's password fields held since it opened, for the
-    /// service to hide in what it shows of the tab's traffic. Empty for an
+    /// service to hide in what it shows of the tab's traffic and address, and
+    /// in the journal. Empty for an
     /// engine that does not follow them.
     fn typed_passwords(&self, tab: &TabId) -> impl Future<Output = Result<Vec<String>>> + Send {
         let _ = tab;

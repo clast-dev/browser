@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use clast_browser_engine::certificate_hosts::CertificateHostChange::{self, Add, List, Remove};
-use clast_browser_engine::{Context, Engine, EngineError, TabId};
+use clast_browser_engine::{Context, Engine, EngineError, NetworkRequest, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
 
-#[path = "../../../tests/support/https.rs"]
+#[path = "../../../../tests/support/https.rs"]
 mod https;
 
 const REFUSED: &str = "net::ERR_CERT_AUTHORITY_INVALID";
@@ -79,10 +79,20 @@ async fn only_the_accepted_host_of_one_context_loads() {
         context.navigate(&tab, &url).await.unwrap();
         titled(&context, &tab, title).await;
     }
-    let failures: Vec<_> = (context.network(&tab).await.unwrap().entries.into_iter())
-        .filter(|r| r.url == other)
-        .map(|r| (r.resource_type, r.failure))
-        .collect();
+    // The page can know that its fetch failed before the browser reports it.
+    let ended = async {
+        loop {
+            let listed = context.network(&tab).await.unwrap().entries;
+            let to_other = listed.into_iter().filter(|r| r.url == other);
+            let failures: Vec<_> = to_other.map(|r| (r.resource_type, r.failure)).collect();
+            if failures.iter().all(|(_, failure)| failure.is_some()) {
+                break failures;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let failures = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    let failures = failures.expect("a request never ended");
     assert!(failures.iter().any(|(kind, _)| kind == "Fetch"));
     for (kind, failure) in failures {
         assert_eq!(failure.as_deref(), Some(REFUSED), "{kind}");
@@ -121,15 +131,35 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
         let url = format!(
             "https://127.0.0.1:{port}/frame?https://localhost:{port}/fetch?https://{asked}:{port}/"
         );
-        context.navigate(&tab, &url).await.unwrap();
         let want = format!("fetch {said}");
         let shown = async {
-            while !context.snapshot(&tab).await.unwrap().text.contains(&want) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            // Chromium drops a certificate check when a page or a frame
+            // finishes loading meanwhile. The log then says to load again.
+            'load: loop {
+                let since = context.network(&tab).await.unwrap().entries.len();
+                context.navigate(&tab, &url).await.unwrap();
+                loop {
+                    if context.snapshot(&tab).await.unwrap().text.contains(&want) {
+                        return;
+                    }
+                    let listed = context.network(&tab).await.unwrap().entries;
+                    let dropped = |r: &NetworkRequest| {
+                        (r.failure.as_ref()).is_some_and(|f| f.contains("load it again"))
+                    };
+                    if listed.iter().skip(since).any(dropped) {
+                        continue 'load;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             }
         };
-        let shown = tokio::time::timeout(Duration::from_secs(20), shown).await;
-        shown.unwrap_or_else(|_| panic!("{asked}: never {want:?}"));
+        if tokio::time::timeout(Duration::from_secs(20), shown)
+            .await
+            .is_err()
+        {
+            let listed = context.network(&tab).await.unwrap().entries;
+            panic!("{asked}: never {want:?}: {listed:#?}");
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! `journal save` and `run` against a running service: a recorded workflow
 //! is saved from the journal and replayed from the shell.
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::settings;
 use clast_browser_sdk::{Client, WorkflowStep};
 use clast_browser_service::{Config, Service};

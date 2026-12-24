@@ -1,0 +1,13 @@
+mod certificate_hosts;
+mod drag_navigation;
+mod drive_pointer;
+mod drive_popups;
+#[path = "../../../../tests/support/file_url.rs"]
+mod file_url;
+mod frames;
+mod inspect;
+mod lone_surrogate;
+mod open_navigating_page;
+mod open_tab_cleanup;
+mod parity;
+mod stale_refs;

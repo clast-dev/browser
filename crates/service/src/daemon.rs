@@ -92,7 +92,7 @@ use std::sync::Arc;
 use crate::activation::{self, Inherited};
 use crate::screen::{Viewport, headless_viewport};
 use crate::{Config, Installer, Service, SessionBrowsers};
-use clast_browser_engine::EngineError;
+use clast_browser_engine::{DynEngine, EngineError};
 use clast_browser_engine_chromium::{
     CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
     default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, update_chrome,
@@ -520,7 +520,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
             opts.profile = Some(profile);
             let engine = Chromium::launch(&held.exe, &opts).await?;
             eprintln!("clast-browserd: started chromium (pid {})", engine.pid());
-            Ok(engine)
+            Ok(DynEngine::new(engine))
         }) as _
     };
     let remove_profiles_of = profiles.clone();
