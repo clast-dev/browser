@@ -1806,7 +1806,8 @@ impl Service {
 
     /// The watched tab's viewport now, as an owner's screenshot in its
     /// session: a read, so it works while a person or an agent drives the
-    /// tab, and it counts as use of the tab.
+    /// tab, and it counts as use of the tab. Unlike an agent's, it shows the
+    /// person's note markers.
     async fn watch_frame(
         &self,
         watching: &Watching<Ctx<DynContext>>,
@@ -5052,8 +5053,14 @@ impl Service {
                         .tab_secrets
                         .clip(conn, &client_tab(tab.clone(), epoch))?;
                 }
-                let shot = ws.screenshot(&TabId(tab), &area).await.map_err(fail)?;
-                Ok(screenshot_reply(shot))
+                let tab = TabId(tab);
+                let shot = match area {
+                    clast_browser_engine::Area::Viewport if *access == Access::Owner => {
+                        ws.watch_frame(&tab).await
+                    }
+                    area => ws.screenshot(&tab, &area).await,
+                };
+                Ok(screenshot_reply(shot.map_err(fail)?))
             }
             Op::Console { tab, min_level } => {
                 let client = client_tab(tab.clone(), epoch);

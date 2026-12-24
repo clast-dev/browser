@@ -257,6 +257,7 @@ macro_rules! context_methods {
     ) -> Result<()>;
     fn answer_dialog(tab: &$a TabId, accept: bool, text: Option<&$a str>) -> Result<()>;
     fn screenshot(tab: &$a TabId, area: &$a Area) -> Result<Screenshot>;
+    fn watch_frame(tab: &$a TabId) -> Result<Screenshot>;
     fn note_viewport(tab: &$a TabId) -> Result<Screenshot>;
     fn console(tab: &$a TabId) -> Result<Recorded<ConsoleMessage>>;
     fn network(tab: &$a TabId) -> Result<Recorded<NetworkRequest>>;

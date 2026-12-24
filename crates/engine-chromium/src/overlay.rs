@@ -9,15 +9,29 @@ use serde_json::json;
 use tokio::sync::MutexGuard;
 
 use crate::frames::Element;
-use crate::{Deferred, Shared, Tab, Undo};
+use crate::{CONNECTED_CHECK, Deferred, Shared, Tab, Undo};
 
 /// The note markers' layer. The service names the others by number.
 const NOTES: &str = "notes";
 
-/// Keeps the note markers out of a capture until dropped.
-pub(crate) struct NotesHidden<'a> {
+/// The document note markers were drawn in, by the revision that showed it.
+/// [`Tab::world`] can forget the world while the document keeps the drawing.
+pub(crate) struct Drawn {
+    revision: u64,
+    world: i64,
+}
+
+impl Drawn {
+    /// The world the markers are in; `None` once the document is gone.
+    fn world(&self, tab: &Tab) -> Option<i64> {
+        (self.revision == tab.revision.get()).then_some(self.world)
+    }
+}
+
+/// Keeps the note markers as they are for a capture until dropped.
+pub(crate) struct NotesSettled<'a> {
     _show: Option<Undo>,
-    _drawn: MutexGuard<'a, bool>,
+    _drawn: MutexGuard<'a, Option<Drawn>>,
 }
 
 pub(crate) fn stale() -> EngineError {
@@ -107,11 +121,9 @@ impl Shared {
         result
     }
 
-    /// Removes `layer`. The caller holds the tab's busy lock.
-    pub(crate) async fn remove_overlay(&self, tab: &Tab, layer: &str) -> Result<()> {
-        let Some((_, world)) = *tab.world.lock().await else {
-            return Ok(());
-        };
+    /// Removes `layer` from the document `world` belongs to. The caller holds
+    /// the tab's busy lock.
+    pub(crate) async fn remove_overlay(&self, tab: &Tab, layer: &str, world: i64) -> Result<()> {
         let expression = format!("({})({}, [])", overlay_expression(), json!(layer));
         let params = json!({ "expression": expression, "contextId": world });
         match self.call(tab, "Runtime.evaluate", params.clone()).await {
@@ -133,14 +145,18 @@ impl Shared {
         markers: &[MarkerTarget],
     ) -> Result<MarkerPlacement> {
         let mut drawn = tab.notes_drawn.lock().await;
+        // Also for an empty set: it may answer for a page that is gone.
+        if revision.is_some_and(|revision| revision != tab.revision.get()) {
+            return Err(stale());
+        }
         if markers.is_empty() {
-            self.remove_overlay(tab, NOTES).await?;
-            *drawn = false;
+            if let Some(world) = drawn.as_ref().and_then(|drawn| drawn.world(tab)) {
+                self.remove_overlay(tab, NOTES, world).await?;
+            }
+            *drawn = None;
             return Ok(MarkerPlacement::default());
         }
-        let revision = revision
-            .filter(|revision| *revision == tab.revision.get())
-            .ok_or_else(stale)?;
+        let revision = revision.ok_or_else(stale)?;
         for marker in markers.iter().filter(|marker| marker.reveal) {
             if let Ok(element) = self.page_element(tab, &marker.r#ref).await {
                 // An element without a box cannot scroll. It counts as hidden.
@@ -157,18 +173,17 @@ impl Shared {
             })
             .collect();
         // Set first: the page may draw them even if its answer is lost.
-        *drawn = true;
+        *drawn = Some(Drawn {
+            revision,
+            world: self.isolated_world(tab).await?,
+        });
         let placed = self.place_overlay(tab, NOTES, revision, &items).await?;
         let mut placement = MarkerPlacement::default();
         for marker in markers.iter().filter(|marker| !marker.note.is_empty()) {
             if placed.drawn.contains(&marker.r#ref) {
                 placement.drawn.push(marker.note.clone());
             } else if placed.hidden.contains(&marker.r#ref)
-                // In a frame, where the overlay does not draw.
-                || matches!(
-                    self.page_element(tab, &marker.r#ref).await,
-                    Err(EngineError::NotInteractable(..))
-                )
+                || self.connected_in_frame(tab, &marker.r#ref).await?
             {
                 placement.hidden.push(marker.note.clone());
             }
@@ -176,35 +191,61 @@ impl Shared {
         Ok(placement)
     }
 
-    /// Hides the note markers for a capture: they are the person's, and an
-    /// agent's screenshot shows the page without them, as on WebKit.
-    pub(crate) async fn hide_notes<'a>(&self, tab: &'a Tab) -> Result<NotesHidden<'a>> {
-        let drawn = tab.notes_drawn.lock().await;
-        let world = tab.world.lock().await.as_ref().map(|(_, world)| *world);
-        let show = match world.filter(|_| *drawn) {
-            Some(world) => {
-                let params = |visibility: &str| {
-                    let expression = format!(
-                        "for (const {{ box }} of globalThis.__clastOverlay?.layers.get({}) ?? []) \
-                         box.style.visibility = {}",
-                        json!(NOTES),
-                        json!(visibility),
-                    );
-                    json!({ "expression": expression, "contextId": world })
-                };
-                let show = Undo::new(&self.cdp, tab, "Runtime.evaluate", params(""));
-                match self.call(tab, "Runtime.evaluate", params("hidden")).await {
-                    // The context disappearing means its drawing went with it.
-                    Err(EngineError::Engine(message))
-                        if message.contains("Cannot find context") => {}
-                    result => drop(result?),
-                }
-                Some(show)
-            }
-            None => None,
+    /// Whether `r` is still in a frame's document, where no overlay draws.
+    async fn connected_in_frame(&self, tab: &Tab, r: &str) -> Result<bool> {
+        let element = match self.element(tab, r).await {
+            Ok(element) if element.frame.is_some() => element,
+            Ok(_) | Err(EngineError::UnknownRef(_) | EngineError::StaleRef(_)) => return Ok(false),
+            Err(error) => return Err(error),
         };
-        Ok(NotesHidden {
-            _show: show,
+        let group = "clast-overlay-frame";
+        let connected = async {
+            let object = self.isolated_element(tab, r, &element, group).await?;
+            self.on_isolated(tab, &object, CONNECTED_CHECK, json!([]))
+                .await
+        }
+        .await;
+        self.release(tab, &element, group).await;
+        match connected {
+            Ok(connected) => Ok(connected == "connected"),
+            Err(EngineError::StaleRef(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Settles the note markers for a capture: hidden unless it is for the
+    /// person, whose they are. An agent's screenshot shows the page without
+    /// them, as on WebKit.
+    pub(crate) async fn settle_notes<'a>(
+        &self,
+        tab: &'a Tab,
+        show: bool,
+    ) -> Result<NotesSettled<'a>> {
+        let drawn = tab.notes_drawn.lock().await;
+        let hide = drawn.as_ref().filter(|_| !show);
+        let Some(world) = hide.and_then(|drawn| drawn.world(tab)) else {
+            return Ok(NotesSettled {
+                _show: None,
+                _drawn: drawn,
+            });
+        };
+        let params = |visibility: &str| {
+            let expression = format!(
+                "for (const {{ box }} of globalThis.__clastOverlay?.layers.get({}) ?? []) \
+                 box.style.visibility = {}",
+                json!(NOTES),
+                json!(visibility),
+            );
+            json!({ "expression": expression, "contextId": world })
+        };
+        let restore = Undo::new(&self.cdp, tab, "Runtime.evaluate", params(""));
+        match self.call(tab, "Runtime.evaluate", params("hidden")).await {
+            // The context disappearing means its drawing went with it.
+            Err(EngineError::Engine(message)) if message.contains("Cannot find context") => {}
+            result => drop(result?),
+        }
+        Ok(NotesSettled {
+            _show: Some(restore),
             _drawn: drawn,
         })
     }

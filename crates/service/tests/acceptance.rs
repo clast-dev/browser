@@ -7233,6 +7233,72 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
     assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::UnknownTab));
 }
 
+/// #529: the person watching sees their note markers, an agent's screenshot
+/// of the same page does not, and hiding them there leaves the watch quiet.
+#[tokio::test]
+async fn a_watch_shows_the_note_markers_an_agents_screenshot_leaves_out() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, r#"button "Add one""#);
+    let note = agent
+        .notes()
+        .create_note(&tab, &button, snap.revision, "Bigger", false)
+        .await
+        .unwrap()
+        .note;
+    let clean = decode(&agent.screenshot(&tab).await.unwrap().png);
+    let watch = async || {
+        let watcher = Client::connect(&service.socket, &service.owner_token())
+            .await
+            .unwrap();
+        Watch::open(watcher, &session, &tab).await.unwrap()
+    };
+    let mut watching = watch().await;
+    let marked = async |watch: &mut Watch| {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while decode(&watch.next().await.unwrap().unwrap().image) == clean {}
+        })
+        .await
+        .expect("the watch shows the marker");
+    };
+
+    let placed = agent
+        .notes()
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert_eq!(placed.drawn, [note]);
+    marked(&mut watching).await;
+    let mut late = watch().await;
+    let first = late.next().await.unwrap().unwrap().image;
+    assert!(
+        decode(&first) != clean,
+        "a new watch starts with the marker"
+    );
+
+    let shot = agent.screenshot(&tab).await.unwrap().png;
+    assert!(
+        decode(&shot) == clean,
+        "an agent's screenshot has no marker"
+    );
+    // The hiding may paint. The frames that causes still end.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(frame) = frame_within(&mut watching, Duration::from_secs(1)).await {
+            assert!(decode(&frame) != clean, "a frame lost the marker");
+        }
+    })
+    .await
+    .expect("the watch settles after a screenshot");
+}
+
 #[tokio::test]
 async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
     let base = fixtures().await;
