@@ -42,6 +42,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Start a page with cookies, storage and scripts | Open a blank tab in a private test workspace and a local fixture that logs its `cookie` headers | The first request carries the cookie. The page's first script reads both storage values and the script's marker. After a reload the page's own storage changes stay and the script runs again. A second tab, another origin and another workspace get only what site rules share. A removed script stops with the next page. | `crates/engine-chromium/tests/test_setup.rs`, `only_a_private_test_workspace_takes_setup`, `no_reply_or_journal_shows_a_value_or_a_source`, `the_cli_and_mcp_set_up_the_same_tab` | Make a workspace with `clast-browser workspace --unattended`, add the items with `test-setup` before `navigate` and compare the page with the server's log. Add a script that throws and read the list and `console`. In an ordinary workspace the same command answers `forbidden`. | `crates/protocol/src/test_setup.rs`, `crates/engine/src/test_setup.rs`, `crates/engine-chromium/src/test_setup.rs` |
 
+## Accessibility check
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Find elements without a name and confirm the repair | Serve `crates/engine-chromium/tests/fixtures/accessibility.html` on loopback and open it in a Chromium tab | The report is complete and names each unnamed element once, with a ref that `inspect` resolves. No field value shows. After a click on Repair there are no findings. A page with a canvas or a frame that did not load is incomplete, never clean. | `crates/engine-chromium/tests/accessibility.rs`, `the_cli_and_mcp_report_the_same_findings` | Run `clast-browser accessibility TAB`, pass a finding's ref to `inspect`, click Repair and run it again. Compare the MCP tool's text. Add a canvas to a page and check that the report says what it did not check. On Firefox the command answers `unsupported`. | `crates/protocol/src/accessibility.rs`, `crates/engine-chromium/src/accessibility.rs`, `crates/sdk/src/inspect.rs`, `crates/mcp/`, `crates/cli/` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |
@@ -77,7 +83,7 @@ merging, including changes from dependency updates.
 
 | Journey | Start | Success signal | Test | Service check | Paths |
 | --- | --- | --- | --- | --- | --- |
-| Recover a tab whose page crashed | Open a page and a popup from it in a Chromium workspace, then kill their renderer process | A snapshot, a screenshot and a click on either tab fail within a second with `page_crashed`, and the tab list says which pages crashed. Navigating or reloading a tab clears it for that tab alone. | `a_crashed_tab_and_its_popup_say_so_until_they_load_a_page`, `a_crashed_tab_says_so_until_it_loads_a_page` | Do the same over MCP and with the CLI, then read `tabs` before and after a navigation. | `crates/engine-chromium/src/cdp.rs`, `crates/engine-chromium/src/navigation.rs`, `crates/service/src/lib.rs`, `crates/mcp/`, `crates/cli/` |
+| Recover a tab whose page crashed | Open a page and a popup from it in a Chromium workspace, then kill their renderer process | A snapshot, a screenshot, a click and, in a private test workspace, a page script on either tab fail within a second with `page_crashed`, and the tab list says which pages crashed. Navigating or reloading a tab clears it for that tab alone. | `a_crashed_tab_and_its_popup_say_so_until_they_load_a_page`, `a_page_script_running_at_the_crash_names_it`, `a_crashed_tab_says_so_until_it_loads_a_page` | Do the same over MCP and with the CLI, then read `tabs` before and after a navigation. | `crates/engine-chromium/src/cdp.rs`, `crates/engine-chromium/src/navigation.rs`, `crates/service/src/lib.rs`, `crates/mcp/`, `crates/cli/` |
 
 ## Service on Windows
 

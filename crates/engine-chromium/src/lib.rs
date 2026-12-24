@@ -1,6 +1,7 @@
 //! Chromium implementation of the engine interface: one pinned
 //! `chrome-headless-shell` over a CDP pipe, one browser context per workspace.
 
+mod accessibility;
 mod cdp;
 mod download;
 mod events;
@@ -35,16 +36,16 @@ use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT}
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
-    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest,
-    PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
-    RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
-    SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint,
-    UploadFile, Usage, Viewport, anchor_expression, describe_expression, from_page_json,
-    inspect_expression, parse_inspected,
+    AccessibilityReport, AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord,
+    CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
+    Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
+    InspectOptions, InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages,
+    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Recording, ReducedMotion, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
+    SearchLink, SelectedOption, SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TestSetup, TraceSummary,
+    Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression, describe_expression,
+    from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -112,6 +113,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Takeover,
     Capability::Describe,
     Capability::Inspect,
+    Capability::Accessibility,
     Capability::Stats,
     Capability::Drive,
     Capability::SiteCookies,
@@ -5934,6 +5936,10 @@ impl Context for ChromiumContext {
             }
         }
         Ok(inspected)
+    }
+
+    async fn check_accessibility(&self, tab: &TabId) -> Result<AccessibilityReport> {
+        Shared::check_accessibility(self, tab).await
     }
 
     async fn hold_live_tab(&self, tab: &TabId) -> Result<Option<Box<dyn Send>>> {

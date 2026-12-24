@@ -55,6 +55,8 @@ this repository existed; its full history is in `git log`.
   `network_messages` reads WebSocket and server-sent event messages (Chromium).
 - `scripts` lists a page's scripts, searches them and reads part of one
   (Chromium), with credentials as `[redacted]`.
+- `accessibility` finds images, controls, fields, links and frames without an
+  accessible name, and says what it could not check (Chromium).
 - `inspect` shows an element's HTML and the CSS selectors that find it, the most
   stable first, with their match counts (Chromium and WebKit).
 - `site_brief` summarizes a Chromium or hosted WebKit session's pages,

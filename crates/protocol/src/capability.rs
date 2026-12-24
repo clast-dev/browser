@@ -105,6 +105,9 @@ pub enum Capability {
     /// Read an element's markup and the selectors that find it
     /// (`Context::inspect`).
     Inspect,
+    /// Check a page for elements without an accessible name
+    /// (`Context::check_accessibility`). Chromium only.
+    Accessibility,
     /// Report the engine's processes and its tabs' heaps
     /// (`Engine::process_stats`, `Context::tab_stats`).
     Stats,
@@ -163,6 +166,7 @@ impl Capability {
             Capability::Pointer => "pointer",
             Capability::Describe => "describe",
             Capability::Inspect => "inspect",
+            Capability::Accessibility => "accessibility",
             Capability::Stats => "stats",
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",

@@ -367,6 +367,8 @@ fn call_error(error: cdp::CdpError) -> EngineError {
         timed_out()
     } else if error.exited {
         EngineError::Crashed("browser exited during page script".into())
+    } else if error.crashed {
+        EngineError::PageCrashed
     } else if error.detached || error.message == "Execution context was destroyed." {
         navigated()
     } else {
@@ -381,8 +383,12 @@ async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     let session = Some(tab.session.as_str());
     let deadline = Instant::now() + CLEANUP_TIME;
     loop {
-        // A page that commits another document or shows a dialog is not stuck.
-        if tab.revision.get() != revision || tab.revision.dialog().borrow().is_some() {
+        // A page that commits another document or shows a dialog is not stuck,
+        // and nothing runs in one that crashed.
+        if tab.revision.get() != revision
+            || tab.revision.dialog().borrow().is_some()
+            || cdp.crashed(&tab.session)
+        {
             return true;
         }
         // A pending promise alone leaves the renderer able to answer. While

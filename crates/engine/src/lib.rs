@@ -23,9 +23,10 @@ pub mod popup;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, ColorScheme, CookieSameSite, MediaFeatures, OverlayItem,
-    OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
-    Viewport,
+    AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
+    AccessibilitySkipReason, AnchorMatch, Capability, ColorScheme, CookieSameSite,
+    MAX_ACCESSIBILITY_ITEMS, MediaFeatures, OverlayItem, OverlayPlacement, ReducedMotion,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -2185,6 +2186,16 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Inspected>>> + Send {
         let _ = (tab, target, options);
         async { Err(EngineError::Unsupported(Capability::Inspect)) }
+    }
+
+    /// Checks the page and its frames for elements without an accessible
+    /// name. Its refs are the tab's, as a snapshot's are; it only reads.
+    fn check_accessibility(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<AccessibilityReport>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Accessibility)) }
     }
 
     /// Counts a selector on an already loaded document without waking or
