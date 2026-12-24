@@ -3313,6 +3313,8 @@ impl Shared {
     async fn pick(&self, tab: &Tab, kind: &str, id: u64, wanted: Value) -> Result<Driven> {
         let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
         let world = lock_frames(tab).popup.clone();
+        let session = world.as_ref().map_or(&tab.session, |w| &w.session);
+        self.hear_stops(tab, session).await?;
         let why = match world {
             Some(world) => self.in_frame(tab, &world, &call).await?,
             None => self.in_world(tab, &call).await?,
@@ -3818,11 +3820,16 @@ impl Shared {
     /// ([`Shared::hear_stops`]).
     async fn input_element(&self, tab: &Tab, r: &str) -> Result<Element> {
         let mut element = self.element(tab, r).await;
-        if let Ok(found) = &element
-            && self.hear_stops(tab, found.session(tab)).await?
-        {
-            // The page can have changed meanwhile.
-            element = self.element(tab, r).await;
+        if let Ok(found) = &element {
+            let asked = self.hear_stops(tab, found.session(tab)).await;
+            // The page can have changed meanwhile: a frame that went away
+            // answers with an error of its session, and its ref is stale.
+            if matches!(asked, Ok(true) | Err(EngineError::Engine(_))) {
+                element = self.element(tab, r).await;
+            }
+            if element.is_ok() {
+                asked?;
+            }
         }
         element.map_err(EngineError::before_input)
     }
@@ -4679,11 +4686,10 @@ impl ChromiumContext {
             DriveInput::Click { .. }
             | DriveInput::Down { .. }
             | DriveInput::Text(_)
-            | DriveInput::Key(_)
-            | DriveInput::Choose { .. }
-            | DriveInput::Color { .. } => true,
+            | DriveInput::Key(_) => true,
             // An empty one cancels, which must get through like a release.
             DriveInput::Compose { text, .. } => !text.is_empty(),
+            // A choice in a popup waits in `pick`.
             _ => false,
         };
         if loads {

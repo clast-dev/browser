@@ -428,7 +428,11 @@ async fn input_right_after_a_stop_still_opens_its_page() {
         }
         server.open.send_replace(false);
         let mut held = server.held.subscribe();
-        held.wait_for(|held| *held).await.unwrap();
+        let held = held.wait_for(|held| *held);
+        let held = tokio::time::timeout(Duration::from_secs(10), held)
+            .await
+            .is_ok();
+        assert!(held, "{stop} {focus}: the page never asked for the gate");
         // The page is stuck in script from here on, until the gate opens.
         let mut asked = server.silent.subscribe();
         let before = *asked.borrow_and_update();

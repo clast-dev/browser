@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Context, Engine, EngineError, InspectOptions, InspectTarget, InspectedPlace, PointFrame,
-    Pointer, TabId,
+    Context, DriveInput, Driven, Engine, EngineError, InspectOptions, InspectTarget,
+    InspectedPlace, PointFrame, Pointer, TabId,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -100,15 +100,14 @@ async fn serve() -> (u16, Sent) {
                          setTimeout(() => { for (;;); }, 100)</script>"
                         .to_owned(),
                     // Busy for a while once its address gets a hash.
-                    "/chooser" => {
-                        "<script>onhashchange = () => setTimeout(() => {\
-                         const end = Date.now() + 6000; while (Date.now() < end); }, 300)</script>"
-                            .to_owned()
-                            + &frame("Cross", &format!("{there}/choice"))
-                    }
-                    "/choice" => {
-                        "<label>Size <select><option>Small<option>Large</select></label>".to_owned()
-                    }
+                    "/chooser" => format!(
+                        "<body style='margin:0'><script>onhashchange = () => setTimeout(() => {{\
+                         const end = Date.now() + 8000; while (Date.now() < end); }}, 300)</script>\
+                         <iframe src='{there}/choice' style='border:0'></iframe>"
+                    ),
+                    "/choice" => "<body style='margin:0'><select style='width:200px;height:40px'>\
+                         <option>Small<option>Large<option>Huge</select>"
+                        .to_owned(),
                     "/asks" => frame("Cross", &format!("{there}/alert")),
                     "/alert" => {
                         "<button onclick=\"this.textContent = confirm('Sure?')\">Ask</button>"
@@ -668,15 +667,33 @@ async fn a_frame_takes_input_after_a_stop_while_its_page_is_busy() {
     let text = snapshot(&context, &tab).await;
     let (_, choice) = text.split_once("[ref=").expect(&text);
     let choice = choice.split_once(']').unwrap().0;
-    context
-        .navigate(&tab, &format!("{url}#busy"))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let press = DriveInput::Down {
+        at: [50.0, 20.0],
+        count: 1,
+    };
+    let menu = context.drive_popups(&tab, &press).await.unwrap();
+    let Driven::Popup(menu) = menu else {
+        panic!("no menu but {menu:?}");
+    };
+    let busy = format!("{url}#busy");
+    context.navigate(&tab, &busy).await.unwrap();
+    until("the page is busy", async || {
+        // Asks the page around the frame as well.
+        let seen = context.is_visible(&tab, choice);
+        let seen = tokio::time::timeout(Duration::from_millis(500), seen).await;
+        seen.is_err()
+    })
+    .await;
     context.stop(&tab).await.unwrap();
-    let chosen = context.select_option(&tab, choice, "Large");
-    let chosen = tokio::time::timeout(Duration::from_secs(3), chosen).await;
-    assert_eq!(chosen.expect("held by the page").unwrap().value, "Large");
+    // Both within the time the page is busy.
+    let both = async {
+        let (popup, index) = (menu.id(), 2);
+        let input = DriveInput::Choose { popup, index };
+        context.drive_popups(&tab, &input).await.unwrap();
+        context.select_option(&tab, choice, "Large").await.unwrap()
+    };
+    let chosen = tokio::time::timeout(Duration::from_secs(4), both).await;
+    assert_eq!(chosen.expect("held by the page").value, "Large");
 }
 
 #[tokio::test]
