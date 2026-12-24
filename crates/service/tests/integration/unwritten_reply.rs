@@ -186,8 +186,8 @@ async fn protocol_4_ends_a_workspace_whose_reply_was_never_written() {
 #[cfg(windows)]
 #[tokio::test]
 async fn a_reply_still_in_the_pipe_at_the_hang_up_was_not_written() {
-    // What the pipe holds, and what the client reads ahead.
-    const ROOM: usize = (64 << 10) + (4 << 10);
+    // What the pipe holds, and what the client's `BufReader` has it read ahead.
+    const ROOM: usize = (64 << 10) + (8 << 10);
     // Less than the reply to a workspace request.
     const LEFT: usize = 100;
 
@@ -223,15 +223,14 @@ async fn a_reply_still_in_the_pipe_at_the_hang_up_was_not_written() {
         wire.get_mut().write_all(&list).await.unwrap();
         let made = request(2, create(None));
         wire.get_mut().write_all(&made).await.unwrap();
-        // The service shares this test's one thread, so after 50 answers it
-        // has written what it could.
-        let mut answers = 0;
-        while answers < 50 {
-            answers = if env.sessions().await.len() < 2 {
-                0
-            } else {
-                answers + 1
-            };
+        let started = Instant::now();
+        while env.sessions().await.len() < 2 {
+            assert!(started.elapsed() < SOON);
+        }
+        // The service shares this test's one thread, so it goes on to the
+        // reply while it answers these.
+        for _ in 0..50 {
+            env.sessions().await;
         }
         env.limit(2);
         env.assert_full().await;

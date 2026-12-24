@@ -264,7 +264,8 @@ pub use system::{Listener, ReadHalf, Stream, WriteHalf, answers, listen, peer_pi
 /// submitted, and a full pipe can still hold it back. The next write waits
 /// for it and gets its error, so the last byte is written on its own. The
 /// other end cannot have read the whole message before that, so one that read
-/// it and left at once does not look like one that never got it.
+/// it and left at once does not look like one that never got it. Only a last
+/// byte that is held back alone still counts as taken.
 pub async fn write_taken(write: &mut WriteHalf, message: &[u8]) -> std::io::Result<()> {
     let (rest, last) = message.split_at(message.len().saturating_sub(1));
     write.write_all(rest).await?;
