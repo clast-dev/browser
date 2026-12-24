@@ -412,13 +412,15 @@ pub(super) async fn free_renderer(
     let session = Some(tab.session.as_str());
     let deadline = Instant::now() + within;
     let mut asked = false;
-    loop {
-        // A page that commits another document or shows a dialog is not stuck,
-        // and nothing runs in one that crashed.
-        if tab.revision.get() != revision
+    // A page that commits another document or shows a dialog is not stuck, and
+    // nothing runs in one that crashed.
+    let over = || {
+        tab.revision.get() != revision
             || tab.revision.dialog().borrow().is_some()
             || cdp.crashed(&tab.session)
-        {
+    };
+    loop {
+        if over() {
             return true;
         }
         // A pending promise alone leaves the renderer able to answer. While
@@ -439,6 +441,10 @@ pub(super) async fn free_renderer(
             return false;
         }
         asked = true;
+        // The command would end a script of the document that came meanwhile.
+        if over() {
+            return true;
+        }
         // Chromium passes this on also during a load, and answers once it
         // has ended the code that runs. It never does while it formats a
         // thrown error whose getter does not return.
