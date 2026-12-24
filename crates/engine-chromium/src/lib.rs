@@ -1841,7 +1841,10 @@ impl Shared {
         self.settle_pick_on_unload(&mut tab, &TabId(id.to_owned()))
             .await;
         // Read while no call can change the page: what it shows now.
-        let last = match self.last_info(target, stuck).await {
+        let left_stuck = tab.page_script_stuck.get_mut();
+        let left_stuck = left_stuck.unwrap_or_else(|e| e.into_inner()).clone();
+        let left_stuck = left_stuck.filter(|page| page.revision == tab.revision.get());
+        let last = match self.last_info(target, left_stuck.as_ref()).await {
             Ok((url, title)) => Some(LastShown {
                 session_storage: self.session_storage(&tab, &url).await,
                 url,

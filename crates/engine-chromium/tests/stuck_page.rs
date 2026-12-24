@@ -247,6 +247,31 @@ async fn a_stuck_page_unloads_after_its_trace() {
     held_page_says_so_and_unloads_after(Hold::Trace, STUCK_LEAVING).await;
 }
 
+#[tokio::test]
+async fn a_stuck_page_unloaded_to_make_room_loads_again() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let url = pages.at("/first");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let stream = context.frames(&tab).await.unwrap();
+    context
+        .run_page_script(&tab, STUCK_LEAVING, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    drop(stream);
+    let opened = timeout(Duration::from_secs(20), async {
+        loop {
+            match context.open_tab(None).await {
+                Err(EngineError::OverBudget(_)) => sleep(Duration::from_millis(5)).await,
+                opened => break opened,
+            }
+        }
+    });
+    opened.await.expect("no room").unwrap();
+    assert_eq!(context.snapshot(&tab).await.unwrap().url, url);
+}
+
 /// Opens `/first` and its popup.
 async fn open_popup(context: &ChromiumContext, pages: &Pages) -> [TabId; 2] {
     let opener = context.open_tab(Some(&pages.at("/first"))).await.unwrap();

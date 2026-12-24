@@ -134,7 +134,7 @@ pub(super) async fn run(
         }
         return;
     }
-    let freed = free_renderer(&engine, &tab, revision, CLEANUP_TIME).await;
+    let freed = free_renderer(&engine, &tab, revision, CLEANUP_TIME, || true).await;
     let result = if freed {
         result
     } else {
@@ -397,12 +397,14 @@ fn call_error(error: cdp::CdpError) -> EngineError {
 }
 
 /// Ends a script that keeps the page's renderer busy, and waits until nothing
-/// sent before is left to run. False if the page stays stuck.
+/// sent before is left to run. False if the page stays stuck, or once `may`
+/// no longer allows it.
 pub(super) async fn free_renderer(
     engine: &Shared,
     tab: &Tab,
     revision: u64,
     within: Duration,
+    may: impl Fn() -> bool,
 ) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
@@ -428,7 +430,7 @@ pub(super) async fn free_renderer(
             return true;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || !may() {
             return false;
         }
         // Chromium passes this on also during a load, and answers once it
@@ -498,7 +500,7 @@ impl Shared {
     async fn sharing_renderer(&self, tab: &Tab, url: &str) -> Vec<(InUse, u64)> {
         let registry = self.tabs.lock().await;
         let live = registry.values().filter_map(|slot| match slot {
-            Slot::Live(other) => Some((InUse(other.clone()), other.revision.get())),
+            Slot::Live(other) => Some((other.clone(), other.revision.get())),
             Slot::Unloaded(_) => None,
         });
         let mut live: Vec<_> = live.collect();
@@ -539,8 +541,11 @@ impl Shared {
             .filter_map(|t| t["targetId"].as_str())
             .filter(|t| family.contains(t))
             .collect();
+        // The others are not in use: that would put off their unload.
         live.retain(|(other, _)| shares.contains(other.target.as_str()));
-        live
+        live.into_iter()
+            .map(|(other, shown)| (InUse(other), shown))
+            .collect()
     }
 }
 

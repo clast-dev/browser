@@ -270,9 +270,11 @@ impl Shared {
             if page_script::answers(self, tab, PAGE_ANSWERS).await || leaves() {
                 return Ok(true);
             }
-            // A person can have taken the tab over meanwhile.
+            // A person can take the tab over at any time meanwhile.
+            let may = || clast_browser_engine::may_start().is_ok();
+            let freed = page_script::free_renderer(self, tab, revision, PAGE_ANSWERS, may).await;
             clast_browser_engine::may_start()?;
-            Ok(page_script::free_renderer(self, tab, revision, PAGE_ANSWERS).await)
+            Ok(freed)
         };
         self.unless_dialog(tab, free).await
     }
