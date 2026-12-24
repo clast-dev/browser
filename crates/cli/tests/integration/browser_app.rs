@@ -28,8 +28,12 @@ async fn run(state: &Path, unattended: bool, args: &[&str]) -> (i32, String, Str
 #[tokio::test]
 async fn the_person_chooses_the_browser_app_and_goes_back() {
     let dir = tempfile::tempdir().unwrap();
-    // Where the CLI resolves a relative path to.
+    // Where the CLI resolves a relative path to: past macOS's link to the
+    // temporary directory. Windows would add `\\?\` to it.
+    #[cfg(unix)]
     let state = &dir.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let state = dir.path();
     let (service, owner) = Service::new(FakeEngine, state.join("files"));
     std::fs::write(state.join("owner-token"), &owner).unwrap();
     let listener = clast_browser_os::local::Listener::bind(state.join("browser.sock")).unwrap();
