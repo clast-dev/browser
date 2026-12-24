@@ -2905,7 +2905,7 @@ impl Shared {
         let out = out.to_owned();
         tokio::task::spawn_blocking(move || {
             let (kept, mut summary) = trace::process(&raw).map_err(EngineError::Engine)?;
-            summary.slow_end_ms = (took >= TRACE_END_WAIT).then(|| took.as_secs_f64() * 1000.0);
+            summary.slow_end_ms = (took >= TRACE_END_WAIT).then_some(took.as_secs_f64() * 1000.0);
             write_private(&out, kept.as_bytes())
                 .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
             Ok(summary)
