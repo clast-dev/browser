@@ -1407,9 +1407,15 @@ impl Tab {
 
     /// The tab's `busy` lock, once the tab [`Self::shows_page`].
     async fn turn(&self) -> Result<OwnedMutexGuard<()>> {
-        let turn = self.with_page(&self.busy).await?;
-        self.forget_refs_owed().await;
-        Ok(turn)
+        loop {
+            let turn = self.with_page(&self.busy).await?;
+            self.forget_refs_owed().await;
+            // A close can have started while it waited for the refs.
+            if !self.is_closing() && !self.is_returning() {
+                self.not_closed()?;
+                return Ok(turn);
+            }
+        }
     }
 
     /// `lock`, once the tab [`Self::shows_page`]. Does not hold it while it
@@ -1469,9 +1475,12 @@ impl Tab {
                 return Ok(());
             }
             let ended = returning.wait_for(|now| now.as_ref().is_none_or(|now| now.ended));
-            let waited = tokio::time::timeout(NAVIGATION_TIMEOUT, ended).await;
+            // Dropped at once: what it holds would block the next look at it.
+            let late = tokio::time::timeout(NAVIGATION_TIMEOUT, ended)
+                .await
+                .is_err();
             // A close that started meanwhile ended it too.
-            if waited.is_err() || (self.is_returning() && !self.is_closing()) {
+            if late || (self.is_returning() && !self.is_closing()) {
                 return Err(loads_again());
             }
         }
@@ -2582,12 +2591,14 @@ impl Shared {
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let (settled, tab) = (tab.revision.settled(), tab.returning.clone());
         let page = json!({ "url": url });
-        let load = tokio::spawn(async move {
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
             // Answered once the server has, or another load or the tab's end
             // took its place.
             let _ = cdp
                 .call_within(Some(&session), "Page.navigate", page, RETURN_TIMEOUT)
                 .await;
+            let _ = answered.send(());
             let _ = tokio::time::timeout(LEAVE_TIMEOUT, settled).await;
             tab.send_modify(|now| {
                 if let Some(now) = now.as_mut().filter(|now| Arc::ptr_eq(&now.load, &ours)) {
@@ -2595,7 +2606,7 @@ impl Shared {
                 }
             });
         });
-        let _ = tokio::time::timeout(LEAVE_TIMEOUT, load).await;
+        let _ = tokio::time::timeout(LEAVE_TIMEOUT, answer).await;
     }
 
     /// Best effort: a page no client can reach must not stay open.
@@ -6288,7 +6299,7 @@ impl Context for ChromiumContext {
             };
             if tab.revision.get() == revision {
                 return Ok(TabInfo {
-                    url,
+                    url: tab.lost_url().unwrap_or(url),
                     title,
                     revision,
                     can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
@@ -6350,7 +6361,7 @@ impl Context for ChromiumContext {
             tabs.push((
                 id,
                 TabInfo {
-                    url: url.clone(),
+                    url: tab.lost_url().unwrap_or_else(|| url.clone()),
                     title: title.clone(),
                     revision,
                     can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
@@ -11597,7 +11608,11 @@ mod tests {
     /// Serves a page titled `kept`, from the second request on only after
     /// `delay`, or with `None` answers that there is no page.
     async fn slow_to_return(delay: impl Into<Option<Duration>>) -> String {
-        let delay = delay.into();
+        returns_with(delay.into(), String::new()).await
+    }
+
+    /// [`slow_to_return`], with `more` in the page from the second request on.
+    async fn returns_with(delay: Option<Duration>, more: String) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -11609,7 +11624,10 @@ mod tests {
                 if !request[..read].starts_with(b"GET / ") {
                     continue;
                 }
-                let wait = if first { Some(Duration::ZERO) } else { delay };
+                let (wait, more) = match first {
+                    true => (Some(Duration::ZERO), String::new()),
+                    false => (delay, more.clone()),
+                };
                 first = false;
                 tokio::spawn(async move {
                     let Some(wait) = wait else {
@@ -11618,7 +11636,7 @@ mod tests {
                         return;
                     };
                     tokio::time::sleep(wait).await;
-                    let page = "<title>kept</title><button>Go</button>";
+                    let page = format!("<title>kept</title><button>Go</button>{more}");
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
                         page.len()
@@ -11748,6 +11766,8 @@ mod tests {
             assert!(matches!(seen, Err(EngineError::Timeout(_))), "{seen:?}");
             let shot = context.screenshot(&a, &Area::Viewport).await.map(drop);
             assert!(matches!(shot, Err(EngineError::Timeout(_))), "{shot:?}");
+            assert_eq!(context.tab_info(&a).await.unwrap().url, url);
+            assert_eq!(context.list_tabs().await.unwrap()[0].1.url, url);
             let tab = context.tab(&a).await.unwrap();
             let left = tab.returning.borrow().as_ref().map(|now| now.url.clone());
             assert_eq!(left.as_ref(), Some(&url));
@@ -11761,6 +11781,25 @@ mod tests {
         let other = "data:text/html,<title>other</title>";
         context.navigate(&a, other).await.unwrap();
         assert_eq!(context.snapshot(&a).await.unwrap().url, other);
+    }
+
+    /// #735: an unload that fails holds up the tab that needs the place only
+    /// until its page is back, not until all of the page has loaded.
+    #[tokio::test]
+    async fn a_failed_unload_does_not_wait_for_the_whole_page() {
+        let (_chromium, context) = capped_context(1).await;
+        // Connects, and is never answered.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let image = stalled.local_addr().unwrap();
+        let more = format!("<img src='http://{image}/'>");
+        let url = returns_with(Some(Duration::ZERO), more).await;
+        let a = ruled_and_kept(&context, &url).await;
+        let target = context.tab(&a).await.unwrap().target.clone();
+        let unload = context.unload(&a.0, &target, Duration::ZERO, false, None);
+        assert_eq!(unload.await, Some(false));
+        let tab = context.tab(&a).await.unwrap();
+        assert!(tab.is_returning(), "waited for the image");
+        assert!(context.snapshot(&a).await.unwrap().text.contains("Go"));
     }
 
     /// #735: a page that never left for the blank one is still the tab's when
