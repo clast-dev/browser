@@ -1116,7 +1116,8 @@ The service also limits the final JSON to 64 KiB after redaction. Navigation or 
 control ends the call and stops code that is running. It does not undo
 changes or cancel what the page still waits for: code after an unsettled
 `await`, timers and network requests can run later, also while a person
-controls the tab. Navigate to drop them. The tab can take another call after
+controls the tab. Navigate to drop them. An error in that later code is in
+[`console`](#console), not in a reply. The tab can take another call after
 cleanup.
 If the page stays busy for the whole time limit before the script can start,
 the script does not run and the page keeps working, for example on a
@@ -2097,7 +2098,8 @@ redacted as the reply was for a workflow with secrets.
 
 `console` returns what a tab logged since it opened, oldest first: `console`
 calls with their level, uncaught exceptions and unhandled promise rejections.
-An error the page handles with `preventDefault` is left out. A tab keeps its
+An error the page handles with `preventDefault` is left out, and in Chromium a
+rejection that is handled later goes again. A tab keeps its
 newest 1000 messages, each cut to 8 KiB, across navigations and while it is
 unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
 
@@ -2133,6 +2135,11 @@ started: method, URL, type, status and, when no answer came, the failure. A
 redirect is a request of its own. A tab keeps its newest 1000 requests across
 navigations and while it is unloaded. A browser or app that restarts begins a
 new list.
+
+In Chromium the script a dedicated worker starts with has the status the server
+sent, so one the cache still has can read 304. Chromium does not tell the page
+about one that came without the network, from the cache, a service worker, a
+`blob:` or a `data:` URL: it stays `pending` although the worker runs.
 
 Hosted WebKit lists them too. The page cannot see or change that record. WebKit
 does not report WebSockets, `data:` URLs, what a page takes from its memory

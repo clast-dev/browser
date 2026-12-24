@@ -212,6 +212,19 @@ async fn serve() -> (u16, Got) {
                         let _ = stream.read(&mut part).await;
                         return;
                     }
+                    "/dropped.js" => return,
+                    "/cold.js" => ("304 Not Modified", String::new(), String::new()),
+                    "/away.js" => (
+                        "302 Found",
+                        format!("location: {there}/worker.js?away"),
+                        String::new(),
+                    ),
+                    "/old.js" => (
+                        "302 Found",
+                        "location: /worker.js".to_owned(),
+                        String::new(),
+                    ),
+                    "/missing.js" => ("404 Not Found", String::new(), String::new()),
                     path => ("200 OK", String::new(), format!("server {path}")),
                 };
                 let kind = match more.contains("content-type") {
@@ -608,6 +621,64 @@ async fn frames_and_workers_follow_the_tabs_rules() {
         );
         assert_eq!(page.run(&start).await, real, "isolated: {isolated}");
     }
+}
+
+/// #704: the answer to a worker's script reaches the page's session only as
+/// headers on the wire, and a rule's answer only the worker's session.
+#[tokio::test]
+async fn a_workers_script_is_listed_with_its_answer() {
+    let page = Page::open(false).await;
+    let script = json!({ "mock": { "status": 200, "body": "postMessage(0)",
+        "headers": { "content-type": "text/javascript" } } });
+    for stage in ["before", "with", "after"] {
+        let mut expected = vec![
+            ("worker.js", Some(200), false),
+            ("missing.js", Some(404), false),
+            ("dropped.js", None, true),
+            ("cold.js", Some(304), false),
+            ("old.js", Some(302), false),
+            ("away.js", Some(302), true),
+        ];
+        match stage {
+            "with" => {
+                page.add("*/mocked.js?*", None, script.clone()).await;
+                expected.push(("mocked.js", Some(200), false));
+            }
+            "after" => _ = page.change(RuleChange::Remove(None)).await,
+            _ => {}
+        }
+        for (file, status, failed) in expected {
+            let code = format!(
+                "const worker = new Worker('/{file}?{stage}');
+                 return await Promise.race([heard(worker).then(() => 'ran'),
+                     new Promise((done) => worker.onerror = () => done('failed'))])"
+            );
+            let ran = if matches!(status, Some(200 | 302)) && !failed {
+                "ran"
+            } else {
+                "failed"
+            };
+            assert_eq!(page.run(&code).await, ran, "{file} {stage}");
+            let url = format!("{}/{file}?{stage}", page.base);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let requests = page.context.network(&page.tab).await.unwrap().entries;
+                let listed: Vec<_> = requests.iter().filter(|r| r.url == url).collect();
+                if listed.len() == 1
+                    && listed[0].status == status
+                    && listed[0].failure.is_some() == failed
+                {
+                    break;
+                }
+                let late = tokio::time::Instant::now() >= deadline;
+                assert!(!late, "{file} {stage}: {listed:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    let requests = page.context.network(&page.tab).await.unwrap().entries;
+    let away = requests.iter().find(|r| r.url.ends_with("worker.js?away"));
+    assert!(away.is_none(), "never sent: {away:?}");
 }
 
 /// The page stops new workers a moment longer than the browser says it does.
