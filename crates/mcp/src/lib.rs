@@ -33,7 +33,7 @@ use clast_browser_sdk::{
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{Compared, describe_compared};
-use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
+use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{
     MessageFilter, REQUEST_RULE_FORM, RequestRule, describe_messages, describe_network,
@@ -521,7 +521,7 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
             Err("give color_scheme or reduced_motion".to_owned())
         }
         Some(_)
-            if name == "test_setup"
+            if matches!(name, "test_setup" | "certificate_hosts")
                 && !["add", "remove", "clear"]
                     .iter()
                     .any(|k| rest.get(*k).is_some()) =>
@@ -606,6 +606,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "navigate",
     "set_viewport",
     "emulate_media",
+    "certificate_hosts",
     "request_rules",
     "run_page_script",
     "click",
@@ -714,6 +715,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         ],
         "site_brief" => &[TAB],
         "tabs" => &[],
+        "certificate_hosts" => &[
+            ("add", Kind::Str, false),
+            ("remove", Kind::Str, false),
+            ("clear", Kind::Bool, false),
+        ],
         "set_viewport" => &[TAB, ("viewport", Kind::Str, true)],
         "emulate_media" => &[
             TAB,
@@ -1986,6 +1992,18 @@ impl Session {
                     tab.0
                 ))]
             }
+            "certificate_hosts" => {
+                let automation = c.automation();
+                let [add, remove] = ["add", "remove"].map(|key| args[key].as_str());
+                let removes = remove.is_some() || args["clear"] == true;
+                let hosts = match add {
+                    Some(host) => automation.add_certificate_host(host).await,
+                    None if removes => automation.remove_certificate_hosts(remove).await,
+                    None => automation.list_certificate_hosts().await,
+                };
+                main.capture(c);
+                vec![text_item(describe_certificate_hosts(&hosts?, removes))]
+            }
             "run_page_script" => {
                 let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
                 let value = c
@@ -2791,6 +2809,7 @@ const HELP_TOPICS: &[&str] = &[
     "notes",
     "actions",
     "viewport",
+    "certificate_hosts",
     "run_page_script",
     "test_setup",
     "captures",
@@ -2838,6 +2857,7 @@ fn help(topic: &str) -> Option<String> {
         "notes" => format!(
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
+        "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
         "request_rules" => "request_rules answers, stops or changes requests of one tab, only in a private test workspace (an MCP server started with --unattended) on Chromium. With only tab it lists the rules in the order they are tried, with how many requests each was chosen for: matched 0 means that none fit or a newer rule took them. add takes one rule:\n\n{\"url\":\"*/api/users\",\"method\":\"GET\",\"action\":{\"mock\":{\"status\":503,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{}\"}}} answers the page itself; {\"url\":\"*.png\",\"action\":\"block\"} fails the request; {\"url\":\"http://127.0.0.1:3000/save\",\"method\":\"POST\",\"action\":{\"modify\":{\"set_headers\":{\"x-test\":\"1\"},\"remove_headers\":[\"x-old\"],\"body\":\"{}\"}}} changes what the server gets. url is the whole http or https URL without its fragment; * stands for any text and ? is itself, so */api/users leaves out /api/users?page=1 and */api/users* takes both. method is optional and its case does not matter. A body is text. A modify rule names its origin without *, and with a body also its method. Cookies and headers only the browser sets cannot be changed.\n\nA rule applies to requests sent after it is added: for those of a page's first load, open a tab without a URL, add the rule, then navigate. The newest rule that matches applies, alone. Rules stay until remove (a rule's id) or clear, reach no other tab, and cover the page, its frames and its dedicated workers, not WebSockets, shared workers or CORS preflights. Each request of a redirect is matched on its own, and one that would carry a rule's body to another origin fails, unless it is a keepalive fetch or a beacon that outlives its tab or frame. A mocked answer to another origin needs CORS headers as a real one does. A frame from another site with its own process can send requests past the rules as it or its page goes away, or just after it navigates to the page's own site; so can a page that sends a beacon and closes itself at once. While a tab has rules its service workers are bypassed.".to_owned(),
         "viewport" => format!(
@@ -2926,6 +2946,7 @@ fn tools() -> Value {
             "description": "Set a Chromium tab's color scheme or reduced motion. Give at least one. Use default to clear an override.",
             "inputSchema": media
         },
+        { "name": "certificate_hosts", "description": "Accept self-signed certificates of one local host (add), in a private test workspace. Without add, remove or clear: list the hosts. browser_help certificate_hosts.", "inputSchema": schema(json!({ "add": string, "remove": string, "clear": { "type": "boolean" } }), &[]) },
         { "name": "run_page_script", "description": "Run JS in a private test tab.", "inputSchema": schema(json!({ "tab": tab, "source": string, "timeout_ms": { "type": "integer", "minimum": PAGE_SCRIPT_MIN_TIMEOUT_MS, "maximum": PAGE_SCRIPT_MAX_TIMEOUT_MS } }), &["tab", "source"]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },

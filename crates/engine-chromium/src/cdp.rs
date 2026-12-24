@@ -118,7 +118,7 @@ impl Calls {
 fn needs_renderer(method: &str) -> bool {
     let (domain, command) = method.split_once('.').unwrap_or((method, ""));
     match domain {
-        "Browser" | "Fetch" | "IO" | "Storage" | "Target" | "Tracing" => false,
+        "Browser" | "Fetch" | "IO" | "Security" | "Storage" | "Target" | "Tracing" => false,
         "Page" => !matches!(
             command,
             "getNavigationHistory"

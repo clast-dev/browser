@@ -17,6 +17,8 @@
 //! clast-browser request-rules TAB remove ID | clear
 //! clast-browser viewport-presets         # name, kind, WIDTHxHEIGHT@RATIO
 //! clast-browser media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default]
+//! clast-browser certificate-hosts        # local hosts whose self-signed certificates are accepted
+//! clast-browser certificate-hosts add HOST | remove HOST | clear
 //! clast-browser test-setup TAB           # what waits for the tab's next page
 //! clast-browser test-setup TAB add '{"script":{"source":"window.ready = true"}}'  # or - for stdin
 //! clast-browser test-setup TAB remove ID | clear
@@ -171,8 +173,8 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
-    describe_accessibility, describe_inspected, describe_messages, describe_network,
-    describe_request, describe_request_rules,
+    describe_accessibility, describe_certificate_hosts, describe_inspected, describe_messages,
+    describe_network, describe_request, describe_request_rules,
 };
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
@@ -225,6 +227,7 @@ const USAGE: &str = concat!(
     "media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | ",
     "request-rules TAB [add RULE|- | remove ID | clear] | ",
     "test-setup TAB [add JSON|- | remove ID | clear] | ",
+    "certificate-hosts [add HOST | remove HOST | clear] | ",
     "close TAB | ",
     "request-human TAB login|captcha|confirm|other [DETAIL] | ",
     "request-human TAB --resolved | ",
@@ -446,6 +449,9 @@ fn valid(args: &[&str]) -> bool {
             | ["viewport", _, _]
             | ["viewport-presets"]
             | ["media", _, ..]
+            | ["certificate-hosts"]
+            | ["certificate-hosts", "add" | "remove", _]
+            | ["certificate-hosts", "clear"]
             | ["run-page-script", _, _]
             | ["run-page-script", _, _, "--timeout-ms", _]
             | ["test-setup", _]
@@ -583,7 +589,10 @@ fn human_reason(reason: &str) -> Option<HumanReason> {
 
 /// The verbs that change something and so may carry `--action ID`.
 fn takes_action(args: &[&str]) -> bool {
-    let set_up = matches!(args, ["test-setup", _, _, ..]);
+    let set_up = matches!(
+        args,
+        ["test-setup", _, _, ..] | ["certificate-hosts", _, ..]
+    );
     // Without a change it lists the rules.
     let rules = matches!(args, ["request-rules", _, _, ..]);
     set_up
@@ -1247,6 +1256,17 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 let viewport =
                     clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;
                 c.set_viewport(&tab(t), viewport).await?;
+            }
+            ["certificate-hosts", change @ ..] => {
+                let automation = c.automation();
+                let hosts = match change {
+                    ["add", host] => automation.add_certificate_host(host).await?,
+                    ["remove", host] => automation.remove_certificate_hosts(Some(host)).await?,
+                    ["clear"] => automation.remove_certificate_hosts(None).await?,
+                    _ => automation.list_certificate_hosts().await?,
+                };
+                let removed = matches!(change, ["remove", _] | ["clear"]);
+                print!("{}", describe_certificate_hosts(&hosts, removed));
             }
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
             ["run-page-script", t, ..] => {
@@ -1942,6 +1962,26 @@ mod tests {
         let args = ["media", "t1", "--reduced-motion", "default"];
         assert!(valid(&args));
         assert!(takes_action(&args));
+    }
+
+    #[test]
+    fn only_a_change_of_certificate_hosts_takes_an_action_id() {
+        for (args, changes) in [
+            (&["certificate-hosts"][..], false),
+            (&["certificate-hosts", "add", "localhost"], true),
+            (&["certificate-hosts", "remove", "localhost"], true),
+            (&["certificate-hosts", "clear"], true),
+        ] {
+            assert!(valid(args), "{args:?}");
+            assert_eq!(takes_action(args), changes, "{args:?}");
+        }
+        for bad in [
+            &["certificate-hosts", "add"][..],
+            &["certificate-hosts", "localhost"],
+            &["certificate-hosts", "clear", "localhost"],
+        ] {
+            assert!(!valid(bad), "{bad:?}");
+        }
     }
 
     /// #610: `--unattended` takes an engine, never revealed passwords.

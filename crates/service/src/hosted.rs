@@ -7,17 +7,18 @@ use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    AccessibilityReport, AnchorMatch, Area, Carried, Changes, Chord, ConsoleMessage, Context,
-    Cookie, CookieCopy, CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey,
-    InspectOptions, InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget,
-    MediaFeatures, Messages, NetworkRequest, OverlayItem, OverlayPlacement, PageScriptValue,
-    PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    RequestRules, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId,
-    TabInfo, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile,
-    Usage, Viewport,
+    AccessibilityReport, AnchorMatch, Area, Carried, CertificateHosts, Changes, Chord,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DriveInput, Driven,
+    FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
+    MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
+    OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
+    Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
+    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary,
+    Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -67,6 +68,7 @@ impl<C: Context> Context for Ctx<C> {
         navigate(tab: &TabId, url: &str) -> ();
         set_viewport(tab: &TabId, viewport: Option<Viewport>) -> ();
         emulate_media(tab: &TabId, features: MediaFeatures) -> ();
+        change_certificate_hosts(change: CertificateHostChange) -> std::result::Result<CertificateHosts, String>;
         run_page_script(tab: &TabId, source: &str, timeout: Duration) -> (String, PageScriptValue);
         wait_page_script_idle(tab: &TabId) -> ();
         change_setup(tab: &TabId, change: SetupChange) -> std::result::Result<TestSetup, String>;

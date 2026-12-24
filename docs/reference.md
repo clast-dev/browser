@@ -837,6 +837,52 @@ Under a harness that sets a session id (`T3CODE_THREAD_ID`,
 alone is enough; without one or a token the command fails and names
 `workspace --unattended`.
 
+#### Self-signed certificates on local hosts
+
+A private test workspace can open a local HTTPS server that signed its own
+certificate (#621). Name each host exactly:
+
+```sh
+clast-browser certificate-hosts add localhost   # any port
+clast-browser open https://localhost:8443/
+clast-browser certificate-hosts                 # lists the hosts
+clast-browser certificate-hosts remove localhost
+clast-browser certificate-hosts clear
+```
+
+MCP's `certificate_hosts{add, remove, clear}` takes a host or `"clear": true`,
+and lists the hosts without any of them. The SDK has
+`automation().add_certificate_host`, `remove_certificate_hosts` and
+`list_certificate_hosts`; the operations have the same names.
+
+- **Where:** only in a private test workspace, else `forbidden`. Chromium only:
+  an engine without the `local_certificates` capability answers `unsupported`.
+- **Hosts:** `localhost`, a name under it, a loopback address (`127.0.0.0/8`,
+  `::1`), or a name that the system resolves to loopback alone, looked up again
+  for each certificate. A scheme, port, path, `*` or final dot, a LAN address
+  and more than 16 hosts are `bad_request`, and nothing changes.
+- **Reach:** all tabs of the workspace, with their popups, frames, dedicated
+  workers and WebSockets. Another workspace, a later session and the system's
+  trust store never see it. It lasts through an idle unload and a browser
+  sleep, and ends with the workspace or when its browser crashes.
+- **What is accepted:** only an unknown issuer. That includes a self-signed
+  certificate that has expired or names another host, which Chromium reports
+  the same way. A certificate of a known issuer with an error still fails.
+- **What still fails:** every other host, also behind a redirect, with its own
+  certificate error in the reply and in `network`. While the workspace has a
+  host, the tab then stays on the page it shows; without one it goes to
+  Chromium's error page, and a reload there replies like one that worked. A
+  service worker's script does not load from an accepted host either.
+- **Aborted while a frame loads:** Chromium drops the certificate checks it is
+  waiting for whenever a page or a frame finishes loading, and aborts those
+  requests. A page with frames that opens many connections at once can lose one
+  on its first load, most of all over HTTP/1.1. Where `network` lists the
+  request, it says that Chromium dropped the check. Load the page again: a
+  connection that is open needs no new check.
+- **After a removal,** a connection that is already open stays usable until it
+  closes. The next one fails. Restart the server or start a new test session
+  to be sure.
+
 An MCP server keeps the build it started with. When the service is a newer
 build, the server's instructions and its first tool result name both builds
 and say what to do: restart the server, or connect the agent again when it is
@@ -1994,7 +2040,8 @@ it (SDK: `Client::set_action(new_action_id())` before the call); `receipt`
 (SDK: `Client::automation().receipt`, feature `automation`) looks it up from any connection of the workspace.
 Changes are the ops that need a lease (navigate, history moves, stop, click,
 type, press, fill, select, paste, upload, pointer, keys, dialog answers,
-request rules, pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
+request rules, pick start and cancel), plus `open_tab`, `workflow`,
+`add_certificate_host` and `remove_certificate_hosts`. Any other op with an
 id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
 use 128 random bits. The MCP server's change tools take an optional
 `action` argument and its `receipt` tool looks one up; the CLI takes a

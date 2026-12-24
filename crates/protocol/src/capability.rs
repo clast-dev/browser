@@ -117,6 +117,9 @@ pub enum Capability {
     /// Copy a site's cookies into a context and delete them again
     /// (`Context::copy_cookies`, `Context::delete_cookies`).
     SiteCookies,
+    /// Accept self-signed certificates of chosen local hosts
+    /// (`Context::change_certificate_hosts`).
+    LocalCertificates,
     /// Answer, stop or change a tab's requests by rules
     /// (`Context::change_request_rules`).
     RequestRules,
@@ -173,6 +176,7 @@ impl Capability {
             Capability::Stats => "stats",
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",
+            Capability::LocalCertificates => "local_certificates",
             Capability::RequestRules => "request_rules",
             Capability::Unknown => "unknown",
         }

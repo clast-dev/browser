@@ -1,3 +1,4 @@
+mod certificate_hosts;
 mod drag_navigation;
 mod drive_pointer;
 mod drive_popups;
