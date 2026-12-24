@@ -40,6 +40,7 @@ pub(crate) struct Element {
     count: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Anchor {
     /// The semantic path, when the snapshot named this element.
     pub(crate) element: Option<Element>,
@@ -49,9 +50,33 @@ pub(crate) struct Anchor {
     url: String,
     pinned_revision: u64,
     pinned_ref: String,
+    /// The engine forgot the pinned ref, as when the person hands the tab
+    /// back.
+    forgotten: bool,
 }
 
 impl Anchor {
+    /// The pinned ref, if the element has no other name in `snapshot`'s
+    /// document.
+    fn picked_ref(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
+        (self.element.is_none() && snapshot.revision == self.pinned_revision)
+            .then_some(self.pinned_ref.as_str())
+    }
+
+    /// Asks the engine whether it still has the pinned ref, for
+    /// [`Self::dom_at`].
+    pub(crate) async fn check_ref(
+        &mut self,
+        ws: &impl clast_browser_engine::Context,
+        tab: &clast_browser_engine::TabId,
+        snapshot: &clast_browser_engine::PageSnapshot,
+    ) {
+        if let Some(r) = self.picked_ref(snapshot) {
+            let kept = ws.has_picked_ref(tab, r, snapshot.revision).await;
+            self.forgotten = !matches!(kept, Ok(true));
+        }
+    }
+
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -66,14 +91,12 @@ impl Anchor {
     /// neither its semantic path nor its pinned ref can name it there. Only
     /// on the note's own origin: another site's lookalike is not it.
     pub(crate) fn dom_at(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
-        if self.element.is_some()
-            || snapshot.revision == self.pinned_revision
-            || crate::origin(&self.url) == "unknown"
-            || crate::origin(&snapshot.url) != crate::origin(&self.url)
-        {
-            return None;
-        }
-        self.dom.as_deref()
+        let origin = crate::origin(&self.url);
+        let looked_for = match snapshot.revision == self.pinned_revision {
+            true => self.forgotten,
+            false => origin != "unknown" && crate::origin(&snapshot.url) == origin,
+        };
+        (self.element.is_none() && looked_for).then_some(self.dom.as_deref()?)
     }
 
     fn pinned_at(&self, revision: u64) -> Option<String> {
@@ -262,6 +285,7 @@ impl Entry {
             url: self.note.url.clone(),
             pinned_revision: self.note.revision,
             pinned_ref: self.note.r#ref.clone(),
+            forgotten: false,
         }
     }
 
@@ -1042,6 +1066,7 @@ mod tests {
             url: "http://a/".into(),
             pinned_revision: 2,
             pinned_ref: "e1".into(),
+            forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
             text: "- button \"Save\" [ref=e2]\n- button \"Archive\" [ref=e1]\n".into(),
@@ -1066,6 +1091,7 @@ mod tests {
             url: "http://a/".into(),
             pinned_revision: 2,
             pinned_ref: "e2".into(),
+            forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
             text: PAGE
@@ -1152,6 +1178,7 @@ mod tests {
             url: "http://a/x".into(),
             pinned_revision: 2,
             pinned_ref: "e4".into(),
+            forgotten: false,
         };
         let page = |revision| at("http://a/x", revision);
         assert_eq!(
@@ -1160,6 +1187,15 @@ mod tests {
             "the pinned ref still names it"
         );
         assert_eq!(anchor.dom_at(&page(3)), Some("{}"));
+        let forgotten = Anchor {
+            element: None,
+            dom: Some("{}".into()),
+            url: "http://a/x".into(),
+            pinned_ref: "e4".into(),
+            pinned_revision: 2,
+            forgotten: true,
+        };
+        assert_eq!(forgotten.dom_at(&page(2)), Some("{}"));
         assert_eq!(anchor.dom_at(&at("http://b/x", 3)), None, "another site");
         let semantic = Anchor {
             element: locate(PAGE, "e2"),
@@ -1187,6 +1223,7 @@ mod tests {
             url: "http://a/settings?tab=projects".into(),
             pinned_revision: 1,
             pinned_ref: "e2".into(),
+            forgotten: false,
         };
         let targets = [("n1".to_owned(), anchor)];
         let other = markers(&snapshot("http://a/backlog/ME-1"), &targets);

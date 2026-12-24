@@ -403,7 +403,12 @@ impl Shell {
         let notes = self.watched_notes()?;
         let editor = notes.ui.editors.get(&notes.tab.as_ref()?.0)?;
         Some(Words {
-            page: self.watched_url().unwrap_or_default().to_owned(),
+            page: self
+                .personal_url()
+                .or_else(|| self.watched_url())
+                .filter(|url| !url.is_empty())
+                .unwrap_or("a page")
+                .to_owned(),
             text: editor.unfinished()?,
         })
     }

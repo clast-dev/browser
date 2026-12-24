@@ -660,6 +660,50 @@ async fn notes_handed_over_with_a_code_go_to_no_other_agent_of_the_tab() {
     f.personal.shutdown().await;
 }
 
+/// The snapshot names no heading, and the engine forgets the picked element
+/// once the person hands the tab back.
+#[tokio::test]
+async fn a_note_on_a_heading_keeps_its_element() {
+    let mut f = Fixture::start().await;
+    let page = "<!doctype html><title>start</title><h1 style='margin:0'>Bookshop</h1>";
+    std::fs::write(f.dir.path().join("page.html"), page).unwrap();
+    let shared = f.open().await;
+    let (mut agent, tab) = f.claim(&shared).await;
+    let mut notes = Notes::on(&mut f, &shared).await;
+    notes.write("Center it").await;
+    notes.act(NotesAction::Send(tab.clone()));
+    let open = |frame: &Frame| frame.notes().items()[0].status == NoteStatus::Open;
+    notes.see(open).await;
+
+    // Refused until the notes gave the tab back.
+    let free = async {
+        while agent.click(&tab, "e1").await.err().and_then(|e| e.code())
+            == Some(ErrorCode::UnderHumanControl)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let free = tokio::time::timeout(Duration::from_secs(5), free).await;
+    free.expect("the notes give the tab back");
+    let sent = agent.notes().list_notes(false).await.unwrap().remove(0);
+    let revision = sent.request_revision.unwrap();
+    let note = sent.note;
+    let acknowledged = agent.notes().acknowledge_note_at(&note, revision).await;
+    acknowledged.unwrap();
+    let answered = agent.notes().answer_note_at(&note, revision, "Done").await;
+    let answered = answered.unwrap();
+    assert!(!answered.answer.unwrap().element_missing);
+    let answered = |frame: &Frame| frame.notes().items()[0].status == NoteStatus::Answered;
+    let mut frame = notes.see(answered).await;
+    // The markers follow each change.
+    let settled = Duration::from_millis(500);
+    while let Ok(Some(update)) = tokio::time::timeout(settled, notes.updates.recv()).await {
+        frame = update.frame;
+    }
+    assert!(!frame.notes().missing(&frame.notes().items()[0]));
+    f.personal.shutdown().await;
+}
+
 #[tokio::test]
 async fn notes_outlive_the_tab_that_opened_theirs_and_a_closed_watch() {
     let mut f = Fixture::start().await;

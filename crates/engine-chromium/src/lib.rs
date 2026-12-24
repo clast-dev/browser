@@ -5603,7 +5603,14 @@ impl ChromiumContext {
         }
         let left = || tab.revision.get() != revision;
         let settled = self.settle_notes(&tab, notes).await?;
+        // Chromium sizes the page for a clip and then puts back the size it
+        // had, over one set meanwhile.
+        let sizing = match clip {
+            Some(_) => Some(tab.sizing.lock().await),
+            None => None,
+        };
         let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        drop(sizing);
         drop(settled);
         if left() {
             return Err(match area {

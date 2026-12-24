@@ -371,13 +371,9 @@ impl Ui {
 
 impl Shell {
     pub(super) fn restore_personal_address(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.personal_tab() else {
+        let Some(url) = self.personal_url() else {
             return;
         };
-        let Some(page) = self.personal.tabs.iter().find(|p| &p.tab == tab) else {
-            return;
-        };
-        let url = page.info.as_ref().map_or("", visible_url);
         if self.personal.address.read(cx).value().as_ref() != url {
             self.personal
                 .address
@@ -399,6 +395,13 @@ impl Shell {
         self.error = (!sent).then(|| "Chromium is busy. Try again.".to_owned());
         cx.notify();
         sent
+    }
+
+    /// The address of the personal tab on show, empty for a blank one.
+    pub(super) fn personal_url(&self) -> Option<&str> {
+        let tab = self.personal_tab()?;
+        let page = self.personal.tabs.iter().find(|p| &p.tab == tab)?;
+        Some(page.info.as_ref().map_or("", visible_url))
     }
 
     pub(super) fn personal_tab(&self) -> Option<&Tab> {
