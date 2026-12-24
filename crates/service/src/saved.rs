@@ -1194,8 +1194,8 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
 
 /// What a replay's `vars` and `secrets` make of the saved steps: variables
 /// substituted, a step that needs one the replay lacks marked so the run
-/// stops there. A check for the text `[secret]` is refused: any hidden value
-/// would pass it.
+/// stops there. A check for the text `[secret]`, which any hidden value
+/// would pass, or for no text is refused.
 pub(crate) fn plan(
     saved: Saved,
     vars: &BTreeMap<String, String>,
@@ -1207,12 +1207,6 @@ pub(crate) fn plan(
     }
     if let Some(n) = secrets.keys().find(|n| !saved.secrets.contains(n)) {
         return Err(bad(format!("saved workflow {name} has no secret {n}")));
-    }
-    if let Some((n, _)) = (vars.iter()).find(|(n, v)| n.starts_with("text_") && v.trim().is_empty())
-    {
-        return Err(bad(format!(
-            "saved workflow {name}: {n} is empty, which any page would pass"
-        )));
     }
     let known = &saved.variables;
     let mut steps = saved.steps;
@@ -1256,11 +1250,17 @@ pub(crate) fn plan(
             | Step::Assert {
                 that: Condition::Text(t),
             } = &ws.step
-            && t.contains(SECRET_MARK)
         {
+            let passes = if t.contains(SECRET_MARK) {
+                "the text [secret], which any hidden value shows as"
+            } else if t.trim().is_empty() {
+                "no text, which any page passes"
+            } else {
+                continue;
+            };
             return Err(bad(format!(
-                "saved workflow {name}: step {} checks for the text {SECRET_MARK}, which any \
-                 hidden value shows as; save it again or give a text the page shows",
+                "saved workflow {name}: step {} checks for {passes}; save it again or \
+                 give a text the page shows",
                 i + 1
             )));
         }
@@ -1449,7 +1449,7 @@ mod tests {
     /// #675: a file saved before hidden texts became variables holds the
     /// mark itself.
     #[test]
-    fn a_text_check_for_the_secret_mark_is_refused() {
+    fn a_text_check_any_page_passes_is_refused() {
         for step in ["wait", "assert"] {
             let plan = |text: &str| {
                 let saved = json!({
@@ -1462,8 +1462,10 @@ mod tests {
                 plan(saved, &BTreeMap::new(), &BTreeMap::new())
             };
             assert!(plan("Signed in").is_ok());
-            let refused = plan("Signed in as [secret]").unwrap_err();
-            assert!(refused.message.contains("step 2"), "{refused:?}");
+            for any in ["Signed in as [secret]", " ", ""] {
+                let refused = plan(any).unwrap_err();
+                assert!(refused.message.contains("step 2"), "{refused:?}");
+            }
         }
     }
 
@@ -1479,13 +1481,10 @@ mod tests {
             ]},
         ]))
         .unwrap();
-        let saved = || convert(&events, &[], "literal", "w1").unwrap();
-        assert_eq!(saved().variables, ["text_2", "url_2", "value_1"]);
-        let given = |text| vars(&[("text_2", text), ("url_2", "b"), ("value_1", "c")]);
-        let empty = plan(saved(), &given(" "), &BTreeMap::new()).unwrap_err();
-        assert!(empty.message.contains("text_2 is empty"), "{empty:?}");
-        let steps = plan(saved(), &given("a"), &BTreeMap::new()).unwrap();
-        let steps = serde_json::to_value(steps).unwrap();
+        let saved = convert(&events, &[], "literal", "w1").unwrap();
+        assert_eq!(saved.variables, ["text_2", "url_2", "value_1"]);
+        let given = vars(&[("text_2", "a"), ("url_2", "b"), ("value_1", "c")]);
+        let steps = serde_json::to_value(plan(saved, &given, &BTreeMap::new()).unwrap()).unwrap();
         assert_eq!(steps[0]["text"], "a");
         assert_eq!(steps[1]["url"], "b");
         assert_eq!(steps[2]["text"], "c {text_1} {url_1}");

@@ -1004,12 +1004,10 @@ pub(crate) fn test_id_selector(id: &str) -> String {
 }
 
 /// Whether a snapshot string shows `text`. A part of the mark is no text of
-/// the page: only a check for the whole mark finds one.
+/// the page, so each mark counts as one character, which no page can hold.
 fn shows(shown: &str, text: &str) -> bool {
-    if text.contains(SECRET_MARK) {
-        return shown.contains(text);
-    }
-    shown.split(SECRET_MARK).any(|part| part.contains(text))
+    let whole = |s: &str| s.replace(SECRET_MARK, "\0");
+    !text.contains('\0') && whole(shown).contains(&whole(text))
 }
 
 /// The names and values in snapshot text: its JSON string literals, decoded.
@@ -1126,9 +1124,10 @@ mod tests {
         for text in ["Typed", "Typed ", " today", "[secret]", "Typed [secret] t"] {
             assert!(shows(shown, text), "{text}");
         }
-        for text in ["Typed [secr", "cret] today", "secret", "Typed  today"] {
+        for text in ["Typed [secr", "cret] today", "secret", "Typed  today", "\0"] {
             assert!(!shows(shown, text), "{text}");
         }
+        assert!(!shows("[secret] [secret]", "[secret] [sec"));
         assert!(shows("The secret garden", "secret"));
     }
 
