@@ -493,12 +493,14 @@ const SIGNAL: &str = "const signal = (path = '/busy') => { \
                       request.open('GET', path, false); request.send(); };";
 
 /// Runs `script`, whose `signal()` blocks the page until the server has seen
-/// it. The tab then navigates to `path`, which answers once the script ended.
+/// it. The tab then navigates to `path`, which answers once the script ended,
+/// and gives up after `within`.
 async fn navigate_during(
     context: &ChromiumContext,
     tab: &TabId,
     pages: &SlowPages,
     path: &str,
+    within: Duration,
     script: &str,
 ) -> EngineError {
     let source = format!("globalThis.kept = 6; {SIGNAL} {script}");
@@ -519,8 +521,7 @@ async fn navigate_during(
             .unwrap()
             .forget();
         let url = format!("{}{path}", pages.base);
-        // A 204 answer ends no load.
-        let _ = tokio::time::timeout(Duration::from_secs(5), context.navigate(tab, &url)).await;
+        let _ = tokio::time::timeout(within, context.navigate(tab, &url)).await;
     };
     tokio::join!(script, load).0
 }
@@ -530,13 +531,15 @@ async fn page_script_ended_by_a_slow_navigation_leaves_a_usable_tab() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    // Longer than a busy Windows machine lets this process wait to run (#745).
+    const LONG: Duration = Duration::from_secs(25);
     // An empty answer keeps the document that ran the script.
     for (path, busy, kept) in [
         ("empty", "signal(); await new Promise(() => {})", 6),
         ("empty", "signal(); for (;;) {}", 6),
         ("slow", "signal(); for (;;) {}", 0),
     ] {
-        let error = navigate_during(&context, &tab, &pages, path, busy).await;
+        let error = navigate_during(&context, &tab, &pages, path, LONG, busy).await;
         assert!(
             matches!(error, EngineError::Interrupted(_)),
             "{path}, {busy}: {error}"
@@ -557,7 +560,9 @@ async fn a_page_that_cannot_be_stopped_during_a_load_loads_again() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
-    let error = navigate_during(&context, &tab, &pages, "empty", STUCK).await;
+    // While it waits, the navigation keeps the page from being unloaded.
+    const BRIEFLY: Duration = Duration::from_secs(5);
+    let error = navigate_during(&context, &tab, &pages, "empty", BRIEFLY, STUCK).await;
     assert!(error.to_string().contains("loads it again"), "{error}");
     // The next command loads the page of the tab, without a navigation.
     let title = run_when_shown(&context, &tab, "document.title").await;
