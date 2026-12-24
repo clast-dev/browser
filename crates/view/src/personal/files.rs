@@ -732,7 +732,8 @@ mod tests {
         let page = format!("{origin}/goes?{other}");
         context.navigate(&tab, &page).await.unwrap();
         let new = open_from(&mut browser, &tab).await;
-        assert_eq!(asked(&mut events).await.origin, other);
+        let request = asked(&mut events).await;
+        assert_eq!((request.tab, request.origin), (new.clone(), other));
         title(&browser, &new, "auto").await;
         browser.shutdown().await;
     }

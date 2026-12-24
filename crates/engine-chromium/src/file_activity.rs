@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
@@ -16,6 +17,8 @@ use crate::cdp::{Cdp, Event};
 use crate::download_target::{self, Saves, Staging};
 
 const RECENT_DOWNLOADS: usize = 256;
+/// How long a new tab that shows a page may take to become a tab here.
+const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 
 pub(super) fn intercept_picker() -> (&'static str, Value) {
     (
@@ -700,7 +703,7 @@ struct NewTab {
 
 impl NewTab {
     /// Closes it if it is empty. If it came to show a page after all, that
-    /// page asks and not the one that opened it: `from` gets its origin.
+    /// page asks and not the one that opened it: `from` becomes that page.
     async fn settle(self, from: &mut Source) {
         let target = json!({ "targetId": self.target });
         let info = self.cdp.call(None, "Target.getTargetInfo", target.clone());
@@ -713,7 +716,24 @@ impl NewTab {
                     (self.cdp).send_and_forget(None, "Target.closeTarget", target);
                 }
             }
-            Some(url) => from.origin = security_origin(&json!(url)),
+            Some(url) => {
+                // The window is adding the tab now, or it closed again.
+                let root = tokio::time::timeout(ADOPTED_WITHIN, self.adopted());
+                if let Ok(root) = root.await {
+                    *from = root.source();
+                }
+                from.origin = security_origin(&json!(url));
+            }
+        }
+    }
+
+    async fn adopted(&self) -> Root {
+        loop {
+            let root = |root: &&Root| root.frame == self.target;
+            if let Some(root) = lock(&self.roots).values().find(root) {
+                return root.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
