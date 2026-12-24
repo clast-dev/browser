@@ -236,6 +236,39 @@ async fn a_script_beside_the_running_binary_does_not_replace_it() {
     }
 }
 
+/// #769: a service that is exiting closes a connection it took, with the
+/// question read or not. The answer is the next service's: here one that
+/// cannot serve this client, so that no guess passes for it.
+#[tokio::test]
+async fn a_call_that_an_exiting_service_cuts_off_asks_the_next_one() {
+    for read in [true, false] {
+        let dir = StateDir::new("cb769");
+        let endpoint = endpoint(dir.path());
+        let exiting = Listener::bind(&endpoint.socket).unwrap();
+        let service = async {
+            let (mut stream, _) = exiting.accept().await.unwrap();
+            if read {
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.contains("status"), "{line}");
+            }
+            drop((stream, exiting));
+            std::fs::remove_file(&endpoint.socket).unwrap();
+            answer(&endpoint.socket, 98, 99, false).await
+        };
+        let daemon = dir.path().join("clast-browser");
+        let ensured = tokio::select! {
+            ensured = endpoint.ensure_service_with(&daemon) => ensured,
+            () = service => unreachable!(),
+        };
+        let Err(Error::Service(e)) = &ensured else {
+            panic!("question read: {read}, {ensured:?}");
+        };
+        assert_eq!(e.code, clast_browser_sdk::ErrorCode::ServiceOutdated);
+    }
+}
+
 /// The script reports its start and this test answers in its place, as a
 /// service of another protocol. It is stopped again, so that a matching
 /// binary can start next.

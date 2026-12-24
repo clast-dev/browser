@@ -191,8 +191,26 @@ pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
     }
 }
 
-/// Sends `message` and reads one answer; `None` when the service closed
-/// without one or sent something this client cannot read.
+/// [`probe`], asked again while a service that is exiting cuts it off
+/// (#769). The next try finds no service, or the one that took its place.
+pub(crate) async fn probe_past_exit(socket: &Path) -> Result<Probe> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match probe(socket).await {
+            Err(Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+                ) && Instant::now() < deadline => {}
+            probe => return probe,
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Sends `message` and reads one answer; `None` when it is nothing this
+/// client can read. A service answers everything, so no answer is an error.
 async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
     let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_string(message).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -202,6 +220,7 @@ async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<Se
     let mut reader = BufReader::new(read);
     let read = reader.read_line(&mut answer);
     match tokio::time::timeout(PROBE_TIMEOUT, read).await {
+        Ok(Ok(0)) => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
         Ok(Ok(_)) => Ok(serde_json::from_str(&answer).ok()),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(Error::Protocol(
@@ -228,7 +247,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
         .or_else(|| resolve(daemon))
         .and_then(|exe| build_of(&exe));
     let build = build.as_deref();
-    match probe(socket).await? {
+    match probe_past_exit(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Running(status) => match status.plan(build) {
             Plan::Use => return Ok(Ensured::Running),
@@ -239,7 +258,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     }
     let _lock = StartLock::take(state_dir).await?;
     // Someone may have started or replaced it while this call waited.
-    let restarted = match probe(socket).await? {
+    let restarted = match probe_past_exit(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Absent => false,
         Probe::Running(status) => match status.plan(build) {
@@ -264,13 +283,13 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
                 if stop(socket, state_dir, None).await?.is_err() {
                     // A session appeared after the status: keep this one
                     // if it can, as with sessions from the start.
-                    return match probe(socket).await? {
+                    return match probe_past_exit(socket).await? {
                         Probe::Running(s) if !s.speaks_ours() => Err(outdated(&s)),
                         _ => Ok(Ensured::Running),
                     };
                 }
                 // The service manager already started the installed one.
-                if let Probe::Running(s) = probe(socket).await? {
+                if let Probe::Running(s) = probe_past_exit(socket).await? {
                     return if s.speaks_ours() {
                         Ok(Ensured::Restarted)
                     } else {
