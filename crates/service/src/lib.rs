@@ -2822,7 +2822,7 @@ impl Service {
     ) -> std::io::Result<()> {
         let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, op, action) = match msg {
+            let (id, mut op, action) = match msg {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
@@ -3032,8 +3032,9 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
+            let arrived = arrival(grant, conn, &mut op);
             let Some((response, unheard)) = self
-                .respond(grant, conn, &agent, (id, op, action), Some(io))
+                .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
                 .await?
             else {
                 return Ok(());
@@ -3054,6 +3055,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
+        arrived: Option<Result<lease::Mark, ErrorBody>>,
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -3169,6 +3171,7 @@ impl Service {
         let dispatched = Dispatch {
             action: receipt.as_ref().ok().and(sent_as),
             describe: audit.is_some(),
+            arrived,
             ..Dispatch::default()
         };
         let (mut result, notice, pending) = match receipt {
@@ -4168,11 +4171,9 @@ impl Service {
         }
         let _active = Active::enter(&self.activity);
         let _call = Counted::enter(&ws.calls);
-        let named = tab_of(&mut op).map(|tab| canonical_tab(tab));
-        // A takeover from here on refuses a change that has not started, also
-        // once the person handed the tab back.
-        let mark = ws.leases.mark(named.as_deref().unwrap_or_default());
-        let closed = named.filter(|tab| lock(&ws.tabs).reason(tab).is_some());
+        let closed = tab_of(&mut op)
+            .map(|tab| canonical_tab(tab))
+            .filter(|tab| lock(&ws.tabs).reason(tab).is_some());
         // A hosted workspace lives outside the browser: no browser starts
         // for it, and tab ids never change epoch.
         let (context, epoch, restarted, generation) = if let Some(h) = &ws.hosted {
@@ -4206,6 +4207,7 @@ impl Service {
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
+        let mut mark = None;
         let input = holds::is_input(&op);
         let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
         let presses = matches!(op, Op::Click { .. } | Op::Pointer { .. });
@@ -4226,17 +4228,23 @@ impl Service {
                     {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
-                    if mutates && let Err(e) = ws.leases.check_since(conn, &client, mark) {
-                        // A tab that closed by itself, or while it was
-                        // being taken, leaves its lease behind.
-                        // `list_tabs` drops targets that are gone, as
-                        // `tab_info` does not for a page that closed itself.
-                        let open = context.list_tabs().await;
-                        let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
-                        if !gone {
-                            return (Err(e), restarted);
+                    if mutates {
+                        let now = || Ok(ws.leases.mark(&client));
+                        let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+                        let since = |mark| ws.leases.check_since(conn, &client, mark);
+                        if let Err(e) = arrived.clone().and_then(since) {
+                            // A tab that closed by itself, or while it was
+                            // being taken, leaves its lease behind.
+                            // `list_tabs` drops targets that are gone, as
+                            // `tab_info` does not for a page that closed itself.
+                            let open = context.list_tabs().await;
+                            let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
+                            if !gone {
+                                return (Err(e), restarted);
+                            }
+                            ws.leases.remove(&client);
                         }
-                        ws.leases.remove(&client);
+                        mark = arrived.or_else(|_| now()).ok();
                     }
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
@@ -4348,10 +4356,11 @@ impl Service {
             // The person can take the tab after the check above.
             let changes = tab_of(&mut op)
                 .filter(|_| mutates)
-                .map(|tab| client_tab(tab.clone(), epoch));
+                .map(|tab| client_tab(tab.clone(), epoch))
+                .zip(mark);
             let executing = self.executing(ws, &context, epoch, conn, access, op, dispatched);
             let result = match changes {
-                Some(tab) => {
+                Some((tab, mark)) => {
                     let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
                     let refuses = refused.clone();
                     let check = move || {
@@ -10862,6 +10871,9 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
+    /// What [`arrival`] found: a takeover then or later refuses a change that
+    /// has not started, also once it ended.
+    arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
@@ -10913,6 +10925,20 @@ async fn certificate_hosts(
     let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
     let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
     Ok(Reply::CertificateHosts(hosts))
+}
+
+/// The takeovers so far of the tab `op` names, for a call of `conn` that
+/// arrives, or its refusal if another connection holds the tab: a call that
+/// then queues must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+    match (grant, tab_of(op)) {
+        (Grant::Workspace(w, _), Some(tab)) => {
+            let tab = canonical_tab(tab);
+            let mark = w.leases.mark(&tab);
+            Some(w.leases.check(conn, &tab).map(|()| mark))
+        }
+        _ => None,
+    }
 }
 
 /// The tab an operation names.

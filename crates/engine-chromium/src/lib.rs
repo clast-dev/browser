@@ -1873,6 +1873,7 @@ impl Shared {
         // ends the restore's load before it is sent.
         let wait = (!blank).then(|| loading.begin());
         let admission = self.admit(IN_USE_WAIT).await?;
+        clast_browser_engine::may_start()?;
         // Closes the new page unless it gets registered, also when this
         // call fails or is cancelled.
         let mut guard = TargetGuard {

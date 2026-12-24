@@ -458,7 +458,7 @@ mod tests {
                 wait_ms: None,
             };
             let made = service.grants.read().await;
-            let request = service.respond(&Grant::Owner, 1, &None, (1, op, None), None);
+            let request = service.respond(&Grant::Owner, 1, &None, (1, op, None), None, None);
             let mut request = Box::pin(request);
             // Another writer queues behind the request's own write, so that
             // its read for the reply's identity waits after it made the
