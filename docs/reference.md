@@ -979,6 +979,12 @@ clast-browser tabs
 clast-browser close "$tab"
 ```
 
+A command whose reader closes the pipe early, as `grep -q` and `head` do, still
+does its work and ends with the exit code it would have had: 0 if it succeeded.
+The rest of its output is dropped, and `notes watch` ends at its next line. Any
+other failure to write the output, such as a full disk, exits 1 with a message.
+The servers `serve` and `mcp` have no such rule.
+
 In PowerShell, set the token with
 `$env:CLAST_BROWSER_TOKEN = (clast-browser workspace) -replace '.*='`.
 
@@ -1067,7 +1073,11 @@ Call MCP's `run_page_script` with `tab` and `source`, or use the CLI.
 
 ```sh
 clast-browser run-page-script t1 'await Promise.resolve({title: document.title})' --timeout-ms 1000
+clast-browser run-page-script t1 - < script.js
 ```
+
+With `-` the CLI reads the source from standard input: a script of several lines
+needs no quoting, and other processes cannot read it from the arguments.
 
 The browser runs the script in the current document's main frame and awaits
 its completion value, which is that of the last expression: write it without
@@ -1095,7 +1105,7 @@ omits the stack. A function, symbol or cyclic value as a result fails
 serialization. A malformed CLI command exits 2. A service error exits 1
 and MCP reports it with `isError: true`.
 
-Source is limited to 32 KiB. The optional time limit is `timeout_ms` in MCP
+Source is limited to 32 KiB, also from standard input. The optional time limit is `timeout_ms` in MCP
 and both SDK clients and `--timeout-ms` in the CLI. It defaults to 5000 ms
 and accepts whole numbers from 100 through 30000 ms. Chromium can take a
 short time to clean up after the deadline. Chromium refuses object and

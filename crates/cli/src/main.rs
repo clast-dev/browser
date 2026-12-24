@@ -54,7 +54,7 @@
 //! clast-browser scripts TAB [--search TEXT] [--script ID] [--line N [--column N]]
 //!     [--max-bytes N] [--limit N]  # the page's scripts, places that match, or
 //!     # one's source, with credentials as [redacted]; Chromium only
-//! clast-browser run-page-script TAB SOURCE [--timeout-ms N]  # private test Chromium only
+//! clast-browser run-page-script TAB SOURCE [--timeout-ms N]  # or - for stdin; private test Chromium only
 //! clast-browser site-brief TAB [--json FILE]
 //! clast-browser tabs
 //! clast-browser close TAB
@@ -160,6 +160,7 @@ mod workflow;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -217,7 +218,7 @@ const USAGE: &str = concat!(
     "network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | ",
     "request TAB ID [--max-bytes N] | ",
     "scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | ",
-    "run-page-script TAB SOURCE [--timeout-ms N] | ",
+    "run-page-script TAB SOURCE|- [--timeout-ms N] | ",
     "site-brief TAB [--json FILE] | ",
     "tabs | ",
     "select TAB | ",
@@ -257,9 +258,17 @@ const USAGE: &str = concat!(
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
 fn main() -> ExitCode {
+    let code = command();
+    if terminal::failed() {
+        return ExitCode::FAILURE;
+    }
+    code
+}
+
+fn command() -> ExitCode {
     let mut raw = std::env::args_os().skip(1);
     match raw.next() {
-        // SAFETY: dispatched first in `main`; no thread runs yet.
+        // SAFETY: dispatched first in the process; no thread runs yet.
         Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
         Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
         Some(first) if first == "compare-screenshots" => compare(raw.collect()),
@@ -807,12 +816,37 @@ fn media_options(options: &[&str]) -> Result<MediaFeatures, Error> {
     }
     Ok(features)
 }
+
+/// An argument's text, or standard input for `-`.
+fn text_or_stdin(argument: &str) -> Result<String, Error> {
+    match argument {
+        "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io),
+        text => Ok(text.to_owned()),
+    }
+}
+
+/// `run-page-script`'s source. The service refuses a longer one as well, but
+/// standard input may never end.
+fn page_script(source: &str) -> Result<String, Error> {
+    const MAX_BYTES: u64 = 32 << 10;
+    if source != "-" {
+        return Ok(source.to_owned());
+    }
+    let mut bytes = Vec::new();
+    let mut input = std::io::stdin().take(MAX_BYTES + 1);
+    input.read_to_end(&mut bytes).map_err(Error::Io)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Error::Protocol(
+            "page script source must be at most 32 KiB".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Protocol("page script source must be UTF-8 text".into()))
+}
+
 /// `request-rules TAB add`'s rule: JSON, or `-` for standard input.
 fn request_rule(json: &str) -> Result<RequestRule, Error> {
-    let json = match json {
-        "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io)?,
-        json => json.to_owned(),
-    };
+    let json = text_or_stdin(json)?;
     // The parser's own words could quote a header or a body.
     let form = |_| format!("a request rule is {REQUEST_RULE_FORM}");
     let rule: Result<RequestRule, String> = serde_json::from_str(&json).map_err(form);
@@ -821,10 +855,7 @@ fn request_rule(json: &str) -> Result<RequestRule, Error> {
 
 /// `test-setup TAB add`'s item: JSON, or `-` for standard input.
 fn setup_item(json: &str) -> Result<SetupItem, Error> {
-    let json = match json {
-        "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io)?,
-        json => json.to_owned(),
-    };
+    let json = text_or_stdin(json)?;
     let form = |_| format!("a setup item is {SETUP_ITEM_FORM}");
     let item = serde_json::from_str::<SetupItem>(&json).map_err(form);
     item.and_then(SetupItem::checked).map_err(Error::Protocol)
@@ -863,6 +894,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             Some(ms.parse::<u64>().map_err(|_| Failure::Usage)?)
         }
         _ => None,
+    };
+    let script = match args {
+        ["run-page-script", _, source, ..] => page_script(source)?,
+        _ => String::new(),
     };
     let item = match args {
         ["test-setup", _, "add", item] => Some(setup_item(item)?),
@@ -1240,10 +1275,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 print!("{}", describe_certificate_hosts(&hosts, removed));
             }
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
-            ["run-page-script", t, source, ..] => {
+            ["run-page-script", t, ..] => {
                 let mut value = c
                     .automation()
-                    .run_page_script(&tab(t), source, script_timeout)
+                    .run_page_script(&tab(t), &script, script_timeout)
                     .await?;
                 value.content.text = terminal::escape_json_controls(&value.content.text);
                 println!("{}\n{}", value.outcome.as_str(), value.content.marked());
@@ -1718,10 +1753,8 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     if args[1] == "list" {
         let days = owner.automation().journal_list().await?;
         if json {
-            std::println!(
-                "{}",
-                serde_json::to_string(&days).expect("journal days serialize")
-            );
+            let days = serde_json::to_string(&days).expect("journal days serialize");
+            terminal::write(&(days + "\n"));
         } else {
             for day in days {
                 println!("{}\t{}\t{}", day.session, day.day, day.events);
@@ -1732,7 +1765,8 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 
     let mut cursor = None;
     let mut first = true;
-    loop {
+    // The rest of a long journal is not worth asking for once nobody reads it.
+    while !terminal::closed() {
         let (events, next) = owner.automation().journal_show(args[2], cursor).await?;
         if json && first {
             print!("[");
@@ -1740,10 +1774,8 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         for e in events {
             if json {
                 let separator = if first { "" } else { "," };
-                std::println!(
-                    "{separator}{}",
-                    serde_json::to_string(&e).expect("journal event serializes")
-                );
+                let event = serde_json::to_string(&e).expect("journal event serializes");
+                terminal::write(&format!("{separator}{event}\n"));
             } else {
                 print!(
                     "{}\t{}\t{}\tdone\t{}ms",

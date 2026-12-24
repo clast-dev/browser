@@ -78,6 +78,10 @@ impl Browser {
         assert!(cfg!(windows) || status.success(), "{status}");
     }
 
+    pub(crate) fn cli(&self, args: &[&str]) -> Command {
+        self.command(&self.grant.token, args)
+    }
+
     fn command(&self, token: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_clast-browser"));
         cmd.args(args)
@@ -201,6 +205,37 @@ async fn run_page_script_returns_marked_json_through_cli_and_mcp() {
         assert_eq!(out.lines().nth(2), Some(text));
         assert!(out.contains("<<<untrusted-page-content"));
     }
+    browser.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_script_comes_from_standard_input() {
+    let mut browser =
+        Browser::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test()).await;
+    let tab = browser.client.open_tab(None).await.unwrap().0;
+    let args = ["run-page-script", &*tab, "-", "--timeout-ms", "3000"];
+    let script = async |source: &str| {
+        let out = run(browser.cli(&args), Some(source)).await;
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+    let several = "// It's \"quoted\"\nconst sum = [1, 2]\n  .reduce((a, b) => a + b);\n`${sum}`\n";
+    let (code, said, _) = script(several).await;
+    assert_eq!((code, said.lines().nth(2)), (Some(0), Some("\"3\"")));
+    let long = |bytes: usize| format!("{:<bytes$}", "7");
+    #[cfg(unix)]
+    {
+        // One that never ends.
+        let zeros = std::fs::File::open("/dev/zero").unwrap();
+        let out = browser.cli(&args).stdin(zeros).output();
+        let out = tokio::time::timeout(Duration::from_secs(30), out).await;
+        assert_eq!(out.unwrap().unwrap().status.code(), Some(1));
+    }
+    let (code, said, _) = script(&long(32 << 10)).await;
+    assert_eq!((code, said.lines().nth(2)), (Some(0), Some("7")));
+    let (code, said, error) = script(&long((32 << 10) + 1)).await;
+    assert_eq!((code, &*said), (Some(1), ""));
+    assert!(error.contains("at most 32 KiB"), "{error}");
     browser.stop().await;
 }
 
