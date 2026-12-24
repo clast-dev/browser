@@ -2252,17 +2252,15 @@ impl Shared {
         let active = json!({ "state": "active" });
         self.call_any(tab, "Page.setWebLifecycleState", active)
             .await?;
-        let shown = json!({ "enabled": true });
-        match self
-            .call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
-            .await
-        {
-            Ok(_) => *frozen = false,
+        let (method, params) = cdp::show();
+        match self.call_any(tab, method, params).await {
+            Ok(_) => {}
             // No page to show. The call that loads one must get through, and
-            // shows that page, which comes up hidden, once it is there.
-            Err(EngineError::PageCrashed) => {}
+            // that page comes up hidden.
+            Err(EngineError::PageCrashed) => tab.revision.show_later(),
             Err(e) => return Err(e),
         }
+        *frozen = false;
         Ok(())
     }
 
@@ -5004,12 +5002,6 @@ impl ChromiumContext {
             self.hear_stops(&tab, &tab.session).await?;
         }
         tab.mark_input();
-        if matches!(
-            input,
-            DriveInput::Back | DriveInput::Forward | DriveInput::Navigate(_) | DriveInput::Reload
-        ) {
-            self.show_next_page(&tab.0).await;
-        }
         let mouse = "Input.dispatchMouseEvent";
         match input {
             DriveInput::Click { at: [x, y], count } => {

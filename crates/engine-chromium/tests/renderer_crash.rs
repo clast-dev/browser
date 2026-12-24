@@ -499,21 +499,29 @@ async fn a_persons_load_shows_the_page_after_a_frozen_one_crashed() {
         DriveInput::Back,
         DriveInput::Forward,
     ] {
-        let mut seen = visible.load(Ordering::Relaxed);
+        // Each page's request is awaited: leaving the page would cancel it.
+        let mut seen = visible.load(Ordering::Relaxed) + 1;
         let tab = context.open_tab(Some(&url("shown?first"))).await.unwrap();
+        shown(seen, &input).await;
         context.navigate(&tab, &url("shown?second")).await.unwrap();
-        seen += 2;
+        seen += 1;
+        shown(seen, &input).await;
         if input == DriveInput::Forward {
             context.back(&tab).await.unwrap();
             seen += 1;
+            shown(seen, &input).await;
         }
-        shown(seen, &input).await;
         let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
         assert_eq!(frozen, std::slice::from_ref(&tab));
         kill_renderers(&chromium);
-        while !context.crashed(&tab).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let reported = async {
+            while !context.crashed(&tab).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reported)
+            .await
+            .expect("no crash is reported");
         within_two_seconds(async { context.drive(&tab, &input).await.map(drop) })
             .await
             .unwrap();
