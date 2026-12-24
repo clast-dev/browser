@@ -13,6 +13,9 @@ use crate::{
 pub struct TabShare {
     pub code: String,
     pub expires_at: u64,
+    /// How many drafts the agent gets with the claim; 0 from
+    /// [`Browser::share_tab`].
+    pub notes: u64,
 }
 
 impl std::fmt::Debug for TabShare {
@@ -82,10 +85,38 @@ impl Browser<'_> {
     /// Host only: creates a ten-minute, single-use code for `tab`.
     /// Copying again replaces the tab's previous unused code.
     pub async fn share_tab(self, tab: &Tab) -> Result<TabShare> {
-        match self.0.request(Op::ShareTab { tab: tab.0.clone() }).await? {
-            Reply::TabShared { code, expires_at } => Ok(TabShare {
+        self.share(tab, false).await
+    }
+
+    /// Host only: like [`Self::share_tab`], and claiming the code also sends
+    /// the drafts `tab` has now, so the agent finds them with its first
+    /// [`list_notes`](crate::Notes::list_notes). If nobody claims it, they
+    /// stay drafts. A service too old to do this answers
+    /// [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported).
+    pub async fn share_tab_with_notes(self, tab: &Tab) -> Result<TabShare> {
+        self.share(tab, true).await
+    }
+
+    async fn share(self, tab: &Tab, notes: bool) -> Result<TabShare> {
+        let op = Op::ShareTab {
+            tab: tab.0.clone(),
+            notes,
+        };
+        match self.0.request(op).await? {
+            Reply::TabShared { notes: None, .. } if notes => {
+                Err(crate::Error::Service(crate::ErrorBody {
+                    code: crate::ErrorCode::Unsupported,
+                    message: "the running browser service is too old to share a tab's notes".into(),
+                }))
+            }
+            Reply::TabShared {
+                code,
+                expires_at,
+                notes,
+            } => Ok(TabShare {
                 code: code.0,
                 expires_at,
+                notes: notes.unwrap_or_default(),
             }),
             other => Err(unexpected(other)),
         }

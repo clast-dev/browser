@@ -9,7 +9,8 @@
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser workspace --show-revealed-passwords  # test accounts only
 //! eval "$(clast-browser workspace --unattended)"  # a private test workspace, never a prompt
-//! clast-browser claim [CODE]            # export line for a tab shared with Copy for Agent; CODE or stdin
+//! clast-browser claim [CODE]            # export line for a tab shared with Copy for Agent; CODE or stdin.
+//!     # Notes the person left on the tab go to stderr
 //! clast-browser open [URL]               # prints the tab id
 //! clast-browser viewport TAB PRESET|WIDTHxHEIGHT[@RATIO]|reset  # one tab's CSS size and ratio
 //! clast-browser request-rules TAB        # the tab's rules, in the order they are tried
@@ -982,6 +983,21 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             .claim_tab_grant(code)
             .await?;
         println!("export CLAST_BROWSER_TOKEN={}", grant.token);
+        // On stderr: stdout is evaluated by the shell.
+        let notes = async {
+            let mut agent = Client::connect(&endpoint.socket, &grant.token).await?;
+            let tab = match agent.role() {
+                clast_browser_sdk::Role::Tab { tab, .. } => tab.clone(),
+                _ => return Err(Error::Protocol("expected a tab grant".into())),
+            };
+            let notes = agent.notes().list_notes(false).await?;
+            Ok(clast_browser_mcp::waiting_notes(&notes, &tab))
+        };
+        match notes.await {
+            Ok(Some(waiting)) => terminal::write_error(&(terminal::visible(&waiting) + "\n")),
+            Ok(None) => {}
+            Err(e) => eprintln!("the tab's notes could not be read: {e}"),
+        }
         return Ok(());
     }
     if let ["workspace", options @ ..] = args {

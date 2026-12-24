@@ -23,13 +23,20 @@ annotates only Clast Browser tabs.
 ## Work in a shared tab
 
 When the argument is `claim <code>`, or the user pastes a Clast Browser tab
-code, the person chose **Copy for Agent** on one of their tabs.
+code, the person chose **Copy for Agent** for one of their tabs.
 
 1. Call `claim_shared_tab` with the code. It replaces this session's
    workspace with that one tab and asks nothing more. Keep the tab id it
-   returns.
-2. Call `snapshot` on that tab and report what it shows. Do not `open` a new
-   tab: the grant reaches the shared tab and tabs it opens, no others.
+   returns. The answer also holds the notes the person left there.
+2. Call `snapshot` on that tab. Do not `open` a new tab: the grant reaches the
+   shared tab and tabs it opens, no others. Without notes, report what it
+   shows. With notes, compare the page's address with the one each note names
+   before you act: the person may have moved on, to another account or from a
+   test site to the live one. If they differ, ask. Then work on each note as in
+   [Handle a note](#handle-a-note), with the `request_revision` from the
+   answer. For later notes, call `claim` on the tab, and `notes` before you end
+   a turn. Do not run `notes watch` here: the command line does not have this
+   session's token.
 3. The tab keeps the person's sign-ins. Act there only as the user asked.
    An `invalid_code` reply means the code was used, replaced or older than
    ten minutes: ask the person to copy the tab again.

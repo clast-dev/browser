@@ -465,6 +465,7 @@ impl<W> Grant<W> {
             Self::Workspace(w, Access::Tab { share, .. }) => Some(TabScope {
                 share,
                 tabs: &w.tabs,
+                notes: &w.notes,
             }),
             _ => None,
         }
@@ -2128,6 +2129,7 @@ impl Service {
             &mut WriteHalf,
         ),
     ) -> std::io::Result<()> {
+        let view = grant.event_view();
         // The event the last turn waited for, not handled yet.
         let mut received: Option<Recorded> = None;
         loop {
@@ -2174,7 +2176,13 @@ impl Service {
                     Op::NoteClaim { tab } | Op::NoteRelease { tab } => Some(canonical_tab(tab)),
                     _ => None,
                 };
+                let outside = grant
+                    .tab_scope()
+                    .is_some_and(|scope| !scope.allows(&op, tab.as_deref()));
                 let mut result = match op {
+                    Op::NoteClaim { .. } | Op::NoteRelease { .. } if outside => {
+                        Err(forbidden(OUTSIDE_TAB_GRANT))
+                    }
                     Op::NoteClaim { .. } | Op::NoteRelease { .. } => {
                         // A client that hangs up gives up on the reply: its
                         // claims end now, not when a slow check finishes.
@@ -2201,7 +2209,13 @@ impl Service {
                             .into(),
                     }),
                 };
-                let (identity, close_reason) = self.reply_identity(w, tab, &mut result);
+                // As in `respond`, a refusal tells nothing of the tab it names.
+                let (identity, close_reason) = if outside {
+                    (None, None)
+                } else {
+                    let (identity, reason) = self.reply_identity(w, tab, &mut result);
+                    (Some(identity), reason)
+                };
                 let result = match result {
                     Ok(reply) => Outcome::Ok(reply),
                     Err(body) => Outcome::Err(body),
@@ -2210,7 +2224,7 @@ impl Service {
                     id,
                     result,
                     notice: None,
-                    identity: Some(identity),
+                    identity,
                     close_reason,
                 };
                 if !send_watching(write, reader, ahead, &response).await? {
@@ -2233,7 +2247,7 @@ impl Service {
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
                 };
-                for event in claim_events(&w.events.claims, conn, record) {
+                for event in claim_events(&w.events.claims, conn, &view, record) {
                     if !send_watching(write, reader, ahead, &ServerMessage::Event { event }).await?
                     {
                         return Ok(());
@@ -2761,7 +2775,6 @@ impl Service {
             }
             if let (Op::NoteClaims { holder }, Grant::Workspace(w, _)) = (&op, grant)
                 && action.is_none()
-                && grant.tab_scope().is_none()
                 && self.caps(w).contains(&Capability::Events)
             {
                 let result = validate_holder(holder)
@@ -2917,7 +2930,7 @@ impl Service {
         {
             return Ok(Some(ServerMessage::Response {
                 id,
-                result: Outcome::Err(forbidden("operation is outside this tab grant")),
+                result: Outcome::Err(forbidden(OUTSIDE_TAB_GRANT)),
                 notice: None,
                 identity: None,
                 close_reason: None,
@@ -4025,7 +4038,7 @@ impl Service {
         let steps = receipts::acting_steps(&op);
         // The tab a joined agent's call acts in, and its grant.
         let acts = match access {
-            Access::Paired(grant) if receipts::takes_action(&op) => {
+            Access::Paired(grant) | Access::Tab { grant, .. } if receipts::takes_action(&op) => {
                 tab_of(&mut op).map(|tab| (client_tab(tab.clone(), epoch), grant))
             }
             _ => None,
@@ -5545,14 +5558,23 @@ impl Service {
                 Ok(Reply::Notes { notes })
             }
             Op::NoteList { drafts, revisions } => {
+                let share = match access {
+                    Access::Tab { share, .. } => Some(share),
+                    _ => None,
+                };
+                let reaches = |tab: &str, sent: u64| {
+                    share.is_none_or(|share| {
+                        sent > share.notes_after && lock(&entry.tabs).within(share, tab)
+                    })
+                };
                 let mut store = lock(&entry.notes);
                 if !revisions && *access != Access::Host {
-                    for note in store.deliver_legacy(epoch, conn) {
+                    for note in store.deliver_legacy(epoch, conn, reaches) {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
                 Ok(Reply::Notes {
-                    notes: store.list(epoch, drafts, *access == Access::Host),
+                    notes: store.list(epoch, drafts, *access == Access::Host, reaches),
                 })
             }
             Op::NoteEdit {
@@ -8297,7 +8319,7 @@ impl Service {
         if w.session.is_closed() {
             return Err(invalid());
         }
-        let (share, approval) = w
+        let (mut share, handover, approval) = w
             .pairing
             .claim_tab(&code, || self.mint_grant())
             .ok_or_else(invalid)?;
@@ -8310,6 +8332,15 @@ impl Service {
         // The window marks the shared tab with its agent from the claim on,
         // in place of whichever agent acted there before.
         mark_tab(&w, &share.root, &grant, marks::Use::Acted);
+        {
+            // Announced under the lock, as `NoteSend` does.
+            let mut store = lock(&w.notes);
+            let (before, sent) = store.hand_over(&handover);
+            share.notes_after = before;
+            for note in &sent {
+                w.events.send(note_changed(note));
+            }
+        }
         grants.insert(
             digest,
             Grant::Workspace(
@@ -8337,8 +8368,14 @@ impl Service {
     ) -> Option<Result<Reply, ErrorBody>> {
         let announce = |e| ws.events.send(e);
         let reply = match op {
-            Op::ShareTab { tab } => {
+            Op::ShareTab { tab, notes } => {
                 let tab = canonical_tab(tab);
+                let handover = if *notes {
+                    lock(&ws.notes).handover(&tab)
+                } else {
+                    notes::Handover::default()
+                };
+                let drafts = notes.then_some(handover.drafts);
                 let ttl = *lock(&self.share_code_ttl);
                 let code = random_hex();
                 let _opening = lock(&ws.events.host_opening);
@@ -8347,10 +8384,11 @@ impl Service {
                     return Some(Err(error(EngineError::UnknownTab(tab))));
                 }
                 ws.pairing
-                    .share_tab(tabs.share_scope(&tab), digest(&code), ttl)
+                    .share_tab(tabs.share_scope(&tab), handover, digest(&code), ttl)
                     .map(|expires_at| Reply::TabShared {
                         code: SecretValue(code),
                         expires_at,
+                        notes: drafts,
                     })
             }
             Op::StopSharing { tab } => {
@@ -8466,15 +8504,33 @@ fn validate_holder(holder: &str) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+const OUTSIDE_TAB_GRANT: &str = "operation is outside this tab grant";
+
 struct TabScope<'a> {
     share: &'a tab_lifecycle::SharedTab,
     tabs: &'a std::sync::Mutex<tab_lifecycle::Tabs>,
+    notes: &'a std::sync::Mutex<notes::Notes>,
 }
 
 impl TabScope<'_> {
+    fn reaches(&self, tab: &str) -> bool {
+        lock(self.tabs).within(self.share, tab)
+    }
+
+    /// Only what the person sent since the claim, the notes that came with
+    /// the code included: a tab shared later tells nothing of earlier ones.
+    fn reaches_note(&self, note: &str) -> bool {
+        let tab = lock(self.notes)
+            .sent_on(note, self.share.notes_after)
+            .map(str::to_owned);
+        tab.is_some_and(|tab| self.reaches(&tab))
+    }
+
     fn allows(&self, op: &Op, tab: Option<&str>) -> bool {
         match op {
+            // The listing is cut to the grant's tabs.
             Op::ListTabs
+            | Op::NoteList { .. }
             | Op::Subscribe
             | Op::UploadStart { .. }
             | Op::UploadChunk { .. }
@@ -8504,9 +8560,15 @@ impl TabScope<'_> {
             | Op::AnswerDialog { .. }
             | Op::KeyDown { .. }
             | Op::KeyUp { .. }
-            | Op::Screenshot { .. } => {
-                tab.is_some_and(|tab| lock(self.tabs).within(self.share, tab))
-            }
+            | Op::Screenshot { .. }
+            | Op::NoteClaim { .. }
+            | Op::NoteRelease { .. } => tab.is_some_and(|tab| self.reaches(tab)),
+            Op::NoteAck { note }
+            | Op::NoteAckAt { note, .. }
+            | Op::NoteAnswer { note, .. }
+            | Op::NoteAnswerAt { note, .. }
+            | Op::NoteImage { note, .. }
+            | Op::NoteRoundImage { note, .. } => self.reaches_note(note),
             _ => false,
         }
     }
@@ -8521,6 +8583,9 @@ impl EventView<'_> {
     fn filter(&self, mut event: Event) -> Option<Event> {
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
+                Event::NoteChanged { note, .. } => {
+                    return scope.reaches_note(note).then_some(event);
+                }
                 Event::TabOpened { tab, identity } => {
                     *identity = None;
                     tab
@@ -8546,7 +8611,7 @@ impl EventView<'_> {
                 } => tab,
                 _ => return None,
             };
-            if !lock(scope.tabs).within(scope.share, tab) {
+            if !scope.reaches(tab) {
                 return None;
             }
         } else if !self.host
@@ -8574,10 +8639,11 @@ impl EventView<'_> {
 fn claim_events(
     claims: &claims::Claims,
     conn: u64,
+    view: &EventView,
     Recorded { event, exit }: Recorded,
 ) -> Vec<Event> {
     let closed = |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
-    match event {
+    let heard = match event {
         Event::NoteChanged {
             tab: Some(ref tab), ..
         } if claims.holds(conn, tab) => vec![event],
@@ -8589,7 +8655,16 @@ fn claim_events(
             .chain(closed(claims.take_all(conn)))
             .collect(),
         _ => Vec::new(),
-    }
+    };
+    heard
+        .into_iter()
+        .filter_map(|event| match event {
+            // Its claim was in the view. The tab's ancestry, which the view
+            // asks for, may be forgotten by now.
+            Event::TabClosed { .. } => Some(event),
+            event => view.filter(event),
+        })
+        .collect()
 }
 
 fn agent_called<C>(grant: &Grant<C>) {
@@ -10188,7 +10263,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteClaim { tab, .. }
         | Op::NoteRelease { tab }
         | Op::RequestHuman { tab, .. }
-        | Op::ShareTab { tab }
+        | Op::ShareTab { tab, .. }
         | Op::StopSharing { tab }
         | Op::SelectTab { tab } => Some(tab),
         Op::RunSaved { tab, .. } => tab.as_mut(),

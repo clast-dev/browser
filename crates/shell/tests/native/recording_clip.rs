@@ -44,7 +44,7 @@ pub(super) const PAGE: &str = r#"<!doctype html>
   ready.observe(document, { childList: true, subtree: true });
 </script>"#;
 
-fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
+pub(super) fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
     // SAFETY: AccessKit nodes and AppKit views are read on the main thread.
     // The node class decides which NSAccessibility selectors it implements.
     unsafe {
@@ -71,7 +71,12 @@ fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
     }
 }
 
-async fn click_button(cx: &mut AsyncApp, window: ShellWindow, view: &NSView, title: &str) {
+pub(super) async fn click_button(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    view: &NSView,
+    title: &str,
+) {
     let name = NSString::from_str(title);
     let native = view.window().unwrap();
     let content = native.contentView().unwrap();

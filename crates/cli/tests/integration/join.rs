@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clast_browser_engine_fake::FakeEngine;
-use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostSender};
+use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, Event, JoinRole, Subscription, Tab, WorkspaceEngine, WorkspaceOptions,
 };
@@ -262,7 +262,8 @@ async fn claim_prints_a_token_for_the_shared_tab_only() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
-    let (_calls, send) = Host::connect(&socket, &shell.host_token, "webkit", &["open"])
+    let caps = ["open", "snapshot"];
+    let (mut calls, send) = Host::connect(&socket, &shell.host_token, "webkit", &caps)
         .await
         .unwrap();
     let mut events = Client::connect(&socket, &shell.host_token)
@@ -281,10 +282,32 @@ async fn claim_prints_a_token_for_the_shared_tab_only() {
     }
     let mut person = Client::connect(&socket, &shell.host_token).await.unwrap();
     let shared = Tab("fixture-shared".into());
-    let code = person.browser().share_tab(&shared).await.unwrap().code;
+    let sender = send.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            assert!(matches!(call.call, HostOp::Snapshot { .. }), "{call:?}");
+            let page = HostResult::Snapshot {
+                content: "- document\n  - button \"Save\" [ref=e1]".into(),
+                url: "http://fixture.test/a".into(),
+            };
+            sender.reply(call.id, 1, Ok(page)).await.unwrap();
+        }
+    });
+    let snap = person.snapshot(&shared).await.unwrap();
+    let (_, r#ref) = snap.content.text.split_once("[ref=").unwrap();
+    let r#ref = r#ref.split(']').next().unwrap();
+    let note = person
+        .notes()
+        .create_note(&shared, r#ref, snap.revision, "make it blue", false);
+    note.await.unwrap();
+    let share = person.browser().share_tab_with_notes(&shared).await;
+    let code = share.unwrap().code;
 
     let (status, out, err) = finished(run(state, &["claim", &code]).await).await;
     assert_eq!(status, 0, "{err}");
+    // The shell evaluates stdout: the notes go to stderr (#567).
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(err.contains("make it blue"), "{err}");
     let token = out
         .trim()
         .strip_prefix("export CLAST_BROWSER_TOKEN=")

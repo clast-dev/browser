@@ -204,8 +204,7 @@ impl<'a> Connection<'a> {
 
         match (&op, grant, &action) {
             (Op::Subscribe | Op::NoteClaims { .. }, Grant::Workspace(w, access), None)
-                if service.caps(w).contains(&Capability::Events)
-                    && (matches!(op, Op::Subscribe) || grant.tab_scope().is_none()) =>
+                if service.caps(w).contains(&Capability::Events) =>
             {
                 if !self.stream_room() {
                     return self.refuse(id, stream_limit());
@@ -230,7 +229,11 @@ impl<'a> Connection<'a> {
                         conn: scope,
                     };
                     output.reliable(response(id, Outcome::Ok(Reply::Done), identity)?)?;
-                    self.start(id, Kind::Claims(scope), claims.run(id, events, output));
+                    self.start(
+                        id,
+                        Kind::Claims(scope),
+                        claims.run(id, grant.event_view(), events, output),
+                    );
                 } else {
                     let host = *access == Access::Host;
                     let listening = host.then(|| w.pairing.host_subscribed(self.announce));
@@ -488,6 +491,7 @@ impl ClaimScope<'_> {
     async fn run<C>(
         self,
         id: u64,
+        view: EventView<'_>,
         mut events: broadcast::Receiver<Recorded>,
         output: &Output,
     ) -> io::Result<Finished<C>> {
@@ -497,7 +501,7 @@ impl ClaimScope<'_> {
                 Err(broadcast::error::RecvError::Closed) => return Ok(Finished::End(None)),
                 Err(broadcast::error::RecvError::Lagged(_)) => return Err(overloaded()),
             };
-            for event in claim_events(&self.events.claims, self.conn, record) {
+            for event in claim_events(&self.events.claims, self.conn, &view, record) {
                 output.reliable(event_packet(id, event)?)?;
             }
         }
@@ -807,15 +811,64 @@ fn overloaded() -> io::Error {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
+    #[test]
+    fn a_tab_grants_claims_report_loss_without_a_count() {
         let tabs = Mutex::new(tab_lifecycle::Tabs::default());
         let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
+        let heard = |tab| {
+            let view = EventView { host: false, tab };
+            claim_events(&Default::default(), 1, &view, Recorded::lagged(3))
+        };
+        let scope = TabScope {
+            share: &share,
+            tabs: &tabs,
+            notes: &notes,
+        };
+        assert_eq!(heard(Some(scope)), [Event::Lagged { missed: None }]);
+        assert_eq!(heard(None), [Event::Lagged { missed: Some(3) }]);
+    }
+
+    /// The service forgets a closed tab's ancestry after a while, maybe before
+    /// the claims connection reads that it closed.
+    #[test]
+    fn a_tab_grants_claim_hears_of_a_close_the_view_forgot() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
         let view = EventView {
             host: false,
             tab: Some(TabScope {
                 share: &share,
                 tabs: &tabs,
+                notes: &notes,
+            }),
+        };
+        let claims = super::super::claims::Claims::default();
+        claims.register(1, "agent".into());
+        claims.claim(1, "child").unwrap();
+        claims.close_tab("child");
+        let closed = || Event::TabClosed {
+            tab: "child".into(),
+        };
+        let record = Recorded {
+            event: closed(),
+            exit: None,
+        };
+        assert_eq!(claim_events(&claims, 1, &view, record), [closed()]);
+    }
+
+    #[tokio::test]
+    async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
+        let view = EventView {
+            host: false,
+            tab: Some(TabScope {
+                share: &share,
+                tabs: &tabs,
+                notes: &notes,
             }),
         };
         let (sender, events) = broadcast::channel(1);

@@ -971,6 +971,7 @@ mod tests {
             mark: None,
             role: JoinRole::Agent,
             tab: None,
+            connected: false,
         };
         let project = Some(JoinScope::Project);
         let this_time = Some(JoinScope::ThisTime);
@@ -1024,6 +1025,7 @@ mod tests {
             mark: None,
             role: JoinRole::Feature,
             tab: None,
+            connected: false,
         };
         assert_eq!(grant_lasts(&entry), "Until revoked · Feature");
     }
@@ -1040,6 +1042,7 @@ mod tests {
             mark: None,
             role: JoinRole::Agent,
             tab: None,
+            connected: false,
         }]));
         ui.show_grants();
         assert!(ui.grants.is_none());

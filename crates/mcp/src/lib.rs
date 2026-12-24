@@ -1625,13 +1625,27 @@ impl Session {
         .map_err(|e| Error::Protocol(format!("claiming the tab stopped: {e}")))??;
         self.client = None;
         let context = clast_browser_sdk::agent_context("clast-browser-mcp");
-        let client = Client::connect_reporting(&self.endpoint.socket, &token, context).await?;
+        let mut client = Client::connect_reporting(&self.endpoint.socket, &token, context).await?;
         let Role::Tab { tab, .. } = client.role() else {
             return Err(Error::Protocol("expected a tab grant".into()));
         };
-        let text = format!(
+        let shared = tab.clone();
+        let mut text = format!(
             "claimed tab {tab}: you can read and act in it and in tabs it opens, not in the person's other tabs. It keeps the person's sign-ins, so act there only as they asked. Access ends when they stop sharing or close the tab."
         );
+        // The claim stands whether or not its notes can be read now.
+        match client.notes().list_notes(false).await {
+            Ok(notes) => {
+                if let Some(waiting) = waiting_notes(&notes, &shared) {
+                    text.push_str(&format!(
+                        "\n\n{waiting}\n\nTake each on with note_ack before acting, then reply with note_answer."
+                    ));
+                }
+            }
+            Err(e) => text.push_str(&format!(
+                "\n\nThe tab's notes could not be read ({e}); call notes."
+            )),
+        }
         self.client = Some(client);
         Ok(vec![text_item(text)])
     }
@@ -2641,6 +2655,22 @@ fn note_text(n: &Note) -> String {
     text
 }
 
+/// The notes of `notes` that wait for an agent on `tab`, for the answer to its
+/// claimed code; `None` without any.
+pub fn waiting_notes(notes: &[Note], tab: &str) -> Option<String> {
+    let waiting: Vec<_> = notes
+        .iter()
+        .filter(|n| n.status == NoteStatus::Open && n.tab == tab)
+        .map(note_with_history)
+        .collect();
+    let count = match waiting.len() {
+        0 => return None,
+        1 => "1 note waits".to_owned(),
+        n => format!("{n} notes wait"),
+    };
+    Some(format!("{count} for you:\n\n{}", waiting.join("\n\n")))
+}
+
 fn note_with_history(n: &Note) -> String {
     let mut text = note_text(n);
     if n.history.is_empty() {
@@ -3003,7 +3033,7 @@ fn tools() -> Value {
         },
         {
             "name": "claim_shared_tab",
-            "description": "Work in the one tab the person shared with Copy for Agent, by its code. Replaces this server's workspace.",
+            "description": "Work in the one tab the person shared with Copy for Agent, by its code. Returns the notes waiting there. Replaces this server's workspace.",
             "inputSchema": schema(json!({ "code": string }), &["code"]),
         },
         { "name": "chromium_trace_start", "description": "Chromium only: start a performance trace of the tab.", "inputSchema": on_tab.clone() },

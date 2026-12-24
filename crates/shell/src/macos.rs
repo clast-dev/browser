@@ -1081,6 +1081,12 @@ impl Shell {
         &self.frame
     }
 
+    /// The line above the page, for native checks.
+    #[doc(hidden)]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     /// The question the save offer asks, for native checks.
     #[doc(hidden)]
     pub fn save_offer(&self) -> Option<String> {
@@ -1770,6 +1776,13 @@ impl Shell {
                     PairingUpdate::Requested { request, .. } => Some(*request),
                     _ => None,
                 };
+                // The person may have revoked the tab's agent in the list.
+                if let PairingUpdate::Grants(grants) = &update
+                    && let Some(tab) = &self.share_notice_tab
+                    && !crate::shares_tab(grants, tab)
+                {
+                    self.share_ended();
+                }
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
                 }
@@ -1865,6 +1878,7 @@ impl Shell {
             }
             Update::ShareReady(sharing) => {
                 self.sharing = Some(sharing);
+                self.watch_note_agents();
                 return;
             }
             Update::Share(conn, reply) => return self.share_reply(conn, reply, window, cx),
@@ -1961,12 +1975,22 @@ impl Shell {
             self.close_viewer(window, cx);
         }
         self.notes.sync(&self.frame, &frame, cx);
+        self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame
             .tabs()
             .iter()
             .map(|tab| tab.tab.clone())
             .collect();
+        if let Some(tab) = self.share_notice_tab.clone() {
+            let agent = |frame: &Frame| {
+                let row = frame.tabs().iter().find(|row| row.tab == tab);
+                row.is_some_and(|row| row.agent.is_some())
+            };
+            if agent(&self.frame) && !agent(&frame) {
+                self.share_ended();
+            }
+        }
         self.frame = frame;
         self.look_for_search_links(cx);
         if (ready || selected)
@@ -1998,6 +2022,7 @@ impl Shell {
         self.sync_menus(cx);
         if selected {
             self.notice = None;
+            self.watch_note_agents();
             self.wake_on_selection = self.frame.active().is_some();
             self.page.unmount();
             match self.frame.active() {
