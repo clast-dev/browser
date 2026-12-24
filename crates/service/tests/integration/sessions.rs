@@ -684,6 +684,30 @@ async fn a_private_hello_admits_only_a_private_agent_and_revives_nothing() {
     assert!(agent.list_tabs().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn page_script_requires_an_engine_capability() {
+    let mut env = start().await;
+    let grant = env
+        .owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test())
+        .await
+        .unwrap();
+    let mut agent = env.agent(&grant).await;
+    assert!(
+        !agent
+            .workspace_capabilities()
+            .await
+            .unwrap()
+            .capabilities
+            .contains(&clast_browser_sdk::Capability::RunPageScript)
+    );
+    let tab = agent.open_tab(None).await.unwrap();
+    assert_eq!(
+        code(agent.automation().run_page_script(&tab, "1", None).await),
+        ErrorCode::Unsupported,
+    );
+}
+
 /// #610: the same harness key names one private test workspace per engine,
 /// so a request for another engine never gets this one back.
 #[tokio::test]

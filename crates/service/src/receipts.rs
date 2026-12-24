@@ -329,6 +329,7 @@ pub(crate) fn takes_action(op: &Op) -> bool {
                 | Op::RunSaved { .. }
                 | Op::AddCertificateHost { .. }
                 | Op::RemoveCertificateHosts { .. }
+                | Op::RunPageScript { .. }
         )
 }
 

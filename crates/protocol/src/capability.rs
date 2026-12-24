@@ -11,6 +11,7 @@ pub enum Capability {
     SetViewport,
     /// Override a tab's color scheme and reduced motion media features.
     EmulateMedia,
+    RunPageScript,
     /// Give a tab cookies, storage and scripts before its page starts
     /// (`Context::change_setup`).
     TestSetup,
@@ -129,6 +130,7 @@ impl Capability {
             Capability::Navigate => "navigate",
             Capability::SetViewport => "set_viewport",
             Capability::EmulateMedia => "emulate_media",
+            Capability::RunPageScript => "run_page_script",
             Capability::TestSetup => "test_setup",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
@@ -249,6 +251,30 @@ mod tests {
             serde_json::to_value(Capability::EmulateMedia).unwrap(),
             "emulate_media"
         );
+    }
+
+    #[test]
+    fn page_script_has_an_explicit_operation_and_redacts_its_source_in_debug() {
+        let wire = json!({"op": "run_page_script", "tab": "t1", "source": "'fictional-source'"});
+        let op: Op = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(op, Op::RunPageScript { .. }));
+        assert!(!format!("{op:?}").contains("fictional-source"));
+        assert_eq!(serde_json::to_value(op).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(Capability::RunPageScript).unwrap(),
+            "run_page_script"
+        );
+    }
+
+    #[test]
+    fn page_script_debug_keeps_exception_details_out_of_protocol_errors() {
+        let wire = json!({
+            "kind": "page_script", "outcome": "threw", "origin": "https://example.test",
+            "nonce": "fixture", "text": "Error: fictional-detail"
+        });
+        let reply: crate::Reply = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!format!("{reply:?}").contains("fictional-detail"));
+        assert_eq!(serde_json::to_value(reply).unwrap(), wire);
     }
 
     #[test]

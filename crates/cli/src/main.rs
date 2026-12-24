@@ -46,6 +46,7 @@
 //! clast-browser scripts TAB [--search TEXT] [--script ID] [--line N [--column N]]
 //!     [--max-bytes N] [--limit N]  # the page's scripts, places that match, or
 //!     # one's source, with credentials as [redacted]; Chromium only
+//! clast-browser run-page-script TAB SOURCE [--timeout-ms N]  # private test Chromium only
 //! clast-browser site-brief TAB [--json FILE]
 //! clast-browser tabs
 //! clast-browser close TAB
@@ -166,7 +167,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | certificate-hosts [add HOST | remove HOST | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | run-page-script TAB SOURCE [--timeout-ms N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | certificate-hosts [add HOST | remove HOST | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -259,6 +260,7 @@ async fn verbs() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+        Err(Failure::PageScript) => ExitCode::FAILURE,
         Err(Failure::Sdk(e)) => {
             eprintln!("clast-browser: {e}");
             ExitCode::FAILURE
@@ -272,6 +274,8 @@ async fn verbs() -> ExitCode {
 
 enum Failure {
     Usage,
+    /// The script outcome and its marked detail have already been printed.
+    PageScript,
     /// A replay's step failed; its receipt is already printed.
     Replay(String),
     Workflow(String),
@@ -324,6 +328,8 @@ fn valid(args: &[&str]) -> bool {
             | ["certificate-hosts"]
             | ["certificate-hosts", "add" | "remove", _]
             | ["certificate-hosts", "clear"]
+            | ["run-page-script", _, _]
+            | ["run-page-script", _, _, "--timeout-ms", _]
             | ["test-setup", _]
             | ["test-setup", _, "add" | "remove", _]
             | ["test-setup", _, "clear"]
@@ -717,6 +723,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         ["media", _, options @ ..] => media_options(options)?,
         _ => MediaFeatures::default(),
     };
+    let script_timeout = match args {
+        ["run-page-script", _, _, "--timeout-ms", ms] => {
+            Some(ms.parse::<u64>().map_err(|_| Failure::Usage)?)
+        }
+        _ => None,
+    };
     let item = match args {
         ["test-setup", _, "add", item] => Some(setup_item(item)?),
         _ => None,
@@ -1048,6 +1060,17 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 print!("{}", describe_certificate_hosts(&hosts, removed));
             }
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
+            ["run-page-script", t, source, ..] => {
+                let mut value = c
+                    .automation()
+                    .run_page_script(&tab(t), source, script_timeout)
+                    .await?;
+                value.content.text = terminal::escape_json_controls(&value.content.text);
+                println!("{}\n{}", value.outcome.as_str(), value.content.marked());
+                if value.outcome.is_error() {
+                    return Err(Failure::PageScript);
+                }
+            }
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
                 let cookie = matches!(item, Some(SetupItem::Cookie(_)));

@@ -549,6 +549,18 @@ impl Log {
             }
             "Runtime.exceptionThrown" => {
                 let d = p.get("exceptionDetails").unwrap_or(&Value::Null);
+                // An immediate rejection can arrive before the result reader
+                // attaches its handler. Page scripts report their own errors.
+                let source = Some(crate::page_script::SOURCE_URL);
+                if str_at(d, "/url") == source
+                    || d.pointer("/stackTrace/callFrames")
+                        .and_then(Value::as_array)
+                        .is_some_and(|frames| {
+                            frames.iter().any(|frame| str_at(frame, "/url") == source)
+                        })
+                {
+                    return;
+                }
                 let text = str_at(d, "/exception/description")
                     .or_else(|| str_at(d, "/text"))
                     .unwrap_or("uncaught exception");
@@ -1011,7 +1023,7 @@ pub(crate) fn bounded(s: &str) -> String {
 }
 
 /// The start of `s`, at most `max` bytes of whole characters.
-fn cut(s: &str, max: usize) -> &str {
+pub(crate) fn cut(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;

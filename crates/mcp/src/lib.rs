@@ -34,6 +34,9 @@ use clast_browser_sdk::{
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
+use clast_browser_sdk::{
+    PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
+};
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
@@ -116,6 +119,7 @@ struct MainReply {
     notice: Option<Notice>,
     identity: Option<ReplyIdentity>,
     close_reason: Option<CloseReason>,
+    script_failed: bool,
 }
 
 impl MainReply {
@@ -586,6 +590,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "set_viewport",
     "emulate_media",
     "certificate_hosts",
+    "run_page_script",
     "click",
     "type",
     "press",
@@ -698,6 +703,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             TAB,
             ("color_scheme", Kind::OneOf(COLOR_SCHEMES), false),
             ("reduced_motion", Kind::OneOf(REDUCED_MOTIONS), false),
+        ],
+        "run_page_script" => &[
+            TAB,
+            ("source", Kind::Str, true),
+            ("timeout_ms", Kind::Count, false),
         ],
         "test_setup" => &[
             TAB,
@@ -1141,9 +1151,9 @@ async fn run_claims(
                 };
                 let broken = matches!(&done, Err(e) if e.code().is_none());
                 let meta = MainReply {
-                    notice: None,
                     identity: stream.last_identity().cloned(),
                     close_reason: stream.last_close_reason(),
+                    ..MainReply::default()
                 };
                 let _ = reply.send((done, meta));
                 !broken
@@ -1328,7 +1338,11 @@ impl Session {
         let mut reply = match result {
             Ok(items) => {
                 content.extend(items);
-                json!({ "content": content })
+                if main.script_failed {
+                    json!({ "content": content, "isError": true })
+                } else {
+                    json!({ "content": content })
+                }
             }
             // The action ran and opened a dialog: a result, not a failure.
             Err(Error::DialogOpened(dialog)) => {
@@ -1929,6 +1943,21 @@ impl Session {
                 };
                 main.capture(c);
                 vec![text_item(describe_certificate_hosts(&hosts?, removes))]
+            }
+            "run_page_script" => {
+                let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+                let value = c
+                    .automation()
+                    .run_page_script(&tab, arg("source"), timeout_ms)
+                    .await;
+                main.capture(c);
+                let value = value?;
+                main.script_failed = value.outcome.is_error();
+                vec![text_item(format!(
+                    "{}\n{}",
+                    value.outcome.as_str(),
+                    value.content.marked()
+                ))]
             }
             "test_setup" => {
                 let automation = c.automation();
@@ -2762,6 +2791,7 @@ const HELP_TOPICS: &[&str] = &[
     "actions",
     "viewport",
     "certificate_hosts",
+    "run_page_script",
     "test_setup",
 ];
 
@@ -2772,13 +2802,17 @@ const HELP_TOPICS: &[&str] = &[
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
-/// 18 KiB since `certificate_hosts` (#621).
+/// 18 KiB since `run_page_script` (#615), 18.5 KiB since `certificate_hosts`
+/// (#621).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 18 * 1024;
+const TOOLS_BUDGET: usize = 37 * 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
     Some(match topic {
+        "run_page_script" => format!(
+            "run_page_script takes tab, JavaScript source (up to 32 KiB), and optional timeout_ms ({PAGE_SCRIPT_DEFAULT_TIMEOUT_MS} by default, {PAGE_SCRIPT_MIN_TIMEOUT_MS}–{PAGE_SCRIPT_MAX_TIMEOUT_MS}). It evaluates in the main frame of a private Chromium test tab (start with --unattended) and awaits the value. Use top-level await directly, for example await Promise.resolve(document.title). The value of the last expression is the result: write it bare, without return, and put an object literal in parentheses. DOM nodes serialize to {{}}, so read the properties you need. Bindings such as const persist across calls. Navigation clears bindings. While another document loads, the call fails as busy: try again once it shows, and check document.readyState, as it can still be parsing. The page's CSP and Trusted Types policies stay in effect.\n\nThe reply starts with returned for JSON, undefined for empty text, threw for an exception (including syntax errors and an awaited rejection), or rejected for a returned promise that rejects. Threw and rejected include redacted detail without a stack and set isError. The CLI prints the same outcomes and exits 0 for returned or undefined and 1 for threw or rejected. Evaluation fails if the result can't be serialized or exceeds 16,384 UTF-16 code units of JSON, the time limit expires, or the tab navigates or loses control. A timeout stops running code, but code after an unsettled await, timers and requests can still run later; navigate to drop them. If the page is too busy for the script to start, it does not run and the page keeps working: try again, or close the tab if it stays busy. If the page cannot be stopped, the call takes up to 8 seconds longer and the error says what became of the page. A popup or opener of such a page can hang too: navigate or close it. If the script opens a dialog, the reply is dialog_open without the script's value: call answer_dialog. Code can read and modify anything the page can access. Use test data. {UNTRUSTED_NOTE}"
+        ),
         "saved" => format!(
             "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
@@ -2881,6 +2915,7 @@ fn tools() -> Value {
             "inputSchema": media
         },
         { "name": "certificate_hosts", "description": "Accept self-signed certificates of one local host (add), in a private test workspace. Without add, remove or clear: list the hosts. browser_help certificate_hosts.", "inputSchema": schema(json!({ "add": string, "remove": string, "clear": { "type": "boolean" } }), &[]) },
+        { "name": "run_page_script", "description": "Run JS in a private test tab.", "inputSchema": schema(json!({ "tab": tab, "source": string, "timeout_ms": { "type": "integer", "minimum": PAGE_SCRIPT_MIN_TIMEOUT_MS, "maximum": PAGE_SCRIPT_MAX_TIMEOUT_MS } }), &["tab", "source"]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },

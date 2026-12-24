@@ -199,6 +199,12 @@ macro_rules! context_methods {
     fn change_certificate_hosts(
         change: crate::certificate_hosts::CertificateHostChange
     ) -> Result<std::result::Result<crate::CertificateHosts, String>>;
+    fn run_page_script(
+        tab: &$a TabId,
+        source: &$a str,
+        timeout: Duration
+    ) -> Result<(String, PageScriptValue)>;
+    fn wait_page_script_idle(tab: &$a TabId) -> Result<()>;
     fn change_setup(
         tab: &$a TabId,
         change: crate::test_setup::SetupChange

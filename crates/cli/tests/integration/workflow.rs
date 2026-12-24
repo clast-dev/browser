@@ -134,6 +134,112 @@ impl Browser {
     }
 }
 
+#[tokio::test]
+async fn run_page_script_returns_marked_json_through_cli_and_mcp() {
+    let mut browser =
+        Browser::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test()).await;
+    let url = format!("{}/workflow.html", fixtures().await);
+    let tab = browser.client.open_tab(Some(&url)).await.unwrap().0;
+    let result = browser
+        .run(
+            &[
+                "run-page-script",
+                &tab,
+                "document.querySelector('#who').value = 'Juniper'",
+            ],
+            None,
+        )
+        .await;
+    assert!(stdout(&result).contains("<<<untrusted-page-content"));
+    assert!(stdout(&result).contains("\"Juniper\""));
+    assert!(result.status.success());
+    assert!(stdout(&result).starts_with("returned\n"));
+
+    let reply = browser.mcp("run_page_script", json!({
+        "tab": tab, "source": "await Promise.resolve([document.querySelector('#who').value, null])"
+    })).await;
+    assert_ne!(reply["isError"], true, "{reply}");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("returned\n"));
+    assert!(text.contains("<<<untrusted-page-content"));
+    assert!(text.contains(r#"["Juniper",null]"#));
+
+    for (source, outcome, text, code) in [
+        (
+            "throw TypeError('fictional-detail')",
+            "threw",
+            "TypeError: fictional-detail",
+            1,
+        ),
+        (
+            "Promise.reject('fictional-detail')",
+            "rejected",
+            "fictional-detail",
+            1,
+        ),
+        ("void 0", "undefined", "", 0),
+    ] {
+        let result = browser.run(&["run-page-script", &tab, source], None).await;
+        assert_eq!(result.status.code(), Some(code));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("fictional-detail"));
+        let out = std::str::from_utf8(&result.stdout).unwrap();
+        assert_eq!(out.lines().next(), Some(outcome));
+        assert_eq!(out.lines().nth(2), Some(text));
+        assert!(out.contains("<<<untrusted-page-content"));
+
+        let reply = browser
+            .mcp(
+                "run_page_script",
+                json!({
+                    "tab": tab, "source": source, "timeout_ms": 1000
+                }),
+            )
+            .await;
+        assert_eq!(reply["isError"] == true, code == 1, "{reply}");
+        let out = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(out.lines().next(), Some(outcome));
+        assert_eq!(out.lines().nth(2), Some(text));
+        assert!(out.contains("<<<untrusted-page-content"));
+    }
+    browser.stop().await;
+}
+
+#[tokio::test]
+async fn page_script_timeout_is_forwarded_by_cli_and_mcp() {
+    let mut browser =
+        Browser::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test()).await;
+    let tab = browser.client.open_tab(None).await.unwrap().0;
+    let source = "new Promise(resolve => setTimeout(() => resolve(1), 1500))";
+    let result = browser
+        .run(
+            &["run-page-script", &tab, source, "--timeout-ms", "100"],
+            None,
+        )
+        .await;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("timed out: page script"),
+        "{result:?}"
+    );
+    let reply = browser
+        .mcp(
+            "run_page_script",
+            json!({
+                "tab": tab, "source": source, "timeout_ms": 100
+            }),
+        )
+        .await;
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("timed out: page script"),
+        "{reply}"
+    );
+    browser.stop().await;
+}
+
 async fn run(mut cmd: Command, input: Option<&str>) -> Output {
     tokio::time::timeout(Duration::from_secs(60), async {
         let Some(input) = input else {
