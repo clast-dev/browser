@@ -5324,6 +5324,7 @@ impl ChromiumContext {
             }
             DriveInput::Navigate(url) => self.start_load(&tab, url).await?,
             DriveInput::Reload => {
+                self.free_page(&tab).await?;
                 self.leave_page(&tab, "Page.reload", json!({})).await?;
             }
             DriveInput::Stop => self.stop_tab(Some(&tab), &tab.loading).await?,
@@ -5852,14 +5853,19 @@ impl Context for ChromiumContext {
         for _ in 0..5 {
             let revision = tab.revision.get();
             let (url, title) = self.target_info(&tab.target).await?;
-            let history = self.history(&tab).await?;
+            let history = match self.history(&tab).await {
+                Ok(history) => Some(history),
+                // The next document waits for a page that is stuck.
+                Err(EngineError::Engine(m)) if m.contains("Not attached") => None,
+                Err(e) => return Err(e),
+            };
             if tab.revision.get() == revision {
                 return Ok(TabInfo {
                     url,
                     title,
                     revision,
-                    can_go_back: history.can_go_back(),
-                    can_go_forward: history.can_go_forward(),
+                    can_go_back: history.as_ref().is_some_and(|h| h.can_go_back()),
+                    can_go_forward: history.as_ref().is_some_and(|h| h.can_go_forward()),
                     opener,
                 });
             }
@@ -7072,7 +7078,7 @@ impl Context for ChromiumContext {
                 sent.await.map_err(|e| {
                     if e.message.contains("No resource with given identifier") {
                         unknown()
-                    } else if e.timed_out || e.exited || e.crashed {
+                    } else if e.timed_out || e.exited || e.crashed || e.stuck {
                         engine(e)
                     } else {
                         // Recorded, but still loading, too large to keep, or
@@ -7868,7 +7874,7 @@ fn in_page(r: &str, element: Element) -> Result<Element> {
 
 /// A node removed from its document is a stale ref, not an engine fault.
 fn element_error(r: &str, e: CdpError) -> EngineError {
-    if e.timed_out || e.exited || e.crashed {
+    if e.timed_out || e.exited || e.crashed || e.stuck {
         engine(e)
     } else if e.message.contains("No node") || e.message.contains("node with given id") {
         EngineError::StaleRef(r.to_owned())
@@ -7884,7 +7890,7 @@ fn engine(e: CdpError) -> EngineError {
         EngineError::Crashed(e.message)
     } else if e.crashed {
         EngineError::PageCrashed
-    } else if e.timed_out {
+    } else if e.timed_out || e.stuck {
         EngineError::Timeout(e.message)
     } else {
         EngineError::Engine(e.message)

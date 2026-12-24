@@ -176,7 +176,10 @@ Limits:
   service starts, or 1280x720 without a screen.
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
-  client.
+  client. In Chromium, `navigate`, back, forward, reload and a person's
+  address free such a page: if it does not answer for a second, the script
+  that runs is ended before the tab leaves. That holds also when the answer
+  turns out to be a download or no page, and the tab stays where it is.
 - A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
   `off`): its page stops running timers, animation frames and scripts, so
   an idle tab stops using CPU, but it keeps its page state. The next call
@@ -1124,14 +1127,16 @@ cleanup.
 If the page stays busy for the whole time limit before the script can start,
 the script does not run and the page keeps working, for example on a
 calculation an earlier script began: try again. Code that never ends then
-keeps the tab busy: close the tab.
+keeps the tab busy: navigate or close the tab.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out after up to 8 more seconds, and the
+returns is one. The call then times out after about 10 more seconds, and the
 service unloads the page. Its state is lost and the next command loads it
-again. A recording, trace, live view or other call on the tab can keep the
-page loaded and stuck. The error says so: end that and run a script again, or
-close the tab. A page that shares the process, such as a popup or its
-opener, can hang or crash: navigate that tab to load a page again, or close it.
+again. A recording, trace, live view or other call on the tab holds that up,
+and the error says so. Until it ends, commands that need the page fail at
+once with `page_crashed`, or with `timeout` if the page was leaving for
+another one. Once it ends, the service unloads the page. A page that shares
+the process, such as a popup or its opener, crashes too: navigate that tab
+to load a page again, or close it.
 If the script opens a [dialog](#dialogs), the reply is `dialog_open`
 without the script's value. The rest of the script runs once the dialog is
 answered, also when a person who took the tab over answers it.

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use clast_browser_engine::{EngineError, PageScriptValue, Result, StartCheck, TabId};
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedMutexGuard, broadcast::error::RecvError, oneshot};
 use tokio::time::Instant;
 
-use crate::{InUse, Shared, Slot, cdp, evidence::cut};
+use crate::{InUse, Shared, Slot, Tab, cdp, evidence::cut, site_data};
 
 const MAX_JSON_UNITS: usize = 16 << 10;
 const MAX_EXCEPTION_BYTES: usize = 2 << 10;
@@ -19,6 +19,10 @@ const BAD_RESULT: &str = "result is not JSON-serializable";
 const PROBE_TIME: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(3);
 const DISCARD_TIME: Duration = Duration::from_secs(5);
+/// How long Chromium gets to report the crash of a stuck page.
+const CRASH_TIME: Duration = Duration::from_millis(500);
+/// How often a stuck page that something holds is tried again.
+const RETRY_DISCARD: Duration = Duration::from_millis(250);
 pub(super) const SOURCE_URL: &str = "clast-internal://run-page-script";
 
 /// The tab, once no other page script or its cleanup uses it.
@@ -51,8 +55,8 @@ pub(super) async fn run(
         // An unload that something else held up, such as a recording.
         let target = tab.target.clone();
         drop(tab);
-        let page = discard(&engine, &id, &target, revision, "about:blank").await;
-        let _ = reply.send(Err(unstoppable(page)));
+        let end = discard(&engine, &id, &target, revision, "about:blank").await;
+        let _ = reply.send(Err(unstoppable(end)));
         return;
     }
     if tab.revision.opening() {
@@ -119,19 +123,26 @@ pub(super) async fn run(
         }
         return;
     }
-    let freed = free_renderer(&engine, &tab, revision).await;
+    let freed = free_renderer(&engine, &tab, revision, CLEANUP_TIME).await;
     let result = if freed {
         result
     } else {
         let target = tab.target.clone();
         *stuck(&tab) = Some(revision);
-        // For a popup or opener, which shares the stuck process.
-        engine
-            .cdp
-            .send_and_forget(Some(&tab.session), "Page.crash", json!({}));
-        drop(tab);
         let page = page.get().map_or("about:blank", String::as_str);
+        end_renderer(&engine, &tab, revision, page).await;
+        drop(tab);
         let end = discard(&engine, &id, &target, revision, page).await;
+        if matches!(end, Discard::Held) {
+            let page = page.to_owned();
+            tokio::spawn(discard_later(
+                Arc::downgrade(&engine),
+                id,
+                target,
+                revision,
+                page,
+            ));
+        }
         result.map(|result| match end {
             Discard::Moved => result,
             end => Err(unstoppable(end)),
@@ -369,6 +380,8 @@ fn call_error(error: cdp::CdpError) -> EngineError {
         EngineError::Crashed("browser exited during page script".into())
     } else if error.crashed {
         EngineError::PageCrashed
+    } else if error.stuck {
+        EngineError::Timeout(error.message)
     } else if error.detached || error.message == "Execution context was destroyed." {
         navigated()
     } else {
@@ -378,10 +391,15 @@ fn call_error(error: cdp::CdpError) -> EngineError {
 
 /// Ends a script that keeps the page's renderer busy, and waits until nothing
 /// sent before is left to run. False if the page stays stuck.
-async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
+pub(super) async fn free_renderer(
+    engine: &Shared,
+    tab: &Tab,
+    revision: u64,
+    within: Duration,
+) -> bool {
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
-    let deadline = Instant::now() + CLEANUP_TIME;
+    let deadline = Instant::now() + within;
     loop {
         // A page that commits another document or shows a dialog is not stuck,
         // and nothing runs in one that crashed.
@@ -420,6 +438,87 @@ async fn free_renderer(engine: &Shared, tab: &InUse, revision: u64) -> bool {
     }
 }
 
+/// Whether the page's renderer takes a call `within` that time.
+pub(super) async fn answers(engine: &Shared, tab: &Tab, within: Duration) -> bool {
+    let session = Some(tab.session.as_str());
+    let asked = engine
+        .cdp
+        .call_within(session, "Runtime.evaluate", probe(), within);
+    !asked.await.is_err_and(|e| e.timed_out)
+}
+
+/// Crashes the renderer of a stuck page, which a popup or opener can share.
+/// `page` is the URL the script ran at.
+async fn end_renderer(engine: &Shared, tab: &Tab, revision: u64, page: &str) {
+    let crash = |tab: &Tab| {
+        engine
+            .cdp
+            .send_and_forget(Some(&tab.session), "Page.crash", json!({}));
+    };
+    crash(tab);
+    if crash_reported(engine, tab).await {
+        return;
+    }
+    // Chromium holds the command back once the page's next document waits for
+    // the renderer (#687). A page that shares it still takes the command.
+    for beside in engine.related(tab, page).await {
+        if !answers(engine, &beside, CRASH_TIME).await {
+            crash(&beside);
+            if crash_reported(engine, tab).await {
+                return;
+            }
+        }
+    }
+    let same = || tab.revision.get() == revision;
+    engine.cdp.hold_stuck(&tab.session, same);
+}
+
+async fn crash_reported(engine: &Shared, tab: &Tab) -> bool {
+    let deadline = Instant::now() + CRASH_TIME;
+    while !engine.cdp.crashed(&tab.session) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+impl Shared {
+    /// The loaded tabs that opened each other with `tab` among them and show
+    /// a page of `url`'s origin: those pages share a renderer.
+    async fn related(&self, tab: &Tab, url: &str) -> Vec<InUse> {
+        let Some(origin) = site_data::origin(url) else {
+            return Vec::new();
+        };
+        let root = |id: &TabId| {
+            let mut root = id.clone();
+            while let Some(opener) = self.opener(&root) {
+                root = opener;
+            }
+            root
+        };
+        let family = root(&tab.id);
+        let registry = self.tabs.lock().await;
+        let live = registry.values().filter_map(|slot| match slot {
+            Slot::Live(other) if other.id != tab.id && root(&other.id) == family => {
+                Some(InUse(other.clone()))
+            }
+            _ => None,
+        });
+        let live: Vec<_> = live.collect();
+        drop(registry);
+        let mut related = Vec::new();
+        for other in live {
+            let shown = self.target_info(&other.target).await;
+            if shown.is_ok_and(|(url, _)| site_data::origin(&url).as_ref() == Some(&origin)) {
+                related.push(other);
+            }
+        }
+        related
+    }
+}
+
 enum Discard {
     Unloaded,
     /// The tab closed or shows another document.
@@ -439,24 +538,62 @@ async fn discard(
 ) -> Discard {
     let deadline = Instant::now() + DISCARD_TIME;
     loop {
-        let stuck = matches!(engine.tabs.lock().await.get(&id.0), Some(Slot::Live(tab))
-            if tab.target == target && tab.revision.get() == revision);
-        if !stuck {
-            return Discard::Moved;
-        }
-        if engine.unload(&id.0, target, Duration::ZERO, false).await {
-            // Chromium names no URL while one document replaces another.
-            if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(&id.0)
-                && parked.info.url.is_empty()
-            {
-                page.clone_into(&mut parked.info.url);
+        match try_discard(engine, id, target, revision, page).await {
+            Discard::Held if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            return Discard::Unloaded;
+            end => return end,
         }
-        if Instant::now() >= deadline {
-            return Discard::Held;
+    }
+}
+
+async fn try_discard(
+    engine: &Arc<Shared>,
+    id: &TabId,
+    target: &str,
+    revision: u64,
+    page: &str,
+) -> Discard {
+    match engine.tabs.lock().await.get(&id.0) {
+        Some(Slot::Live(tab)) if tab.target == target && tab.revision.get() == revision => {
+            // A person's load after the crash, which holds no call. A page
+            // that takes no command has no such load.
+            if tab.revision.opening() && engine.cdp.crashed(&tab.session) {
+                return Discard::Held;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        _ => return Discard::Moved,
+    }
+    if !engine.unload(&id.0, target, Duration::ZERO, false).await {
+        return Discard::Held;
+    }
+    // Chromium names no URL while one document replaces another.
+    if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(&id.0)
+        && parked.info.url.is_empty()
+    {
+        page.clone_into(&mut parked.info.url);
+    }
+    Discard::Unloaded
+}
+
+/// [`discard`] once what holds the tab ends.
+async fn discard_later(
+    engine: Weak<Shared>,
+    id: TabId,
+    target: String,
+    revision: u64,
+    page: String,
+) {
+    loop {
+        tokio::time::sleep(RETRY_DISCARD).await;
+        // Not kept while it waits: the context can go away.
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let end = try_discard(&engine, &id, &target, revision, &page).await;
+        if !matches!(end, Discard::Held) {
+            return;
+        }
     }
 }
 
@@ -481,8 +618,8 @@ fn timed_out() -> EngineError {
 
 fn never_ran() -> EngineError {
     EngineError::Timeout(
-        "page script; the page was busy and the script did not run: try again, or close the tab \
-         if it stays busy"
+        "page script; the page was busy and the script did not run: try again, or navigate or \
+         close the tab if it stays busy"
             .into(),
     )
 }
@@ -492,8 +629,8 @@ fn unstoppable(end: Discard) -> EngineError {
         match end {
             Discard::Held => {
                 "page script; the page could not be stopped, and a recording, trace, live view \
-                 or other call keeps it from being unloaded: end that and run a script again, \
-                 or close the tab"
+                 or other call keeps it from being unloaded: end that and the next command \
+                 loads the page again, or close the tab"
             }
             Discard::Unloaded | Discard::Moved => {
                 "page script; the page could not be stopped and was unloaded, so its state is \

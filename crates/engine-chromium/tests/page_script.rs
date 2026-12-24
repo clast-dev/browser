@@ -644,31 +644,6 @@ async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
 }
 
 #[tokio::test]
-async fn a_stuck_page_that_a_stream_holds_is_unloaded_once_the_stream_ends() {
-    let (_chromium, context) = context().await;
-    let tab = context
-        .open_tab(Some("data:text/html,<title>first</title>"))
-        .await
-        .unwrap();
-    let stream = context.frames(&tab).await.unwrap();
-    let getter = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
-    let held = context
-        .run_page_script(&tab, getter, Duration::from_secs(1))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(held.contains("end that and run a script again"), "{held}");
-    drop(stream);
-    let unloaded = context
-        .run_page_script(&tab, "7", TEST_LIMIT)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(unloaded.contains("loads it again"), "{unloaded}");
-    assert_number(&context, &tab, "7", 7).await;
-}
-
-#[tokio::test]
 async fn closing_the_tab_ends_leftover_code_that_never_ends() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;

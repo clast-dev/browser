@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{EngineError, Result, TrafficPoint};
@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
+use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo, page_script};
 use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -14,6 +14,9 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Chromium answers `Page.navigate` only once the server has, so waiting
 /// longer would hold back their next input.
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a page about to be left may take to answer before the script that
+/// keeps it busy is ended, and how long ending it may take.
+const PAGE_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -226,6 +229,35 @@ async fn refused_document(
 }
 
 impl Shared {
+    /// Ends a script that keeps the page busy before another document takes its
+    /// place. Chromium can put that into the same renderer, and passes the page
+    /// nothing more once the server has answered: a script that never ends
+    /// would leave the tab between the two for good (#699).
+    pub(super) async fn free_page(&self, tab: &Tab) -> Result<()> {
+        // The navigation ends a page script of the tab, which then frees the
+        // page itself.
+        if tab.page_script.try_lock().is_err() {
+            return Ok(());
+        }
+        // With another document on its way it may be too late, and what ends
+        // the script could reach that document instead.
+        let revision = tab.revision.get();
+        let leaves = || tab.revision.opening() || tab.revision.get() != revision;
+        if leaves() {
+            return Ok(());
+        }
+        let free = async {
+            if page_script::answers(self, tab, PAGE_ANSWERS).await || leaves() {
+                return Ok(());
+            }
+            // A person can have taken the tab over meanwhile.
+            clast_browser_engine::may_start()?;
+            page_script::free_renderer(self, tab, revision, PAGE_ANSWERS).await;
+            clast_browser_engine::may_start()
+        };
+        self.unless_dialog(tab, free).await
+    }
+
     pub(super) async fn history(&self, tab: &Tab) -> Result<History> {
         // While a navigation swaps the page's renderer, Chromium answers
         // "Not attached to an active page" for a moment.
@@ -270,6 +302,7 @@ impl Shared {
     /// Starts a person's move through the history. Their next input does
     /// not wait for the page, as after a click on a link.
     pub(super) async fn step_history(&self, tab: &Tab, offset: isize) -> Result<()> {
+        self.free_page(tab).await?;
         let mut tries = 0;
         loop {
             let (entry, ..) = self.history(tab).await?.entry(offset)?;
@@ -288,6 +321,7 @@ impl Shared {
     /// Starts a person's load of `url`, as [`Shared::step_history`] starts
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
+        self.free_page(tab).await?;
         let go = async {
             let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
             Ok(load_error(tab, &go.await?).await)
@@ -403,8 +437,6 @@ impl Shared {
     }
 
     async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
-        let mut events = self.cdp.subscribe();
-        let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
         let (method, params, same_url_index) = match &navigation {
             Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None),
             Navigation::History {
@@ -417,17 +449,26 @@ impl Shared {
             ),
             Navigation::Reload => ("Page.reload", json!({}), None),
         };
+        // Whether the server has answered with a document that does not show.
+        let waits = AtomicBool::new(false);
         let timeout = || {
-            let load = match navigation {
+            let mut load = match navigation {
                 Navigation::Url(url) => format!("load of {url}"),
                 _ => format!("load after {method}"),
             };
+            if waits.load(Ordering::Relaxed) {
+                load += "; the server answered, but the page before is busy and does not give \
+                         way: close the tab if it stays so";
+            }
             EngineError::Timeout(load)
         };
         // The main frame's id is the target's, also once its renderer died
         // and nothing could answer for the page.
         let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
         let run = async {
+            self.free_page(tab).await?;
+            let mut events = self.cdp.subscribe();
+            let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
@@ -487,7 +528,11 @@ impl Shared {
                         }
                     }
                     "Page.frameStartedLoading" if in_main(p) => main_loading = true,
+                    "Network.responseReceived" if in_main(p) && p["type"] == "Document" => {
+                        waits.store(true, Ordering::Relaxed);
+                    }
                     "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                        waits.store(false, Ordering::Relaxed);
                         // Cached documents already loaded. A client-side
                         // redirect before load can commit a different loader.
                         if p.get("type").and_then(Value::as_str) == Some("BackForwardCacheRestore")

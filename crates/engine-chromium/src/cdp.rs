@@ -42,6 +42,8 @@ pub struct CdpError {
     /// The renderer behind the call's session died and no load has started
     /// another, so nothing answers for the page (#660).
     pub crashed: bool,
+    /// Chromium holds the call back for good ([`Cdp::hold_stuck`]).
+    pub stuck: bool,
 }
 
 impl CdpError {
@@ -52,6 +54,7 @@ impl CdpError {
             exited: false,
             detached: false,
             crashed: false,
+            stuck: false,
         }
     }
 
@@ -59,6 +62,16 @@ impl CdpError {
         Self {
             crashed: true,
             ..Self::new("the page crashed")
+        }
+    }
+
+    fn stuck() -> Self {
+        Self {
+            stuck: true,
+            ..Self::new(
+                "the page is stuck in a script; end a recording, trace or live view of the tab, \
+                 or close it",
+            )
         }
     }
 
@@ -98,6 +111,8 @@ struct Calls {
     waiting: HashMap<u64, Entry>,
     /// The sessions whose renderer died and is not replaced yet.
     crashed: HashSet<String>,
+    /// The sessions [`Cdp::hold_stuck`] named.
+    stuck: HashSet<String>,
 }
 
 impl Calls {
@@ -139,6 +154,16 @@ fn needs_renderer(method: &str) -> bool {
         ),
         _ => true,
     }
+}
+
+/// Whether Chromium holds `method` back while the page's next document waits
+/// for a renderer that is stuck.
+fn needs_free_renderer(method: &str) -> bool {
+    needs_renderer(method)
+        || matches!(
+            method,
+            "Page.navigate" | "Page.navigateToHistoryEntry" | "Page.reload"
+        )
 }
 
 /// In-flight calls by id; `None` once the browser is gone, so a late call
@@ -349,6 +374,9 @@ impl Cdp {
                 if in_renderer && session.is_some_and(|s| calls.crashed.contains(s)) {
                     return Err(CdpError::crashed());
                 }
+                if needs_free_renderer(method) && session.is_some_and(|s| calls.stuck.contains(s)) {
+                    return Err(CdpError::stuck());
+                }
                 let entry = Entry {
                     session: session.map(str::to_owned),
                     in_renderer,
@@ -416,6 +444,23 @@ impl Cdp {
         lock(&self.pending)
             .as_ref()
             .is_some_and(|calls| calls.crashed.contains(session))
+    }
+
+    /// Fails the calls that wait for `session`'s renderer, and later ones at
+    /// once, until the page shows another document or crashes. For a page
+    /// stuck in a script while its next document waits to take its place:
+    /// Chromium passes nothing on then, not even `Page.crash` (#687). Does
+    /// nothing if that document came: `same` says whether it did not.
+    pub fn hold_stuck(&self, session: &str, same: impl Fn() -> bool) {
+        // The reader counts a new document before it takes this lock.
+        if let Some(calls) = lock(&self.pending).as_mut()
+            && same()
+        {
+            calls.stuck.insert(session.to_owned());
+            calls.fail(&CdpError::stuck(), |e| {
+                e.in_renderer && e.session.as_deref() == Some(session)
+            });
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -1198,6 +1243,9 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(session)
             {
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
+                if let Some(calls) = lock(&pending).as_mut() {
+                    calls.stuck.remove(session);
+                }
                 // An earlier load that commits now ends no later one.
                 let loader = frame.get("loaderId").and_then(Value::as_str);
                 tracked.opening.send_if_modified(|opening| {
@@ -1738,6 +1786,7 @@ fn shown_of(id: u64, params: &Value) -> Option<Shown> {
 fn fail_session(pending: &Pending, session: &str) {
     if let Some(calls) = lock(pending).as_mut() {
         calls.crashed.remove(session);
+        calls.stuck.remove(session);
         let error = CdpError {
             detached: true,
             ..CdpError::new("session detached before the reply")
@@ -1752,6 +1801,7 @@ fn fail_session(pending: &Pending, session: &str) {
 fn fail_crashed(pending: &Pending, session: &str) {
     if let Some(calls) = lock(pending).as_mut() {
         calls.crashed.insert(session.to_owned());
+        calls.stuck.remove(session);
         calls.fail(&CdpError::crashed(), |e| {
             e.in_renderer && e.session.as_deref() == Some(session)
         });
@@ -2344,6 +2394,28 @@ mod tests {
         let next = cdp.call(Some("S1"), "Runtime.evaluate", json!({}));
         assert!(next.await.unwrap_err().crashed);
         assert!(sent.try_recv().is_err(), "sent to a page that is gone");
+    }
+
+    /// #687: a page that is stuck while its next document waits takes no
+    /// navigation either. A document that came meanwhile is not held.
+    #[tokio::test]
+    async fn a_stuck_page_fails_its_calls_until_another_document_comes() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(30));
+        let mut waits = Box::pin(cdp.call(Some("S1"), "Page.getFrameTree", json!({})));
+        assert!(futures_poll(&mut waits).is_none());
+        cdp.hold_stuck("S1", || false);
+        assert!(futures_poll(&mut waits).is_none());
+        cdp.hold_stuck("S1", || true);
+        assert!(waits.await.unwrap_err().stuck);
+        while sent.try_recv().is_ok() {}
+        for method in ["Runtime.evaluate", "Page.navigate"] {
+            let next = cdp.call(Some("S1"), method, json!({}));
+            assert!(next.await.unwrap_err().stuck, "{method}");
+        }
+        assert!(sent.try_recv().is_err(), "sent to a page that is stuck");
+        // The browser answers this one.
+        let mut history = Box::pin(cdp.call(Some("S1"), "Page.getNavigationHistory", json!({})));
+        assert!(futures_poll(&mut history).is_none());
     }
 
     #[tokio::test]
