@@ -1,0 +1,81 @@
+name: Linux window spike
+
+# Evidence for #538 from a GitHub-hosted Linux runner. Spike branch only; not
+# for `main`.
+on:
+  push:
+    branches: [spike/538-linux-window]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-window-spike
+  cancel-in-progress: true
+
+jobs:
+  window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CLAST_BROWSER_CACHE: ${{ github.workspace }}/.browser-cache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v5
+        with:
+          path: .browser-cache
+          key: browser-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
+      - name: Compositor, input and capture tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libfontconfig-dev libxkbcommon-dev \
+            sway wayvnc grim mesa-vulkan-drivers libvulkan1 fonts-dejavu-core fonts-inter xdg-utils
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" -q install vncdotool==1.2.0 pillow
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build base, foundation and history
+        run: |
+          cp -r spikes/linux-window "$RUNNER_TEMP/drive"
+          cp -r fixtures "$RUNNER_TEMP/fixtures"
+          for version in $(cat spikes/linux-window/versions); do
+            name="${version%%=*}"; commit="${version#*=}"
+            git checkout -q "$commit"
+            cargo build --locked --bin clast-browser --bin clast-browser-shell
+            mkdir -p "$RUNNER_TEMP/bin/$name"
+            cp target/debug/clast-browser target/debug/clast-browser-shell "$RUNNER_TEMP/bin/$name/"
+          done
+      - name: Pinned Chromium and its libraries
+        run: |
+          exe="$("$RUNNER_TEMP/bin/base/clast-browser" serve --install)"
+          if ldd "$exe" | grep -q 'not found'; then
+            sudo apt-get install -y -qq --no-install-recommends \
+              $(sed -E 's/ *\([^)]*\)//g; s/ *\|.*//' "$(dirname "$exe")/deb.deps" | tr '\n' ' ')
+          fi
+      - name: Drive each version
+        run: |
+          failed=0
+          for version in $(cat "$RUNNER_TEMP/drive/versions"); do
+            name="${version%%=*}"
+            for frame in desktop app; do
+              timeout 300 "$RUNNER_TEMP/py/bin/python" "$RUNNER_TEMP/drive/drive.py" "$name" "$frame" || { echo "::error::$name $frame"; failed=1; }
+            done
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-window
+          path: ${{ runner.temp }}/out
+          retention-days: 14
