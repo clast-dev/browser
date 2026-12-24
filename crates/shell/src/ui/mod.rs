@@ -2,7 +2,13 @@
 //!
 //! Nothing here may depend on the system or on one of the windows;
 //! `tests/shared_ui.rs` checks that.
+//!
+//! A screen is a GPUI view that owns its state and touches no other
+//! screen's. It emits an event for what it wants from the service and for
+//! closing, and takes the answer through a method. The window subscribes,
+//! talks to the service, and decides what opens, closes and goes where.
 
+pub(crate) mod history;
 pub(crate) mod theme;
 
 use gpui::{App, KeyBinding, NoAction, SharedString};

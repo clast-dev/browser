@@ -81,7 +81,7 @@ pub use self::site_signin::export as export_site_cookies;
 use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
-    history::{HistoryCommand, HistoryReply, HistoryUi},
+    history::{HistoryReply, HistoryUi},
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
@@ -92,6 +92,7 @@ use self::{
         FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
     },
 };
+use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
@@ -229,7 +230,7 @@ enum Command {
     Sessions(SessionCommand),
     /// Change the history if asked, then read it for the search `text`.
     History {
-        op: HistoryCommand,
+        change: Change,
         text: Option<String>,
         reply: HistoryReply,
     },
@@ -469,8 +470,8 @@ async fn drive(
                             }
                             continue;
                         }
-                        Some(Command::History { op, text, reply }) => {
-                            if !history::answer(&endpoint, op, text, reply, updates).await {
+                        Some(Command::History { change, text, reply }) => {
+                            if !history::answer(&endpoint, change, text, reply, updates).await {
                                 return Ok(None);
                             }
                             continue;
@@ -2967,7 +2968,7 @@ impl Render for Shell {
                                         |page| page.child(self.new_tab_page(cx)),
                                     )
                                     .when(self.history_open(), |page| {
-                                        page.child(self.history_page(cx))
+                                        page.child(self.history_page())
                                     })
                                     .when(self.settings_open(), |page| {
                                         page.child(

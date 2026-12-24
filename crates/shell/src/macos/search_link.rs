@@ -11,9 +11,10 @@ use clast_browser_view::personal::SearchLink;
 use gpui::{AsyncApp, Context};
 use tokio::sync::{mpsc, oneshot};
 
-use super::history::{HistoryCommand, HistoryReply};
+use super::history::HistoryReply;
 use super::sessions::unix_ms;
 use super::{Command, Installed, Shell, Tab};
+use crate::history::Change;
 use crate::search_engines;
 
 /// How often the history is asked for the visit: the service stores one
@@ -115,7 +116,7 @@ async fn person_visit(
     for _ in 0..VISIT_TRIES {
         let (reply, entries) = oneshot::channel();
         let ask = Command::History {
-            op: HistoryCommand::List,
+            change: Change::None,
             text: Some(origin.ascii_serialization()),
             reply: HistoryReply::Suggestions(reply),
         };
