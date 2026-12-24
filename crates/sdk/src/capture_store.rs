@@ -16,6 +16,8 @@ const TEMP: &str = ".capture-write-";
 const TEMP_SUFFIX: &str = ".tmp";
 const TEMP_RANDOM_LEN: usize = 16;
 const TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
+// Some file systems keep dates in steps of up to 2 s.
+const DATE_STEP: Duration = Duration::from_secs(2);
 
 /// Private evidence files under a browser state directory.
 pub struct CaptureStore {
@@ -120,8 +122,11 @@ impl CaptureStore {
             })
             .filter_map(|entry| entry.metadata().ok()?.modified().ok())
             .max();
-        let next = newest.and_then(|newest| newest.checked_add(Duration::from_millis(1)));
-        let date = SystemTime::now().max(next.unwrap_or(SystemTime::UNIX_EPOCH));
+        let now = SystemTime::now();
+        let date = newest
+            .filter(|newest| *newest >= now)
+            .and_then(|newest| newest.checked_add(DATE_STEP))
+            .unwrap_or(now);
         // The capture is complete, even if it cannot be dated.
         let _ = temp.as_file().set_modified(date);
         temp.persist_noclobber(path)
@@ -262,6 +267,8 @@ mod tests {
         fill(&store, DIFFERENCE, CaptureStore::DIFFERENCES_KEPT, stamped);
         let saved = store.save(&png(0)).unwrap();
         let second = store.save(&png(255)).unwrap();
+        let modified = |p: &Path| p.metadata().unwrap().modified().unwrap();
+        assert!(modified(&second.path) >= modified(&saved.path) + DATE_STEP);
         let compare = || {
             let (_, diff) = store.compare(&saved.path, &second.path).unwrap();
             diff.unwrap().path

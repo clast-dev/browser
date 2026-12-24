@@ -72,12 +72,10 @@ pub(super) fn compare(state: &Path, before: &str, after: &str) -> Result<Vec<Val
     let Some(diff) = diff else {
         return Ok(vec![text_item(result.to_string())]);
     };
-    let mut items = vec![text_item(format!(
-        "{result}\nfile: {}",
-        diff.path.display()
-    ))];
-    if let Some(image) =
-        inline_image(diff, result.total_pixels).map_err(|e| coded(ErrorCode::Engine, e))?
+    let path = diff.path.clone();
+    let mut items = vec![text_item(format!("{result}\nfile: {}", path.display()))];
+    if let Some(image) = inline_image(diff, result.total_pixels)
+        .map_err(|e| coded(ErrorCode::Engine, format!("{path:?}: {e}")))?
     {
         items.push(image);
     }
