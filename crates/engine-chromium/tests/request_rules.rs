@@ -304,8 +304,10 @@ impl Page {
             if let Some(said) = title.strip_prefix(&format!("{run} ")) {
                 return serde_json::from_str(said).unwrap();
             }
-            let late = tokio::time::Instant::now() >= deadline;
-            assert!(!late, "no answer to {code}: {title}");
+            if tokio::time::Instant::now() >= deadline {
+                let unanswered = self.unanswered(tab).await;
+                panic!("no answer to {code}: {title}, {unanswered:?}");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -335,19 +337,23 @@ impl Page {
         }
     }
 
-    /// The tab's requests without an answer, and why, but for polls. Only soon
-    /// after they were made: polls push them out of the list.
+    /// The tab's requests that failed or have no answer, and why, but for
+    /// polls. Only soon after they were made: polls push them out of the list.
     async fn unanswered(&self, tab: &TabId) -> Vec<String> {
-        let requests = self.context.network(tab).await.unwrap().entries;
+        // For a test that fails anyway: no panic of its own.
+        let requests = match self.context.network(tab).await {
+            Ok(network) => network.entries,
+            Err(e) => return vec![format!("no list of requests: {e}")],
+        };
         let others = requests.iter().filter(|r| !r.url.contains("/poll?"));
         others
-            .filter(|r| r.status.is_none())
+            .filter(|r| r.status.is_none() || r.failure.is_some())
             .map(|r| format!("{}: {:?}", r.url, r.failure))
             .collect()
     }
 
-    /// The requests for `path` since the last look, once there are any. A page
-    /// that is left takes back what it has not sent yet.
+    /// The requests for `path` since the last look, once there are any. To
+    /// leave a page can cancel one the server has yet to get.
     async fn sent(&self, path: &str) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
