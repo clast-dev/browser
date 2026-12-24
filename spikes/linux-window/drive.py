@@ -139,8 +139,17 @@ try:
         hands.mousePress(1)
         time.sleep(0.4)
 
-    # Where the window's content starts: inside the frame the app draws.
-    edge = 0 if frame == "desktop" or version == "base" else 21
+    def click_bar(x, y):
+        """Clicks in the window's bar. Its color shows where the content
+        starts: inside a frame the app draws, wherever Sway put that."""
+        picture = Image.open(capture("now")).convert("RGB")
+        left, top = next(
+            (a, b)
+            for b in range(picture.height)
+            for a in range(picture.width)
+            if picture.getpixel((a, b)) == (0x26, 0x33, 0x46)
+        )
+        click(left + x, top + y)
 
     env["CLAST_BROWSER_TOKEN"] = re.sub(r".*=", "", browser("workspace"))
     tab = browser("open", URL).split()[0]
@@ -166,7 +175,7 @@ try:
     check("Tab and Enter choose the session", wait("the page shows", marker))
     capture("2-agent-control")
 
-    click(160 + edge, 21 + edge)
+    click_bar(160, 21)
     time.sleep(1)
     code, refused = run(str(bin_dir / "clast-browser"), "type", tab, field(page), "x")
     check("the agent is refused while the person drives", code and "UnderHumanControl" in refused, refused)
@@ -186,7 +195,7 @@ try:
 
     if frame == "app" and version != "base":
         # On the frame's band over the page: it resizes, the page hears nothing.
-        click(edge + 2, 400)
+        click_bar(2, 400)
     key("ctrl-l", "end")
     time.sleep(0.5)
     capture("5-address-end")
@@ -195,13 +204,11 @@ try:
     if frame == "app":
         swaymsg('[app_id="clast-browser"]', "resize set 720 520, move absolute position 0 0")
         time.sleep(1.5)
-        # Sway places the frame without its shadow, so only the border is left.
-        edge = 0 if version == "base" else 1
         capture("6-smaller")
         click_page(220, 78)
         key("end", "x")
         time.sleep(0.5)
-    click(150 + edge, 21 + edge)
+    click_bar(150, 21)
     time.sleep(1)
     page = browser("snapshot", tab)
     (out / "page.txt").write_text(page)
@@ -211,7 +218,7 @@ try:
     browser("type", tab, field(page), "agent again")
     check("the agent edits after the hand back", "agent again" in browser("snapshot", tab))
 
-    click(50 + edge, 21 + edge)
+    click_bar(50, 21)
     time.sleep(1.5)
     capture("7-back-in-sessions")
 
@@ -252,7 +259,7 @@ try:
     time.sleep(4)
     capture("13-service-stopped")
     check("the window outlives the service", shell.poll() is None, shell.poll())
-    click(50 + edge, 21 + edge)
+    click_bar(50, 21)
     time.sleep(3)
     capture("14-sessions-without-service")
     if version == "history":
