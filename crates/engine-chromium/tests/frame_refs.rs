@@ -168,7 +168,22 @@ async fn launch(isolate_sites: bool) -> (Chromium, ChromiumContext) {
     (chromium, context)
 }
 
+/// A snapshot with what every frame holds. One leaves out a frame that does
+/// not answer in time, as on a busy machine (#671).
 async fn snapshot(context: &ChromiumContext, tab: &TabId) -> String {
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = at_once(context, tab).await;
+        if !text.contains("[frame unread]") {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("a frame never answered:\n{text}");
+}
+
+/// The snapshot as it is, also without some frames.
+async fn at_once(context: &ChromiumContext, tab: &TabId) -> String {
     context.snapshot(tab).await.unwrap().text
 }
 
@@ -628,11 +643,11 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
     let tab = context.open_tab(Some(&url)).await.unwrap();
     // Chromium slows the timers of a frame outside the viewport.
     until("the frame hangs", async || {
-        snapshot(&context, &tab).await.contains("[frame unread]")
+        at_once(&context, &tab).await.contains("[frame unread]")
     })
     .await;
     let started = std::time::Instant::now();
-    let text = snapshot(&context, &tab).await;
+    let text = at_once(&context, &tab).await;
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "{:?}",
@@ -654,7 +669,7 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
 
     let url = format!("http://127.0.0.1:{port}/many");
     let tab = context.open_tab(Some(&url)).await.unwrap();
-    let text = snapshot(&context, &tab).await;
+    let text = at_once(&context, &tab).await;
     assert_eq!(text.matches("\"Tiny\"").count(), 64, "{text}");
     assert_eq!(text.matches("[frame unread]").count(), 6, "{text}");
 }
