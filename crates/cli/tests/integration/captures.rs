@@ -242,12 +242,13 @@ async fn trace_and_record_report_unsupported_and_denied() {
 async fn screenshot_conflict_is_refused_offline_and_compare_accepts_native_paths() {
     let dir = tempfile::tempdir().unwrap();
     let before = dir.path().join("before.png");
-    #[cfg(unix)]
+    // macOS refuses to create a file whose name is not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     let after = {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
         dir.path().join(OsStr::from_bytes(b"after\xff.png"))
     };
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "macos"))]
     let after = dir.path().join("after.png");
     let diff = dir.path().join("diff.png");
     let command = || {
