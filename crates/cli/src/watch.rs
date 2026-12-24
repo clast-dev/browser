@@ -47,13 +47,14 @@ pub(crate) fn options(args: &[&str]) -> Option<Options> {
     Some(options)
 }
 
-/// One line for the agent; true when `--once` is done.
+/// One line for the agent.
 enum Line<'a> {
     Note(&'a str, &'a str, Option<u64>),
     Missed(&'a str),
 }
 
 impl Options {
+    /// True when it was the last: `--once` is done, or nobody reads on.
     fn print(&self, line: Line) -> bool {
         let text = match (line, self.json) {
             (Line::Note(note, tab, None), false) => format!("note\t{note}\t{tab}\topen"),
@@ -76,11 +77,11 @@ impl Options {
             }
         };
         if self.json {
-            std::println!("{text}");
+            crate::terminal::write(&(text + "\n"));
         } else {
             println!("{text}");
         }
-        self.once
+        self.once || crate::terminal::closed()
     }
 
     fn wants(&self, tab: &str) -> bool {
@@ -176,8 +177,8 @@ pub(crate) async fn run(endpoint: &Endpoint, options: &Options) -> Result<(), Er
     }
 }
 
-/// Subscribes, then prints the notes already open. `None` when `--once`
-/// printed one.
+/// Subscribes, then prints the notes already open. `None` when that was all
+/// to print.
 async fn watched(
     endpoint: &Endpoint,
     token: &str,
@@ -208,7 +209,7 @@ async fn watched(
     Ok(Some(events))
 }
 
-/// Prints the stream's notes until it ends (false) or `--once` is done.
+/// Prints the stream's notes until it ends (false) or no more are wanted.
 async fn follow(mut events: Subscription, options: &Options, seen: &mut Seen) -> bool {
     loop {
         match events.next().await {

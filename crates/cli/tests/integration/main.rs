@@ -5,6 +5,7 @@
 
 mod accessibility;
 mod captures;
+mod closed_output;
 mod config;
 mod control_characters;
 mod fill_login;

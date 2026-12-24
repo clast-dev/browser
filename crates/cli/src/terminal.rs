@@ -4,11 +4,43 @@
 //! ones in the whole crate, so a new command is covered as well.
 
 use std::fmt::Write as _;
+use std::io::{ErrorKind, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the reader of the output has closed the pipe, as `head` and
+/// `grep -q` do once they have what they want.
+pub(crate) fn closed() -> bool {
+    CLOSED.load(Ordering::Relaxed)
+}
+
+/// Writes to standard output. What a closed pipe no longer takes is dropped,
+/// and the command goes on: it still ends with its own exit code.
+pub(crate) fn write(text: &str) {
+    if closed() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => CLOSED.store(true, Ordering::Relaxed),
+        Err(e) => {
+            write_error(&format!("clast-browser: writing the output failed: {e}\n"));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Writes to standard error, whose own failure has nowhere to go.
+pub(crate) fn write_error(text: &str) {
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
 
 /// Keep the serialized values intact while escaping terminal controls that
 /// JSON permits unescaped, such as the one-character CSI (U+009B).
 pub(crate) fn print_json(json: &str) {
-    std::println!("{}", escape_json_controls(json));
+    write(&(escape_json_controls(json) + "\n"));
 }
 
 pub(crate) fn escape_json_controls(json: &str) -> String {
@@ -45,22 +77,22 @@ pub(crate) fn visible(text: &str) -> String {
 
 macro_rules! print {
     ($($arg:tt)*) => {
-        ::std::print!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write(&$crate::terminal::visible(&format!($($arg)*)))
     };
 }
 
 macro_rules! println {
     () => {
-        ::std::println!()
+        $crate::terminal::write("\n")
     };
     ($($arg:tt)*) => {
-        ::std::println!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write(&($crate::terminal::visible(&format!($($arg)*)) + "\n"))
     };
 }
 
 macro_rules! eprintln {
     ($($arg:tt)*) => {
-        ::std::eprintln!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write_error(&($crate::terminal::visible(&format!($($arg)*)) + "\n"))
     };
 }
 
