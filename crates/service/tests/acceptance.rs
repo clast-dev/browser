@@ -12,6 +12,8 @@ mod clip;
 mod frames;
 #[path = "acceptance/page_script.rs"]
 mod page_script;
+#[path = "acceptance/passwords.rs"]
+mod passwords;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
 #[path = "acceptance/test_setup.rs"]

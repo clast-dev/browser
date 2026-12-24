@@ -12,6 +12,8 @@ use clast_browser_protocol::{
     WorkflowReport,
 };
 
+use clast_browser_engine::hidden::{self, Hidden};
+
 use crate::decoded::View;
 use crate::lock;
 
@@ -55,7 +57,7 @@ pub(crate) struct Redactor {
     short: Vec<usize>,
     /// Password values too short to look for in any text: hidden only where
     /// one is all of a parameter or a string.
-    whole: HashSet<String>,
+    whole: HashMap<String, Matching>,
     whole_lengths: Vec<usize>,
 }
 
@@ -69,8 +71,24 @@ struct Value {
 enum Matching {
     Workflow,
     Password,
+    /// A password in an address, where only the whole value counts: a path can
+    /// be the start of one.
+    Parameter,
+    /// A password in what a page shows: like `Parameter`, as the label
+    /// `Password` is also the start of `Password1`, but a short one only where
+    /// it is all of the text.
+    Held,
     Credential,
     Setup,
+}
+
+impl Matching {
+    fn in_address(self) -> Self {
+        match self {
+            Self::Held => Self::Parameter,
+            other => other,
+        }
+    }
 }
 
 const HEAD: usize = 4;
@@ -94,11 +112,20 @@ impl Redactor {
         }))
     }
 
-    /// For what password fields held.
+    /// For what password fields held, in traffic: a page may send it on every
+    /// key.
     pub(crate) fn passwords(values: &[String]) -> Option<Arc<Self>> {
         Self::of(values.iter().flat_map(|v| written(v)).map(|text| Value {
             text,
             matching: Matching::Password,
+        }))
+    }
+
+    /// For what password fields held, in what a page shows and its address.
+    pub(crate) fn held<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
+        Self::of(values.flat_map(|v| written(v)).map(|text| Value {
+            text,
+            matching: Matching::Held,
         }))
     }
 
@@ -143,8 +170,46 @@ impl Redactor {
     pub(crate) fn for_host(&self) -> Option<Arc<Self>> {
         Self::of(self.values.iter().map(|value| Value {
             text: value.text.to_ascii_lowercase(),
-            matching: value.matching,
+            matching: value.matching.in_address(),
         }))
+    }
+
+    /// The values also in lowercase, as a host has them, however they were
+    /// typed. An address can hold a host in any part.
+    pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
+        let values = self.values.iter().map(|value| Value {
+            text: value.text.clone(),
+            matching: value.matching.in_address(),
+        });
+        let lowercase = self.for_host();
+        let lowercase = lowercase.iter().flat_map(|r| r.values.iter().cloned());
+        Self::of(values.chain(lowercase))
+    }
+
+    /// The values also as an engine leaves them once it hid `passwords` in
+    /// them: an earlier password can be a part of a workflow's secret.
+    pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
+        // It hides a short one inside a text only while the field is there, and
+        // all of them in lowercase in a frame's origin.
+        let engine = [1, hidden::MIN_COPIED].map(|min| {
+            let mut hidden = Hidden::default();
+            passwords.iter().for_each(|p| hidden.add(p, min));
+            hidden
+        });
+        let lowercase = engine.each_ref().map(Hidden::lowercase);
+        let left = self.values.iter().flat_map(|value| {
+            let spelled = [value.text.clone(), value.text.to_ascii_lowercase()];
+            let left = spelled.iter().flat_map(|text| {
+                (engine.iter().chain(&lowercase)).filter_map(|hidden| hidden.redact(text))
+            });
+            let left = left.filter(|text| text != SECRET_MARK);
+            left.map(|text| Value {
+                text,
+                matching: value.matching,
+            })
+            .collect::<Vec<_>>()
+        });
+        Self::of(self.values.iter().cloned().chain(left))
     }
 
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
@@ -153,10 +218,15 @@ impl Redactor {
         values.dedup();
         let mut heads: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
         let mut filter = vec![0; (1 << 16) / 64];
-        let mut whole = HashSet::new();
+        let mut whole = HashMap::new();
         for (i, Value { text, matching }) in values.iter().enumerate() {
-            if *matching == Matching::Password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
-                whole.insert(text.clone());
+            let password = matches!(
+                matching,
+                Matching::Password | Matching::Parameter | Matching::Held
+            );
+            if password && text.chars().nth(MIN_PASSWORD - 1).is_none() {
+                // Sorted: one that hides more comes first.
+                whole.entry(text.clone()).or_insert(*matching);
                 continue;
             }
             let head = &text.as_bytes()[..text.len().min(HEAD)];
@@ -172,7 +242,7 @@ impl Redactor {
                 .collect::<Vec<_>>()
         };
         let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
-        let whole_lengths = lengths(&mut whole.iter().map(String::len));
+        let whole_lengths = lengths(&mut whole.keys().map(String::len));
         (!values.is_empty()).then(|| {
             Arc::new(Self {
                 values,
@@ -267,7 +337,10 @@ impl Redactor {
                             end -= 1;
                         }
                         let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
-                        if !long || !is_cut(&s[end..], *matching == Matching::Password) {
+                        if !long
+                            || matches!(matching, Matching::Parameter | Matching::Held)
+                            || !is_cut(&s[end..], *matching == Matching::Password)
+                        {
                             continue;
                         }
                     }
@@ -284,7 +357,14 @@ impl Redactor {
             }
             for end in self.whole_lengths.iter().map(|n| at + n) {
                 let value = s.get(at..end);
-                if value.is_some_and(|v| self.whole.contains(v)) && ends_value(&s[end..]) {
+                let Some(matching) = value.and_then(|v| self.whole.get(v)) else {
+                    continue;
+                };
+                let ends = match matching {
+                    Matching::Held => at == 0 && end == s.len(),
+                    _ => ends_value(&s[end..]),
+                };
+                if ends {
                     found.push(at..end);
                 }
             }
@@ -405,6 +485,17 @@ impl Redactor {
             Event::DialogOpened { dialog, .. } => self.dialog(dialog),
             _ => {}
         }
+    }
+}
+
+/// Hides in a page's address what the tab's password fields held,
+/// `passwords`, and the values of `known`, matched together: one can be a part
+/// of another.
+pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: &mut String) {
+    let held = Redactor::held(passwords.iter());
+    let all = Redactor::combined(held.as_deref().into_iter().chain(known));
+    if let Some(all) = all.and_then(|all| all.for_address()) {
+        all.str(url);
     }
 }
 
@@ -986,6 +1077,77 @@ mod tests {
             s,
             r#"/?a=[secret]&b=1234&c=[secret] {"x":123,"y":"1234","z": "[secret]"}"#
         );
+    }
+
+    #[test]
+    fn a_page_address_hides_a_password_in_lowercase_too() {
+        let held = ["Hunter22", "12", "Password1"].map(str::to_owned);
+        for (url, shown) in [
+            ("http://hunter22.test:12/a", "http://[secret].test:12/a"),
+            (
+                "http://a.test?p=Hunter22&n=12",
+                "http://a.test?p=[secret]&n=[secret]",
+            ),
+            (
+                "http://a.test/password?q=%48unter22",
+                "http://a.test/password?q=[secret]",
+            ),
+            (
+                "blob:http://hunter22.test/1-2",
+                "blob:http://[secret].test/1-2",
+            ),
+            (
+                "http://a.test?to=http%3A%2F%2Fhunter22.test",
+                "http://a.test?to=http%3A%2F%2F[secret].test",
+            ),
+            (
+                "data:text/html,Hünter Hunter22",
+                "data:text/html,Hünter [secret]",
+            ),
+        ] {
+            let mut s = url.to_owned();
+            hide_address(&held, None, &mut s);
+            assert_eq!(s, shown);
+        }
+    }
+
+    /// The engine hides a password before the service sees the text.
+    #[test]
+    fn a_secret_that_holds_a_password_is_hidden_whole() {
+        let held = ["Test".to_owned(), "test".to_owned()];
+        let secret = redactor(&["test-key-8734"]);
+        let mut url = "http://test-key-8734.test/".to_owned();
+        hide_address(&held[..1], Some(&*secret), &mut url);
+        assert_eq!(url, "http://[secret].[secret]/");
+        // As the engine hides `test` in a frame's lowercase host.
+        let typed = redactor(&["Test-key-8734"]).over(&held[1..]).unwrap();
+        let mut origin = "http://[secret]-key-8734.test".to_owned();
+        typed.str(&mut origin);
+        assert_eq!(origin, "http://[secret].test");
+        // However the engine hid them: also a short one still in its field,
+        // and never an encoded one.
+        for (secret, password, shown) in [
+            ("12 bluebird", "12", "[secret] bluebird"),
+            ("blue 12 bird", "12", "blue [secret] bird"),
+            ("bluebird 12", "12", "bluebird [secret]"),
+            (
+                "Hunter22-%48unter22-key",
+                "Hunter22",
+                "[secret]-%48unter22-key",
+            ),
+        ] {
+            let r = redactor(&[secret]).over(&[password.to_owned()]).unwrap();
+            for mut s in [secret.to_owned(), shown.to_owned()] {
+                r.str(&mut s);
+                assert_eq!(s, "[secret]");
+            }
+        }
+        let r = secret.over(&held).unwrap();
+        for shown in ["[secret]-key-8734", "test-key-8734"] {
+            let mut s = format!("Echo: {shown}, [secret] and key");
+            r.str(&mut s);
+            assert_eq!(s, "Echo: [secret], [secret] and key");
+        }
     }
 
     /// Typing, deleting and retyping leaves short values of several lengths.
