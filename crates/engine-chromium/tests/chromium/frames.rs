@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Context, DriveInput, Engine, EngineError, Viewport};
+use clast_browser_engine::{Context, DriveInput, Engine, EngineError, PageScriptValue, Viewport};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -557,7 +557,11 @@ async fn a_view_size_set_during_an_elements_screenshot_stays() {
         // The resize can make the capture ask for another try.
         let (_, ()) = tokio::join!(context.screenshot(&tab, &area), resize);
         context.click(&tab, &button).await.unwrap();
-        let title = context.tab_info(&tab).await.unwrap().title;
+        // From the page: the browser hears of a new title a little later.
+        let title = context.run_page_script(&tab, "document.title", Duration::from_secs(5));
+        let PageScriptValue::Returned(title) = title.await.unwrap().1 else {
+            panic!("round {round}: the page has no title");
+        };
         assert_eq!(title, format!("{}x{}", size[0], size[1]), "round {round}");
     }
 }
