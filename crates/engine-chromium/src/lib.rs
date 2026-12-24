@@ -1264,14 +1264,20 @@ struct Recorder {
     pictured: Arc<tokio::sync::Notify>,
 }
 
+/// What the password fields of a tab held, and those of the tabs it came from.
 fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> passwords::Passwords {
-    let passwords = log
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .passwords
-        .clone();
-    let held = passwords.lock().unwrap_or_else(|e| e.into_inner());
-    held.clone()
+    let read = |held: &std::sync::Mutex<passwords::Passwords>| {
+        held.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    };
+    let (own, openers) = {
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        (log.passwords.clone(), log.openers.clone())
+    };
+    let mut held = read(&own);
+    for opener in &openers {
+        held.restore(read(opener));
+    }
+    held
 }
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
@@ -5005,6 +5011,18 @@ impl ChromiumContext {
             }
         };
         tab.touch();
+        if let Some(opener) = &opener
+            && let Ok(from) = self.log(opener).await
+        {
+            let openers = {
+                let from = from.lock().unwrap_or_else(|e| e.into_inner());
+                std::iter::once(&from.passwords)
+                    .chain(&from.openers)
+                    .cloned()
+                    .collect()
+            };
+            tab.log.lock().unwrap_or_else(|e| e.into_inner()).openers = openers;
+        }
         // Registered and announced before its first load, so a subscriber
         // can list, use or close it while a slow page loads.
         // Announced under the registry lock: no close can come first.

@@ -2,6 +2,7 @@
 //! each value replaced with [`SECRET_MARK`] in everything it returns, in
 //! the evidence it keeps, and in its workspace's events while it runs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -446,7 +447,7 @@ impl Redactor {
         self.str(&mut e.message);
     }
 
-    fn dialog(&self, d: &mut Dialog) {
+    pub(crate) fn dialog(&self, d: &mut Dialog) {
         self.untrusted(&mut d.message);
         if let Some(prompt) = &mut d.default_prompt {
             self.untrusted(prompt);
@@ -472,11 +473,6 @@ impl Redactor {
     ) {
         match result {
             Ok(Reply::Workflow(report)) => self.report(report),
-            // A dialog the page opened may echo a value.
-            Ok(Reply::DialogOpen { dialog }) => self.dialog(dialog),
-            Ok(Reply::WatchedDialog {
-                dialog: Some(open), ..
-            }) => self.dialog(&mut open.dialog),
             Ok(reply) => self.diagnostics(reply),
             Err(e) => self.error(e),
         }
@@ -493,10 +489,24 @@ impl Redactor {
         }
     }
 
-    /// A console, network, request or response body reply: the tab keeps
-    /// what a workflow typed in it there, after the workflow.
-    fn diagnostics(&self, reply: &mut Reply) {
+    /// A dialog, trace, console, network, request or response body reply: the
+    /// tab keeps what a workflow typed in it there, after the workflow.
+    pub(crate) fn diagnostics(&self, reply: &mut Reply) {
         match reply {
+            // A dialog the page opened may echo a value.
+            Reply::DialogOpen { dialog } => self.dialog(dialog),
+            Reply::WatchedDialog {
+                dialog: Some(open), ..
+            } => self.dialog(&mut open.dialog),
+            Reply::Trace(trace) => {
+                let tasks = trace.long_tasks.iter_mut();
+                for (function, url) in tasks.map(|t| (&mut t.function, &mut t.url)) {
+                    function.iter_mut().for_each(|f| self.untrusted(f));
+                    url.iter_mut().for_each(|u| self.str(u));
+                }
+                let urls = trace.contributors.iter_mut().flat_map(|c| &mut c.url);
+                urls.for_each(|u| self.str(u));
+            }
             Reply::Console(log) => log.messages.iter_mut().for_each(|m| {
                 self.untrusted(&mut m.text);
                 m.url.iter_mut().for_each(|u| self.str(u));
@@ -577,6 +587,34 @@ pub(crate) fn hide_page(
         if let Some(values) = values {
             values.str(text);
         }
+    }
+}
+
+/// Whether an anchor picked on the page at `saved` was picked on the one at
+/// `now`. The anchor can have the address as replies show it, and what is
+/// hidden there can have become more since.
+pub(crate) fn same_page(
+    passwords: &[String],
+    known: Option<&Redactor>,
+    saved: &str,
+    now: &str,
+) -> bool {
+    let shown = |url: &str| {
+        let mut url = url.to_owned();
+        hide_address(passwords, known, &mut url);
+        without_fragment(&url).into_owned()
+    };
+    without_fragment(saved) == without_fragment(now)
+        || (saved.contains(SECRET_MARK) && shown(saved) == shown(now))
+}
+
+fn without_fragment(url: &str) -> Cow<'_, str> {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_fragment(None);
+            Cow::Owned(parsed.into())
+        }
+        Err(_) => Cow::Borrowed(url.split_once('#').map_or(url, |(page, _)| page)),
     }
 }
 
@@ -1260,6 +1298,35 @@ mod tests {
         let step = &details.steps[0];
         assert_eq!(step.request_headers[0].value, "[secret].test");
         assert_eq!(step.url, "http://[secret].test/");
+    }
+
+    #[test]
+    fn an_anchor_with_a_hidden_address_is_of_the_page_it_was_picked_on() {
+        let held = ["Hunter22".to_owned(), "Other333".to_owned()];
+        let page = "http://hunter22.a.test/x?q=Hunter22&r=Other333#Hunter22";
+        let mut saved = page.to_owned();
+        // `Other333` was typed after the pick.
+        hide_address(&held[..1], None, &mut saved);
+        assert_eq!(
+            saved,
+            "http://[secret].a.test/x?q=[secret]&r=Other333#[secret]"
+        );
+        let same = |held: &[String], saved: &str, now: &str| same_page(held, None, saved, now);
+        assert!(same(&held, &saved, page));
+        assert!(same(&held, &saved, &page.replace("#Hunter22", "")));
+        assert!(same(&held, page, page) && same(&[], page, page));
+        assert!(!same(&held, &saved, &page.replace("/x", "/y")));
+        assert!(!same(
+            &held,
+            &saved,
+            &page.replace("q=Hunter22", "q=Hunter")
+        ));
+        // A guessed part of a value says nothing.
+        let guess = saved.replace("q=[secret]", "q=Hunter[secret]");
+        assert!(!same(&held, &guess, page));
+        // One without a mark is compared as it is.
+        let plain = "http://a.test/?q=Other333";
+        assert!(!same(&held, plain, "http://a.test/?q=Hunter22"));
     }
 
     #[test]

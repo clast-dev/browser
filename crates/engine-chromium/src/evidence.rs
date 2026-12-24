@@ -55,6 +55,10 @@ pub struct Log {
     questions: VecDeque<Question>,
     /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
     pub passwords: Arc<Mutex<Passwords>>,
+    /// Those of the tab whose page opened this one, then of that tab's opener
+    /// and so on. A page can also send a tab it opened earlier what is typed
+    /// later, so they are shared and not copied.
+    pub openers: Vec<Arc<Mutex<Passwords>>>,
 }
 
 /// Random, so that no point of an earlier record, also of an earlier run of
