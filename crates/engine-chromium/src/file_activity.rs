@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{
@@ -28,7 +28,7 @@ pub(super) struct Files {
     roots: Arc<Mutex<HashMap<String, Root>>>,
     apps: Arc<dyn AppRequests>,
     ready: watch::Receiver<bool>,
-    open: Arc<Mutex<bool>>,
+    open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
@@ -83,7 +83,7 @@ impl Files {
         apps: Arc<dyn AppRequests>,
     ) -> Self {
         let roots = Arc::default();
-        let open = Arc::new(Mutex::new(true));
+        let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
@@ -154,7 +154,7 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
-        *lock(&self.open) = false;
+        self.open.store(false, Ordering::Release);
         self.apps.cancel(None);
     }
 }
@@ -174,7 +174,7 @@ struct Actor {
     downloads: HashMap<String, watch::Sender<Progress>>,
     pickers: HashSet<(String, u64)>,
     staging: Option<Arc<Staging>>,
-    open: Arc<Mutex<bool>>,
+    open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     work: JoinSet<Job>,
 }
@@ -244,7 +244,7 @@ impl Actor {
             }
         }
         drop(events);
-        *lock(&self.open) = false;
+        self.open.store(false, Ordering::Release);
         self.apps.cancel(None);
         self.cdp.send_and_forget(
             None,
@@ -282,10 +282,8 @@ impl Actor {
     fn event(&mut self, event: Event, attached: bool, allowed: bool) {
         let p = &event.params;
         match (event.method.as_str(), event.session.as_deref()) {
-            // A page that another writes with `document.write` never navigates.
-            ("Page.frameNavigated" | "Page.documentOpened", Some(session)) => {
-                self.commit(session, &p["frame"]);
-            }
+            ("Page.frameNavigated", Some(session)) => self.commit(session, &p["frame"]),
+            ("Page.documentOpened", Some(session)) => self.rewritten(session, &p["frame"]),
             ("Runtime.executionContextCreated", Some(session)) => {
                 let context = &p["context"];
                 // Page.enable can attach to an iframe whose document has
@@ -439,6 +437,26 @@ impl Actor {
         self.document(id, session, Source { origin, ..source });
     }
 
+    /// A script wrote the frame's page anew. A tab filled by its opener never
+    /// navigates, so this shows it. Its frames and prompts stay: the browser
+    /// reports the ones that go.
+    fn rewritten(&mut self, session: &str, frame: &Value) {
+        let (Some(id), Some(source)) = (frame["id"].as_str(), self.session(session)) else {
+            return;
+        };
+        if let Some(root) = lock(&self.roots).get_mut(session)
+            && root.frame == id
+        {
+            root.shown = true;
+            self.popups.remove(id);
+        }
+        let origin = security_origin(&frame["securityOrigin"]);
+        match self.documents.get_mut(id) {
+            Some(doc) if doc.frame.session == session => doc.frame.source.origin = origin,
+            _ => self.document(id, session, Source { origin, ..source }),
+        }
+    }
+
     fn detached(&mut self, session: &str, remove: bool) {
         if let Some(root) = self.root(session) {
             self.apps.cancel(Some(&root.tab));
@@ -469,8 +487,7 @@ impl Actor {
             .as_str()
             .and_then(|frame| self.frame(frame))
             .or_else(|| self.frame(opener))
-            .map(|frame| frame.source.clone())
-            .or_else(|| self.frame_root(opener).map(|root| root.source()));
+            .map(|frame| frame.source.clone());
         if let Some(from) = from {
             if self.popups.len() >= RECENT_DOWNLOADS {
                 self.popups.clear();
@@ -661,14 +678,21 @@ struct Transfer {
 impl Transfer {
     async fn finish(
         mut self,
-        answer: AppDecision,
+        mut answer: AppDecision,
         mut progress: watch::Receiver<Progress>,
-        open: Arc<Mutex<bool>>,
+        open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
-        let answer = tokio::select! {
+        let settled = tokio::select! {
             biased;
-            answer = answer.wait() => answer,
-            _ = progress.wait_for(|p| *p == Progress::Failed) => return Some(FileOutcome::Failed),
+            answer = answer.wait() => Some(answer),
+            _ = progress.wait_for(|p| *p == Progress::Failed) => None,
+        };
+        let Some(answer) = settled else {
+            // Not if the request just ended another way, as the agent knows
+            // of that already.
+            let failed =
+                answer.withdraw() || matches!(answer.wait().await, Some(AppAnswer::Save { .. }));
+            return failed.then_some(FileOutcome::Failed);
         };
         let Some(AppAnswer::Save { path, replace }) = answer else {
             let _ = self
@@ -761,7 +785,7 @@ async fn choose(
                 AppWant::Files { multiple },
                 &source.passwords.read().values(),
             ) {
-                Some(pending) => pending.wait().await,
+                Some(mut pending) => pending.wait().await,
                 None => None,
             }
         } else {
@@ -865,7 +889,11 @@ mod tests {
     use super::*;
 
     /// Records what the app is asked, as tab and origin.
-    struct App(Mutex<Vec<(String, String)>>, watch::Sender<AppState>);
+    struct App(
+        Mutex<Vec<(String, String)>>,
+        watch::Sender<AppState>,
+        AtomicUsize,
+    );
 
     impl AppRequests for App {
         fn attached(&self) -> watch::Receiver<AppState> {
@@ -883,7 +911,9 @@ mod tests {
             None
         }
 
-        fn cancel(&self, _: Option<&TabId>) {}
+        fn cancel(&self, _: Option<&TabId>) {
+            self.2.fetch_add(1, Ordering::Relaxed);
+        }
 
         fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
     }
@@ -893,7 +923,11 @@ mod tests {
     fn opened(shown: bool) -> (Actor, Arc<App>) {
         let (cdp, _sent, _events) =
             crate::cdp::tests::detached_cdp(std::time::Duration::from_secs(1));
-        let app = Arc::new(App(Mutex::default(), watch::channel(AppState::Attached).0));
+        let app = Arc::new(App(
+            Mutex::default(),
+            watch::channel(AppState::Attached).0,
+            AtomicUsize::new(0),
+        ));
         let mut actor = Actor {
             cdp: Arc::new(cdp),
             context: "context".into(),
@@ -907,7 +941,7 @@ mod tests {
             downloads: HashMap::new(),
             pickers: HashSet::new(),
             staging: None,
-            open: Arc::new(Mutex::new(true)),
+            open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
             work: JoinSet::new(),
         };
@@ -978,9 +1012,29 @@ mod tests {
 
     #[test]
     fn a_download_is_never_asked_for_an_opener_that_is_gone() {
+        for gone in ["Inspector.detached", "Inspector.targetCrashed"] {
+            let (mut actor, app) = opened(false);
+            send(&mut actor, Some("SA"), gone, json!({}));
+            target(&mut actor, "Target.targetInfoChanged");
+            assert_eq!(download(&mut actor, &app), asked("t2", "null"), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_written_anew_keeps_its_prompts_and_owns_its_downloads() {
         let (mut actor, app) = opened(false);
-        send(&mut actor, Some("SA"), "Inspector.detached", json!({}));
-        target(&mut actor, "Target.targetInfoChanged");
-        assert_eq!(download(&mut actor, &app), asked("t2", "null"));
+        let cancelled = app.2.load(Ordering::Relaxed);
+        for (session, frame) in [("SA", "A"), ("SB", "B")] {
+            let frame = json!({ "id": frame, "url": "about:blank",
+                "securityOrigin": "https://three.test" });
+            let opened = "Page.documentOpened";
+            send(&mut actor, Some(session), opened, json!({ "frame": frame }));
+        }
+        assert_eq!(app.2.load(Ordering::Relaxed), cancelled);
+        assert!(actor.documents["A"].frame.document.has_changed().is_ok());
+        assert_eq!(
+            download(&mut actor, &app),
+            asked("t2", "https://three.test")
+        );
     }
 }

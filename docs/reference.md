@@ -1730,7 +1730,8 @@ stream ID.
 - `app_request_ended { request, reason }` carries `answered`, `refused`,
   `timeout` or `cancelled`. An unanswered request expires after two minutes.
   A new main document, a closed tab, a crash, the workspace ending or the
-  last app disconnecting cancels it. Revoking a grant cancels open requests
+  last app disconnecting cancels it. A picker also ends when its frame goes
+  or loads another document. Revoking a grant cancels open requests
   only when it removes the last app. The workspace sees a refusal in
   either case where the last app goes away.
 
@@ -1740,10 +1741,9 @@ only `navigate` on an existing tab asks the app.
 
 An approved download is saved once complete and can finish after the tab
 navigates or closes, until the workspace ends. An existing file is replaced
-only with `replace: true`. On volumes without hard links, saving to a new
-name reserves it before copying and removes it if the copy fails or the
-service stops. A service that is killed during a copy to another volume can
-leave a partial file there. On macOS,
+only with `replace: true`. Another volume gets the file under a temporary name first, so the chosen path never holds a
+part of it. A service that is killed during that copy, or a drive that does
+not respond while the service stops, can leave the temporary file. On macOS,
 saved downloads carry the quarantine attribute on volumes that support it.
 On Windows, saved downloads currently lack the `Zone.Identifier` stream.
 

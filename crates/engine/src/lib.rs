@@ -75,13 +75,13 @@ pub enum AppState {
 /// document or download went away before the app answered.
 pub struct AppDecision {
     answer: tokio::sync::oneshot::Receiver<AppAnswer>,
-    gone: Option<Box<dyn FnOnce() + Send>>,
+    gone: Option<Box<dyn FnOnce() -> bool + Send>>,
 }
 
 impl AppDecision {
     pub fn new(
         answer: tokio::sync::oneshot::Receiver<AppAnswer>,
-        gone: impl FnOnce() + Send + 'static,
+        gone: impl FnOnce() -> bool + Send + 'static,
     ) -> Self {
         Self {
             answer,
@@ -89,16 +89,19 @@ impl AppDecision {
         }
     }
 
-    pub async fn wait(mut self) -> Option<AppAnswer> {
+    pub async fn wait(&mut self) -> Option<AppAnswer> {
         (&mut self.answer).await.ok()
+    }
+
+    /// Ends the request. False when it had already ended.
+    pub fn withdraw(&mut self) -> bool {
+        self.gone.take().is_some_and(|gone| gone())
     }
 }
 
 impl Drop for AppDecision {
     fn drop(&mut self) {
-        if let Some(gone) = self.gone.take() {
-            gone();
-        }
+        self.withdraw();
     }
 }
 

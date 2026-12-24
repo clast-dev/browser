@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::{self, ErrorKind, Read, Seek, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clast_browser_os::files::{Private, create_private_dir, hard_link_unavailable};
@@ -79,14 +79,14 @@ fn ended() -> io::Error {
     io::Error::new(ErrorKind::Interrupted, "download context ended")
 }
 
-/// Publish a complete file. On a filesystem without links, an exclusive
-/// create protects a new name while its bytes are copied.
+/// Publish a complete file. Another volume gets it under a temporary name
+/// first, so the target never holds a part of it.
 pub(super) fn save(
     staging: &Staging,
     guid: &str,
     target: &Path,
     replace: bool,
-    open: &Mutex<bool>,
+    open: &AtomicBool,
     saves: &Saves,
 ) -> io::Result<()> {
     let _saving = saves.begin().ok_or_else(ended)?;
@@ -100,7 +100,7 @@ fn save_using(
     guid: &str,
     target: &Path,
     replace: bool,
-    open: &Mutex<bool>,
+    open: &AtomicBool,
     saves: &Saves,
     link: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -113,17 +113,15 @@ fn save_using(
     #[cfg(target_os = "macos")]
     clast_browser_os::files::quarantine_download(&file)?;
 
-    let check_open = |open: bool| {
-        if open && !saves.stopped() {
+    let going = || {
+        if open.load(Ordering::Acquire) && !saves.stopped() {
             Ok(())
         } else {
             Err(ended())
         }
     };
-    let going = || check_open(*open.lock().unwrap_or_else(|e| e.into_inner()));
     let publish = |source: &Path| {
-        let open = open.lock().unwrap_or_else(|e| e.into_inner());
-        check_open(*open)?;
+        going()?;
         match fs::symlink_metadata(target) {
             Ok(meta) if meta.is_file() && replace => {}
             Ok(_) => {
@@ -143,6 +141,7 @@ fn save_using(
     };
 
     let mut result = publish(&source);
+    let mut copied = None;
     if result
         .as_ref()
         .is_err_and(|e| e.kind() == ErrorKind::CrossesDevices)
@@ -158,23 +157,22 @@ fn save_using(
             going,
         )?;
         result = publish(copying.path());
+        copied = Some(copying);
     }
 
     if !replace && result.as_ref().is_err_and(hard_link_unavailable) {
-        file.rewind()?;
-        let mut created = {
-            let open = open.lock().unwrap_or_else(|e| e.into_inner());
-            check_open(*open)?;
+        going()?;
+        // Creating the name fails if it is taken. The complete file then
+        // takes the place of the empty one.
+        drop(
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .private()
-                .open(target)?
-        };
-        result = copy_download(&mut file, &mut created, metadata.permissions(), going)
-            .and_then(|()| going());
-        drop(created);
-        if result.is_err() {
+                .open(target)?,
+        );
+        let complete = copied.as_ref().map_or(source.as_path(), |file| file.path());
+        result = fs::rename(complete, target);
+        if result.is_err() && fs::symlink_metadata(target).is_ok_and(|file| file.len() == 0) {
             fs::remove_file(target)?;
         }
     }
@@ -224,7 +222,7 @@ mod tests {
             "guid",
             &target,
             false,
-            &Mutex::new(true),
+            &AtomicBool::new(true),
             &Saves::default(),
         )
         .unwrap();
@@ -259,7 +257,7 @@ mod tests {
             "guid",
             &target,
             false,
-            &Mutex::new(true),
+            &AtomicBool::new(true),
             &Saves::default(),
             |from, to| {
                 if from == source {
@@ -290,7 +288,7 @@ mod tests {
                 "guid",
                 &target,
                 false,
-                &Mutex::new(true),
+                &AtomicBool::new(true),
                 &Saves::default(),
                 |from, to| {
                     if from == source {
@@ -318,48 +316,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = Staging::new(dir.path()).unwrap();
         let source = staging.path().join("guid");
-        fs::write(&source, vec![7; 3 << 20]).unwrap();
+        fs::File::create(&source).unwrap().set_len(1 << 30).unwrap();
         let folder = dir.path().join("folder");
         fs::create_dir(&folder).unwrap();
-        for links in [true, false] {
-            let saves = Saves::default();
-            let (reached, copying) = std::sync::mpsc::channel();
-            std::thread::scope(|scope| {
-                let saving = scope.spawn(|| {
-                    let _saving = saves.begin().unwrap();
-                    save_using(
-                        &staging,
-                        "guid",
-                        &folder.join("target"),
-                        false,
-                        &Mutex::new(true),
-                        &saves,
-                        |from, _| {
-                            if links || from != source {
-                                reached.send(()).unwrap();
-                                // The copy starts only once the browser stops.
-                                while !saves.stopped() {
-                                    std::thread::yield_now();
-                                }
-                            }
-                            Err(if links || from == source {
-                                ErrorKind::CrossesDevices.into()
-                            } else {
-                                ErrorKind::Unsupported.into()
-                            })
-                        },
-                    )
-                });
-                copying.recv().unwrap();
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(saves.stop());
-                });
-                assert_eq!(saves.0.borrow().1, 0, "a save still ran after the stop");
-                assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
-                assert!(saving.join().unwrap().is_err());
+        let (saves, open) = (Saves::default(), AtomicBool::new(true));
+        let copied = || {
+            let files = fs::read_dir(&folder).unwrap().flatten();
+            files
+                .filter_map(|file| file.metadata().ok())
+                .map(|file| file.len())
+                .sum::<u64>()
+        };
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| {
+                let _saving = saves.begin().unwrap();
+                let target = folder.join("target");
+                save_using(
+                    &staging,
+                    "guid",
+                    &target,
+                    false,
+                    &open,
+                    &saves,
+                    |from, to| {
+                        if from == source {
+                            return Err(ErrorKind::CrossesDevices.into());
+                        }
+                        fs::hard_link(from, to)
+                    },
+                )
             });
-            assert!(saves.begin().is_none(), "a save began after the stop");
-        }
+            while copied() == 0 && !saving.is_finished() {
+                std::thread::yield_now();
+            }
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(saves.stop());
+            });
+            assert_eq!(saves.0.borrow().1, 0, "a save still ran after the stop");
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+            let error = saving.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+        });
+        assert!(saves.begin().is_none(), "a save began after the stop");
     }
 
     #[test]
@@ -378,7 +376,7 @@ mod tests {
                     "guid",
                     &target,
                     replace,
-                    &Mutex::new(true),
+                    &AtomicBool::new(true),
                     &Saves::default()
                 )
                 .unwrap_err()

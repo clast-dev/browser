@@ -993,7 +993,7 @@ impl Context for FakeContext {
             let origin = "http://fixture.test".to_owned();
             match url {
                 "http://fixture.test/file-picker" => {
-                    if let Some(answer) =
+                    if let Some(mut answer) =
                         apps.request(tab, origin, AppWant::Files { multiple: false }, &[])
                     {
                         tokio::spawn(async move {
@@ -1006,7 +1006,7 @@ impl Context for FakeContext {
                         url: format!("{url}?token=example-secret"),
                         filename: "../\u{202e}example.txt".into(),
                     };
-                    if let Some(answer) = apps.request(tab, origin, want, &[]) {
+                    if let Some(mut answer) = apps.request(tab, origin, want, &[]) {
                         let (apps, tab) = (apps.clone(), tab.clone());
                         tokio::spawn(async move {
                             if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {

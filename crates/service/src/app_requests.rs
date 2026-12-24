@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use super::{
     Access, BufReader, Capability, ErrorBody, ErrorCode, Event, Grant, Granted, Notice, Op,
     Outcome, ReadHalf, Reply, ServerMessage, Service, Stream, WriteHalf, client_tab, err,
-    forbidden, lock, read_message, redact, secrets::Redactor,
+    forbidden, lock, read_message, redact,
 };
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
@@ -264,14 +264,10 @@ impl AppRequests for Sink {
         }
         if let AppWant::Download { url, filename } = &mut want {
             *url = download_url(url);
-            // A browser replaces what a file name cannot hold. These first: a
-            // part of one can be a value of its own.
-            let saved: Vec<_> = passwords.iter().map(|held| as_file_name(held)).collect();
-            if let Some(redactor) = Redactor::passwords(&saved) {
-                redactor.str(filename);
-            }
             if let Some(redactor) = &known {
                 redactor.str(url);
+            }
+            if let Some(redactor) = known.and_then(|known| known.and_file_names()) {
                 redactor.str(filename);
             }
             redact::text(url);
@@ -303,16 +299,19 @@ impl AppRequests for Sink {
         state.send(pending.event(request));
         state.pending.insert(request, pending);
         Some(AppDecision::new(receiver, move || {
-            if let Some(events) = events.upgrade() {
-                let mut state = lock(&events.apps.state);
-                if let Some(pending) = state.pending.remove(&request) {
-                    pending.timer.abort();
-                    state.send(Event::AppRequestEnded {
-                        request,
-                        reason: AppRequestEnd::Cancelled,
-                    });
-                }
-            }
+            let Some(events) = events.upgrade() else {
+                return false;
+            };
+            let mut state = lock(&events.apps.state);
+            let Some(pending) = state.pending.remove(&request) else {
+                return false;
+            };
+            pending.timer.abort();
+            state.send(Event::AppRequestEnded {
+                request,
+                reason: AppRequestEnd::Cancelled,
+            });
+            true
         }))
     }
 
@@ -499,10 +498,6 @@ fn limit(s: &mut String, length: usize) {
     s.truncate(end);
 }
 
-fn as_file_name(text: &str) -> String {
-    text.replace(|c: char| c.is_control() || "\"*/:<>?\\|".contains(c), "_")
-}
-
 fn file_name(raw: &str) -> String {
     let mut name = String::new();
     for c in raw.chars().filter(|c| {
@@ -668,7 +663,7 @@ mod tests {
         let mut second = Broker::attach(&events, 2, Some("second".into())).unwrap();
         let tab = TabId("t1".into());
         let want = AppWant::Files { multiple: false };
-        let answer = sink
+        let mut answer = sink
             .request(&tab, "null".into(), want.clone(), &[])
             .unwrap();
         let Event::AppRequested { request, .. } = second.next().await.unwrap().unwrap() else {
@@ -687,6 +682,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));
+        assert!(!answer.withdraw(), "an answered request ended again");
         events.apps.notice("t1").unwrap();
 
         assert_eq!(
@@ -696,7 +692,7 @@ mod tests {
                 reason: AppRequestEnd::Refused,
             })
         );
-        let answer = sink.request(&tab, "null".into(), want, &[]).unwrap();
+        let mut answer = sink.request(&tab, "null".into(), want, &[]).unwrap();
         let Event::AppRequested { request, .. } = second.next().await.unwrap().unwrap() else {
             panic!("missing app request");
         };
@@ -784,7 +780,7 @@ mod tests {
         let sink = Broker::bind(&events, 0);
         let mut app = Broker::attach(&events, 1, None).unwrap();
         let tab = TabId("t1".into());
-        let answer = sink
+        let mut answer = sink
             .request(&tab, "null".into(), AppWant::Files { multiple: false }, &[])
             .unwrap();
         old.cancel(None);

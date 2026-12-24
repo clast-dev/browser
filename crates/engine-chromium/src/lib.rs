@@ -9334,7 +9334,7 @@ mod tests {
                 assert_eq!(want, AppWant::Files { multiple: false });
                 let (send, receive) = tokio::sync::oneshot::channel();
                 self.requests.try_send(send).unwrap();
-                Some(AppDecision::new(receive, || {}))
+                Some(AppDecision::new(receive, || false))
             }
 
             fn cancel(&self, _: Option<&TabId>) {}
