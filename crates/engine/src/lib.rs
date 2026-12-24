@@ -29,7 +29,7 @@ pub use clast_browser_protocol::{
     AccessibilitySkipReason, AnchorMatch, Capability, CertificateHosts, ColorScheme,
     CookieSameSite, MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
     OverlayItem, OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules,
-    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
+    SecretValue, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -1233,6 +1233,13 @@ pub struct TraceSummary {
     /// ready, when that was at least as long as it waits for a process that
     /// never confirms the end.
     pub slow_end_ms: Option<f64>,
+    /// The trace has no events of a page process that started during it: the
+    /// trace ended before that process had joined.
+    pub incomplete: bool,
+    /// What the password fields held of each tab there was during the trace,
+    /// for the service to hide in the rest: tabs can share a process. `None`
+    /// when that is not known.
+    pub passwords: Option<Vec<SecretValue>>,
 }
 
 pub const MAX_LONG_TASKS: usize = 10;

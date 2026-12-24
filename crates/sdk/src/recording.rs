@@ -62,6 +62,14 @@ impl Recorder<'_> {
 pub fn describe_trace(t: &TraceSummary) -> String {
     let ms = |v: f64| format!("{v:.0} ms");
     let mut out = vec![format!("trace of {}", ms(t.duration_ms))];
+    if t.incomplete {
+        out.push(
+            "incomplete: the trace ended before a page process that started during it had \
+             joined, so the events of that page or frame are missing; trace again and stop a \
+             little later"
+                .into(),
+        );
+    }
     let url = |url: &str| {
         let url = crate::Untrusted {
             origin: "trace".into(),
@@ -150,6 +158,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_trace_without_a_pages_events_says_so() {
+        let reply = serde_json::json!({
+            "duration_ms": 200.0, "load": {}, "long_tasks": [], "contributors": [],
+            "incomplete": true, "file": "/traces/1.json",
+        });
+        let trace: TraceSummary = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&trace).unwrap(), reply);
+        let text = describe_trace(&trace);
+        assert!(
+            text.contains("events of that page or frame are missing"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_trace_that_ended_slowly_says_why() {
         let reply = serde_json::json!({
             "duration_ms": 200.0, "load": {}, "long_tasks": [], "contributors": [],
@@ -159,6 +182,7 @@ mod tests {
         let mut trace: TraceSummary = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(serde_json::to_value(&trace).unwrap(), reply);
         assert!(!describe_trace(&trace).contains("to end the trace"));
+        assert!(!describe_trace(&trace).contains("incomplete"));
         trace.slow_end_ms = Some(5090.0);
         let text = describe_trace(&trace);
         assert!(text.contains("took 5090 ms to end the trace"), "{text}");

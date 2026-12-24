@@ -3622,12 +3622,31 @@ pub struct MarkerTarget {
 pub struct ElementAnchor {
     url: String,
     dom: Untrusted,
+    /// Names the page for the service that saved it, when `url` hides a part
+    /// of its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
 }
 
 impl ElementAnchor {
     #[doc(hidden)]
     pub fn from_pick(url: String, dom: Untrusted) -> Self {
-        Self { url, dom }
+        Self {
+            url,
+            dom,
+            page: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn on_page(mut self, page: String) -> Self {
+        self.page = Some(page);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
     }
 
     #[doc(hidden)]
@@ -5194,8 +5213,10 @@ pub struct Recording {
 }
 
 /// A performance trace, in milliseconds from its start; load timings count
-/// from the main frame's last navigation in the trace and are absent when
-/// there was none. URLs and function names are page-controlled.
+/// from the main frame's last navigation in the trace. They are absent when
+/// there was none, and when the trace ended while the next page was still
+/// arriving in a process of its own. URLs and function names are
+/// page-controlled.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TraceSummary {
     pub duration_ms: f64,
@@ -5210,6 +5231,12 @@ pub struct TraceSummary {
     /// very large trace can take as long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow_end_ms: Option<f64>,
+    /// The trace has no events of a page process that started during it: the
+    /// trace ended before that process had joined. What the summary says is of
+    /// the other processes, such as the page before. `load` is empty when the
+    /// missing process is the main frame's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Path of the raw trace (Chrome trace event JSON) on the service's
     /// machine, readable by the service's user only. The service keeps each
     /// workspace's newest traces and deletes older ones.
@@ -8057,6 +8084,10 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(&op).unwrap(), lookup);
         assert_eq!(serde_json::from_value::<Op>(lookup).unwrap(), op);
+        let mut hidden = saved.clone();
+        hidden["page"] = "p1".into();
+        let named = anchor.clone().on_page("p1".into());
+        assert_eq!(serde_json::to_value(&named).unwrap(), hidden);
         let reply = Reply::Anchor { anchor };
         let wire = serde_json::json!({"kind":"anchor","anchor":saved});
         assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
