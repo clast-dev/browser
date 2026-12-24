@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{ErrorCode, Step};
+use clast_browser_sdk::{Client, DriveInput, ErrorCode, Step};
 
-use super::{Service, fixtures, processes, ref_of};
+use super::{Service, agent_session, fixtures, processes, ref_of};
 
 /// Kills the renderers of the service's browser.
 fn kill_renderers(service: &Service) {
@@ -59,4 +59,43 @@ async fn a_crashed_tab_says_so_until_it_loads_a_page() {
     assert!(!ws.tab_info(&tab).await.unwrap().crashed);
     assert!(!ws.list_tabs().await.unwrap()[0].crashed);
     ws.snapshot(&tab).await.unwrap();
+}
+
+/// #665: neither the button nor the composition a person left open can be
+/// closed in a page that is gone, and neither may stay open in the next one.
+#[tokio::test]
+async fn a_hand_back_after_a_crash_leaves_no_button_held() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let url = format!("{base}/workflow.html");
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    for disconnects in [false, true] {
+        let mut driver = Client::connect(&service.socket, &service.owner_token())
+            .await
+            .unwrap();
+        let (x, y) = (5.0, 5.0);
+        let composed = DriveInput::Compose {
+            text: "a".into(),
+            selection: None,
+        };
+        for input in [DriveInput::Down { x, y, count: 1 }, composed] {
+            driver.browser().drive(&session, &tab, input).await.unwrap();
+        }
+        kill_renderers(&service);
+        if disconnects {
+            drop(driver);
+        } else {
+            driver.browser().drive_end(&session, &tab).await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = agent.navigate(&tab, &url).await {
+            // Until the hand back is through, or Chromium reported the crash.
+            assert!(Instant::now() < deadline, "{e}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        agent.screenshot(&tab).await.unwrap();
+    }
 }

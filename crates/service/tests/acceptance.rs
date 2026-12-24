@@ -6,6 +6,8 @@
 //! This suite keeps its own executable because its TCP listener probe
 //! checks the test process's file descriptors.
 
+#[path = "acceptance/certificate_hosts.rs"]
+mod certificate_hosts;
 #[path = "acceptance/clip.rs"]
 mod clip;
 #[cfg(unix)]
@@ -506,71 +508,6 @@ fn listening_tcp(pids: &[u32]) -> Vec<String> {
         .collect()
 }
 
-/// #595: a fixture navigation sometimes fails with `ERR_NO_BUFFER_SPACE`
-/// (Winsock `WSAENOBUFS`). Twenty sampled CI runs never caught it, so a test
-/// that panics with it prints the machine's sockets while they still exist.
-#[cfg(windows)]
-fn report_sockets_on_buffer_space_panic() {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let payload = info.payload();
-            let text = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied());
-            if text.is_some_and(|text| text.contains("ERR_NO_BUFFER_SPACE")) {
-                eprintln!("{}", socket_report());
-            }
-            previous(info);
-        }));
-    });
-}
-
-#[cfg(windows)]
-fn socket_report() -> String {
-    // A failed query reads "unavailable", never as zero sockets.
-    let run = |program: &str, args: &[&str]| match Command::new(program).args(args).output() {
-        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(out) => Err(format!(
-            "{program} unavailable: {} {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(format!("{program} unavailable: {e}")),
-    };
-    let tcp = run("netstat", &["-ano", "-p", "TCP"]).map(|text| {
-        let mut states = std::collections::BTreeMap::<String, usize>::new();
-        let mut owners = std::collections::BTreeMap::<String, usize>::new();
-        for row in text.lines() {
-            if let ["TCP", _, _, state, pid] = row.split_whitespace().collect::<Vec<_>>()[..] {
-                *states.entry(state.to_owned()).or_default() += 1;
-                *owners.entry(pid.to_owned()).or_default() += 1;
-            }
-        }
-        let mut owners: Vec<_> = owners.into_iter().collect();
-        owners.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        owners.truncate(5);
-        format!("TCP by state {states:?}; TCP by owning PID {owners:?}")
-    });
-    let udp = run("netstat", &["-ano", "-p", "UDP"]).map(|text| {
-        let rows = text
-            .lines()
-            .filter(|row| row.trim_start().starts_with("UDP"));
-        format!("UDP {}", rows.count())
-    });
-    let ports = run("netsh", &["int", "ipv4", "show", "dynamicport", "tcp"])
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
-    let part = |result: Result<String, String>| result.unwrap_or_else(|e| e);
-    format!(
-        "#595 sockets: {}; {}; {}",
-        part(tcp),
-        part(udp),
-        part(ports)
-    )
-}
-
 #[cfg(target_os = "macos")]
 fn listening_tcp(pids: &[u32]) -> Vec<String> {
     let list: Vec<_> = pids.iter().map(u32::to_string).collect();
@@ -591,8 +528,6 @@ fn fixture_dir() -> &'static Path {
 
 /// Serves `browser/fixtures/` on 127.0.0.1; returns the base URL.
 async fn fixtures() -> String {
-    #[cfg(windows)]
-    report_sockets_on_buffer_space_panic();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -5521,6 +5456,68 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
     assert_eq!(&viewport.crop[2..], &viewport.viewport);
 }
 
+/// #529: a note's badge follows its picked element through a reload, is
+/// drawn through the shared overlay, and no screenshot shows it.
+#[tokio::test]
+async fn a_note_marker_returns_to_its_element_after_a_reload() {
+    use clast_browser_sdk::MarkerOutline;
+
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let page = format!("{base}/picked-div.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let link = ref_of(&snap.content.text, r#"link "Project settings""#);
+    ws.pick_start(&tab).await.unwrap();
+    ws.click(&tab, &link).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick the div");
+    };
+    let outline = MarkerOutline::Picked {
+        r#ref: r#ref.clone(),
+        revision,
+    };
+    ws.notes()
+        .set_note_markers_outlined(&tab, &[], Some(outline))
+        .await
+        .unwrap();
+    let note = ws
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Rename this", false)
+        .await
+        .unwrap();
+    let ids = [note.note];
+    let placed = ws.notes().set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(placed.drawn, ids);
+
+    ws.reload(&tab).await.unwrap();
+    let clean = ws.screenshot(&tab).await.unwrap().png;
+    let placed = ws.notes().set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(placed.drawn, ids, "the saved anchor finds the div again");
+    let shot = ws.screenshot(&tab).await.unwrap().png;
+    assert!(shot == clean, "a screenshot leaves the marker out");
+
+    let snap = ws.snapshot(&tab).await.unwrap();
+    assert!(
+        !snap.content.text.contains(&ids[0]),
+        "{}",
+        snap.content.text
+    );
+    ws.click(&tab, &ref_of(&snap.content.text, r#"button "Remove it""#))
+        .await
+        .unwrap();
+    let placed = ws.notes().set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(placed.missing, ids);
+    ws.navigate(&tab, &format!("{base}/other.html"))
+        .await
+        .unwrap();
+    let placed = ws.notes().set_note_markers(&tab, &ids).await.unwrap();
+    assert_eq!(placed.elsewhere, ids);
+}
+
 /// #821: of two identical `div`s under one heading, the picked one is
 /// found again by its place after a reload; once it is removed, the other
 /// moves into that place but never inherits the note.
@@ -7169,6 +7166,72 @@ async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still
     .await
     .expect("the watch ends with its tab");
     assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::UnknownTab));
+}
+
+/// #529: the person watching sees their note markers, an agent's screenshot
+/// of the same page does not, and hiding them there leaves the watch quiet.
+#[tokio::test]
+async fn a_watch_shows_the_note_markers_an_agents_screenshot_leaves_out() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snap.content.text, r#"button "Add one""#);
+    let note = agent
+        .notes()
+        .create_note(&tab, &button, snap.revision, "Bigger", false)
+        .await
+        .unwrap()
+        .note;
+    let clean = decode(&agent.screenshot(&tab).await.unwrap().png);
+    let watch = async || {
+        let watcher = Client::connect(&service.socket, &service.owner_token())
+            .await
+            .unwrap();
+        Watch::open(watcher, &session, &tab).await.unwrap()
+    };
+    let mut watching = watch().await;
+    let marked = async |watch: &mut Watch| {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while decode(&watch.next().await.unwrap().unwrap().image) == clean {}
+        })
+        .await
+        .expect("the watch shows the marker");
+    };
+
+    let placed = agent
+        .notes()
+        .set_note_markers(&tab, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert_eq!(placed.drawn, [note]);
+    marked(&mut watching).await;
+    let mut late = watch().await;
+    let first = late.next().await.unwrap().unwrap().image;
+    assert!(
+        decode(&first) != clean,
+        "a new watch starts with the marker"
+    );
+
+    let shot = agent.screenshot(&tab).await.unwrap().png;
+    assert!(
+        decode(&shot) == clean,
+        "an agent's screenshot has no marker"
+    );
+    // The hiding may paint. The frames that causes still end.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(frame) = frame_within(&mut watching, Duration::from_secs(1)).await {
+            assert!(decode(&frame) != clean, "a frame lost the marker");
+        }
+    })
+    .await
+    .expect("the watch settles after a screenshot");
 }
 
 #[tokio::test]

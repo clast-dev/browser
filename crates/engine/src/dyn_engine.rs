@@ -196,6 +196,9 @@ macro_rules! context_methods {
     fn navigate(tab: &$a TabId, url: &$a str) -> Result<()>;
     fn set_viewport(tab: &$a TabId, viewport: Option<Viewport>) -> Result<()>;
     fn emulate_media(tab: &$a TabId, features: MediaFeatures) -> Result<()>;
+    fn change_certificate_hosts(
+        change: crate::certificate_hosts::CertificateHostChange
+    ) -> Result<std::result::Result<crate::CertificateHosts, String>>;
     fn run_page_script(
         tab: &$a TabId,
         source: &$a str,
@@ -257,6 +260,7 @@ macro_rules! context_methods {
     ) -> Result<()>;
     fn answer_dialog(tab: &$a TabId, accept: bool, text: Option<&$a str>) -> Result<()>;
     fn screenshot(tab: &$a TabId, area: &$a Area) -> Result<Screenshot>;
+    fn watch_frame(tab: &$a TabId) -> Result<Screenshot>;
     fn note_viewport(tab: &$a TabId) -> Result<Screenshot>;
     fn console(tab: &$a TabId) -> Result<Recorded<ConsoleMessage>>;
     fn network(tab: &$a TabId) -> Result<Recorded<NetworkRequest>>;

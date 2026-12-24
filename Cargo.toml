@@ -48,6 +48,7 @@ objc2-user-notifications = { version = "=0.3.2", default-features = false, featu
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std"] }
 pbkdf2 = { version = "=0.13.0", default-features = false, features = ["hmac"] }
 png = "=0.18.1"
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
 rusqlite = { version = "=0.43.0", features = ["backup", "bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
@@ -58,6 +59,7 @@ tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 toml_edit = "=0.25.19"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 ureq = "=3.5.2"
 url = "=2.5.9"

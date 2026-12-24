@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod certificate_hosts;
 pub mod drive_script;
 mod dyn_engine;
 pub mod geometry;
@@ -25,10 +26,10 @@ pub mod test_setup;
 
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
-    AccessibilitySkipReason, AnchorMatch, Capability, ColorScheme, CookieSameSite,
-    MAX_ACCESSIBILITY_ITEMS, MediaFeatures, ModifyRequest, OverlayItem, OverlayPlacement,
-    ReducedMotion, RequestAction, RequestRule, RequestRules, SetupCookie, SetupItem, SetupScript,
-    SetupStorage, TestSetup, Viewport,
+    AccessibilitySkipReason, AnchorMatch, Capability, CertificateHosts, ColorScheme,
+    CookieSameSite, MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
+    OverlayItem, OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -810,6 +811,8 @@ pub struct Carried {
     pub viewports: Vec<(TabId, Viewport)>,
     /// Media overrides to restore before their tabs load.
     pub media: Vec<(TabId, MediaFeatures)>,
+    /// Hosts whose self-signed certificates the context accepts.
+    pub certificate_hosts: Vec<String>,
     /// Test setup that still waits, to give to their pages before they load.
     pub setup: Vec<(TabId, test_setup::Setup)>,
     /// Request rules, in place before their tabs load.
@@ -1526,6 +1529,17 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::RequestRules)) }
     }
 
+    /// Changes or lists the local hosts whose self-signed certificates the
+    /// context accepts; the inner error is why a change was refused. They
+    /// go with the context, and with what [`Context::carry`] takes from it.
+    fn change_certificate_hosts(
+        &self,
+        change: certificate_hosts::CertificateHostChange,
+    ) -> impl Future<Output = Result<std::result::Result<CertificateHosts, String>>> + Send {
+        let _ = change;
+        async { Err(EngineError::Unsupported(Capability::LocalCertificates)) }
+    }
+
     /// Evaluate JavaScript in the tab's current page and await its result.
     /// Returns the document URL and a bounded outcome.
     fn run_page_script(
@@ -1908,6 +1922,12 @@ pub trait Context: Send + Sync + 'static {
         tab: &TabId,
         area: &Area,
     ) -> impl Future<Output = Result<Screenshot>> + Send;
+
+    /// The viewport as the person watching the tab sees it, with their note
+    /// markers. [`Context::screenshot`] leaves those out.
+    fn watch_frame(&self, tab: &TabId) -> impl Future<Output = Result<Screenshot>> + Send {
+        self.screenshot(tab, &Area::Viewport)
+    }
 
     /// Capture the viewport when the note's element is gone. Engines can
     /// measure framing here without slowing down ordinary screenshots.

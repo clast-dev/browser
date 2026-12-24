@@ -60,7 +60,11 @@ separate persistent profile.
 2. Run `sha256sum *.zip`, then update `CHROME_VERSION` and the hashes in
    `download.rs` and in this table together.
 3. Update `CHROME_RELEASED_AT` to the day that version became Stable.
-4. Run `cargo test --locked`. The acceptance tests download the new build.
+4. Check that `net/base/features.cc` of that version still defines
+   `TcpPortRandomizationWin`, which `cdp.rs` turns off on Windows. Chromium
+   ignores a name it does not know, so a renamed feature brings the failed
+   connections back without an error.
+5. Run `cargo test --locked`. The acceptance tests download the new build.
 
 ## Updates
 

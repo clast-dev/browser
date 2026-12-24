@@ -51,6 +51,7 @@ pub struct Log {
     unlisted: u64,
     /// What [`Log::requests`] leaves out, one entry per id, oldest first.
     exchanges: VecDeque<Exchange>,
+    questions: VecDeque<Question>,
     /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
     pub passwords: Arc<Mutex<Passwords>>,
 }
@@ -66,6 +67,12 @@ impl Default for LogId {
     }
 }
 
+/// The failure Chromium reports for a request that was given up.
+const ABORTED: &str = "net::ERR_ABORTED";
+
+/// The failure of a request that [`Log::drop_certificate`] is about.
+const DROPPED: &str = "net::ERR_ABORTED: Chromium dropped its certificate check while a page or frame loaded; load it again";
+
 /// A listed request and its number, counted from 1.
 struct Entry {
     number: u64,
@@ -73,6 +80,25 @@ struct Entry {
     stream: Option<Stream>,
     document_url: Option<String>,
     frame: Option<String>,
+    /// Why its certificate check ends it ([`Log::refuse_certificate`],
+    /// [`Log::drop_certificate`]).
+    refused: Option<String>,
+}
+
+/// What Chromium asked about a certificate. The browser asks, but a page's own
+/// process reports what it sent: the request can be listed after the question
+/// and even after its answer.
+struct Question {
+    event: i64,
+    url: String,
+    /// In seconds since the epoch, like the request's `wallTime`.
+    asked: f64,
+    /// The requests that wait for the answer, by number. Chromium does not
+    /// say which one it asks about, but the same host answers each with the
+    /// same certificate.
+    waiting: Vec<u64>,
+    /// Why they end, once that is known.
+    ends: Option<String>,
 }
 
 /// The messages of a WebSocket or an event stream, each with its number
@@ -207,8 +233,9 @@ impl Log {
         })
     }
 
-    /// Lists a request. The oldest makes room, but not an open connection
-    /// as long as there is another.
+    /// Lists a request. The oldest makes room, but not an open connection or
+    /// a document still on its way, whose end a load waits for
+    /// ([`Log::refused_document`]), as long as there is another.
     fn push_request(
         &mut self,
         request: NetworkRequest,
@@ -217,7 +244,12 @@ impl Log {
         frame: Option<String>,
     ) {
         if self.requests.len() == MAX_ENTRIES {
-            let open = |e: &Entry| e.stream.as_ref().is_some_and(|s| s.open);
+            let open = |e: &Entry| {
+                let r = &e.request;
+                let on_its_way = r.status.is_none() && r.failure.is_none();
+                e.stream.as_ref().is_some_and(|s| s.open)
+                    || (r.resource_type == "Document" && on_its_way)
+            };
             let at = self.requests.iter().position(|e| !open(e)).unwrap_or(0);
             if let Some(gone) = self.requests.remove(at).and_then(|e| e.stream) {
                 self.unlisted = self.unlisted.max(gone.last);
@@ -231,6 +263,7 @@ impl Log {
             stream,
             document_url,
             frame,
+            refused: None,
         });
     }
 
@@ -331,7 +364,148 @@ impl Log {
         }
     }
 
+    /// Notes which requests wait for the URL that Chromium asks about.
+    /// Here and not where it is answered: the browser may have aborted them
+    /// by then.
+    fn certificate_question(&mut self, p: &Value) {
+        let Some(event) = p.get("eventId").and_then(Value::as_i64) else {
+            return;
+        };
+        let url = asked_url(p);
+        let waits = |r: &NetworkRequest| r.status.is_none() && r.failure.is_none();
+        let waiting = (self.requests.iter()).filter(|e| e.request.url == url && waits(&e.request));
+        let waiting = waiting.map(|e| e.number).collect();
+        let since_epoch = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let question = Question {
+            event,
+            url,
+            asked: since_epoch.as_secs_f64(),
+            waiting,
+            ends: None,
+        };
+        push_bounded(&mut self.questions, question);
+    }
+
+    /// Adds the newest request, sent at `sent`, to the questions about its
+    /// URL that came after it was sent.
+    fn join_questions(&mut self, sent: f64) {
+        let Some(e) = self.requests.back_mut() else {
+            return;
+        };
+        for q in &mut self.questions {
+            if q.url == e.request.url && sent <= q.asked {
+                match &q.ends {
+                    Some(why) => e.refused = Some(why.clone()),
+                    None => q.waiting.push(e.number),
+                }
+            }
+        }
+    }
+
+    /// Notes that `question` was answered with no: its requests end because
+    /// of their certificate.
+    pub fn refuse_certificate(&mut self, question: &Value, error: &str) {
+        self.end_asked(question, &format!("net::{error}"));
+    }
+
+    /// Notes that Chromium dropped `question` and aborted its requests,
+    /// though their certificate is accepted.
+    pub fn drop_certificate(&mut self, question: &Value) {
+        self.end_asked(question, DROPPED);
+    }
+
+    /// Notes that `question` was answered with yes.
+    pub fn accept_certificate(&mut self, question: &Value) {
+        if let Some(at) = self.open_question(question) {
+            self.questions.remove(at);
+        }
+    }
+
+    /// Whether a question about this request has no answer yet.
+    pub fn asks_certificate(&self, id: &str) -> bool {
+        let latest = self.requests.iter().rev().find(|e| e.request.id == id);
+        let asks = |q: &Question, e: &Entry| q.ends.is_none() && q.waiting.contains(&e.number);
+        latest.is_some_and(|e| self.questions.iter().any(|q| asks(q, e)))
+    }
+
+    fn open_question(&self, p: &Value) -> Option<usize> {
+        let (event, url) = (p.get("eventId")?.as_i64()?, asked_url(p));
+        let open = |q: &Question| q.ends.is_none() && q.event == event && q.url == url;
+        self.questions.iter().position(open)
+    }
+
+    /// Chromium reports what a certificate ended as aborted, like a request
+    /// the page gave up: `why` is the failure of those without an answer,
+    /// whether the abort is recorded already or still comes.
+    fn end_asked(&mut self, question: &Value, why: &str) {
+        let Some(at) = self.open_question(question) else {
+            return;
+        };
+        let question = &mut self.questions[at];
+        question.ends = Some(why.to_owned());
+        let mut recorded = Vec::new();
+        for e in &mut self.requests {
+            if !question.waiting.contains(&e.number) || e.request.status.is_some() {
+                continue;
+            }
+            match e.request.failure.as_deref() {
+                None => {}
+                Some(ABORTED) => {
+                    e.request.failure = Some(why.to_owned());
+                    recorded.push(e.request.id.clone());
+                }
+                Some(_) => continue,
+            }
+            e.refused = Some(why.to_owned());
+        }
+        for x in &mut self.exchanges {
+            if recorded.contains(&x.id) && x.failure.as_deref() == Some(ABORTED) {
+                x.failure = Some(why.to_owned());
+            }
+        }
+    }
+
+    /// The certificate error that ended this request, if one did.
+    pub fn refused_certificate(&self, id: &str) -> Option<&str> {
+        let latest = self.requests.iter().rev().find(|e| e.request.id == id)?;
+        latest.refused.as_deref()
+    }
+
+    /// The URL and certificate error of this request, if one ended it while
+    /// it loaded a document for `frame` and it started after `since`.
+    pub fn refused_document(
+        &self,
+        id: &str,
+        frame: &str,
+        since: TrafficPoint,
+    ) -> Option<(String, String)> {
+        // A redirect is listed as one more request with the same id.
+        let mut hops = self.requests.iter().filter(|e| e.request.id == id);
+        let first = hops.next()?;
+        let last = hops.next_back().unwrap_or(first);
+        let ours = first.number > since.requests
+            && last.request.resource_type == "Document"
+            && last.frame.as_deref() == Some(frame);
+        if !ours {
+            return None;
+        }
+        Some((last.request.url.clone(), last.refused.clone()?))
+    }
+
     pub fn record(&mut self, method: &str, p: &Value) {
+        if method == "Security.certificateError" {
+            return self.certificate_question(p);
+        }
+        let refused = (method == "Network.loadingFailed"
+            && str_at(p, "/errorText") == Some(ABORTED))
+        .then(|| self.refused_certificate(str_at(p, "/requestId")?))
+        .flatten();
+        let named = refused.map(|error| {
+            let mut p = p.clone();
+            p["errorText"] = error.into();
+            p
+        });
+        let p = named.as_ref().unwrap_or(p);
         // Data chunks and messages are the frequent ones, and say nothing
         // kept in the details.
         let frequent = matches!(
@@ -435,6 +609,9 @@ impl Log {
                     document_url,
                     str_at(p, "/frameId").map(bounded),
                 );
+                if let Some(sent) = p.get("wallTime").and_then(Value::as_f64) {
+                    self.join_questions(sent);
+                }
             }
             "Network.webSocketCreated" => {
                 let Some(id) = str_at(p, "/requestId") else {
@@ -525,6 +702,8 @@ impl Log {
                 let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
                     return;
                 };
+                // Answered: its certificate does not end it any more.
+                e.refused = None;
                 let r = &mut e.request;
                 r.status = p
                     .pointer("/response/status")
@@ -863,6 +1042,12 @@ fn cost(m: &Message) -> usize {
     MESSAGE_COST + len(&m.text) + len(&m.event)
 }
 
+/// The URL of a certificate question, as the list of requests has it.
+fn asked_url(question: &Value) -> String {
+    let url = str_at(question, "/requestURL").unwrap_or_default();
+    bounded(url.split('#').next().unwrap_or_default())
+}
+
 fn push_bounded<T>(list: &mut VecDeque<T>, item: T) {
     if list.len() == MAX_ENTRIES {
         list.pop_front();
@@ -902,6 +1087,166 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn question(event: i64, url: &str) -> Value {
+        json!({"eventId": event, "errorType": "ERR_CERT_AUTHORITY_INVALID", "requestURL": url})
+    }
+
+    /// On a loaded machine the browser aborts a request before the answer to
+    /// its question is ready.
+    #[test]
+    fn a_request_aborted_before_the_answer_still_names_its_certificate() {
+        const URL: &str = "https://127.0.0.1:8443/";
+        let mut log = Log::default();
+        let sent = json!({"requestId": "1", "type": "Fetch", "request": {"url": URL}});
+        log.record("Network.requestWillBeSent", &sent);
+        log.record("Security.certificateError", &question(1, URL));
+        let failed = json!({"requestId": "1", "errorText": "net::ERR_ABORTED"});
+        log.record("Network.loadingFailed", &failed);
+        log.refuse_certificate(&question(1, URL), "ERR_CERT_AUTHORITY_INVALID");
+        let error = Some("net::ERR_CERT_AUTHORITY_INVALID");
+        assert_eq!(log.latest_to(URL).unwrap().failure.as_deref(), error);
+        assert_eq!(log.details("1").unwrap().failure.as_deref(), error);
+    }
+
+    /// Seen on a loaded machine: the page's own process says what it sent
+    /// only after the browser asked, or even was answered.
+    #[test]
+    fn a_request_listed_after_the_question_still_names_its_certificate() {
+        const URL: &str = "https://127.0.0.1:8443/";
+        let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let sent = |id: &str, at: f64| json!({"requestId": id, "type": "Fetch", "wallTime": at, "request": {"url": URL}});
+        let failed = |id: &str| json!({"requestId": id, "errorText": "net::ERR_ABORTED"});
+        let mut log = Log::default();
+        let before = now();
+        log.record("Security.certificateError", &question(1, URL));
+        log.record("Network.requestWillBeSent", &sent("1", before));
+        log.refuse_certificate(&question(1, URL), "ERR_CERT_AUTHORITY_INVALID");
+        log.record("Network.requestWillBeSent", &sent("2", before));
+        // Sent after the question: the page gives this one up.
+        log.record("Network.requestWillBeSent", &sent("3", now() + 1.0));
+        for id in ["1", "2", "3"] {
+            log.record("Network.loadingFailed", &failed(id));
+        }
+        let failures = ["1", "2", "3"].map(|id| log.details(id).unwrap().failure);
+        let error = Some("net::ERR_CERT_AUTHORITY_INVALID".to_owned());
+        assert_eq!(failures, [error.clone(), error, Some(ABORTED.to_owned())]);
+    }
+
+    /// The abort and the word that the check was dropped come in any order.
+    #[test]
+    fn a_dropped_certificate_check_is_named() {
+        const URL: &str = "https://localhost:8443/a";
+        let failed = |id: &str| json!({"requestId": id, "errorText": "net::ERR_ABORTED"});
+        let mut log = Log::default();
+        let send = |log: &mut Log, id: &str, url: &str| {
+            let sent = json!({"requestId": id, "type": "Fetch", "request": {"url": url}});
+            log.record("Network.requestWillBeSent", &sent);
+        };
+        // The page gives up "0" before Chromium asks, and sends "4" after.
+        send(&mut log, "0", URL);
+        log.record("Network.loadingFailed", &failed("0"));
+        send(&mut log, "1", URL);
+        send(&mut log, "2", URL);
+        send(&mut log, "3", "https://localhost/b");
+        // On a connection that is open already: it is answered.
+        send(&mut log, "5", URL);
+        log.record("Security.certificateError", &question(1, URL));
+        send(&mut log, "4", URL);
+        log.record("Network.loadingFailed", &failed("1"));
+        log.drop_certificate(&question(1, URL));
+        let answer = json!({"requestId": "5", "response": {"status": 200}});
+        log.record("Network.responseReceived", &answer);
+        for id in ["2", "3", "4", "5"] {
+            log.record("Network.loadingFailed", &failed(id));
+        }
+        for (id, failure) in [
+            ("0", ABORTED),
+            ("1", DROPPED),
+            ("2", DROPPED),
+            ("3", ABORTED),
+            ("4", ABORTED),
+            ("5", ABORTED),
+        ] {
+            let listed = log.requests.iter().find(|e| e.request.id == id).unwrap();
+            assert_eq!(listed.request.failure.as_deref(), Some(failure), "{id}");
+            assert_eq!(log.details(id).unwrap().failure.as_deref(), Some(failure));
+        }
+    }
+
+    #[test]
+    fn a_document_on_its_way_stays_listed_until_it_ends() {
+        const URL: &str = "https://localhost:8443/";
+        let mut log = Log::default();
+        let start = log.now();
+        let sent = |id: &str, kind: &str, url: &str| json!({"requestId": id, "type": kind, "frameId": "F", "request": {"url": url}});
+        log.record("Network.requestWillBeSent", &sent("d", "Document", URL));
+        let images = |log: &mut Log| {
+            for n in 0..=MAX_ENTRIES {
+                let image = sent(&format!("i{n}"), "Image", "https://localhost/i");
+                log.record("Network.requestWillBeSent", &image);
+            }
+        };
+        images(&mut log);
+        log.record("Security.certificateError", &question(1, URL));
+        log.refuse_certificate(&question(1, URL), "ERR_CERT_AUTHORITY_INVALID");
+        assert!(log.refused_document("d", "F", start).is_some());
+        let failed = json!({"requestId": "d", "errorText": "net::ERR_ABORTED"});
+        log.record("Network.loadingFailed", &failed);
+        images(&mut log);
+        assert!(log.url_of("d").is_none(), "it makes room once it ended");
+        assert_eq!(log.requests.len(), MAX_ENTRIES);
+    }
+
+    /// Chromium says only "aborted" for a certificate the engine refused.
+    #[test]
+    fn a_refused_certificate_is_told_from_an_abort() {
+        const URL: &str = "https://localhost:8443/a";
+        let mut log = Log::default();
+        let start = log.now();
+        for id in ["1", "2", "3"] {
+            let url = if id == "3" {
+                "https://localhost:8443/b"
+            } else {
+                URL
+            };
+            let sent = json!({"requestId": id, "type": "Document", "frameId": "F", "request": {"url": url}});
+            log.record("Network.requestWillBeSent", &sent);
+        }
+        // The page gives this one up before.
+        let given_up = json!({"requestId": "1", "errorText": "net::ERR_ABORTED"});
+        log.record("Network.loadingFailed", &given_up);
+        log.record(
+            "Security.certificateError",
+            &question(7, &format!("{URL}#top")),
+        );
+        log.refuse_certificate(
+            &question(7, &format!("{URL}#top")),
+            "ERR_CERT_AUTHORITY_INVALID",
+        );
+        for id in ["2", "3"] {
+            let failed = json!({"requestId": id, "errorText": "net::ERR_ABORTED"});
+            log.record("Network.loadingFailed", &failed);
+        }
+        let error = "net::ERR_CERT_AUTHORITY_INVALID";
+        for (id, failure) in [
+            ("1", "net::ERR_ABORTED"),
+            ("2", error),
+            ("3", "net::ERR_ABORTED"),
+        ] {
+            let listed = log.requests.iter().find(|e| e.request.id == id).unwrap();
+            assert_eq!(listed.request.failure.as_deref(), Some(failure), "{id}");
+            assert_eq!(log.details(id).unwrap().failure.as_deref(), Some(failure));
+        }
+        assert_eq!(
+            log.refused_document("2", "F", start),
+            Some((URL.into(), error.into()))
+        );
+        assert_eq!(log.refused_document("2", "G", start), None);
+        assert_eq!(log.refused_document("3", "F", start), None);
+        // A load that starts now does not end with an earlier one's refusal.
+        assert_eq!(log.refused_document("2", "F", log.now()), None);
+    }
 
     #[test]
     fn console_calls_and_exceptions_become_messages() {

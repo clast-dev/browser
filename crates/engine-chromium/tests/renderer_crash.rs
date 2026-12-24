@@ -26,7 +26,9 @@ async fn launch() -> Chromium {
 }
 
 /// Serves a page that paints once, `/slow` only after 300 ms, and at `/shown`
-/// one that asks for `/visible` whenever it is shown.
+/// one that asks for `/visible` whenever it is shown, as does `/shown-loading`,
+/// which never finishes loading. Each asks anew: a step through the history
+/// takes a request it made before from the cache.
 async fn serve() -> u16 {
     serve_counting(Arc::default()).await
 }
@@ -43,6 +45,9 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                 let n = stream.read(&mut head).await.unwrap_or(0);
                 if head[..n].starts_with(b"GET /slow") {
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if head[..n].starts_with(b"GET /never") {
+                    return std::future::pending().await;
                 }
                 if head[..n].starts_with(b"GET /visible") {
                     visible.fetch_add(1, Ordering::Relaxed);
@@ -66,8 +71,10 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                          }
                          document.title = await (await fetch('/answer')).text();
                      })()</script>"
+                } else if head[..n].starts_with(b"GET /shown-loading") {
+                    "<img src=/never><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else if head[..n].starts_with(b"GET /shown") {
-                    "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible'))()</script>"
+                    "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
                 };
@@ -464,6 +471,122 @@ async fn a_frozen_tab_that_crashed_loads_a_page() {
         shown(before + 2).await;
         context.close_tab(&tab).await.unwrap();
     }
+}
+
+/// #680: a person's navigation does not wait for the page, which must show
+/// all the same.
+#[tokio::test]
+async fn a_persons_load_shows_the_page_after_a_frozen_one_crashed() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let visible = Arc::<AtomicUsize>::default();
+    let port = serve_counting(visible.clone()).await;
+    let url = |page: &str| format!("http://127.0.0.1:{port}/{page}");
+    let shown = async |times: usize, input: &DriveInput| {
+        let asked = async {
+            while visible.load(Ordering::Relaxed) < times {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .unwrap_or_else(|_| panic!("the page stays hidden after {input:?}"));
+    };
+    for input in [
+        DriveInput::Navigate(url("shown?typed")),
+        DriveInput::Navigate(url("shown-loading")),
+        DriveInput::Reload,
+        DriveInput::Back,
+        DriveInput::Forward,
+    ] {
+        // Each page's request is awaited: leaving the page would cancel it.
+        let mut seen = visible.load(Ordering::Relaxed) + 1;
+        let tab = context.open_tab(Some(&url("shown?first"))).await.unwrap();
+        shown(seen, &input).await;
+        context.navigate(&tab, &url("shown?second")).await.unwrap();
+        seen += 1;
+        shown(seen, &input).await;
+        if input == DriveInput::Forward {
+            context.back(&tab).await.unwrap();
+            seen += 1;
+            shown(seen, &input).await;
+        }
+        let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+        assert_eq!(frozen, std::slice::from_ref(&tab));
+        kill_renderers(&chromium);
+        let reported = async {
+            while !context.crashed(&tab).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reported)
+            .await
+            .expect("no crash is reported");
+        within_two_seconds(async { context.drive(&tab, &input).await.map(drop) })
+            .await
+            .unwrap();
+        // Without another call, which would show it too.
+        shown(seen + 1, &input).await;
+        context.close_tab(&tab).await.unwrap();
+    }
+}
+
+/// A tab shown again after a crash still freezes, also while its page is on
+/// the way to another one.
+#[tokio::test]
+async fn a_tab_that_recovered_stays_hidden_once_it_freezes() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let visible = Arc::<AtomicUsize>::default();
+    let port = serve_counting(visible.clone()).await;
+    let url = format!("http://127.0.0.1:{port}/shown");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    context.freeze_idle(Duration::ZERO).await.unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    // Asked for before the tab freezes, and answered while it does: the
+    // browser holds a page's freeze until the one it waits for is there.
+    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = format!("http://{}/next", held.local_addr().unwrap());
+    let leave = format!("setTimeout(() => location = '{next}', 100); 1");
+    let limit = Duration::from_secs(5);
+    context.run_page_script(&tab, &leave, limit).await.unwrap();
+    let asked = async {
+        loop {
+            let (mut stream, _) = held.accept().await.unwrap();
+            let mut head = [0; 4096];
+            let n = stream.read(&mut head).await.unwrap_or(0);
+            if head[..n].starts_with(b"GET /next") {
+                return stream;
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    let mut stream = asked.expect("the page does not leave");
+    let seen = visible.load(Ordering::Relaxed);
+    let body = format!(
+        "<script>(document.onvisibilitychange = () => document.hidden ||
+             fetch('http://127.0.0.1:{port}/visible', {{ mode: 'no-cors' }}))()</script>"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (frozen, ()) = tokio::join!(context.freeze_idle(Duration::ZERO), answer);
+    assert_eq!(frozen.unwrap(), std::slice::from_ref(&tab));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while context.tab_info(&tab).await.unwrap().url != next {
+        assert!(tokio::time::Instant::now() < deadline, "no other page");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(visible.load(Ordering::Relaxed), seen, "a frozen tab shows");
+    context.wake(&tab).await.unwrap();
 }
 
 /// The page paints once: a screencast that misses that picture gets no other.

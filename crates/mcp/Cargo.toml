@@ -27,7 +27,9 @@ clast-browser-engine-fake.workspace = true
 clast-browser-engine-chromium.workspace = true
 clast-browser-os.workspace = true
 clast-browser-service.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }

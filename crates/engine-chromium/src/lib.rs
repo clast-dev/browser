@@ -3,6 +3,7 @@
 
 mod accessibility;
 mod cdp;
+mod certificates;
 mod download;
 mod events;
 mod evidence;
@@ -10,6 +11,7 @@ mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod overlay;
 mod page_script;
 mod pick;
 mod pointer;
@@ -33,19 +35,20 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    AccessibilityReport, AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord,
-    CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described,
-    Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
-    InspectOptions, InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages,
-    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
-    Recording, ReducedMotion, RequestDetails, RequestRules, ResponseBody, Result, Screenshot,
-    ScriptQuery, SearchLink, SelectedOption, SetupItem, SiteData, StreamFrame, TabEvent,
-    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    AccessibilityReport, AnchorMatch, Area, BodyContent, Capability, Carried, CertificateHosts,
+    Changes, Chord, CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy,
+    CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError,
+    FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, InspectedPlace, Located,
+    MediaFeatures, Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame,
+    Pointer, Recorded, Recording, ReducedMotion, RequestDetails, RequestRules, ResponseBody,
+    Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SetupItem, SiteData, StreamFrame,
+    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
     TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression,
     describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
@@ -112,6 +115,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Overlay,
+    Capability::Markers,
     Capability::Takeover,
     Capability::Describe,
     Capability::Inspect,
@@ -119,6 +123,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Stats,
     Capability::Drive,
     Capability::SiteCookies,
+    Capability::LocalCertificates,
     Capability::RequestRules,
 ];
 
@@ -201,19 +206,25 @@ const CONNECTED_CHECK: &str = "function () {
 
 /// Finds draggable and password elements in the document and its open
 /// shadow roots. The AX tree cannot identify revealed passwords on its
-/// own, so use the isolated-world marks that protect fill readback.
+/// own, so use the isolated-world marks that protect fill readback. A form
+/// control named `matches` hides its form's method, here too, so the reads go
+/// through the prototypes.
 const SNAPSHOT_ELEMENTS: &str = "(showRevealedPasswords) => {
+    const shadowOf = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
     const passwords = globalThis.__clastPasswordFields;
     const elements = {};
     let next = 0;
-    const within = (root) => {
-        for (const e of root.querySelectorAll('*')) {
+    const within = (root, proto) => {
+        for (const e of proto.querySelectorAll.call(root, '*')) {
             passwords.mark(e);
-            if (e.matches('[draggable=true i]')) elements['draggable' + next++] = e;
-            if (e.shadowRoot) within(e.shadowRoot);
+            if (Element.prototype.matches.call(e, '[draggable=true i]')) {
+                elements['draggable' + next++] = e;
+            }
+            const shadow = shadowOf.call(e);
+            if (shadow) within(shadow, ShadowRoot.prototype);
         }
     };
-    within(document);
+    within(document, Document.prototype);
     for (const ref of passwords.refs) {
         const field = ref.deref();
         if (!field) passwords.refs.delete(ref);
@@ -658,6 +669,7 @@ impl Chromium {
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
             attached: std::sync::Mutex::default(),
+            certificates: Arc::default(),
         }))
     }
 }
@@ -710,6 +722,7 @@ mod shared {
         /// a popup and closes before a scan still names it. Never locked
         /// across an await.
         pub(crate) attached: std::sync::Mutex<Option<Vec<(String, TabId, String)>>>,
+        pub(crate) certificates: Arc<certificates::Certificates>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -1066,6 +1079,7 @@ struct Tab {
     log: Arc<std::sync::Mutex<evidence::Log>>,
     /// Sends the tab's events ([`events::watch`]).
     watcher: tokio::task::AbortHandle,
+    certificates: certificates::Answering,
     /// False once closed; the watcher sends only under this lock while true.
     open: Arc<std::sync::Mutex<bool>>,
     /// Its page is left before the tab closes ([`Shared::leave_held`]): the
@@ -1134,6 +1148,9 @@ struct Tab {
     /// Held until the browser has answered a scaled stream's screenshot, so
     /// no press or density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
+    /// Where note markers are drawn. Held by a capture that hides them and by
+    /// a new set, after `busy` and `capture`.
+    notes_drawn: Mutex<Option<overlay::Drawn>>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
@@ -2229,6 +2246,8 @@ impl Shared {
         // Marked first: a freeze whose reply times out may still reach the
         // page, and waking a page that is awake does no harm.
         *frozen = true;
+        // Before the page is hidden: a document on its way would show it.
+        tab.revision.show_later(false);
         // The emulation of an earlier wake keeps the page shown, and
         // Chromium freezes only a hidden page, without an error.
         let hidden = json!({ "enabled": false });
@@ -2252,17 +2271,15 @@ impl Shared {
         let active = json!({ "state": "active" });
         self.call_any(tab, "Page.setWebLifecycleState", active)
             .await?;
-        let shown = json!({ "enabled": true });
-        match self
-            .call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
-            .await
-        {
-            Ok(_) => *frozen = false,
+        let (method, params) = cdp::show();
+        match self.call_any(tab, method, params).await {
+            Ok(_) => {}
             // No page to show. The call that loads one must get through, and
-            // shows that page, which comes up hidden, once it is there.
-            Err(EngineError::PageCrashed) => {}
+            // that page comes up hidden.
+            Err(EngineError::PageCrashed) => tab.revision.show_later(true),
             Err(e) => return Err(e),
         }
+        *frozen = false;
         Ok(())
     }
 
@@ -2477,12 +2494,15 @@ impl Shared {
             }
         })
         .abort_handle();
+        let (answering, ask) =
+            certificates::Answering::start(&self.cdp, &self.certificates, &session, &log);
         let tab = Tab {
             target: target.to_owned(),
             open,
             leaving,
             closing: AtomicBool::default(),
             watcher,
+            certificates: answering,
             session,
             revision,
             refs: Mutex::default(),
@@ -2516,6 +2536,7 @@ impl Shared {
             resized: Default::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
+            notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
@@ -2528,7 +2549,7 @@ impl Shared {
             attached.push((target.to_owned(), id.clone(), tab.session.clone()));
         }
         let [report_passwords, watch_passwords, mark_passwords] = password_setup(false);
-        let setup = [
+        let mut setup = vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             cdp::follow_frames(false),
@@ -2561,6 +2582,9 @@ impl Shared {
             ),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
         ];
+        if ask {
+            setup.extend(certificates::ask());
+        }
         if paused.is_some() {
             // A page held before its first script answers nothing until it
             // runs, and runs once told to: send everything, resume last,
@@ -2577,6 +2601,9 @@ impl Shared {
             for (method, params) in setup {
                 self.call(&tab, method, params).await?;
             }
+        }
+        if ask {
+            tab.certificates.settle(&self.cdp).await.map_err(engine)?;
         }
         Ok(tab)
     }
@@ -3820,9 +3847,17 @@ impl Shared {
     }
 
     /// Types `text` where the focus is in the document of `element`: a handler
-    /// can have moved it to another one.
-    async fn insert_text(&self, tab: &Tab, r: &str, element: &Element, text: &str) -> Result<()> {
-        self.focus_reaches(tab, r, element).await?;
+    /// can have moved it to another one. Without a ref, wherever it is.
+    async fn insert_text(
+        &self,
+        tab: &Tab,
+        r: Option<&str>,
+        element: &Element,
+        text: &str,
+    ) -> Result<()> {
+        if let Some(r) = r {
+            self.focus_reaches(tab, r, element).await?;
+        }
         let session = Some(element.session(tab));
         self.frame_call(tab, session, "Input.insertText", json!({ "text": text }))
             .await
@@ -3924,7 +3959,7 @@ impl Shared {
             self.documents(&tab, show_revealed_passwords),
             self.gone_documents(&tab),
         );
-        let (mut documents, frames) = read?;
+        let (mut documents, frames, left) = read?;
         // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
@@ -3954,15 +3989,24 @@ impl Shared {
                     };
                     frames.iter().position(same)
                 };
+                let through = element.outwards();
+                let left = |e: &&Element| document(e).is_some_and(|i| left.contains(&i));
                 let read = document(element);
-                // The innermost frame element around it whose document was
-                // read: that document leaves out a frame it hides.
-                let unread = read.is_none()
-                    && element.outwards()[1..].iter().find_map(|frame| {
-                        let around = &documents[document(frame)?];
-                        Some(around.frames.contains_key(&frame.node))
-                    }) != Some(false);
-                if unread {
+                // The frame elements around it whose document was read, the
+                // innermost first: that document leaves out a frame it hides.
+                let mut around = through[1..].iter().filter_map(|frame| {
+                    let around = &documents[document(frame)?];
+                    Some(around.frames.get(&frame.node))
+                });
+                let shown = match read {
+                    Some(_) => around.find(|shown| *shown == Some(&None)).flatten(),
+                    None => around.next().flatten(),
+                };
+                // Without its own document, what is shown is another one.
+                if matches!(shown, Some(Some(_))) || through.iter().any(left) {
+                    return Err(EngineError::StaleRef(r.to_string()));
+                }
+                if shown.is_some() {
                     return Err(EngineError::Engine(format!(
                         "the frame of {r} could not be read; retry"
                     )));
@@ -4041,6 +4085,13 @@ impl Shared {
         }
         let elements = async {
             let found = found?;
+            if let Some(thrown) = found.get("exceptionDetails") {
+                let why = thrown.pointer("/exception/description");
+                let why = why.and_then(Value::as_str).unwrap_or("no reason given");
+                return Err(EngineError::Engine(format!(
+                    "the snapshot script failed: {why}"
+                )));
+            }
             if found["result"]["subtype"] == "null" {
                 return Ok((HashMap::new(), HashSet::new()));
             }
@@ -5148,6 +5199,11 @@ impl ChromiumContext {
                     Err(EngineError::DialogOpen(_)) if text.is_empty() => {
                         self.after_dialog(&tab, method, compose);
                     }
+                    // Nor does a page that crashed hold it.
+                    Err(EngineError::PageCrashed) if text.is_empty() => {
+                        tab.composing.store(false, Ordering::Relaxed);
+                        return Err(EngineError::PageCrashed);
+                    }
                     // The page's dialog opened once the composition was
                     // in: it is open, and a hand back must cancel it.
                     Err(EngineError::DialogOpened(dialog)) => {
@@ -5210,6 +5266,157 @@ impl ChromiumContext {
             }
         }
         Ok(Driven::Done)
+    }
+
+    /// PNG of `area`. Only a frame for the person watching has their `notes`.
+    async fn capture(&self, tab: &TabId, area: &Area, notes: bool) -> Result<Screenshot> {
+        use clast_browser_engine::CaptureGeometry;
+
+        let tab = self.tab(tab).await?;
+        let mut params = json!({ "format": "png" });
+        // Measuring and capturing as one step: another client's navigation
+        // in between would move the box.
+        let _busy = match area {
+            Area::Viewport => None,
+            _ => Some(tab.busy.lock().await),
+        };
+        // A clipped screenshot temporarily changes the compositor's origin.
+        // Never sample the viewport during that override or a live drag.
+        let _viewport = if matches!(area, Area::Viewport) {
+            let guard = tab.capture.lock().await;
+            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
+                return Err(EngineError::CannotCapture("pointer button held".into()));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let revision = tab.revision.get();
+        // A clip is in document CSS pixels; captureBeyondViewport renders
+        // what lies outside the viewport instead of leaving it blank.
+        let clip = match area {
+            Area::Viewport => None,
+            Area::FullPage => {
+                let metrics = self.call(&tab, "Page.getLayoutMetrics", json!({})).await?;
+                let size = |key| {
+                    metrics
+                        .pointer(&format!("/cssContentSize/{key}"))
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| {
+                            EngineError::Engine("layout metrics without a content size".into())
+                        })
+                };
+                Some((0.0, 0.0, size("width")?, size("height")?))
+            }
+            Area::Element(r) => Some(self.element_box(&tab, r).await?),
+            Area::Recording(r) => return self.recording_frame(&tab, r, revision).await,
+        };
+        // An element is captured at CSS scale, so its pixels line up with
+        // the points `pointer` takes; the page and viewport at device scale.
+        let observed = match area {
+            Area::Element(r) => Some(self.observe(&tab, r).await?),
+            _ => None,
+        };
+        let mut geometry = None;
+        let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
+        let mut cut = [0.0, 0.0];
+        if let Some((x, y, width, height)) = clip {
+            if let Some(o) = observed.as_ref().filter(|o| !o.transformed) {
+                // Measured a moment apart: a resize in between would give
+                // an image of one size with the mapping of another.
+                let [w, h] = o.size();
+                if (w - width).abs() > 0.5 || (h - height).abs() > 0.5 {
+                    return Err(EngineError::Engine(
+                        "the element changed during the screenshot; retry".into(),
+                    ));
+                }
+            }
+            let (width, height) = (width.min(MAX_CAPTURE), height.min(MAX_CAPTURE));
+            cut = [width, height];
+            params["clip"] =
+                json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let left = || tab.revision.get() != revision;
+        let settled = self.settle_notes(&tab, notes).await?;
+        let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        drop(settled);
+        if left() {
+            return Err(match area {
+                Area::Element(r) => EngineError::StaleRef(r.clone()),
+                _ => EngineError::Engine("page navigated during screenshot; retry".into()),
+            });
+        }
+        let shot = match shot.expect("the page is still the one captured") {
+            // A capture can fail just before Chromium reports the crash that
+            // ended it.
+            Err(EngineError::Engine(_)) if self.found_crashed(&tab).await => {
+                return Err(EngineError::PageCrashed);
+            }
+            shot => shot?,
+        };
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(str_field(&shot, "data")?)
+            .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
+        let element = match (area, observed) {
+            // A turned or scaled element's image is the box around it, not
+            // its frame: no mapping to hand out.
+            (Area::Element(r), Some(before)) if !before.transformed => {
+                let observation = before.observation(&tab, r);
+                // A frame that changed during the capture would hand out an
+                // observation the image does not show.
+                // And one that moved would leave the clip on its old place:
+                // the image would be shifted off the frame the observation
+                // names. The observation itself ignores position.
+                let (x0, y0, w0, h0) = clip.expect("an element has a clip");
+                let (x1, y1, w1, h1) = self.element_box(&tab, r).await?;
+                let moved = [(x0, x1), (y0, y1), (w0, w1), (h0, h1)]
+                    .iter()
+                    .any(|(a, b)| (a - b).abs() > 0.5);
+                // A transform that keeps the box (a flip, a 180° turn) is
+                // not in the observation: check it on its own.
+                let after = self.observe(&tab, r).await?;
+                if moved || after.transformed || after.observation(&tab, r) != observation {
+                    return Err(EngineError::Engine(
+                        "the element changed during the screenshot; retry".into(),
+                    ));
+                }
+                // One image pixel per CSS pixel, as requested; the image's
+                // size is the box's rounded to whole pixels. A box cut at
+                // MAX_CAPTURE keeps its content box inside the image.
+                let [x, y, width, height] = before.content;
+                let [cut_w, cut_h] = cut;
+                if before.viewport == after.viewport
+                    && before.dpr == after.dpr
+                    && before.zoom == 1.0
+                    && after.zoom == 1.0
+                {
+                    geometry = Some(CaptureGeometry {
+                        viewport: before.viewport,
+                        crop: [x0, y0, cut_w, cut_h],
+                        scale: before.dpr / before.dpr.max(0.1),
+                    });
+                }
+                Some(ElementShot {
+                    pointer: None,
+                    scale: 1.0,
+                    content: [
+                        x.min(cut_w),
+                        y.min(cut_h),
+                        width.min((cut_w - x).max(0.0)),
+                        height.min((cut_h - y).max(0.0)),
+                    ],
+                    observation,
+                })
+            }
+            _ => None,
+        };
+        Ok(Screenshot {
+            png,
+            revision,
+            element,
+            geometry,
+        })
     }
 }
 
@@ -5393,6 +5600,7 @@ impl Context for ChromiumContext {
             tabs,
             viewports,
             media,
+            certificate_hosts: self.certificates.hosts(),
             setup: setups,
             request_rules,
             passwords,
@@ -5412,6 +5620,7 @@ impl Context for ChromiumContext {
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {
         // Before any tab can load: its page finds its logins in place.
         site_data::restore(&self.cdp, &self.context, &carried.site_data).await?;
+        self.certificates.restore(carried.certificate_hosts);
         let mut session_storage: HashMap<TabId, SessionStorage> =
             (carried.site_data.session_storage)
                 .into_iter()
@@ -5763,6 +5972,18 @@ impl Context for ChromiumContext {
         .map_err(|error| EngineError::Engine(error.to_string()))?
     }
 
+    async fn change_certificate_hosts(
+        &self,
+        change: CertificateHostChange,
+    ) -> Result<std::result::Result<CertificateHosts, String>> {
+        let (certificates, cdp) = (self.certificates.clone(), self.cdp.clone());
+        // Goes on if the caller leaves, so no tab misses it.
+        tokio::spawn(async move { certificates.change(&cdp, change).await })
+            .await
+            .map_err(|error| EngineError::Engine(error.to_string()))?
+            .map_err(engine)
+    }
+
     async fn run_page_script(
         &self,
         tab: &TabId,
@@ -6075,81 +6296,10 @@ impl Context for ChromiumContext {
             return Ok(Default::default());
         }
         let Some(tab) = self.live_tab(tab).await? else {
-            return Err(overlay_stale());
+            return Err(overlay::stale());
         };
         let _busy = tab.busy.lock().await;
-        if tab.revision.get() != revision {
-            return Err(overlay_stale());
-        }
-        let world = self.isolated_world(&tab).await?;
-        let group = "clast-overlay";
-        let _release = Undo::new(
-            &self.cdp,
-            &tab,
-            "Runtime.releaseObjectGroup",
-            json!({ "objectGroup": group }),
-        );
-        let result = async {
-            let mut args = vec![json!({ "value": layer }), json!({ "value": items })];
-            for item in items {
-                let argument = match self.page_element(&tab, &item.r#ref).await {
-                    Ok(Element { node, .. }) => {
-                        let resolved = self
-                            .on_element(
-                                &tab,
-                                &item.r#ref,
-                                &tab.session,
-                                "DOM.resolveNode",
-                                json!({
-                                    "backendNodeId": node,
-                                    "executionContextId": world,
-                                    "objectGroup": group,
-                                }),
-                            )
-                            .await;
-                        match resolved {
-                            Ok(value) => value.pointer("/object/objectId").map_or_else(
-                                || json!({ "value": null }),
-                                |object| json!({ "objectId": object }),
-                            ),
-                            Err(EngineError::StaleRef(_)) => json!({ "value": null }),
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Err(
-                        EngineError::UnknownRef(_)
-                        | EngineError::StaleRef(_)
-                        | EngineError::NotInteractable(..),
-                    ) => {
-                        json!({ "value": null })
-                    }
-                    Err(error) => return Err(error),
-                };
-                args.push(argument);
-            }
-            if tab.revision.get() != revision {
-                return Err(overlay_stale());
-            }
-            let result = self
-                .call(
-                    &tab,
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "executionContextId": world,
-                        "functionDeclaration": clast_browser_engine::overlay_expression(),
-                        "arguments": args,
-                        "returnByValue": true,
-                    }),
-                )
-                .await?;
-            serde_json::from_value(result.pointer("/result/value").cloned().unwrap_or_default())
-                .map_err(|error| EngineError::Engine(format!("could not place overlay: {error}")))
-        }
-        .await;
-        if tab.revision.get() != revision {
-            return Err(overlay_stale());
-        }
-        result
+        self.place_overlay(&tab, layer, revision, items).await
     }
 
     async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
@@ -6160,21 +6310,23 @@ impl Context for ChromiumContext {
         let Some((_, world)) = *tab.world.lock().await else {
             return Ok(());
         };
-        let expression = format!(
-            "({})({}, [])",
-            clast_browser_engine::overlay_expression(),
-            json!(layer)
-        );
-        let params = json!({ "expression": expression, "contextId": world });
-        match self.call(&tab, "Runtime.evaluate", params.clone()).await {
-            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
-                Deferred::new(&self.cdp, &tab).send(vec![("Runtime.evaluate", params)]);
-                Ok(())
-            }
-            // The context disappearing means its drawing went with it.
-            Err(EngineError::Engine(message)) if message.contains("Cannot find context") => Ok(()),
-            result => result.map(drop),
-        }
+        self.remove_overlay(&tab, layer, world).await
+    }
+
+    async fn set_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[clast_browser_engine::MarkerTarget],
+    ) -> Result<clast_browser_engine::MarkerPlacement> {
+        let Some(tab) = self.live_tab(tab).await? else {
+            return match revision {
+                None if markers.is_empty() => Ok(Default::default()),
+                _ => Err(overlay::stale()),
+            };
+        };
+        let _busy = tab.busy.lock().await;
+        self.place_notes(&tab, revision, markers).await
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -6378,7 +6530,7 @@ impl Context for ChromiumContext {
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         self.focus_for_input(&tab, r, &element).await?;
-        self.insert_text(&tab, r, &element, text).await
+        self.insert_text(&tab, Some(r), &element, text).await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
@@ -6392,9 +6544,7 @@ impl Context for ChromiumContext {
         if let Some(r) = r {
             let element = self.input_element(&tab, r).await?;
             self.focus_for_input(&tab, r, &element).await?;
-            if element.frame.is_some() {
-                within = Some((tab.0.clone(), r.to_owned(), element));
-            }
+            within = Some((tab.0.clone(), r.to_owned(), element));
         } else {
             self.hear_stops(&tab, &tab.session).await?;
         }
@@ -6509,7 +6659,7 @@ impl Context for ChromiumContext {
                 self.on_isolated(&tab, &object, FILL_CLEAR, json!([]))
                     .await?;
             } else {
-                self.insert_text(&tab, r, &element, text).await?;
+                self.insert_text(&tab, Some(r), &element, text).await?;
             }
             // A password field's value never leaves the page, also when the
             // page cancelled the edit and the field still holds the person's
@@ -6605,8 +6755,7 @@ impl Context for ChromiumContext {
         // A paste the page handled itself inserts nothing more, as in a
         // browser; neither does one with nothing in it.
         if answer == "insert" && !text.is_empty() {
-            self.insert_text(&tab, r.unwrap_or_default(), &element, text)
-                .await?;
+            self.insert_text(&tab, r, &element, text).await?;
             // Inserted text commits a composition; a cancelled paste
             // leaves it open.
             tab.composing.store(false, Ordering::Relaxed);
@@ -6715,151 +6864,11 @@ impl Context for ChromiumContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        use clast_browser_engine::CaptureGeometry;
+        self.capture(tab, area, false).await
+    }
 
-        let tab = self.tab(tab).await?;
-        let mut params = json!({ "format": "png" });
-        // Measuring and capturing as one step: another client's navigation
-        // in between would move the box.
-        let _busy = match area {
-            Area::Viewport => None,
-            _ => Some(tab.busy.lock().await),
-        };
-        // A clipped screenshot temporarily changes the compositor's origin.
-        // Never sample the viewport during that override or a live drag.
-        let _viewport = if matches!(area, Area::Viewport) {
-            let guard = tab.capture.lock().await;
-            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
-                return Err(EngineError::CannotCapture("pointer button held".into()));
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        let revision = tab.revision.get();
-        // A clip is in document CSS pixels; captureBeyondViewport renders
-        // what lies outside the viewport instead of leaving it blank.
-        let clip = match area {
-            Area::Viewport => None,
-            Area::FullPage => {
-                let metrics = self.call(&tab, "Page.getLayoutMetrics", json!({})).await?;
-                let size = |key| {
-                    metrics
-                        .pointer(&format!("/cssContentSize/{key}"))
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| {
-                            EngineError::Engine("layout metrics without a content size".into())
-                        })
-                };
-                Some((0.0, 0.0, size("width")?, size("height")?))
-            }
-            Area::Element(r) => Some(self.element_box(&tab, r).await?),
-            Area::Recording(r) => return self.recording_frame(&tab, r, revision).await,
-        };
-        // An element is captured at CSS scale, so its pixels line up with
-        // the points `pointer` takes; the page and viewport at device scale.
-        let observed = match area {
-            Area::Element(r) => Some(self.observe(&tab, r).await?),
-            _ => None,
-        };
-        let mut geometry = None;
-        let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
-        let mut cut = [0.0, 0.0];
-        if let Some((x, y, width, height)) = clip {
-            if let Some(o) = observed.as_ref().filter(|o| !o.transformed) {
-                // Measured a moment apart: a resize in between would give
-                // an image of one size with the mapping of another.
-                let [w, h] = o.size();
-                if (w - width).abs() > 0.5 || (h - height).abs() > 0.5 {
-                    return Err(EngineError::Engine(
-                        "the element changed during the screenshot; retry".into(),
-                    ));
-                }
-            }
-            let (width, height) = (width.min(MAX_CAPTURE), height.min(MAX_CAPTURE));
-            cut = [width, height];
-            params["clip"] =
-                json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
-            params["captureBeyondViewport"] = json!(true);
-        }
-        let left = || tab.revision.get() != revision;
-        let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
-        if left() {
-            return Err(match area {
-                Area::Element(r) => EngineError::StaleRef(r.clone()),
-                _ => EngineError::Engine("page navigated during screenshot; retry".into()),
-            });
-        }
-        let shot = match shot.expect("the page is still the one captured") {
-            // A capture can fail just before Chromium reports the crash that
-            // ended it.
-            Err(EngineError::Engine(_)) if self.found_crashed(&tab).await => {
-                return Err(EngineError::PageCrashed);
-            }
-            shot => shot?,
-        };
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(str_field(&shot, "data")?)
-            .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
-        let element = match (area, observed) {
-            // A turned or scaled element's image is the box around it, not
-            // its frame: no mapping to hand out.
-            (Area::Element(r), Some(before)) if !before.transformed => {
-                let observation = before.observation(&tab, r);
-                // A frame that changed during the capture would hand out an
-                // observation the image does not show.
-                // And one that moved would leave the clip on its old place:
-                // the image would be shifted off the frame the observation
-                // names. The observation itself ignores position.
-                let (x0, y0, w0, h0) = clip.expect("an element has a clip");
-                let (x1, y1, w1, h1) = self.element_box(&tab, r).await?;
-                let moved = [(x0, x1), (y0, y1), (w0, w1), (h0, h1)]
-                    .iter()
-                    .any(|(a, b)| (a - b).abs() > 0.5);
-                // A transform that keeps the box (a flip, a 180° turn) is
-                // not in the observation: check it on its own.
-                let after = self.observe(&tab, r).await?;
-                if moved || after.transformed || after.observation(&tab, r) != observation {
-                    return Err(EngineError::Engine(
-                        "the element changed during the screenshot; retry".into(),
-                    ));
-                }
-                // One image pixel per CSS pixel, as requested; the image's
-                // size is the box's rounded to whole pixels. A box cut at
-                // MAX_CAPTURE keeps its content box inside the image.
-                let [x, y, width, height] = before.content;
-                let [cut_w, cut_h] = cut;
-                if before.viewport == after.viewport
-                    && before.dpr == after.dpr
-                    && before.zoom == 1.0
-                    && after.zoom == 1.0
-                {
-                    geometry = Some(CaptureGeometry {
-                        viewport: before.viewport,
-                        crop: [x0, y0, cut_w, cut_h],
-                        scale: before.dpr / before.dpr.max(0.1),
-                    });
-                }
-                Some(ElementShot {
-                    pointer: None,
-                    scale: 1.0,
-                    content: [
-                        x.min(cut_w),
-                        y.min(cut_h),
-                        width.min((cut_w - x).max(0.0)),
-                        height.min((cut_h - y).max(0.0)),
-                    ],
-                    observation,
-                })
-            }
-            _ => None,
-        };
-        Ok(Screenshot {
-            png,
-            revision,
-            element,
-            geometry,
-        })
+    async fn watch_frame(&self, tab: &TabId) -> Result<Screenshot> {
+        self.capture(tab, &Area::Viewport, true).await
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
@@ -7731,10 +7740,6 @@ fn verdict(r: &str, got: &str, want: &str) -> Result<()> {
     }
 }
 
-fn overlay_stale() -> EngineError {
-    EngineError::StaleRevision("the page changed while placing the overlay".into())
-}
-
 /// `element` for work in the page's own coordinates, which an element
 /// inside a frame does not have.
 fn in_page(r: &str, element: Element) -> Result<Element> {
@@ -8220,6 +8225,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_markers_keep_their_own_layer_and_stay_out_of_captures() {
+        use clast_browser_engine::{MarkerPlacement, MarkerTarget};
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>html{scroll-behavior:smooth}</style>\
+                 <button id='first'>One</button><button id='gone' style='display:none'>Gone</button>\
+                 <iframe srcdoc='<button>Framed</button>'></iframe>\
+                 <div style='height:3000px'></div><button id='below'>Below</button>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let mut refs = Vec::new();
+        for selector in ["#first", "#below", "#gone"] {
+            refs.push(context.locate(&tab, selector).await.unwrap().unwrap().r#ref);
+        }
+        let snapshot = context.snapshot(&tab).await.unwrap();
+        let framed = snapshot
+            .text
+            .lines()
+            .find_map(|line| line.split_once("\"Framed\"")?.1.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .expect("the snapshot names the button in the frame")
+            .0;
+        refs.extend([framed.to_owned(), "e9999".to_owned()]);
+        let revision = snapshot.revision;
+        let feature = OverlayItem {
+            r#ref: refs[0].clone(),
+            badge: Some("Feature".into()),
+            outline: false,
+        };
+        context
+            .set_overlay(&tab, "1", revision, &[feature])
+            .await
+            .unwrap();
+        let read = async || {
+            context
+                .in_world(
+                    &page,
+                    "Array.from(globalThis.__clastOverlay.root.children, (box) => [ \
+                         box.textContent, box.style.borderTopWidth, box.hidden, box.style.visibility \
+                     ])",
+                )
+                .await
+                .unwrap()
+        };
+        let clean = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+
+        let mut markers: Vec<_> = refs
+            .iter()
+            .zip(1..)
+            .map(|(r, n)| MarkerTarget {
+                note: format!("n{n}"),
+                r#ref: r.clone(),
+                ..MarkerTarget::default()
+            })
+            .collect();
+        let placement = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement,
+            MarkerPlacement {
+                drawn: vec!["n1".into()],
+                hidden: vec!["n2".into(), "n3".into(), "n4".into()],
+            },
+            "offscreen, boxless and framed elements are hidden, an unknown ref is neither"
+        );
+        let shown = json!([
+            ["Feature", "", false, ""],
+            ["n1", "", false, ""],
+            ["n2", "", true, ""],
+            ["n3", "", true, ""],
+        ]);
+        assert_eq!(read().await, shown);
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+        assert!(shot == clean, "a capture shows only the feature's badge");
+        assert_eq!(read().await, shown, "the markers return after a capture");
+        let watched = context.watch_frame(&tab).await.unwrap().png;
+        assert!(watched != clean, "the person watching sees the marker");
+        // A failed read elsewhere drops the cached world, not the drawing.
+        context.forget_world(&page).await;
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+        assert!(shot == clean, "a capture finds the markers' own world");
+        assert_eq!(read().await, shown);
+
+        markers.truncate(2);
+        markers[1].outline = true;
+        markers[1].reveal = true;
+        markers.push(MarkerTarget {
+            r#ref: refs[1].clone(),
+            outline: true,
+            ..MarkerTarget::default()
+        });
+        let placement = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement,
+            MarkerPlacement {
+                drawn: vec!["n2".into()],
+                hidden: vec!["n1".into()],
+            },
+            "the revealed element scrolled into view"
+        );
+        assert_eq!(read().await[2], json!(["n2", "2px", false, ""]));
+        assert_eq!(read().await[3], json!(["", "2px", false, ""]));
+
+        for markers in [&markers[..], &[]] {
+            let stale = context.set_markers(&tab, Some(revision + 1), markers).await;
+            assert!(matches!(stale, Err(EngineError::StaleRevision(_))));
+        }
+        assert_eq!(read().await.as_array().map(Vec::len), Some(4));
+
+        let framed = MarkerTarget {
+            note: "n4".into(),
+            r#ref: refs[3].clone(),
+            ..MarkerTarget::default()
+        };
+        context
+            .in_world(
+                &page,
+                "document.querySelector('iframe').contentDocument.querySelector('button').remove()",
+            )
+            .await
+            .unwrap();
+        let placement = context
+            .set_markers(&tab, Some(revision), &[framed])
+            .await
+            .unwrap();
+        assert_eq!(
+            placement,
+            MarkerPlacement::default(),
+            "removed in its frame"
+        );
+
+        context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        context.forget_world(&page).await;
+        context.set_markers(&tab, None, &[]).await.unwrap();
+        let left = read().await;
+        assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+        assert_eq!(
+            left[0][0], "Feature",
+            "clearing the notes keeps other layers"
+        );
+    }
+
+    #[tokio::test]
     async fn an_anchor_lookup_requires_a_unique_match_in_the_same_context() {
         let (_chromium, context) = launched().await;
         let tab = context
@@ -8557,6 +8717,29 @@ mod tests {
             names.sort();
             assert_eq!(names, wanted, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_add_that_a_tab_does_not_take_accepts_nothing() {
+        let (_chromium, context) = launched().await;
+        context.open_tab(None).await.unwrap();
+        let add = |host: &str| {
+            context.change_certificate_hosts(CertificateHostChange::Add(host.to_owned()))
+        };
+        add("127.0.0.1").await.unwrap().unwrap();
+        // A tab whose session the browser does not know.
+        let (lost, asked) = certificates::Answering::start(
+            &context.cdp,
+            &context.certificates,
+            "lost",
+            &Arc::default(),
+        );
+        assert!(asked);
+        add("localhost").await.unwrap_err();
+        assert_eq!(context.certificates.hosts(), ["127.0.0.1"]);
+        drop(lost);
+        add("localhost").await.unwrap().unwrap();
+        assert_eq!(context.certificates.hosts(), ["127.0.0.1", "localhost"]);
     }
 
     #[tokio::test]

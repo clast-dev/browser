@@ -124,8 +124,9 @@ in inner scrollers and do not account for `pageZoom` or element fullscreen.
 The host clears them on document replacement, including back or forward
 restores. Geometry updates can show, move or hide a badge after the reply.
 
-Chromium and older hosts without the `markers` capability answer
-`unsupported`. A new SDK calling this op on an older service gets
+The service's own Chromium tabs draw the badges on the shared overlay instead
+(see [Notes](reference.md#notes)). Firefox and older hosts without the
+`markers` capability answer `unsupported`. A new SDK calling this op on an older service gets
 `bad_request`, as with other unknown ops. `PROTOCOL_VERSION` is unchanged.
 
 `event` is one of `committed{url, revision_hint}`, `title`, `load_state`,

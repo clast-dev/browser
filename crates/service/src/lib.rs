@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
@@ -1806,7 +1807,8 @@ impl Service {
 
     /// The watched tab's viewport now, as an owner's screenshot in its
     /// session: a read, so it works while a person or an agent drives the
-    /// tab, and it counts as use of the tab.
+    /// tab, and it counts as use of the tab. Unlike an agent's, it shows the
+    /// person's note markers.
     async fn watch_frame(
         &self,
         watching: &Watching<Ctx<DynContext>>,
@@ -3693,6 +3695,19 @@ impl Service {
         if !ws.private_test
             && matches!(
                 op,
+                Op::AddCertificateHost { .. }
+                    | Op::RemoveCertificateHosts { .. }
+                    | Op::ListCertificateHosts
+            )
+        {
+            let denied = forbidden(
+                "self-signed certificates are accepted only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
+        if !ws.private_test
+            && matches!(
+                op,
                 Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. }
             )
         {
@@ -4572,6 +4587,13 @@ impl Service {
                 ws.set_viewport(&TabId(tab), viewport).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
+            Op::AddCertificateHost { host } => {
+                certificate_hosts(&**ws, CertificateHostChange::Add(host)).await
+            }
+            Op::RemoveCertificateHosts { host } => {
+                certificate_hosts(&**ws, CertificateHostChange::Remove(host)).await
+            }
+            Op::ListCertificateHosts => certificate_hosts(&**ws, CertificateHostChange::List).await,
             Op::EmulateMedia { tab, features } => {
                 ws.emulate_media(&TabId(tab), features)
                     .await
@@ -5052,8 +5074,14 @@ impl Service {
                         .tab_secrets
                         .clip(conn, &client_tab(tab.clone(), epoch))?;
                 }
-                let shot = ws.screenshot(&TabId(tab), &area).await.map_err(fail)?;
-                Ok(screenshot_reply(shot))
+                let tab = TabId(tab);
+                let shot = match area {
+                    clast_browser_engine::Area::Viewport if *access == Access::Owner => {
+                        ws.watch_frame(&tab).await
+                    }
+                    area => ws.screenshot(&tab, &area).await,
+                };
+                Ok(screenshot_reply(shot.map_err(fail)?))
             }
             Op::Console { tab, min_level } => {
                 let client = client_tab(tab.clone(), epoch);
@@ -9081,7 +9109,10 @@ async fn settle<C: Context>(
             )
             .await
         {
-            Ok(_) | Err(EngineError::DialogOpened(_)) => open.composing = false,
+            // A page that crashed holds nothing: the engine forgets it too.
+            Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                open.composing = false;
+            }
             Err(e) if gone(&e) => {
                 *open = Open::default();
                 return Ok(());
@@ -9098,7 +9129,9 @@ async fn settle<C: Context>(
                 pressed: true,
             };
             match ws.drive(id, &away).await {
-                Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = Some(RELEASE_AT),
+                Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                    open.pressed = Some(RELEASE_AT);
+                }
                 Err(e) if gone(&e) => {
                     *open = Open::default();
                     return Ok(());
@@ -9114,7 +9147,9 @@ async fn settle<C: Context>(
             count: 0,
         };
         match ws.drive(id, &up).await {
-            Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = None,
+            Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                open.pressed = None;
+            }
             Err(e) if gone(&e) => {
                 *open = Open::default();
                 return Ok(());
@@ -10078,6 +10113,17 @@ pub(crate) fn workflow_secrets(op: &Op) -> Option<&BTreeMap<String, SecretValue>
     }
 }
 
+/// Changes or lists the hosts whose self-signed certificates the workspace
+/// accepts.
+async fn certificate_hosts(
+    ws: &impl Context,
+    change: CertificateHostChange,
+) -> Result<Reply, Failure> {
+    let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
+    let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
+    Ok(Reply::CertificateHosts(hosts))
+}
+
 /// The tab an operation names.
 fn tab_of(op: &mut Op) -> Option<&mut String> {
     match op {
@@ -10169,6 +10215,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
+        | Op::AddCertificateHost { .. }
+        | Op::RemoveCertificateHosts { .. }
+        | Op::ListCertificateHosts
         | Op::ListTabs
         | Op::Usage
         | Op::Evidence { .. }
@@ -10287,6 +10336,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
         | Op::TabInfo { .. }
+        | Op::AddCertificateHost { .. }
+        | Op::RemoveCertificateHosts { .. }
+        | Op::ListCertificateHosts
         | Op::ListTabs
         | Op::Usage
         | Op::CloseTab { .. }
@@ -10423,6 +10475,9 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Navigate { .. } => Capability::Navigate,
         Op::SetViewport { .. } => Capability::SetViewport,
         Op::EmulateMedia { .. } => Capability::EmulateMedia,
+        Op::AddCertificateHost { .. }
+        | Op::RemoveCertificateHosts { .. }
+        | Op::ListCertificateHosts => Capability::LocalCertificates,
         Op::RunPageScript { .. } => Capability::RunPageScript,
         Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
             Capability::TestSetup
