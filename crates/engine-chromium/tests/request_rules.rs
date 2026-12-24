@@ -214,6 +214,11 @@ async fn serve() -> (u16, Got) {
                     }
                     "/dropped.js" => return,
                     "/cold.js" => ("304 Not Modified", String::new(), String::new()),
+                    "/away.js" => (
+                        "302 Found",
+                        format!("location: {there}/worker.js?away"),
+                        String::new(),
+                    ),
                     "/old.js" => (
                         "302 Found",
                         "location: /worker.js".to_owned(),
@@ -632,6 +637,7 @@ async fn a_workers_script_is_listed_with_its_answer() {
             ("dropped.js", None, true),
             ("cold.js", Some(304), false),
             ("old.js", Some(302), false),
+            ("away.js", Some(302), true),
         ];
         match stage {
             "with" => {
@@ -647,7 +653,7 @@ async fn a_workers_script_is_listed_with_its_answer() {
                  return await Promise.race([heard(worker).then(() => 'ran'),
                      new Promise((done) => worker.onerror = () => done('failed'))])"
             );
-            let ran = if matches!(status, Some(200 | 302)) {
+            let ran = if matches!(status, Some(200 | 302)) && !failed {
                 "ran"
             } else {
                 "failed"
@@ -670,6 +676,9 @@ async fn a_workers_script_is_listed_with_its_answer() {
             }
         }
     }
+    let requests = page.context.network(&page.tab).await.unwrap().entries;
+    let away = requests.iter().find(|r| r.url.ends_with("worker.js?away"));
+    assert!(away.is_none(), "never sent: {away:?}");
 }
 
 /// The page stops new workers a moment longer than the browser says it does.

@@ -722,7 +722,9 @@ impl Log {
                 let redirects = matches!(status.as_u64(), Some(301..=303 | 307 | 308));
                 let next = header("location").filter(|_| redirects).and_then(|to| {
                     let from = url::Url::parse(&e.request.url).ok()?;
-                    from.join(to).ok()
+                    // Chromium does not follow one to another origin.
+                    let to = from.join(to).ok()?;
+                    (to.origin() == from.origin()).then_some(to)
                 });
                 let mime = header("content-type").and_then(|v| v.split(';').next());
                 let response = json!({
@@ -1401,7 +1403,34 @@ mod tests {
         assert_eq!(listed, expected, "others are answered by an event");
         assert_eq!(entries[1].mime_type.as_deref(), Some("text/javascript"));
 
-        // While the tab has rules, the worker's session tells of it as well.
+        let mut log = Log::default();
+        let sent = json!({"requestId": "1", "type": "Script", "loaderId": "",
+            "request": {"url": "http://a/old.js", "headers": {}}});
+        log.record("Network.requestWillBeSent", &sent);
+        let away =
+            json!({"requestId": "1", "statusCode": 302, "headers": {"location": "//b/x.js"}});
+        log.record("Network.responseReceivedExtraInfo", &away);
+        let entries = log.traffic(None).recorded.entries;
+        assert_eq!((entries.len(), entries[0].status), (1, Some(302)));
+    }
+
+    /// While the tab has rules, the worker's session tells of the answer too.
+    #[test]
+    fn a_workers_script_can_be_answered_twice() {
+        let mut log = Log::default();
+        let sent = json!({"requestId": "worker", "type": "Script", "loaderId": "",
+            "request": {"url": "http://a/x/old.js", "headers": {}}});
+        log.record("Network.requestWillBeSent", &sent);
+        for (status, headers) in [
+            (302, json!({"Location": "../new.js"})),
+            (
+                200,
+                json!({"Content-Type": "text/javascript; charset=utf-8"}),
+            ),
+        ] {
+            let wire = json!({"requestId": "worker", "statusCode": status, "headers": headers});
+            log.record("Network.responseReceivedExtraInfo", &wire);
+        }
         let kept = log.exchanges[0].size;
         let answer = json!({"requestId": "worker", "timestamp": 2.0, "response": {"status": 200,
             "headers": {"Content-Type": "text/javascript; charset=utf-8"}}});
