@@ -314,6 +314,14 @@ impl Page {
         self.run_in(&self.tab, code).await
     }
 
+    /// Runs `code`, and names the requests that got no answer if it does not
+    /// return `expected`.
+    async fn expect(&self, code: &str, expected: impl Into<Value>, when: &str) {
+        let said = self.run(code).await;
+        let unanswered = self.unanswered(&self.tab).await;
+        assert_eq!(said, expected.into(), "{when}: {unanswered:?}");
+    }
+
     /// How many `/polls` documents in `tab` got a mocked answer, once it is
     /// `expected` or late.
     async fn mocked(&self, tab: &TabId, expected: &str) -> String {
@@ -327,15 +335,31 @@ impl Page {
         }
     }
 
-    /// The tab's documents that did not load, and why. Only soon after they
-    /// came: their polls push them out of the list.
-    async fn unloaded(&self, tab: &TabId) -> Vec<String> {
+    /// The tab's requests without an answer, and why, but for polls. Only soon
+    /// after they were made: polls push them out of the list.
+    async fn unanswered(&self, tab: &TabId) -> Vec<String> {
         let requests = self.context.network(tab).await.unwrap().entries;
-        let documents = requests.iter().filter(|r| r.resource_type == "Document");
-        documents
+        let others = requests.iter().filter(|r| !r.url.contains("/poll?"));
+        others
             .filter(|r| r.status.is_none())
             .map(|r| format!("{}: {:?}", r.url, r.failure))
             .collect()
+    }
+
+    /// The requests for `path` since the last look, once there are any. A page
+    /// that is left takes back what it has not sent yet.
+    async fn sent(&self, path: &str) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let sent = self.requests(path);
+            if !sent.is_empty() {
+                return sent;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no {path}: {:?}", self.unanswered(&self.tab).await);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The requests that `/polls` pages sent after `from` and the server got,
@@ -529,13 +553,7 @@ async fn each_request_of_a_redirect_is_matched_on_its_own() {
     page.add("BASE/late", Some("POST"), body).await;
     page.run("globalThis.late = get('/late', { method: 'POST', body: 'page' })")
         .await;
-    let sent = async {
-        while page.requests("/late").is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let sent = tokio::time::timeout(Duration::from_secs(10), sent).await;
-    sent.expect("the server got it");
+    page.sent("/late").await;
     page.change(RuleChange::Remove(None)).await;
     assert_eq!(page.run("return await late").await, "failed");
     assert!(page.requests("/landed").is_empty());
@@ -576,6 +594,7 @@ async fn each_request_of_a_redirect_is_matched_on_its_own() {
 #[tokio::test]
 async fn frames_and_workers_follow_the_tabs_rules() {
     for isolated in [false, true] {
+        let when = format!("isolated: {isolated}");
         let page = Page::open(isolated).await;
         let there = page.base.replace("127.0.0.1", "localhost");
         // The worker and the frame are there before the first rule.
@@ -589,14 +608,14 @@ async fn frames_and_workers_follow_the_tabs_rules() {
              return [first, await frame]"
         );
         let real = json!(["server /inner", "server /inner"]);
-        assert_eq!(page.run(&start).await, real, "isolated: {isolated}");
+        page.expect(&start, real.clone(), &when).await;
         page.requests("/inner");
 
         page.add("*/inner", None, mock(200, "mocked")).await;
         let old = "worker.postMessage(1); return await heard(worker)";
-        assert_eq!(page.run(old).await, "mocked", "isolated: {isolated}");
+        page.expect(old, "mocked", &when).await;
         let again = "old.src = old.src; return await heard(globalThis)";
-        assert_eq!(page.run(again).await, "mocked", "isolated: {isolated}");
+        page.expect(again, "mocked", &when).await;
         let new = format!(
             "const frame = heard(globalThis);
              const el = document.createElement('iframe');
@@ -605,21 +624,14 @@ async fn frames_and_workers_follow_the_tabs_rules() {
              const workers = ['?new', '?nest'].map((q) => heard(new Worker('/worker.js' + q)));
              return [await frame, ...await Promise.all(workers)]"
         );
-        assert_eq!(
-            page.run(&new).await,
-            json!(["mocked", "mocked", "mocked"]),
-            "isolated: {isolated}"
-        );
+        page.expect(&new, json!(["mocked", "mocked", "mocked"]), &when)
+            .await;
         assert!(page.requests("/inner").is_empty(), "isolated: {isolated}");
 
         page.change(RuleChange::Remove(None)).await;
-        assert_eq!(page.run(old).await, "server /inner", "isolated: {isolated}");
-        assert_eq!(
-            page.run(again).await,
-            "server /inner",
-            "isolated: {isolated}"
-        );
-        assert_eq!(page.run(&start).await, real, "isolated: {isolated}");
+        page.expect(old, "server /inner", &when).await;
+        page.expect(again, "server /inner", &when).await;
+        page.expect(&start, real, &when).await;
     }
 }
 
@@ -721,23 +733,23 @@ async fn worklets_run_on_a_tab_with_rules() {
             return await heard(new AudioWorkletNode(audio, 'p').port);
         })();
         return await Promise.race([said, late])";
-    assert_eq!(page.run(start).await, "server");
+    page.expect(start, "server", "before any rule").await;
     let fresh = start.replace("??=", "=");
     page.add("*.png", None, json!("block")).await;
-    assert_eq!(page.run(&fresh).await, "server", "no rule is about it");
+    page.expect(&fresh, "server", "no rule is about it").await;
     let paint = "const late = new Promise((done) => setTimeout(() => done('hangs'), 5000));
         const said = CSS.paintWorklet.addModule('/worklet.js').then(() => 'loaded');
         return await Promise.race([said, late])";
-    assert_eq!(page.run(paint).await, "loaded");
+    page.expect(paint, "loaded", "paint").await;
     let module = "registerProcessor('p', class extends AudioWorkletProcessor {
         constructor() { super(); this.port.postMessage('mocked'); }
         process() { return false; } })";
     let mocked = json!({ "mock": { "status": 200, "body": module,
         "headers": { "content-type": "text/javascript" } } });
     page.add("*/worklet.js?*", None, mocked).await;
-    assert_eq!(page.run(&fresh).await, "mocked");
+    page.expect(&fresh, "mocked", "with its rule").await;
     page.change(RuleChange::Remove(None)).await;
-    assert_eq!(page.run(&fresh).await, "server");
+    page.expect(&fresh, "server", "after the rules").await;
 }
 
 #[tokio::test]
@@ -931,7 +943,9 @@ async fn first_rules_while_documents_come(isolate_sites: bool) {
     for (path, wait, documents) in frames.chain(next) {
         let tab = page.context.open_tab(None).await.unwrap();
         let url = format!("{}/{path}", page.base);
-        page.context.navigate(&tab, &url).await.unwrap();
+        if let Err(e) = page.context.navigate(&tab, &url).await {
+            panic!("{e}: {:?}", page.unanswered(&tab).await);
+        }
         tokio::time::sleep(Duration::from_millis(wait)).await;
         let rule = json!({ "url": "*/poll?*", "action": mock(503, "") });
         let add = RuleChange::Add(serde_json::from_value(rule).unwrap());
@@ -943,14 +957,14 @@ async fn first_rules_while_documents_come(isolate_sites: bool) {
         let mocked = async {
             let mocked = page.mocked(&tab, documents);
             let Ok(all) = tokio::time::timeout(Duration::from_secs(1), mocked).await else {
-                let unloaded = page.unloaded(&tab).await;
-                return (page.mocked(&tab, documents).await, unloaded);
+                let unanswered = page.unanswered(&tab).await;
+                return (page.mocked(&tab, documents).await, unanswered);
             };
             (all, Vec::new())
         };
-        let (mocked, unloaded) = mocked.await;
+        let (mocked, unanswered) = mocked.await;
         assert_eq!(page.polls_since(from), 0, "/{path} after {wait} ms");
-        assert_eq!(mocked, documents, "/{path} after {wait} ms: {unloaded:?}");
+        assert_eq!(mocked, documents, "/{path} after {wait} ms: {unanswered:?}");
         page.context.close_tab(&tab).await.unwrap();
     }
 }
@@ -1112,6 +1126,7 @@ async fn a_page_that_is_left_gives_its_setup_to_no_blank_page() {
     added.await.unwrap().unwrap();
     let url = format!("{}/bye", page.base);
     page.context.navigate(&page.tab, &url).await.unwrap();
+    assert_eq!(page.sent("/setup").await.len(), 1);
     let unloaded = page.context.unload_idle(Duration::ZERO).await.unwrap();
     assert!(unloaded.contains(&page.tab));
     let list = page.context.change_setup(&page.tab, SetupChange::List);
@@ -1119,7 +1134,8 @@ async fn a_page_that_is_left_gives_its_setup_to_no_blank_page() {
     assert!(list.contains("error: None"), "{list}");
     // Loads it again, with the script.
     page.context.snapshot(&page.tab).await.unwrap();
+    assert_eq!(page.sent("/setup").await.len(), 1);
     page.context.close_tab(&page.tab).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(page.requests("/setup").len(), 2, "once for each load");
+    assert!(page.requests("/setup").is_empty(), "once for each load");
 }
