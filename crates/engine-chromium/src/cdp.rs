@@ -235,9 +235,10 @@ struct Tracked {
     /// session the browser attached to each.
     frames: HashMap<String, String>,
     setup: Arc<Mutex<test_setup::Active>>,
-    /// The sessions of the page's dedicated workers, only while it holds its
-    /// requests ([`follow_frames`]).
-    workers: HashSet<String>,
+    /// The sessions of the page's dedicated workers, each with the request for
+    /// its script. Those of its frames' and workers' workers only while it holds
+    /// its requests ([`follow_frames`]).
+    workers: HashMap<String, String>,
     rules: Arc<Mutex<Rules>>,
     /// The browser holds the page's requests for its rules, or is about to:
     /// a frame attached now does too.
@@ -266,7 +267,7 @@ fn page_of<'a>(
     session: &str,
 ) -> Option<&'a mut Tracked> {
     let owns = |t: &Tracked| {
-        t.workers.contains(session) || t.frames.values().any(|frame| frame == session)
+        t.workers.contains_key(session) || t.frames.values().any(|frame| frame == session)
     };
     let page = match revisions.contains_key(session) {
         true => session.to_owned(),
@@ -535,7 +536,7 @@ impl Cdp {
             passwords,
             frames: HashMap::new(),
             setup: setup.clone(),
-            workers: HashSet::new(),
+            workers: HashMap::new(),
             rules: rules.clone(),
             holding: false,
             adding: false,
@@ -658,11 +659,11 @@ impl Revision {
         tracked.map_or_else(Vec::new, |t| t.frames.values().cloned().collect())
     }
 
-    /// The sessions of its dedicated workers, while it holds its requests.
+    /// The sessions of its dedicated workers.
     pub fn worker_sessions(&self) -> Vec<String> {
         let revisions = lock(&self.revisions);
         let tracked = revisions.get(&self.session);
-        tracked.map_or_else(Vec::new, |t| t.workers.iter().cloned().collect())
+        tracked.map_or_else(Vec::new, |t| t.workers.keys().cloned().collect())
     }
 
     /// A first rule is about to be added: frames attached from now on hold
@@ -1262,7 +1263,7 @@ fn read_loop(
                     // asked for, reaches only the worker.
                     let mut pages = tracked.values();
                     (method == "Network.responseReceived")
-                        .then(|| pages.find(|t| t.workers.contains(session)))?
+                        .then(|| pages.find(|t| t.workers.contains_key(session)))?
                 });
                 if let Some(page) = page {
                     lock(&page.log).record(&method, &params);
@@ -1431,27 +1432,33 @@ pub(crate) fn show() -> (&'static str, Value) {
 /// does not attach to, so it attaches to them for [`frame_event`] to start them;
 /// their requests are held with the page's.
 pub(crate) fn follow_frames(held: bool) -> (&'static str, Value) {
-    attach_to(held, held)
+    match held {
+        true => attach_to(&["iframe", "worker", "worklet"], true),
+        false => attach_to(&["iframe"], false),
+    }
+}
+
+/// [`follow_frames`] for a page that holds nothing. Its dedicated workers too:
+/// only their sessions say that a script which came without the network ran.
+pub(crate) fn follow_page() -> (&'static str, Value) {
+    attach_to(&["iframe", "worker"], false)
 }
 
 /// Ends the wait of [`follow_frames`]. The browser hears of it before the page
 /// does, so it stays attached to workers: one the page still stopped would
 /// otherwise never start.
 fn stop_holding() -> (&'static str, Value) {
-    attach_to(true, false)
+    attach_to(&["iframe", "worker", "worklet"], false)
 }
 
-fn attach_to(workers: bool, held: bool) -> (&'static str, Value) {
-    let filter = match workers {
-        true => json!([{ "type": "iframe" }, { "type": "worker" }, { "type": "worklet" }]),
-        false => json!([{ "type": "iframe" }]),
-    };
+fn attach_to(types: &[&str], held: bool) -> (&'static str, Value) {
+    let filter = types.iter().map(|of| json!({ "type": of }));
     let params = json!({
         "autoAttach": true,
         // Otherwise the page never waits for this process.
         "waitForDebuggerOnStart": held,
         "flatten": true,
-        "filter": filter,
+        "filter": filter.collect::<Vec<_>>(),
     });
     ("Target.setAutoAttach", params)
 }
@@ -1474,7 +1481,7 @@ fn let_go(page: &mut Tracked, commands: &Commands) {
             commands.send_and_forget(Some(session), method, params);
         }
     }
-    for worker in &page.workers {
+    for worker in page.workers.keys() {
         let (method, params) = stop_holding();
         commands.send_and_forget(Some(worker), method, params);
     }
@@ -1726,8 +1733,11 @@ fn frame_event(
             }
             let mut setup = Vec::new();
             if params["targetInfo"]["type"] == "worker" {
-                page.workers.insert(attached.to_owned());
-                setup.push(request_rules::report());
+                // A worker has the id of the request for its script.
+                page.workers.insert(attached.to_owned(), frame.to_owned());
+                if page.holding {
+                    setup.extend([request_rules::report(), follow_frames(true)]);
+                }
                 if !lock(&page.rules).is_empty() {
                     setup.push(request_rules::bypass(true));
                 }
@@ -1744,8 +1754,8 @@ fn frame_event(
                 let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
                 setup.extend(enable);
                 setup.extend(crate::password_setup());
+                setup.push(follow_frames(page.holding));
             }
-            setup.push(follow_frames(page.holding));
             // Also when the event says that it does not wait: the browser leaves
             // the hold before the page does ([`stop_holding`]).
             setup.push(("Runtime.runIfWaitingForDebugger", json!({})));
@@ -1764,11 +1774,19 @@ fn frame_event(
                 });
             }
             page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
-            page.workers.retain(|worker| Some(worker.as_str()) != gone);
+            if let Some(script) = gone.and_then(|gone| page.workers.remove(gone)) {
+                lock(&page.log).worker_ended(&script);
+            }
             page.replaced
                 .retain(|_, r| Some(r.session.as_str()) != gone);
             if let Some(commands) = commands.upgrade() {
                 let_go(page, &commands);
+            }
+            true
+        }
+        "Inspector.workerScriptLoaded" => {
+            if let Some(script) = page.workers.get(session) {
+                lock(&page.log).worker_ran(script);
             }
             true
         }

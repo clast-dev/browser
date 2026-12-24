@@ -205,7 +205,11 @@ async fn serve() -> (u16, Got) {
                         "content-type: text/javascript".to_owned(),
                         "onactivate = (e) => e.waitUntil(clients.claim());\
                          onfetch = (e) => { if (e.request.url.endsWith('/inner'))\
-                             e.respondWith(new Response('from the service worker')); }"
+                             e.respondWith(new Response('from the service worker'));\
+                             if (e.request.url.endsWith('/made.js')) e.respondWith(new Response(\
+                                 'postMessage(0)', { headers: { 'content-type': 'text/javascript' } }));\
+                             if (e.request.url.endsWith('/unmade.js'))\
+                                 e.respondWith(new Response('', { status: 404 })); }"
                             .to_owned(),
                     ),
                     "/never" => {
@@ -225,6 +229,17 @@ async fn serve() -> (u16, Got) {
                         String::new(),
                     ),
                     "/missing.js" => ("404 Not Found", String::new(), String::new()),
+                    // The browser's cache keeps them.
+                    "/kept.js" => (
+                        "200 OK",
+                        "content-type: text/javascript\r\ncache-control: max-age=600".to_owned(),
+                        "postMessage(0)".to_owned(),
+                    ),
+                    "/lost.js" => (
+                        "404 Not Found",
+                        "content-type: text/javascript\r\ncache-control: max-age=600".to_owned(),
+                        String::new(),
+                    ),
                     path => ("200 OK", String::new(), format!("server {path}")),
                 };
                 let kind = match more.contains("content-type") {
@@ -697,6 +712,70 @@ async fn a_workers_script_is_listed_with_its_answer() {
     let requests = page.context.network(&page.tab).await.unwrap().entries;
     let away = requests.iter().find(|r| r.url.ends_with("worker.js?away"));
     assert!(away.is_none(), "never sent: {away:?}");
+}
+
+/// #739: Chromium tells the page's session nothing about the answer when no
+/// server gave it.
+#[tokio::test]
+async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
+    let page = Page::open(false).await;
+    let blob = "URL.createObjectURL(new Blob(['postMessage(0)']))";
+    let revoked = format!("(() => {{ const u = {blob}; URL.revokeObjectURL(u); return u; }})()");
+    let install = "const ready = new Promise((done) =>
+            navigator.serviceWorker.oncontrollerchange = () => done());
+        await navigator.serviceWorker.register('/sw.js');
+        await ready; return 'ready'";
+    for stage in ["before", "with", "after", "service worker"] {
+        let mut scripts = vec![
+            (format!("'/kept.js?{stage}'"), true),
+            (format!("'/lost.js?{stage}'"), false),
+            (blob.to_owned(), true),
+            ("'data:text/javascript,postMessage(0)'".to_owned(), true),
+            (revoked.clone(), false),
+        ];
+        match stage {
+            "with" => _ = page.add("*.png", None, json!("block")).await,
+            "after" => _ = page.change(RuleChange::Remove(None)).await,
+            "service worker" => {
+                assert_eq!(page.run(install).await, "ready");
+                scripts = vec![
+                    ("'/made.js'".to_owned(), true),
+                    ("'/unmade.js'".to_owned(), false),
+                ];
+            }
+            _ => {}
+        }
+        for (url, runs) in scripts {
+            // The first fills the cache.
+            for time in ["first", "again"] {
+                let when = format!("{url} {stage} {time}");
+                let code = format!(
+                    "const worker = new Worker({url});
+                     return await Promise.race([heard(worker).then(() => 'ran'),
+                         new Promise((done) => worker.onerror = () => done('failed'))])"
+                );
+                let ran = if runs { "ran" } else { "failed" };
+                assert_eq!(page.run(&code).await, ran, "{when}");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let requests = page.context.network(&page.tab).await.unwrap().entries;
+                    let last = requests.last().unwrap();
+                    let answered = last.status.is_some() || last.failure.is_some();
+                    if answered {
+                        let ok = last.status == Some(200) && last.failure.is_none();
+                        assert_eq!(ok, runs, "{when}: {last:?}");
+                        break;
+                    }
+                    let late = tokio::time::Instant::now() >= deadline;
+                    assert!(!late, "{when}: {last:?}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+    let asked = |path| page.requests(path).len();
+    let asked = ["/kept.js", "/lost.js", "/made.js", "/unmade.js"].map(asked);
+    assert_eq!(asked, [3, 3, 0, 0], "once a stage, then from the cache");
 }
 
 /// The page stops new workers a moment longer than the browser says it does.
