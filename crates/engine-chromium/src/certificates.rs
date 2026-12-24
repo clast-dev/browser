@@ -232,8 +232,6 @@ impl Answering {
                 // other request.
                 let (cdp, log) = (cdp.clone(), log.clone());
                 let (hosts, to) = (hosts.clone(), to.clone());
-                let url = error["requestURL"].as_str().unwrap_or_default();
-                let asked = lock(&log).waiting_for(url);
                 tokio::spawn(async move {
                     let text = |key: &str| error[key].as_str().unwrap_or_default();
                     let (url, kind) = (text("requestURL"), text("errorType"));
@@ -241,7 +239,7 @@ impl Answering {
                     if !accepted {
                         // Before Chromium hears it, so the failure that
                         // follows finds its reason.
-                        lock(&log).refuse_certificate(&asked, kind);
+                        lock(&log).refuse_certificate(&error, kind);
                     }
                     let action = if accepted { "continue" } else { "cancel" };
                     let answer = json!({ "eventId": error["eventId"], "action": action });
@@ -249,8 +247,15 @@ impl Answering {
                     let answered = cdp.call(Some(&to), method, answer).await;
                     // Chromium drops what it asked, and aborts the requests,
                     // whenever a page or a frame finishes a navigation.
-                    if accepted && answered.is_err_and(|e| e.message.contains("Unknown event id")) {
-                        lock(&log).drop_certificate(&asked);
+                    if accepted {
+                        let dropped =
+                            answered.is_err_and(|e| e.message.contains("Unknown event id"));
+                        let mut log = lock(&log);
+                        if dropped {
+                            log.drop_certificate(&error);
+                        } else {
+                            log.accept_certificate(&error);
+                        }
                     }
                 });
             }
