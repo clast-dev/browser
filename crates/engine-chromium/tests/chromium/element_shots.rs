@@ -19,6 +19,7 @@ const PAGE: &str = "data:text/html,<style>\
       background:rgb(255,0,0);border:5px solid rgb(0,0,255)}\
     .part{position:absolute;overflow:auto;width:200px;height:150px;scroll-behavior:smooth}\
     .part>div{position:relative;width:900px;height:2000px}\
+    .insist{content-visibility:auto !important}\
     </style>\
     <button aria-label=top style='left:40px;top:30px'></button>\
     <div style='content-visibility:auto;position:absolute;top:200px;width:300px;height:200px'>\
@@ -27,6 +28,9 @@ const PAGE: &str = "data:text/html,<style>\
       <div role=button aria-label=section tabindex=0 \
         style='content-visibility:auto;width:80px;height:60px'>\
         <button tabindex=-1 style='left:0;top:0'></button></div></div>\
+    <div role=button aria-label=insisted tabindex=0 class=insist \
+      style='position:absolute;top:800px;width:80px;height:60px'>\
+      <button tabindex=-1 style='left:0;top:0'></button></div>\
     <widget-card role=button aria-label=shadow tabindex=0 \
       style='position:absolute;left:400px;top:200px;width:80px;height:60px'></widget-card>\
     <button aria-label=edge style='left:140px;top:4270px'></button>\
@@ -41,6 +45,12 @@ const PAGE: &str = "data:text/html,<style>\
     <form class=part style='left:600px;top:4400px;transform:scale(-1,-1)'><div>\
       <input name=scrollBy><input name=scrollTo><input name=animate>\
       <button aria-label=flipped style='left:500px;top:1200px'></button></div></form>\
+    <form role=button aria-label=form tabindex=0 style='position:absolute;left:600px;top:200px;\
+      width:80px;height:60px'><input type=hidden name=querySelectorAll>\
+      <button tabindex=-1 style='left:0;top:0'></button></form>\
+    <div class=part style='left:500px;top:4700px;width:200px;height:200px;transform:rotate(45deg)'>\
+      <div><b role=button aria-label=turned tabindex=0 style='position:absolute;left:210px;top:90px;\
+        width:20px;height:20px;background:rgb(0,200,0)'></b></div></div>\
     <script>\
       const root = document.querySelector('widget-card').attachShadow({mode: 'open'});\
       root.innerHTML = `<div style='content-visibility:auto;height:60px'><div style='box-sizing:\
@@ -77,12 +87,23 @@ async fn scrolled<const N: usize>(
     names: [&str; N],
 ) -> (TabId, [Area; N]) {
     let tab = context.open_tab(Some(PAGE)).await.unwrap();
-    let text = context.snapshot(&tab).await.unwrap().text;
-    let areas = names.map(|name| {
-        let line = text.lines().find(|line| line.contains(name)).unwrap();
-        let r = line.split("[ref=").nth(1).unwrap();
-        Area::Element(r.split(']').next().unwrap().to_owned())
-    });
+    // What `content-visibility: auto` skips is listed once it was drawn.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let areas = loop {
+        let text = context.snapshot(&tab).await.unwrap().text;
+        let found = names.map(|name| {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("{name:?} [ref=")))?;
+            let r = line.split("[ref=").nth(1)?.split(']').next()?;
+            Some(Area::Element(r.to_owned()))
+        });
+        if found.iter().all(Option::is_some) {
+            break found.map(Option::unwrap);
+        }
+        assert!(Instant::now() < deadline, "{names:?} are not all in {text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let scroll = "scrollTo(100, 4304); inner.scrollTo({left: 7, top: 11, behavior: 'instant'});";
     let at = eval(context, &tab, &format!("{scroll} {SCROLLED}")).await;
     assert_eq!(at, json!([100, 4304, 0, 0, 7, 11]));
@@ -96,20 +117,27 @@ async fn scrolled<const N: usize>(
     (tab, areas)
 }
 
-/// Panics unless `png` is a whole button.
-fn assert_whole(png: &[u8], name: &str) {
+/// Width, height and pixels, row by row.
+fn decode(png: &[u8]) -> (u32, u32, Vec<[u8; 3]>) {
     let mut reader = png::Decoder::new(std::io::Cursor::new(png))
         .read_info()
         .unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (80, 60), "{name}");
-    let channels = info.color_type.samples();
-    for (i, pixel) in pixels[..info.buffer_size()].chunks(channels).enumerate() {
+    let pixels = pixels[..info.buffer_size()].chunks(info.color_type.samples());
+    let pixels = pixels.map(|p| [p[0], p[1], p[2]]).collect();
+    (info.width, info.height, pixels)
+}
+
+/// Panics unless `png` is a whole button.
+fn assert_whole(png: &[u8], name: &str) {
+    let (width, height, pixels) = decode(png);
+    assert_eq!((width, height), (80, 60), "{name}");
+    for (i, pixel) in pixels.into_iter().enumerate() {
         let (x, y) = (i % 80, i / 80);
         let border = !(5..75).contains(&x) || !(5..55).contains(&y);
         let want = if border { [0, 0, 255] } else { [255, 0, 0] };
-        assert_eq!(pixel[..3], want, "{name}: pixel {x},{y}");
+        assert_eq!(pixel, want, "{name}: pixel {x},{y}");
     }
 }
 
@@ -118,7 +146,8 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
     let chromium = launch().await;
     let context = chromium.create_context().await.unwrap();
     let names = [
-        "top", "skipped", "section", "shadow", "edge", "aside", "nested", "fixed", "flipped",
+        "top", "skipped", "section", "insisted", "shadow", "form", "edge", "aside", "nested",
+        "fixed", "flipped",
     ];
     let (tab, areas) = scrolled(&context, names).await;
     for (name, area) in names.iter().zip(&areas) {
@@ -127,6 +156,24 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
         let at = eval(&context, &tab, SCROLLED).await;
         assert_eq!(at, json!([100, 4304, 0, 0, 7, 11]), "{name}");
     }
+    let style = "document.querySelector('.insist').getAttribute('style')";
+    let was = "position:absolute;top:800px;width:80px;height:60px";
+    let style = eval(&context, &tab, style).await;
+    let style = style.as_str().unwrap().replace(' ', "");
+    assert_eq!(style.trim_end_matches(';'), was);
+}
+
+/// The box around the turned part holds the box around the element, and yet
+/// the part cuts it off.
+#[tokio::test]
+async fn an_element_in_a_turned_part_shows() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let (tab, [turned]) = scrolled(&context, ["turned"]).await;
+    let png = context.screenshot(&tab, &turned).await.unwrap().png;
+    let (.., pixels) = decode(&png);
+    let green = pixels.iter().filter(|p| **p == [0, 200, 0]).count();
+    assert!((330..=420).contains(&green), "{green} of 400 pixels");
 }
 
 /// The page, and a part whose own element is captured, which moves for it.

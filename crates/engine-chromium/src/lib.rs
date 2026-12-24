@@ -138,6 +138,7 @@ pub const CAPABILITIES: &[Capability] = &[
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
+use element_box::Capturing;
 use frames::{Element, FrameDocument, Object};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5799,21 +5800,20 @@ impl ChromiumContext {
         // A clipped screenshot temporarily changes the compositor's origin,
         // and one of an element what parts of the page show. Never sample the
         // viewport during that or a live drag.
-        let capturing = match area {
+        let mut capturing = match area {
             Area::Viewport => {
                 let guard = tab.with_page(&tab.capture).await?;
                 if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                     return Err(EngineError::CannotCapture("pointer button held".into()));
                 }
-                Some(guard)
+                Some(Capturing::from(guard))
             }
-            Area::Element(_) => Some(tab.capture.clone().lock_owned().await),
+            Area::Element(_) => Some(tab.capture.clone().lock_owned().await.into()),
             _ => None,
         };
         let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
         // what lies outside the viewport instead of leaving it blank.
-        let mut put_back = None;
         let clip = match area {
             Area::Viewport => None,
             Area::FullPage => {
@@ -5830,7 +5830,9 @@ impl ChromiumContext {
             }
             Area::Element(r) => {
                 let (found, undo) = self.revealed_box(&tab, r).await?;
-                put_back = undo;
+                if let Some(capturing) = &mut capturing {
+                    capturing.put_back = undo;
+                }
                 Some(found)
             }
             Area::Recording(r) => {
@@ -5869,8 +5871,8 @@ impl ChromiumContext {
         // it found: a size set meanwhile, or the view of another capture. So
         // the lock stays until it answers, also when the caller has gone.
         let capturing = match capturing {
-            Some(guard) => guard,
-            None => tab.capture.clone().lock_owned().await,
+            Some(capturing) => capturing,
+            None => tab.capture.clone().lock_owned().await.into(),
         };
         let settled = self.settle_notes(&tab, notes).await?;
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
@@ -5879,11 +5881,9 @@ impl ChromiumContext {
             let shot = engine.call(&captured, "Page.captureScreenshot", params);
             (unless_left(left, shot).await, capturing)
         });
-        // Dropped in this order: the page is back before the next capture.
         let (shot, _capturing) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
-        let _put_back = put_back;
         drop(settled);
         if left() {
             return Err(match area {

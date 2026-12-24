@@ -7,6 +7,7 @@ use clast_browser_engine::geometry::script;
 use clast_browser_engine::{EngineError, Result, from_page_json};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{Shared, Tab, Undo};
 
@@ -23,7 +24,7 @@ const MEASURE: &str = "function (reveal) {
     const rectOf = (n) => Element.prototype.getBoundingClientRect.call(n);
     const read = (n, name, of = Element) =>
         Object.getOwnPropertyDescriptor(of.prototype, name).get.call(n);
-    const revealed = { moved: [], shown: [] };
+    const revealed = { moved: [], shown: [], styled: [] };
     // First: what follows can fail half way.
     if (reveal) globalThis.__clastRevealed = revealed;
 
@@ -40,9 +41,20 @@ const MEASURE: &str = "function (reveal) {
         const shown = Element.prototype.animate.call(n, [frame, frame], 1000);
         shown.pause();
         revealed.shown.push(shown);
+        if (getComputedStyle(n).contentVisibility !== 'auto') return;
+        // The page's own `!important` wins over an animation.
+        const style = read(n, 'style', HTMLElement);
+        const bare = !Element.prototype.hasAttribute.call(n, 'style');
+        for (const [key, value] of Object.entries(frame)) {
+            const name = key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+            const was = [style.getPropertyValue(name), style.getPropertyPriority(name)];
+            revealed.styled.push({ n, style, bare, name, was });
+            style.setProperty(name, value, 'important');
+        }
     };
     const showInside = (root) => {
-        for (const n of root.querySelectorAll('*')) {
+        const kind = root instanceof ShadowRoot ? DocumentFragment : Element;
+        for (const n of kind.prototype.querySelectorAll.call(root, '*')) {
             show(n);
             const shadow = read(n, 'shadowRoot');
             if (shadow) showInside(shadow);
@@ -84,22 +96,22 @@ const MEASURE: &str = "function (reveal) {
             x: read(part, 'clientLeft') + (width - read(part, 'offsetWidth', HTMLElement)) / 2,
             y: read(part, 'clientTop') + (height - read(part, 'offsetHeight', HTMLElement)) / 2,
         });
+        // How far the element's middle is from it, if the part cuts it off:
+        // both in the part's own axes, which can be turned.
         const el = rectOf(this);
-        // How far the element's middle is from it, if the part cuts it off.
-        const off = (start, size, middle, room) => {
-            const by = start + size / 2 - middle;
-            return Math.abs(by) + size / 2 > room / 2 + 0.5 ? by : 0;
-        };
-        const x = off(el.left, el.width, outer.left + outer.width / 2 + inset.x,
-            Math.abs(map.a) * width + Math.abs(map.c) * height);
-        const y = off(el.top, el.height, outer.top + outer.height / 2 + inset.y,
-            Math.abs(map.b) * width + Math.abs(map.d) * height);
+        const back = map.inverse();
+        const off = back.transformPoint({
+            x: el.left + el.width / 2 - outer.left - outer.width / 2 - inset.x,
+            y: el.top + el.height / 2 - outer.top - outer.height / 2 - inset.y,
+        });
+        const cut = (by, size, room) => Math.abs(by) + size / 2 > room / 2 + 0.5 ? by : 0;
+        const x = cut(off.x, Math.abs(back.a) * el.width + Math.abs(back.c) * el.height, width);
+        const y = cut(off.y, Math.abs(back.b) * el.width + Math.abs(back.d) * el.height, height);
         if (!x && !y) continue;
-        const by = map.inverse().transformPoint({ x, y });
         const at = () => [read(part, 'scrollLeft'), read(part, 'scrollTop')];
         const [left, top] = at();
         const scroll = (to) => Element.prototype.scrollTo.call(part, { ...to, behavior: 'instant' });
-        scroll({ left: left + by.x, top: top + by.y });
+        scroll({ left: left + x, top: top + y });
         const now = rectOf(this);
         if (now.left === el.left && now.top === el.top) {
             // A fixed element does not move with the part.
@@ -118,6 +130,10 @@ const MEASURE: &str = "function (reveal) {
 /// part meanwhile, that stays.
 const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
+for (const { n, style, bare, name, was } of globalThis.__clastRevealed?.styled ?? []) {
+    style.setProperty(name, ...was);
+    if (bare && !style.length) Element.prototype.removeAttribute.call(n, 'style');
+}
 for (const { part, left, top } of globalThis.__clastRevealed?.moved ?? []) {
     Element.prototype.scrollBy.call(part, { left, top, behavior: 'instant' });
 }
@@ -127,6 +143,23 @@ delete globalThis.__clastRevealed;";
 struct Measured {
     rect: [f64; 4],
     changed: bool,
+}
+
+/// The tab's capture lock, and what a screenshot of an element has to undo
+/// before it lets go: the next picture must show the page as it was.
+pub(crate) struct Capturing {
+    /// Dropped first, being declared first.
+    pub(crate) put_back: Option<Undo>,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl From<OwnedMutexGuard<()>> for Capturing {
+    fn from(lock: OwnedMutexGuard<()>) -> Self {
+        Self {
+            put_back: None,
+            _lock: lock,
+        }
+    }
 }
 
 impl Shared {
