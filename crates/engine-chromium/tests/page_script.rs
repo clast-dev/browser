@@ -550,21 +550,30 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
 #[tokio::test]
 async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
     let (_chromium, context) = context().await;
-    let page = "data:text/html,<title>first</title><script>setTimeout(() => { \
-                const end = Date.now() + 1500; while (Date.now() < end); \
-                document.title = 'page done'; }, 300)</script>";
-    let tab = context.open_tab(Some(page)).await.unwrap();
-    // Also not after an earlier script.
-    assert_number(&context, &tab, "7", 7).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let tab = context
+        .open_tab(Some("data:text/html,<title>first</title>"))
+        .await
+        .unwrap();
+    let work = "setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); \
+                document.title = 'page done'; }, 100); 7";
+    assert_number(&context, &tab, work, 7).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let error = context
         .run_page_script(&tab, "document.title = 'late'", Duration::from_millis(120))
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("the script did not run"), "{error}");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(context.tab_info(&tab).await.unwrap().title, "page done");
+    // Its own work ends the page's busy time, so this waits for it.
+    let title = context
+        .run_page_script(&tab, "document.title", Duration::from_secs(20))
+        .await
+        .unwrap()
+        .1;
+    assert!(
+        matches!(&title, PageScriptValue::Returned(title) if title == "page done"),
+        "{title:?}"
+    );
 }
 
 #[tokio::test]
