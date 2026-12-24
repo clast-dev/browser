@@ -3,14 +3,14 @@
 //! visible button, and a pick ends at once on that button
 //! unless the tab's URL contains `pending`, which keeps it running until a
 //! cancel or a new document. It exercises SDK → socket → service →
-//! engine without a browser. Enable with the `fake` feature.
+//! engine without a browser.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::{
+use clast_browser_engine::{
     AnchorMatch, Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie,
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
     EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, OverlayItem,
@@ -563,7 +563,7 @@ impl FakeContext {
         if self.with_page(tab, |page| page.history[page.index].0.contains("slowstart"))? {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        super::may_start()
+        clast_browser_engine::may_start()
     }
 
     fn remove_tab(&self, tab: &TabId, reason: CloseReason) -> Result<()> {

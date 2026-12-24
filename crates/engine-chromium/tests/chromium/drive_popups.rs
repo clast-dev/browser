@@ -5,9 +5,7 @@
 //! typed digits. Other input, an agent's or a client's that did not opt
 //! in, opens popups as before.
 
-#[path = "../../../tests/support/file_url.rs"]
-mod file_url;
-use file_url::file_url;
+use crate::file_url::file_url;
 
 use std::time::Duration;
 
@@ -18,7 +16,7 @@ use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
 
-#[path = "../../../tests/support/frame_popups.rs"]
+#[path = "../../../../tests/support/frame_popups.rs"]
 mod frame_popups;
 
 async fn open() -> (Chromium, ChromiumContext, TabId) {

@@ -7,14 +7,15 @@ use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     AnchorMatch, Area, Carried, Changes, Chord, ConsoleMessage, Context, Cookie, CookieCopy,
     CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey, InspectOptions,
     InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget, MediaFeatures,
     Messages, NetworkRequest, OverlayItem, OverlayPlacement, PageScripts, PageSnapshot, PointFrame,
     Pointer, Recorded, Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
-    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TraceSummary, Traffic,
-    TrafficPoint, UploadFile, Usage, Viewport,
+    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary,
+    Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -64,6 +65,7 @@ impl<C: Context> Context for Ctx<C> {
         navigate(tab: &TabId, url: &str) -> ();
         set_viewport(tab: &TabId, viewport: Option<Viewport>) -> ();
         emulate_media(tab: &TabId, features: MediaFeatures) -> ();
+        change_setup(tab: &TabId, change: SetupChange) -> std::result::Result<TestSetup, String>;
         back(tab: &TabId) -> ();
         forward(tab: &TabId) -> ();
         reload(tab: &TabId) -> ();

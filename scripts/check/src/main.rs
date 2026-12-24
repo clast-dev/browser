@@ -382,7 +382,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
         }
         let app = plan.app.then_some(plan.affected());
         unlisted = unlisted_test_files(&repo).map_err(|e| format!("cannot read the tests: {e}"))?;
-        (rules::checks(&plan, host), app)
+        (rules::checks(&plan, &programs, host), app)
     };
     for (file, main) in &unlisted {
         let name = file.file_stem().unwrap().to_string_lossy();

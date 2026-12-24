@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use std::{borrow::Cow, cmp::Reverse};
 
 use clast_browser_engine::{
-    BodyContent, BriefRequest, Capability, Context, Engine, NetworkRequest, ScriptQuery, TabId,
+    BodyContent, BriefRequest, Capability, Context, DynContext, NetworkRequest, ScriptQuery, TabId,
     TrafficPoint,
 };
 use clast_browser_protocol::{
@@ -104,6 +104,8 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
         Op::Navigate { .. } => "navigate",
         Op::SetViewport { .. } => "set_viewport",
         Op::EmulateMedia { .. } => "emulate_media",
+        Op::AddTestSetup { .. } => "add_test_setup",
+        Op::RemoveTestSetup { .. } => "remove_test_setup",
         Op::Back { .. } => "back",
         Op::Forward { .. } => "forward",
         Op::Reload { .. } => "reload",
@@ -450,10 +452,10 @@ impl ObservedTab {
     }
 }
 
-impl<E: Engine> Service<E> {
+impl Service {
     pub(super) async fn site_brief(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         access: &Access,
         client: &str,
         caps: &[Capability],

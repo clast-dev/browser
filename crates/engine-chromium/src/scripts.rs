@@ -155,7 +155,11 @@ pub(crate) async fn read(
     add_frames(&tree["frameTree"], &mut frames);
     let mut events = Vec::new();
     while let Ok(p) = parsed.rx.try_recv() {
-        events.push(p);
+        // Test setup is not the page's, and its source can hold credentials.
+        let url = p["url"].as_str().unwrap_or_default();
+        if !tab.revision.setup().owns(url) {
+            events.push(p);
+        }
     }
     let in_v8 = |p: &Value| Some(p.get("scriptId")?.as_str()?.to_owned());
     let now: HashSet<_> = events.iter().filter_map(in_v8).collect();

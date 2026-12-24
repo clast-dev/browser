@@ -296,18 +296,14 @@ async fn a_frozen_tab_that_crashed_loads_a_page() {
         let before = visible.load(Ordering::Relaxed);
         let tab = context.open_tab(Some(&url)).await.unwrap();
         shown(before + 1).await;
-        let freeze = async || {
+        if frozen_first {
             let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
             assert_eq!(frozen, std::slice::from_ref(&tab));
-        };
-        if frozen_first {
-            freeze().await;
         }
         kill_renderers(&chromium);
         crash_reported().await;
-        if !frozen_first {
-            freeze().await;
-        }
+        let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+        assert!(frozen.is_empty(), "nothing of the page is left to freeze");
         past_the_crash(async || context.navigate(&tab, &url).await).await;
         // Without another call, which would show it too.
         shown(before + 2).await;

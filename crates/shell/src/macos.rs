@@ -3237,10 +3237,10 @@ fn start_test_service(
     dir: &std::path::Path,
 ) -> (
     tokio::runtime::Runtime,
-    Arc<clast_browser_service::Service<clast_browser_engine::fake::FakeEngine>>,
+    Arc<clast_browser_service::Service>,
     Endpoint,
 ) {
-    start_test_service_with(dir, clast_browser_engine::fake::FakeEngine)
+    start_test_service_with(dir, clast_browser_engine_fake::FakeEngine)
 }
 
 #[cfg(test)]
@@ -3249,7 +3249,7 @@ fn start_test_service_with<E: clast_browser_engine::Engine>(
     engine: E,
 ) -> (
     tokio::runtime::Runtime,
-    Arc<clast_browser_service::Service<E>>,
+    Arc<clast_browser_service::Service>,
     Endpoint,
 ) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -4528,7 +4528,7 @@ mod tests {
         engine: E,
     ) -> (
         tokio::runtime::Runtime,
-        Arc<clast_browser_service::Service<E>>,
+        Arc<clast_browser_service::Service>,
         Endpoint,
         clast_browser_sdk::Client,
     ) {
@@ -4593,7 +4593,7 @@ mod tests {
     /// because the host's waiting requests are the process's.
     #[gpui::test]
     fn a_profile_hosts_prompt_waits_and_a_refusal_reaches_the_agent(cx: &mut gpui::TestAppContext) {
-        use clast_browser_engine::fake::{CookieEngine, FakeJars, FakeLogins, LoginEngine};
+        use clast_browser_engine_fake::{CookieEngine, FakeJars, FakeLogins, LoginEngine};
         use clast_browser_sdk::{Client, ErrorCode, Event, LoginField};
 
         cx.update(gpui_component::init);

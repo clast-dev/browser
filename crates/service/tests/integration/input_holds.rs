@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::fake::{KeyLog, LoggingEngine};
+use clast_browser_engine_fake::{KeyLog, LoggingEngine};
 use clast_browser_sdk::{
     Client, DialogKind, Error, ErrorCode, Event, Subscription, Tab, UploadSource, WorkflowStep,
     WorkspaceGrant,
@@ -15,7 +15,7 @@ use clast_browser_service::Service;
 use serde_json::json;
 
 struct Env {
-    service: Arc<Service<LoggingEngine>>,
+    service: Arc<Service>,
     log: KeyLog,
     token: String,
     grant: WorkspaceGrant,

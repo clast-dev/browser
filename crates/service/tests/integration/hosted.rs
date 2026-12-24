@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_engine::{AnchorMatch, Context, EngineError, TabEventKind, TabId};
+use clast_browser_engine_fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
     HostResult, HostSender, HostTrafficPoint, ViewState,
@@ -28,7 +28,7 @@ const FAKE_ANCHOR: &str = r#"{"root":null,"path":[["div",0]],"tag":"div","text":
 
 struct Env {
     socket: std::path::PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: String,
     /// Each hosted workspace's host token, by its agent token.
     host_tokens: Mutex<std::collections::HashMap<String, String>>,

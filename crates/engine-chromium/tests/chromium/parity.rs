@@ -4,11 +4,9 @@
 use clast_browser_engine::{Context, Engine, EngineError, PointFrame, Pointer};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
-#[path = "../../../tests/support/file_url.rs"]
-mod file_url;
-#[path = "../../../tests/support/parity.rs"]
-mod parity;
-use file_url::file_url;
+#[path = "../../../../tests/support/parity.rs"]
+mod shared;
+use crate::file_url::file_url;
 
 fn fixture_url(name: &str) -> String {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
@@ -46,7 +44,7 @@ async fn snapshots_read_and_act_like_every_other_engine() {
     let context = chromium.create_context().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let url_of = |name: &str| main_frame_url(dir.path(), name);
-    parity::assert_parity("chromium", &context, url_of).await;
+    shared::assert_parity("chromium", &context, url_of).await;
 
     let tab = context
         .open_tab(Some(&fixture_url("parity/draggable.html")))

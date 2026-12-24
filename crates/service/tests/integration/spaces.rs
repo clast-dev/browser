@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{Engine, fake::FakeEngine};
+use clast_browser_engine::Engine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_os::local::Listener;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, SiteCookieKey};
 use clast_browser_sdk::{
@@ -28,7 +29,7 @@ const HOSTS: [&str; 3] = ["open", "navigate", "site_cookies"];
 /// One service process on state directory `dir`; dropping it ends it.
 struct Daemon {
     socket: PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: String,
     serving: JoinHandle<()>,
 }

@@ -1,7 +1,7 @@
 //! #905, #906: `sessions list|end|cancel-end|revive` use the owner token
 //! from the state directory, against a running service.
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::{Client, WorkspaceOptions};
 use clast_browser_service::Service;
 
@@ -126,7 +126,7 @@ async fn stats_prints_processes_sessions_and_tabs() {
 
     let (code, out, err) = run(state, &["stats"]).await;
     assert_eq!(code, 0, "{err}");
-    let heap = clast_browser_engine::fake::FAKE_TAB_HEAP;
+    let heap = clast_browser_engine_fake::FAKE_TAB_HEAP;
     assert_eq!(
         out,
         format!(

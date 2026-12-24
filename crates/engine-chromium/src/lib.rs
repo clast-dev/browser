@@ -13,11 +13,13 @@ mod pick;
 mod pointer;
 mod recording;
 mod release;
+mod scratch;
 mod scripts;
 mod site_data;
 mod snapshot;
 mod stats;
 pub use stats::memory as process_memory;
+mod test_setup;
 mod trace;
 
 use std::collections::{HashMap, HashSet};
@@ -29,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
@@ -36,9 +39,10 @@ use clast_browser_engine::{
     InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest,
     PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
     RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
-    SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
-    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
+    SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint,
+    UploadFile, Usage, Viewport, anchor_expression, describe_expression, from_page_json,
+    inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -74,6 +78,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::SetViewport,
     Capability::EmulateMedia,
+    Capability::TestSetup,
     Capability::History,
     Capability::Snapshot,
     Capability::SnapshotRoot,
@@ -717,6 +722,9 @@ use shared::Shared;
 struct Budget {
     max: Option<usize>,
     loading: usize,
+    /// The restore locks of the pages being given up ([`Restoring`]), held
+    /// until each is closed. Those the budget let in still count in `loading`.
+    leaving: Vec<Arc<Mutex<()>>>,
 }
 
 /// One load the budget let in. Drop it right after the tab is registered,
@@ -758,10 +766,16 @@ struct Parked {
     session_storage: Option<SessionStorage>,
     viewport: Option<Viewport>,
     media: MediaFeatures,
+    /// The page that loads for the tab again takes from it too.
+    setup: Arc<std::sync::Mutex<test_setup::Active>>,
 }
 
 /// A page's sessionStorage items and the top-level origin they belong to.
 type SessionStorage = (String, Vec<(String, String)>);
+
+/// How long the scripts of a page that is given up may still run. What one
+/// that is cut off writes after that may be written again.
+const GIVE_UP_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long an unload waits for a page's sessionStorage; a page that does
 /// not answer unloads without it.
@@ -789,6 +803,40 @@ impl Drop for TargetGuard {
             self.cdp
                 .send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
         }
+    }
+}
+
+/// The page an unloaded tab loads again in, until it is the tab's. Given up,
+/// by an error or because its caller went away, the page is closed only once
+/// what runs in it ended, and followed until it is gone: what it took of the
+/// tab's setup must not be given again. Other calls on the tab wait for that,
+/// and the page counts as loaded until then.
+struct Restoring<'a> {
+    context: Arc<Shared>,
+    page: Option<Arc<Tab>>,
+    restoring: Arc<Mutex<()>>,
+    held: Option<OwnedMutexGuard<()>>,
+    admission: Admission<'a>,
+}
+
+impl Drop for Restoring<'_> {
+    fn drop(&mut self) {
+        let Some(page) = self.page.take() else {
+            return;
+        };
+        let (context, held) = (self.context.clone(), self.held.take());
+        let restoring = self.restoring.clone();
+        // Its place under the cap goes on to the task.
+        let counted = self.admission.0.take().is_some();
+        context.budget().leaving.push(restoring.clone());
+        tokio::spawn(async move {
+            context.give_up(&page).await;
+            let mut budget = context.budget();
+            budget.leaving.retain(|lock| !Arc::ptr_eq(lock, &restoring));
+            budget.loading -= usize::from(counted);
+            drop(budget);
+            drop(held);
+        });
     }
 }
 
@@ -1149,6 +1197,12 @@ fn lock_frames(tab: &Tab) -> std::sync::MutexGuard<'_, FrameWorlds> {
     tab.frame_worlds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_setup(
+    setup: &std::sync::Mutex<test_setup::Active>,
+) -> std::sync::MutexGuard<'_, test_setup::Active> {
+    setup.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn lock_button(tab: &Tab) -> std::sync::MutexGuard<'_, pointer::Button> {
     tab.button.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1460,8 +1514,8 @@ impl Shared {
             Err(lock) => lock,
         };
         // Only calls on this tab wait; other tabs restore in parallel.
-        let _restoring = restoring.lock().await;
-        let (info, log, loading, session_storage, viewport, media) = match self
+        let held = restoring.clone().lock_owned().await;
+        let (info, log, loading, session_storage, viewport, media, setup) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
                 Slot::Unloaded(p) => Ok((
@@ -1471,6 +1525,7 @@ impl Shared {
                     p.session_storage.clone(),
                     p.viewport,
                     p.media,
+                    p.setup.clone(),
                 )),
             })
             .await?
@@ -1495,10 +1550,19 @@ impl Shared {
         // Its events wait until it replaces the unloaded tab: one closed
         // meanwhile sends none after its `Closed` (Codex review on #673).
         let (registered, gate) = tokio::sync::oneshot::channel();
-        let fresh = self
+        let mut fresh = self
             .attach(tab, &target, log, Some(gate), info.revision + 1, None)
             .await?;
+        fresh.revision.share_setup(setup);
         let fresh = Arc::new(fresh);
+        guard.target = None;
+        let mut restoring = Restoring {
+            context: self.clone(),
+            page: Some(fresh.clone()),
+            restoring,
+            held: Some(held),
+            admission,
+        };
         if let Some(viewport) = viewport {
             self.override_viewport(&fresh, Some(viewport)).await?;
         }
@@ -1511,6 +1575,12 @@ impl Shared {
         // stay on the origin.
         if let Some(storage) = &session_storage {
             self.restore_session_storage(&fresh, storage).await?;
+        }
+        // After what the tab had, which is written only into empty storage.
+        let waiting = fresh.revision.setup().restore();
+        for waiting in waiting {
+            self.register_setup(&fresh, &waiting.id, &waiting.item)
+                .await?;
         }
         if let Some(wait) = wait {
             {
@@ -1558,18 +1628,43 @@ impl Shared {
                 // Idle counts from now, not from before a slow load.
                 fresh.touch();
                 clast_browser_engine::report_reload(shown.to_owned());
+                fresh.revision.setup().restored();
                 registry.insert(tab.0.clone(), Slot::Live(fresh.clone()));
-                drop(admission);
-                guard.target = None;
+                // With the registry locked, so the tab is never counted twice.
+                restoring.page = None;
+                drop(restoring);
                 let _ = registered.send(());
                 Ok((InUse(fresh), true))
             }
             other => {
-                // Closed while it was loading again; the guard closes the page.
+                // Closed while it was loading again: this closes the page.
                 if let Some(slot) = other {
                     registry.insert(tab.0.clone(), slot);
                 }
                 Err(EngineError::UnknownTab(tab.0.clone()))
+            }
+        }
+    }
+
+    /// Closes a page an unloaded tab was loading again in ([`Restoring`]).
+    async fn give_up(&self, page: &Tab) {
+        if page.revision.setup().writes_storage() {
+            // Nothing new starts, and the reply comes after what runs now.
+            let ended = async {
+                let _ = self.call_any(page, "Page.stopLoading", json!({})).await;
+                let nothing = json!({ "expression": "0" });
+                let _ = self.call_any(page, "Runtime.evaluate", nothing).await;
+            };
+            let _ = tokio::time::timeout(GIVE_UP_WITHIN, ended).await;
+        }
+        let target = json!({ "targetId": page.target });
+        let _ = self.cdp.call(None, "Target.closeTarget", target).await;
+        for _ in 0..100 {
+            match self.live_targets().await {
+                Ok(live) if live.contains_key(&page.target) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => return,
             }
         }
     }
@@ -1637,6 +1732,7 @@ impl Shared {
                 session_storage: None,
                 viewport: tab.sizing.get_mut().explicit,
                 media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
+                setup: tab.revision.shared_setup(),
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -1708,6 +1804,10 @@ impl Shared {
         }
     }
 
+    fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
+        self.budget.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Room for one more loaded tab under the budget: while the cap is
     /// reached, unloads the loaded tab no call is using that has been idle
     /// longest. A tab whose page is still closing counts as loaded; with
@@ -1719,7 +1819,7 @@ impl Shared {
         loop {
             let (max, victim, closing) = {
                 let registry = self.tabs.lock().await;
-                let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                let mut budget = self.budget();
                 let Some(max) = budget.max else {
                     return Ok(Admission(None));
                 };
@@ -1742,11 +1842,13 @@ impl Shared {
                     Slot::Unloaded(p) if p.closing => Some(p.restoring.clone()),
                     _ => None,
                 });
+                let closing = closing.or_else(|| budget.leaving.first().cloned());
                 (max, victim, closing)
             };
             let Some((_, id, target)) = victim else {
                 match closing {
-                    // Its unload holds this lock until the close settles.
+                    // Its unload, or the restore given up, holds this lock
+                    // until the close settles.
                     Some(lock) => {
                         drop(lock.lock().await);
                         continue;
@@ -1847,7 +1949,8 @@ impl Shared {
             .call_any(
                 tab,
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": source }),
+                // Not among the page's scripts, which `scripts` shows.
+                json!({ "source": source, "worldName": test_setup::WORLD }),
             )
             .await?;
         let script = str_field(&added, "identifier")?;
@@ -1947,12 +2050,19 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        if *frozen || picking || !unused_but(tab, idle, 1) {
+        // A page that crashed runs nothing to stop.
+        let crashed = self.cdp.crashed(&tab.session);
+        if *frozen || picking || crashed || !unused_but(tab, idle, 1) {
             return Ok(false);
         }
         // Marked first: a freeze whose reply times out may still reach the
         // page, and waking a page that is awake does no harm.
         *frozen = true;
+        // The emulation of an earlier wake keeps the page shown, and
+        // Chromium freezes only a hidden page, without an error.
+        let hidden = json!({ "enabled": false });
+        self.call_any(tab, "Emulation.setFocusEmulationEnabled", hidden)
+            .await?;
         let state = json!({ "state": "frozen" });
         self.call_any(tab, "Page.setWebLifecycleState", state)
             .await?;
@@ -2848,6 +2958,70 @@ impl Shared {
             json!({ "features": features }),
         )
         .await?;
+        Ok(())
+    }
+
+    /// [`Context::change_setup`] on a loaded tab.
+    async fn apply_setup(
+        &self,
+        tab: &Tab,
+        change: SetupChange,
+    ) -> Result<std::result::Result<TestSetup, String>> {
+        refuse_open(&tab.revision.dialog())?;
+        clast_browser_engine::may_start()?;
+        // The state changes first: the page can report an item before the
+        // browser's reply, and a lost reply must not bring one back.
+        let changed = tab.revision.setup().change(&change);
+        let (listed, gone) = match changed {
+            Ok(changed) => changed,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let (SetupChange::Add(item), Some(id)) = (&change, &listed.added)
+            && let Err(e) = self.register_setup(tab, id, item).await
+        {
+            let scripts = tab.revision.setup().remove(id);
+            self.stop_scripts(tab, scripts).await?;
+            return Err(e);
+        }
+        self.stop_scripts(tab, gone).await?;
+        Ok(Ok(listed))
+    }
+
+    /// The browser gets every one of these commands, also when one times out.
+    async fn stop_scripts(&self, tab: &Tab, scripts: Vec<String>) -> Result<()> {
+        let stopped = scripts.into_iter().map(|script| {
+            let script = json!({ "identifier": script });
+            self.call_any(tab, test_setup::REMOVE, script)
+        });
+        for stopped in join_all(stopped).await {
+            stopped?;
+        }
+        Ok(())
+    }
+
+    /// Has the browser run `item` in the tab's next documents.
+    async fn register_setup(&self, tab: &Tab, id: &str, item: &SetupItem) -> Result<()> {
+        let commands = tab.revision.setup().commands(id, item);
+        for (method, params) in commands {
+            if method != test_setup::ADD {
+                self.call_any(tab, method, params).await?;
+                continue;
+            }
+            let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+            let remove = move |added: Value| {
+                let script = json!({ "identifier": added["identifier"] });
+                cdp.send_and_forget(Some(&session), test_setup::REMOVE, script);
+            };
+            let added = self
+                .cdp
+                .call_creating(Some(&tab.session), method, params, Box::new(remove.clone()))
+                .await
+                .map_err(engine)?;
+            let script = str_field(&added, "identifier")?;
+            if !tab.revision.setup().registered(id, &script) {
+                remove(added);
+            }
+        }
         Ok(())
     }
 
@@ -4780,19 +4954,22 @@ impl Context for ChromiumContext {
         let mut session_storage = Vec::new();
         let mut viewports = Vec::new();
         let mut media = Vec::new();
+        let mut setups = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport, overrides) = match registry.get(&id.0) {
+            let (next_ref, viewport, overrides, setup) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
                     }
-                    (p.refs.next, p.viewport, p.media)
+                    let setup = lock_setup(&p.setup).setup.clone();
+                    (p.refs.next, p.viewport, p.media, setup)
                 }
                 Some(Slot::Live(t)) => {
                     let next_ref = t.refs.lock().await.next;
                     let viewport = t.sizing.lock().await.explicit;
                     let overrides = *t.media.lock().unwrap_or_else(|e| e.into_inner());
-                    (next_ref, viewport, overrides)
+                    let setup = t.revision.setup().setup.clone();
+                    (next_ref, viewport, overrides, setup)
                 }
                 None => continue,
             };
@@ -4802,6 +4979,8 @@ impl Context for ChromiumContext {
             if !overrides.is_empty() {
                 media.push((id.clone(), overrides));
             }
+            // Also when nothing waits: ids count on.
+            setups.push((id.clone(), setup));
             tabs.push((id, info, next_ref));
         }
         drop(registry);
@@ -4811,6 +4990,7 @@ impl Context for ChromiumContext {
             tabs,
             viewports,
             media,
+            setup: setups,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -4835,11 +5015,13 @@ impl Context for ChromiumContext {
         let mut registry = self.tabs.lock().await;
         let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
         let mut media: HashMap<_, _> = carried.media.into_iter().collect();
+        let mut setups: HashMap<_, _> = carried.setup.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
             let viewport = viewports.remove(&id);
             let media = media.remove(&id).unwrap_or_default();
+            let setup = test_setup::Active::new(setups.remove(&id).unwrap_or_default());
             let session_storage = session_storage.remove(&id);
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
@@ -4865,6 +5047,7 @@ impl Context for ChromiumContext {
                 session_storage,
                 viewport,
                 media,
+                setup: Arc::new(std::sync::Mutex::new(setup)),
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
         }
@@ -5142,6 +5325,84 @@ impl Context for ChromiumContext {
                 engine.override_media(&tab, features),
             )
             .await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
+    async fn change_setup(
+        &self,
+        tab: &TabId,
+        change: SetupChange,
+    ) -> Result<std::result::Result<TestSetup, String>> {
+        let list = |s: &Slot| match s {
+            Slot::Live(t) => t.revision.setup().setup.list(),
+            Slot::Unloaded(p) => lock_setup(&p.setup).setup.list(),
+        };
+        if matches!(change, SetupChange::List) {
+            return self.slot(tab, list).await.map(Ok);
+        }
+        if let SetupChange::Add(SetupItem::Cookie(cookie)) = &change {
+            let listed = self.slot(tab, list).await?;
+            clast_browser_engine::may_start()?;
+            let (cdp, context, cookie) = (self.cdp.clone(), self.context.clone(), cookie.clone());
+            let check = clast_browser_engine::StartCheck::current();
+            // Its own task: a caller that goes away leaves no context behind.
+            let set = tokio::spawn(async move {
+                let parent = cookie.domain.as_deref().filter(|d| *d != cookie.host());
+                if let Some(parent) = parent
+                    && !site_data::may_share(&cdp, parent).await?
+                {
+                    return Ok(false);
+                }
+                // The person can have taken the tab over meanwhile.
+                check.run()?;
+                let param = test_setup::cookie_param(&cookie);
+                site_data::set_cookie(&cdp, &context, param).await
+            });
+            let set = set
+                .await
+                .map_err(|e| EngineError::Engine(e.to_string()))??;
+            let why =
+                "the browser refused the cookie: check its name, value, domain and prefix rules";
+            return Ok(if set { Ok(listed) } else { Err(why.into()) });
+        }
+        self.slot(tab, |_| ()).await?;
+        if let SetupChange::Add(SetupItem::Script(script)) = &change
+            && let Some(why) = test_setup::refused(&self.cdp, script).await?
+        {
+            return Ok(Err(why));
+        }
+        // An unloaded tab stays so: its page would take what waits.
+        let tab = loop {
+            if let Some(live) = self.live_tab(tab).await? {
+                break live;
+            }
+            let parked = |s: &Slot| match s {
+                Slot::Live(_) => None,
+                Slot::Unloaded(p) => Some(p.restoring.clone()),
+            };
+            let Some(restoring) = self.slot(tab, parked).await? else {
+                continue;
+            };
+            let _settled = restoring.lock().await;
+            clast_browser_engine::may_start()?;
+            let parked = |s: &Slot| match s {
+                Slot::Live(_) => None,
+                Slot::Unloaded(p) => Some(lock_setup(&p.setup).change(&change)),
+            };
+            if let Some(changed) = self.slot(tab, parked).await? {
+                return Ok(changed.map(|(listed, _)| listed));
+            }
+        };
+        let busy = tab.busy.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // Its own task: a caller that goes away leaves no change half made.
+        tokio::spawn(async move {
+            let _busy = busy;
+            let change = engine.apply_setup(&tab, change);
+            clast_browser_engine::checking_start(move || check.run(), change).await
         })
         .await
         .map_err(|error| EngineError::Engine(error.to_string()))?
@@ -7804,6 +8065,58 @@ mod tests {
         assert_eq!(replacement.viewport(&tab).await.unwrap(), [400.0, 500.0]);
     }
 
+    /// #618: a takeover while a cookie's domain is looked at stops it.
+    #[tokio::test]
+    async fn a_test_cookie_is_not_set_once_the_tab_is_taken_over() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let cookie =
+            json!({ "origin": "http://a.b.test", "domain": "b.test", "name": "n", "value": "1" });
+        let item: SetupItem = serde_json::from_value(json!({ "cookie": cookie })).unwrap();
+        let checks = AtomicU64::new(0);
+        let taken = move || match checks.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(()),
+            _ => Err(EngineError::Engine("taken over".into())),
+        };
+        let change = context.change_setup(&tab, SetupChange::Add(item));
+        let refused = clast_browser_engine::checking_start(taken, change).await;
+        assert!(refused.unwrap_err().to_string().contains("taken over"));
+        let params = json!({ "browserContextId": context.context });
+        let held = context.cdp.call(None, "Storage.getCookies", params).await;
+        assert_eq!(held.unwrap()["cookies"], json!([]));
+    }
+
+    /// #618: the browser, not only the item, keeps a secure cookie from http.
+    #[tokio::test]
+    async fn a_secure_test_cookie_is_not_for_http() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let cookie = |name: &str, secure: bool| {
+            let cookie = json!({
+                "origin": "https://a.test", "name": name, "value": "1", "secure": secure,
+            });
+            serde_json::from_value(json!({ "cookie": cookie })).unwrap()
+        };
+        for item in [cookie("plain", false), cookie("safe", true)] {
+            let set = context.change_setup(&tab, SetupChange::Add(item)).await;
+            set.unwrap().unwrap();
+        }
+        let live = context.live_tab(&tab).await.unwrap().unwrap();
+        for (url, wanted) in [
+            ("http://a.test/", &["plain"][..]),
+            ("https://a.test/", &["plain", "safe"]),
+            ("https://b.a.test/", &[]),
+        ] {
+            let urls = json!({ "urls": [url] });
+            let sent = context.call(&live, "Network.getCookies", urls).await;
+            let sent = sent.unwrap();
+            let sent = sent["cookies"].as_array().unwrap().iter();
+            let mut names: Vec<_> = sent.map(|c| c["name"].as_str().unwrap()).collect();
+            names.sort();
+            assert_eq!(names, wanted, "{url}");
+        }
+    }
+
     #[tokio::test]
     async fn media_overrides_survive_unloading_and_context_replacement() {
         const PAGE: &str = concat!(
@@ -8246,6 +8559,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// #661: the focus emulation that shows a woken page kept it from
+    /// freezing again.
+    #[tokio::test]
+    async fn a_woken_tab_freezes_again() {
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(None).await.unwrap();
+        let session = context.tab(&tab).await.unwrap().session.clone();
+        let eval = async |expression: &str| {
+            let params = json!({
+                "expression": expression, "awaitPromise": true, "returnByValue": true,
+            });
+            let reply = context.cdp.call(Some(&session), "Runtime.evaluate", params);
+            reply.await.unwrap()["result"]["value"].clone()
+        };
+        eval(
+            "globalThis.seen = [];
+             for (const event of ['freeze', 'resume'])
+                 document.addEventListener(event, () => seen.push(event));",
+        )
+        .await;
+        for round in 1..=2 {
+            let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+            assert_eq!(frozen, std::slice::from_ref(&tab), "round {round}");
+            context.wake(&tab).await.unwrap();
+            let woken = eval(
+                "new Promise(done => requestAnimationFrame(
+                     () => done([document.visibilityState, ...seen.splice(0)])))",
+            )
+            .await;
+            assert_eq!(
+                woken,
+                json!(["visible", "freeze", "resume"]),
+                "round {round}"
+            );
+        }
     }
 
     /// #682: a page that closes itself sends one `Closed` and leaves the
@@ -8777,6 +9127,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                setup: Arc::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab
@@ -9659,6 +10010,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                setup: Arc::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
             tab.target.clone()

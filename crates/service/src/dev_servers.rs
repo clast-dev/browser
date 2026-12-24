@@ -226,10 +226,8 @@ async fn probe(port: u16) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use clast_browser_engine::{
-        Engine, Result,
-        fake::{FakeContext, FakeEngine},
-    };
+    use clast_browser_engine::{Engine, Result};
+    use clast_browser_engine_fake::{FakeContext, FakeEngine};
     use clast_browser_protocol::settings::Source;
     use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
     use tokio::net::TcpListener;
