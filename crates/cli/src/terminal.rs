@@ -21,8 +21,7 @@ pub(crate) fn write(text: &str) {
     if closed() {
         return;
     }
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    match std::io::stdout().write_all(text.as_bytes()) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::BrokenPipe => CLOSED.store(true, Ordering::Relaxed),
         Err(e) => {
@@ -34,7 +33,7 @@ pub(crate) fn write(text: &str) {
 
 /// Writes to standard error, whose own failure has nowhere to go.
 pub(crate) fn write_error(text: &str) {
-    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 /// Keep the serialized values intact while escaping terminal controls that

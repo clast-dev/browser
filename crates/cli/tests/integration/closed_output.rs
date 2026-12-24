@@ -41,6 +41,19 @@ async fn a_command_whose_reader_left_does_its_work_and_keeps_its_exit_code() {
     browser.stop().await;
 }
 
+/// It prints from the service's own code.
+#[test]
+fn installing_chromium_for_a_reader_that_left_succeeds() {
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+        .args(["serve", "--install"])
+        .stdout(closed())
+        .stderr(Stdio::piped())
+        .spawn();
+    let out = child.unwrap().wait_with_output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{said}");
+}
+
 /// `/dev/full` refuses every write, as a full disk does.
 #[cfg(target_os = "linux")]
 #[test]

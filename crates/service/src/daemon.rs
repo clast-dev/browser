@@ -87,6 +87,7 @@
 
 use std::ffi::OsString;
 use std::fs::TryLockError;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -413,22 +414,22 @@ pub unsafe fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 async fn start(mode: Result<Mode, String>, inherited: Option<Inherited>) -> ExitCode {
     let result = match mode {
-        Ok(Mode::Install { cache_dir }) => install(cache_dir).await.map(|held| {
-            println!("{}", held.exe.display());
-        }),
-        Ok(Mode::Update { cache_dir, url }) => {
-            update(cache_dir, url).await.map(|outcome| match outcome {
+        Ok(Mode::Install { cache_dir }) => install(cache_dir)
+            .await
+            .and_then(|held| print_line(&held.exe.display().to_string())),
+        Ok(Mode::Update { cache_dir, url }) => update(cache_dir, url).await.and_then(|outcome| {
+            print_line(&match outcome {
                 UpdateOutcome::Updated { version, exe } => {
-                    println!(
+                    format!(
                         "installed chrome-headless-shell {version}: {}",
                         exe.display()
-                    );
+                    )
                 }
                 UpdateOutcome::UpToDate { version } => {
-                    println!("chrome-headless-shell {version} is current");
+                    format!("chrome-headless-shell {version} is current")
                 }
             })
-        }
+        }),
         Ok(Mode::Serve(args)) => run(*args, inherited).await,
         Err(e) => {
             eprintln!("{e}");
@@ -441,6 +442,17 @@ async fn start(mode: Result<Mode, String>, inherited: Option<Inherited>) -> Exit
             eprintln!("clast-browserd: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Prints the one line of a command. A reader that closed the pipe, as
+/// `grep -q` does, is no failure.
+fn print_line(line: &str) -> Result<(), String> {
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("writing the output failed: {e}"))
+        }
+        _ => Ok(()),
     }
 }
 

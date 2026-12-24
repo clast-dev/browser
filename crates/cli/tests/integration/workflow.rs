@@ -218,6 +218,14 @@ async fn a_page_script_comes_from_standard_input() {
     let (code, said, _) = script(several).await;
     assert_eq!((code, said.lines().nth(2)), (Some(0), Some("\"3\"")));
     let long = |bytes: usize| format!("{:<bytes$}", "7");
+    #[cfg(unix)]
+    {
+        // One that never ends.
+        let zeros = std::fs::File::open("/dev/zero").unwrap();
+        let out = browser.cli(&args).stdin(zeros).output();
+        let out = tokio::time::timeout(Duration::from_secs(30), out).await;
+        assert_eq!(out.unwrap().unwrap().status.code(), Some(1));
+    }
     let (code, said, _) = script(&long(32 << 10)).await;
     assert_eq!((code, said.lines().nth(2)), (Some(0), Some("7")));
     let (code, said, error) = script(&long((32 << 10) + 1)).await;

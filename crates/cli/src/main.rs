@@ -158,6 +158,7 @@ mod workflow;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -807,6 +808,25 @@ fn text_or_stdin(argument: &str) -> Result<String, Error> {
     }
 }
 
+/// `run-page-script`'s source. The service refuses a longer one as well, but
+/// standard input may never end.
+fn page_script(source: &str) -> Result<String, Error> {
+    const MAX_BYTES: u64 = 32 << 10;
+    if source != "-" {
+        return Ok(source.to_owned());
+    }
+    let mut bytes = Vec::new();
+    let mut input = std::io::stdin().take(MAX_BYTES + 1);
+    input.read_to_end(&mut bytes).map_err(Error::Io)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Error::Protocol(
+            "page script source must be at most 32 KiB".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Protocol("page script source must be UTF-8 text".into()))
+}
+
 /// `request-rules TAB add`'s rule: JSON, or `-` for standard input.
 fn request_rule(json: &str) -> Result<RequestRule, Error> {
     let json = text_or_stdin(json)?;
@@ -859,7 +879,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         _ => None,
     };
     let script = match args {
-        ["run-page-script", _, source, ..] => text_or_stdin(source)?,
+        ["run-page-script", _, source, ..] => page_script(source)?,
         _ => String::new(),
     };
     let item = match args {
@@ -1711,7 +1731,8 @@ async fn journal(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
 
     let mut cursor = None;
     let mut first = true;
-    loop {
+    // The rest of a long journal is not worth asking for once nobody reads it.
+    while !terminal::closed() {
         let (events, next) = owner.automation().journal_show(args[2], cursor).await?;
         if json && first {
             print!("[");
