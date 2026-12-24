@@ -15,10 +15,10 @@ use clast_browser_sdk::host::{
     HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
-    AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
-    ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline, NetworkFilter, NoteImage,
-    NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery, SnapshotScope, Step, Subscription,
-    Tab, Target, Watch, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Area, BrowserMode, Client, CloseReason, Condition, DialogKind, DriveInput,
+    Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
+    NetworkFilter, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery,
+    SnapshotScope, Step, Subscription, Tab, Target, Watch, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1819,6 +1819,70 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
         assert_eq!(name, (!opt_in).then_some("Code [secret]"));
         host.abort();
     }
+}
+
+/// #731: a host does not tell what its password fields held, so the journal
+/// has only the two snapshots to go by.
+#[tokio::test]
+async fn a_text_check_of_a_revealed_password_stays_out_of_the_journal() {
+    const SECRET: &str = "hosted-test-password";
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let options = WorkspaceOptions::new(WorkspaceEngine::Hosted).show_revealed_passwords();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let caps = ["open", "snapshot", "input"];
+    let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        // The page moves on before the first snapshot that hides it.
+        let mut moves = true;
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match call.call {
+                HostOp::Snapshot {
+                    show_revealed_passwords,
+                    ..
+                } => {
+                    let shown = show_revealed_passwords.unwrap_or_default();
+                    let value = if shown { SECRET } else { "[secret]" };
+                    if !shown && std::mem::take(&mut moves) {
+                        Err(error(ErrorCode::Engine, "the snapshot failed"))
+                    } else {
+                        Ok(HostResult::Snapshot {
+                            url: "https://fixture.test/".into(),
+                            content: format!("- button \"Code {value}\" [ref=e1]\n"),
+                        })
+                    }
+                }
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some("https://fixture.test/")).await.unwrap();
+    let steps = [&format!("Code {SECRET}"), "test-pass", "Code"].map(|text| Step::Assert {
+        that: Condition::Text(text.into()),
+    });
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    agent.click(&tab, &ref_of(&text)).await.unwrap();
+
+    env.service.flush_journal().await;
+    let (events, _) = owner
+        .automation()
+        .journal_show(&grant.workspace, None)
+        .await
+        .unwrap();
+    let of = |op: &str| events.iter().find(|event| event.op == op).unwrap();
+    let steps = of("workflow").steps.as_ref().unwrap().iter();
+    let texts: Vec<_> = steps
+        .map(|step| step.until.as_ref().unwrap().text.as_deref().unwrap())
+        .collect();
+    assert_eq!(texts, ["[secret]", "[secret]", "Code"]);
+    let target = of("click").target.as_ref().unwrap();
+    assert_eq!(target.name.as_deref(), Some("Code [secret]"));
 }
 
 /// A host that declares `screenshot` but cannot capture one element (WebKit
