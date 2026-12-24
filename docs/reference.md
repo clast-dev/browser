@@ -2818,9 +2818,10 @@ It covers the top document, not iframes. A capture-phase listener the page
 added on `window` before the pick started still sees the picking click first.
 Chromium uses an isolated world with a CDP binding. The macOS WebKit engine
 loads the same script through `WKUserScript` and registers its message
-handler in the isolated client world. Only the engine can access these
-bindings. WebKit sees the host of a closed shadow root when a click comes
-from inside it. The MCP server and CLI have no event stream, so they do not
+handler in the isolated client world. Firefox runs it in the engine's BiDi
+sandbox and reports through a BiDi channel. Only the engine can access these
+bindings. WebKit and Firefox see the host of a closed shadow root when a
+click comes from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
 
 With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
@@ -3488,8 +3489,8 @@ On Linux an owner can create a workspace on the pinned Firefox with
 Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
 press, select_option, screenshot, console and network work, and replies name
 the engine `firefox` in their identity. The owner can watch and drive its tabs,
-as the Linux window does. Every other operation (pointer, paste,
-upload, dialogs, history, picking, notes markers, Chromium trace and recording)
+as the Linux window does, and [pick an element](#element-picker). Every other
+operation (pointer, paste, upload, history, notes markers, Chromium trace and recording)
 answers `unsupported`. On other systems the whole engine answers `unsupported`.
 
 It is a hosted workspace whose host the service starts itself: a
