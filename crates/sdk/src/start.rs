@@ -147,7 +147,7 @@ fn outdated(status: &Status) -> Error {
         "and it is newer than this client; update the client".to_owned()
     } else {
         format!(
-            "and these sessions keep it from being restarted: {}; end them with `clast-browser sessions end ID`",
+            "and these sessions keep it from being restarted: {}; try again once they have ended",
             status.sessions.join(", ")
         )
     };
@@ -221,25 +221,21 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     let (socket, state_dir) = (socket.as_path(), state_dir.as_path());
     // With units installed (#933) the manager starts their binary, never
     // the client's: compare with that one, or every call would replace it.
-    let build = crate::unit::installed_daemon(socket, state_dir)
+    let installed = crate::unit::installed_daemon(socket, state_dir);
+    let build = installed
+        .clone()
         .or_else(|| resolve(daemon))
         .and_then(|exe| exe_build(&exe));
     let build = build.as_deref();
-    let speaks_ours = match probe(socket).await? {
+    match probe(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Running(status) => match status.plan(build) {
             Plan::Use => return Ok(Ensured::Running),
             Plan::Outdated(_) => return Err(outdated(&status)),
-            Plan::Restart => status.speaks_ours(),
+            Plan::Restart => {}
         },
-        Probe::Absent => false,
-    };
-    // Checked before anything stops the running service, which stays when
-    // nothing usable would replace it.
-    let daemon = match usable(daemon).await {
-        Err(Error::Binary(_)) if speaks_ours => return Ok(Ensured::Running),
-        daemon => daemon?,
-    };
+        Probe::Absent => {}
+    }
     let _lock = StartLock::take(state_dir).await?;
     // Someone may have started or replaced it while this call waited.
     let restarted = match probe(socket).await? {
@@ -249,6 +245,16 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
             Plan::Use => return Ok(Ensured::Running),
             Plan::Outdated(_) => return Err(outdated(&status)),
             Plan::Restart => {
+                // The running service stays when nothing usable would take
+                // its place. An installed one is the manager's to start.
+                if installed.is_none() {
+                    match usable(daemon).await {
+                        Err(Error::Binary(_)) if status.speaks_ours() => {
+                            return Ok(Ensured::Running);
+                        }
+                        daemon => daemon?,
+                    };
+                }
                 if stop(socket, state_dir, None).await?.is_err() {
                     // A session appeared after the status: keep this one
                     // if it can, as with sessions from the start.
@@ -276,9 +282,14 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
             (true, false) => Ok(Ensured::Running),
         };
     }
+    let daemon = usable(daemon).await?;
     launch(&daemon, socket, state_dir)?;
     match wait_until_running(socket, state_dir).await? {
-        Probe::Running(status) if !status.speaks_ours() => {
+        Probe::Running(status)
+            if status.protocol_max < PROTOCOL_VERSION || status.protocol_min > NEWEST_PROTOCOL =>
+        {
+            // Nobody asked for this one; it would refuse a matching binary.
+            let _ = stop(socket, state_dir, None).await;
             return Err(mismatched(&daemon, &status));
         }
         _ => {}
@@ -510,8 +521,8 @@ pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
 const FIX: &str = "install a current clast-browser (https://github.com/clast-dev/browser#readme), or name one with CLAST_BROWSERD or Endpoint::ensure_service_with";
 
 /// `daemon` as an absolute path, once it is there and, when it is a
-/// `clast-browser` other than this process, answers `--version`. One from
-/// before `serve` does not know that flag either.
+/// `clast-browser` other than this process, runs here and knows `serve`: it
+/// answers `--version`, or a usage that names `serve`.
 pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
     let Some(exe) = resolve(daemon) else {
         let named = daemon.components().count() > 1;
@@ -532,14 +543,16 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         .kill_on_drop(true);
     let why = match tokio::time::timeout(START_TIMEOUT, version.output()).await {
         Ok(Ok(out)) if out.status.success() => return Ok(exe),
-        // Its usage: it read the command line and does not know the flag.
-        Ok(Ok(out)) if out.status.code() == Some(2) => {
-            "is too old to run the browser service".to_owned()
-        }
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            let line = err.lines().next().unwrap_or_default();
-            format!("does not run here ({}): {line}", out.status)
+            match out.status.code() {
+                Some(2) if err.contains("clast-browser serve") => return Ok(exe),
+                Some(2) => "is too old to run the browser service".to_owned(),
+                _ => {
+                    let line = err.lines().next().unwrap_or_default();
+                    format!("does not run here ({}): {line}", out.status)
+                }
+            }
         }
         Ok(Err(e)) => format!("does not run here: {e}"),
         Err(_) => format!(
@@ -552,7 +565,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
 
 /// The service just started from `daemon` speaks no protocol of this client.
 fn mismatched(daemon: &Path, status: &Status) -> Error {
-    let fix = if status.protocol_min > PROTOCOL_VERSION {
+    let fix = if status.protocol_min > NEWEST_PROTOCOL {
         "it is newer than this client: update the client, or name an older clast-browser with CLAST_BROWSERD or Endpoint::ensure_service_with"
     } else {
         FIX
@@ -566,8 +579,9 @@ fn mismatched(daemon: &Path, status: &Status) -> Error {
     ))
 }
 
-/// `daemon` as an existing file: itself when it names a path, else found on
-/// `PATH`. Windows runs a program named without its `.exe`.
+/// `daemon` as an existing file: itself when it names a path, else the
+/// program the OS finds: on `PATH`, and on Windows first beside this
+/// executable. Windows runs a program named without its `.exe`.
 pub(crate) fn resolve(daemon: &Path) -> Option<PathBuf> {
     let file = |path: PathBuf| {
         let mut exe = path.clone().into_os_string();
@@ -577,7 +591,26 @@ pub(crate) fn resolve(daemon: &Path) -> Option<PathBuf> {
     if daemon.components().count() > 1 {
         return file(daemon.to_owned());
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| file(dir.join(daemon)))
+    let beside = std::env::current_exe().ok().filter(|_| cfg!(windows));
+    let beside = beside.and_then(|exe| exe.parent().map(Path::to_owned));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    beside
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .filter_map(|dir| file(dir.join(daemon)))
+        .find(|exe| executable(exe))
+}
+
+#[cfg(unix)]
+fn executable(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    file.metadata()
+        .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(_: &Path) -> bool {
+    true
 }
 
 pub(crate) const LOG: &str = "service.log";

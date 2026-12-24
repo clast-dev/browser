@@ -45,9 +45,11 @@ async fn refusal(state: &Path, daemon: &Path) -> String {
     }
 }
 
-/// Stands in for a running service without sessions; never returns.
-async fn answer_status(socket: &Path, min: u32, max: u32) {
+/// Stands in for a service without sessions, until a client stops it. Fails
+/// when `stoppable` is not set and one tries.
+async fn answer(socket: &Path, min: u32, max: u32, stoppable: bool) {
     let listener = Listener::bind(socket).unwrap();
+    std::fs::write(socket.with_file_name("owner-token"), "owner").unwrap();
     let status = format!(
         "{{\"type\":\"status\",\"protocol_min\":{min},\"protocol_max\":{max},\"build\":\"other\",\"sessions\":[]}}\n"
     );
@@ -56,9 +58,15 @@ async fn answer_status(socket: &Path, min: u32, max: u32) {
         let (read, mut write) = stream.into_split();
         let mut line = String::new();
         BufReader::new(read).read_line(&mut line).await.unwrap();
-        assert!(line.contains("status"), "only asked, never stopped: {line}");
+        if line.contains("\"stop\"") {
+            assert!(stoppable, "stopped a service it should keep");
+            write.write_all(b"{\"type\":\"stopping\"}\n").await.unwrap();
+            break;
+        }
         write.write_all(status.as_bytes()).await.unwrap();
     }
+    drop(listener);
+    std::fs::remove_file(socket).unwrap();
 }
 
 fn names_the_fix(message: &str) {
@@ -104,8 +112,35 @@ async fn a_binary_that_cannot_run_here_says_why() {
     names_the_fix(&message);
 }
 
+/// One from between `serve` and `--version`.
+#[tokio::test]
+async fn a_binary_whose_usage_names_serve_is_started() {
+    let dir = StateDir::new("cb530");
+    let started = dir.path().join("started");
+    let daemon = script(
+        dir.path(),
+        &format!(
+            "[ \"$1\" = serve ] && exec touch '{}'; echo 'usage: clast-browser serve | open' >&2; exit 2",
+            started.display()
+        ),
+    );
+    let ours = clast_browser_protocol::PROTOCOL_VERSION;
+    let endpoint = endpoint(dir.path());
+    let service = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        answer(&endpoint.socket, ours, ours, false).await
+    };
+    tokio::select! {
+        ensured = endpoint.ensure_service_with(&daemon) => assert_eq!(ensured.unwrap(), Ensured::Started),
+        () = service => unreachable!(),
+    }
+}
+
 /// The script reports its start and this test answers in its place, as a
-/// service of another protocol.
+/// service of another protocol. It is stopped again, so that a matching
+/// binary can start next.
 #[tokio::test]
 async fn a_started_service_of_another_protocol_is_named() {
     for (min, max, says) in [(1, 2, "install a current"), (98, 99, "update the client")] {
@@ -123,12 +158,9 @@ async fn a_started_service_of_another_protocol_is_named() {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            answer_status(&socket, min, max).await
+            answer(&socket, min, max, true).await
         };
-        let message = tokio::select! {
-            message = refusal(dir.path(), &daemon) => message,
-            () = service => unreachable!(),
-        };
+        let (message, ()) = tokio::join!(refusal(dir.path(), &daemon), service);
         assert!(
             message.contains(&format!("protocol {min}-{max}")),
             "{message}"
@@ -154,6 +186,28 @@ async fn an_unusable_binary_leaves_the_running_service() {
     };
     tokio::select! {
         ensured = client => assert_eq!(ensured.unwrap(), Ensured::Running),
-        () = answer_status(&endpoint.socket, ours, ours) => unreachable!(),
+        () = answer(&endpoint.socket, ours, ours, false) => unreachable!(),
+    }
+}
+
+/// Another client is starting the service, so this one needs no binary.
+#[tokio::test]
+async fn a_client_without_a_binary_uses_the_service_another_one_starts() {
+    let dir = StateDir::new("cb530");
+    let ours = clast_browser_protocol::PROTOCOL_VERSION;
+    let endpoint = endpoint(dir.path());
+    let lock = std::fs::File::create(dir.path().join("start.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let service = async {
+        // Long enough for the client to find no service and wait.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::join!(answer(&endpoint.socket, ours, ours, false), async {
+            drop(lock)
+        });
+    };
+    let missing = dir.path().join("clast-browser");
+    tokio::select! {
+        ensured = endpoint.ensure_service_with(&missing) => assert_eq!(ensured.unwrap(), Ensured::Running),
+        () = service => unreachable!(),
     }
 }
