@@ -275,7 +275,7 @@ pub async fn write_taken(write: &mut WriteHalf, message: &[u8]) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncReadExt as _;
 
     #[tokio::test]
     async fn clients_talk_to_the_one_listener() {
