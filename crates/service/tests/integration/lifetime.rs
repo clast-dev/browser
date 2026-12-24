@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::{Client, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_service::Service;
 use serde_json::{Value, json};

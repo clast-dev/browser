@@ -18,6 +18,7 @@ use serde_json::Value;
 const ALLOWED: &[(&str, &[&str])] = &[
     ("clast-browser-protocol", &[]),
     ("clast-browser-engine", &["clast-browser-protocol"]),
+    ("clast-browser-engine-fake", &["clast-browser-engine"]),
     // The operating system's parts (#515) know no other crate.
     ("clast-browser-os", &[]),
     ("clast-browser-movie", &["clast-browser-os"]),
@@ -116,22 +117,33 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// tests check its host hello against what the hosted backend accepts (#947).
 const DEV_ONLY: &[(&str, &[&str])] = &[
     ("clast-browser-view", &["clast-browser-engine-hosted"]),
-    ("clast-browser-service", &["clast-browser-view"]),
+    (
+        "clast-browser-service",
+        &["clast-browser-engine-fake", "clast-browser-view"],
+    ),
     (
         "clast-browser-mcp",
         &[
             "clast-browser-service",
             "clast-browser-engine",
+            "clast-browser-engine-fake",
             "clast-browser-engine-chromium",
             "clast-browser-os",
         ],
     ),
-    ("clast-browser-cli", &["clast-browser-engine"]),
+    (
+        "clast-browser-cli",
+        &["clast-browser-engine", "clast-browser-engine-fake"],
+    ),
     // The shell drives session and note commands over a real service using
     // a fake engine, without starting a browser process.
     (
         "clast-browser-shell",
-        &["clast-browser-engine", "clast-browser-service"],
+        &[
+            "clast-browser-engine",
+            "clast-browser-engine-fake",
+            "clast-browser-service",
+        ],
     ),
     // Its tests install Firefox in the cache directory Chromium uses.
     (

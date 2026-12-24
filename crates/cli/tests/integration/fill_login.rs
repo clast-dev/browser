@@ -2,7 +2,7 @@
 //! login into a password field of a window the agent joined, and prints
 //! who and where, never the password; any other token is told why not.
 
-use clast_browser_engine::fake::{FakeLogins, LoginEngine};
+use clast_browser_engine_fake::{FakeLogins, LoginEngine};
 use clast_browser_sdk::{Client, Event, JoinScope, ProfileHost, SigninScope};
 use clast_browser_service::Service;
 

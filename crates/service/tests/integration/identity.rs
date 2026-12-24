@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
     AgentContext, Client, Event, PidCheck, SessionIdentity, SessionInfo, WorkspaceOptions,
@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 struct Env {
     socket: std::path::PathBuf,
     owner: Client,
-    _service: Arc<Service<FakeEngine>>,
+    _service: Arc<Service>,
     _dir: tempfile::TempDir,
 }
 

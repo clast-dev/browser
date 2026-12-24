@@ -7,7 +7,7 @@ mod multiplex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
+use clast_browser_engine_fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, FrameFormat, Gesture, Origin, Popup, Subscription, Tab,
     Unit, Watch, WatchFrame,
@@ -15,7 +15,7 @@ use clast_browser_sdk::{
 use clast_browser_service::Service;
 
 struct Env {
-    _service: Arc<Service<DrivingEngine>>,
+    _service: Arc<Service>,
     log: KeyLog,
     socket: std::path::PathBuf,
     owner: String,

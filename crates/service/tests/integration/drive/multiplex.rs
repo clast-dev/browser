@@ -2,7 +2,7 @@ mod sdk;
 
 use std::time::Duration;
 
-use clast_browser_engine::fake::{FAKE_BLOCKING_URL, FAKE_PNG};
+use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FAKE_PNG};
 use clast_browser_os::local::Stream;
 use clast_browser_protocol::v4::{
     ClientMessage, IMAGE_HEADER_LEN, ImageHeader, ImageKind, Outcome, PROTOCOL_VERSION,
