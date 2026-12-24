@@ -884,8 +884,9 @@ fn hint_label(content: &NSView) -> Option<String> {
     Some(label.stringValue().to_string())
 }
 
-/// Right-click the tab row at `y` and pick `pick`, the menu's only item.
-/// A native menu is a window above every view of this one.
+/// Right-click the tab row at `y` and pick `pick`, the menu's first item.
+/// Copy for Agent follows it on a tab no agent has. A native menu is a
+/// window above every view of this one.
 async fn pick_in_tab_menu(
     cx: &mut AsyncApp,
     env: &Env<'_>,
@@ -900,7 +901,7 @@ async fn pick_in_tab_menu(
         (!items.borrow().is_empty()).then_some(())
     })
     .await;
-    assert_eq!(items.take(), [pick]);
+    assert_eq!(items.take(), [pick, "Copy for Agent"]);
 }
 
 /// Take the only tab from its row's menu and hand it back.
