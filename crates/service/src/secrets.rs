@@ -2,7 +2,7 @@
 //! each value replaced with [`SECRET_MARK`] in everything it returns, in
 //! the evidence it keeps, and in its workspace's events while it runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -218,7 +218,8 @@ impl Redactor {
         let in_host = engine.each_ref().map(Hidden::in_host);
         let mut values = self.values.clone();
         for value in &self.values {
-            for text in std::iter::once(value.text.clone()).chain(host_forms(&value.text)) {
+            let forms = std::iter::once(value.text.clone()).chain(host_forms(&value.text));
+            for text in forms.collect::<BTreeSet<_>>() {
                 for hidden in engine.iter().chain(&in_host) {
                     let Some(left) = hidden.leftovers(&text) else {
                         return Self::of(std::iter::once(Value {
@@ -261,9 +262,7 @@ impl Redactor {
             heads.entry(head.to_vec()).or_default().push(i);
         }
         let lengths = |all: &mut dyn Iterator<Item = usize>| {
-            all.collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
+            all.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()
         };
         let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
         let whole_lengths = lengths(&mut whole.keys().map(String::len));
@@ -373,7 +372,13 @@ impl Redactor {
                         while !s.is_char_boundary(end) {
                             end -= 1;
                         }
-                        let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
+                        // A mark an engine left in the value is no part of it.
+                        let own = match text.starts_with(SECRET_MARK) {
+                            true => at + SECRET_MARK.len(),
+                            false => at,
+                        };
+                        let own = s.get(own..end).unwrap_or_default();
+                        let long = own.chars().nth(MIN_CUT - 1).is_some();
                         if !long
                             || matches!(matching, Matching::Parameter | Matching::Held)
                             || !is_cut(&s[end..], *matching == Matching::Password)
@@ -592,7 +597,9 @@ fn is_address(title: &str, url: &str) -> bool {
     };
     // A title such as `Write to me@a.test` reads as a login.
     let login = !shown.username().is_empty() || shown.password().is_some();
-    !login && shown.host() == url.host() && shown.port() == url.port()
+    // One such as `blob:` has no host to compare.
+    let host = url.host().is_some() && shown.host() == url.host();
+    !login && host && shown.port() == url.port()
 }
 
 fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Redactor>> {
@@ -1312,6 +1319,16 @@ mod tests {
                 ["http://a.test/", "Reset your password - help@a.test"],
             ),
             (
+                "Password",
+                ["blob:http://a.test/12", "Reset your password"],
+                ["blob:http://a.test/12", "Reset your password"],
+            ),
+            (
+                "Bu\u{308}cher22",
+                ["https://xn--bcher22-n2a.test/", "bücher22.test"],
+                ["https://[secret].test/", "[secret].test"],
+            ),
+            (
                 "BÜCHER22",
                 ["https://xn--bcher22-n2a.test:81/", "bücher22.test:81"],
                 ["https://[secret].test:81/", "[secret].test:81"],
@@ -1378,10 +1395,14 @@ mod tests {
             ("Your key: [secret]-key-8734.", "Your key: [secret]."),
             ("Your key: 22-key-[secret].", "Your key: [secret]."),
             ("Your key: [secret]-key-[secret].", "Your key: [secret]."),
+            ("Your key: [secret]-key-8", "Your key: [secret]"),
             (
                 "[secret]-keys, 22-keys, [secret] items",
                 "[secret]-keys, 22-keys, [secret] items",
             ),
+            // Ordinary text that only looks like the start of what is left.
+            ("Password was [secret]-", "Password was [secret]-"),
+            ("Section [sec", "Section [sec"),
         ] {
             let mut s = shown.to_owned();
             r.str(&mut s);

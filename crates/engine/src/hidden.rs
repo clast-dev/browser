@@ -81,13 +81,17 @@ impl Hidden {
     /// a value can also end in the secret's start or start in its end. `None`
     /// past [`MAX_SEARCHED`]: then there may be more.
     pub fn leftovers(&self, secret: &str) -> Option<BTreeSet<String>> {
+        if self.anywhere.is_empty() {
+            return Some(BTreeSet::new());
+        }
         let inside = self.matches(secret)?;
         let start = Overlaps::new(secret.bytes());
         let end = Overlaps::new(secret.bytes().rev());
         // `0` for a side that no value overlaps.
         let mut starts = BTreeSet::from([0]);
         let mut ends = BTreeSet::from([0]);
-        for value in &self.anywhere {
+        // A mark that is there takes what it shares with a value along.
+        for value in self.anywhere.iter().map(String::as_str).chain([MARK]) {
             // The rest of a longer value is outside the secret.
             let near = value.len().min(secret.len());
             if !self.search(near) {
@@ -216,15 +220,22 @@ impl Overlaps {
     }
 }
 
-/// `value` as the host of an address can have it: in lowercase, and with
-/// letters outside ASCII encoded, which works for whole labels only.
+/// `value` as the host of an address can have it: in lowercase, with letters
+/// outside ASCII encoded, which works for whole labels only, and as a browser
+/// shows the encoded ones, which can be other characters than were typed.
 pub fn host_forms(value: &str) -> impl Iterator<Item = String> + use<> {
     let encodes = !value.is_ascii() && value.chars().nth(MAX_HOST).is_none();
+    // Encoding drops invisible characters: what is left of them can be a letter
+    // that any host has.
+    let least = value.chars().take(MIN_COPIED).count();
     let encoded = match encodes.then(|| url::Host::parse(value)) {
-        Some(Ok(url::Host::Domain(host))) => Some(host),
+        Some(Ok(url::Host::Domain(host))) if host.len() >= least => Some(host),
         _ => None,
     };
-    std::iter::once(value.to_lowercase()).chain(encoded)
+    let lowercase = value.to_lowercase();
+    let shown = encoded.as_deref().map(url::quirks::domain_to_unicode);
+    let shown = shown.filter(|s| *s != lowercase && Some(s) != encoded.as_ref());
+    std::iter::once(lowercase).chain(encoded).chain(shown)
 }
 
 /// Where `needle` starts in `s`, overlapping occurrences included.
@@ -314,6 +325,21 @@ mod tests {
         }
     }
 
+    /// A page can write the mark itself, over an end of the secret.
+    #[test]
+    fn what_is_left_of_a_secret_that_a_mark_overlaps_is_known() {
+        for (secret, password, page) in [
+            ("et]-api-key-9999", "t]-api", "[secret]-api-key-9999"),
+            ("api-key-9999-[s", "9999-[", "api-key-9999-[secret]"),
+        ] {
+            let mut hidden = Hidden::default();
+            hidden.add(password, MIN_COPIED);
+            let shown = hidden.redact(page).unwrap();
+            let left = hidden.leftovers(secret).unwrap();
+            assert!(left.contains(&shown), "{shown}, {left:?}");
+        }
+    }
+
     #[test]
     fn a_host_has_letters_outside_ascii_encoded() {
         for (value, forms) in [
@@ -321,6 +347,11 @@ mod tests {
             ("1234", &["1234"]),
             ("BÜcher", &["bücher", "xn--bcher-kva"]),
             ("a b/ü", &["a b/ü"]),
+            (
+                "Bu\u{308}cher",
+                &["bu\u{308}cher", "xn--bcher-kva", "bücher"],
+            ),
+            ("\u{ad}\u{ad}\u{ad}a", &["\u{ad}\u{ad}\u{ad}a"]),
         ] {
             assert_eq!(host_forms(value).collect::<Vec<_>>(), forms);
         }
