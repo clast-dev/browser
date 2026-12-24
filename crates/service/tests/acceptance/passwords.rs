@@ -1,6 +1,8 @@
 //! What a page keeps of a password, also once its field is gone: snapshots,
 //! the journal, saved workflows and replies about the tab hide it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
@@ -20,12 +22,15 @@ const PASSWORD: &str = "Hunter22";
 /// `/filled` comes with the value in the field; `/framed` has the page in a
 /// frame, which then navigates away and tells the page the value. `/copied`
 /// puts the value in its address, title and console; `/untitled` leaves the
-/// title to the browser, which shows the address.
+/// title to the browser, which shows the address. `/changing` comes with
+/// another value after its first visit.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let visits = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let visits = visits.clone();
             tokio::spawn(async move {
                 let mut request = [0; 4096];
                 let read = stream.read(&mut request).await.unwrap_or(0);
@@ -54,6 +59,10 @@ async fn serve() -> u16 {
                     _ => {
                         let value = match path {
                             "/filled" => PASSWORD,
+                            "/changing" => match visits.fetch_add(1, Ordering::Relaxed) {
+                                0 => PASSWORD,
+                                _ => "Other33",
+                            },
                             _ => "",
                         };
                         let then = match path {
@@ -264,7 +273,7 @@ async fn the_journal_hides_a_password_no_call_typed() {
 async fn a_saved_check_for_a_hidden_text_fails_on_another_hidden_value() {
     let (service, port) = (journaling_service().await, serve().await);
     let (mut owner, mut agent, session) = journaling(&service).await;
-    let page = format!("http://a.localhost:{port}/filled");
+    let page = format!("http://a.localhost:{port}/changing");
     let tab = agent.open_tab(Some(&page)).await.unwrap();
     let text = agent.snapshot(&tab).await.unwrap().content.text;
     agent
@@ -293,13 +302,17 @@ async fn a_saved_check_for_a_hidden_text_fails_on_another_hidden_value() {
             .run_saved(&session, None, "shown", vars.collect(), Default::default())
             .await
     };
+    // The page now shows "Typed [secret]" for another value.
+    let given = [("text_1", "Typed"), ("text_2", "Typed Hunter22")];
+    let failed = replay(&given).await.unwrap().failed.unwrap();
+    assert_eq!(
+        (failed.step, failed.error.code),
+        (4, ErrorCode::AssertionFailed),
+        "{failed:?}"
+    );
     let given = [("text_1", "Typed"), ("text_2", "Typed")];
     let report = replay(&given).await.unwrap();
     assert_eq!(report.failed, None, "{report:?}");
-    // The page shows "Typed [secret]", for another value than this one.
-    let given = [("text_1", "Typed"), ("text_2", "Typed Other33")];
-    let failed = replay(&given).await.unwrap().failed.unwrap();
-    assert!(failed.error.message.contains("Other33"), "{failed:?}");
     let failed = replay(&[]).await.unwrap().failed.unwrap();
     assert!(failed.error.message.contains("text_1"), "{failed:?}");
     let refused = replay(&[("text_1", "[secret]")]).await.unwrap_err();

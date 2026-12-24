@@ -645,11 +645,11 @@ struct Draft {
 
 #[derive(Default)]
 struct Builder {
+    /// The recorded events, as JSON.
+    recorded: String,
     variables: Vec<String>,
-    /// The origins `{url_N}` stand for, in order.
-    origins: Vec<String>,
-    /// How many `{text_N}` stand for a hidden text.
-    texts: usize,
+    /// The origins `{url_N}` stand for, with their variables.
+    origins: Vec<(String, String)>,
     secrets: Vec<String>,
 }
 
@@ -672,29 +672,38 @@ impl Builder {
         Text::Plain(raw.to_owned())
     }
 
+    /// A new variable: the first `prefix` and number that no other one has
+    /// and no recorded text shows, which a replay would replace too.
+    fn variable(&mut self, prefix: &str) -> String {
+        let name = (1..)
+            .map(|n| format!("{prefix}{n}"))
+            .find(|name| {
+                !self.variables.contains(name) && !self.recorded.contains(&format!("{{{name}}}"))
+            })
+            .expect("a number is free");
+        self.variables.push(name.clone());
+        name
+    }
+
     /// The `{url_N}` variable standing for a URL recorded as an origin only,
     /// the same one for the same origin. Hidden ones can differ.
     fn origin(&mut self, origin: &str) -> String {
-        let same = |o: &String| o == origin && !origin.contains(SECRET_MARK);
-        let at = self.origins.iter().position(same);
-        let n = at.unwrap_or_else(|| {
-            self.origins.push(origin.to_owned());
-            self.origins.len() - 1
-        }) + 1;
-        let name = format!("url_{n}");
-        if !self.variables.contains(&name) {
-            self.variables.push(name.clone());
-        }
+        let same = |(o, _): &&(String, String)| o == origin && !origin.contains(SECRET_MARK);
+        let name = match self.origins.iter().find(same) {
+            Some((_, name)) => name.clone(),
+            None => {
+                let name = self.variable("url_");
+                self.origins.push((origin.to_owned(), name.clone()));
+                name
+            }
+        };
         format!("{{{name}}}")
     }
 
     /// The `{text_N}` variable standing for a text the journal hid. Each is
     /// its own, as two hidden ones can differ.
     fn hidden_text(&mut self) -> String {
-        self.texts += 1;
-        let name = format!("text_{}", self.texts);
-        self.variables.push(name.clone());
-        format!("{{{name}}}")
+        format!("{{{}}}", self.variable("text_"))
     }
 
     fn plain(&mut self, raw: &str) -> String {
@@ -970,7 +979,10 @@ pub(crate) fn convert(
             tabs.join(", ")
         ));
     }
-    let mut builder = Builder::default();
+    let mut builder = Builder {
+        recorded: json!([events, following]).to_string(),
+        ..Builder::default()
+    };
     let mut drafts = Vec::new();
     for event in events {
         let mut add = |parts: Parts<'_>, what: String| {
@@ -1445,11 +1457,25 @@ mod tests {
         }
     }
 
-    /// Only the journal's own `{value_N}` is a variable, not a page's text.
+    /// A text that looks like a variable stays as recorded, and no hidden
+    /// one takes its name.
     #[test]
-    fn a_page_text_like_a_text_variable_is_none() {
-        let found: Vec<_> = placeholders("{value_1} {text_1} {url_1}").collect();
-        assert_eq!(found, ["value_1"]);
+    fn a_recorded_text_like_a_variable_is_none() {
+        let events: Vec<JournalEvent> = serde_json::from_value(json!([
+            {"id":"e1","at":0,"session":"w1","tab":"t1","op":"workflow","outcome":"done","duration_ms":0,"steps":[
+                {"step":"assert","until":{"kind":"text","text":"[secret]"}},
+                {"step":"assert","until":{"kind":"url","text":"[secret]"}},
+                {"step":"assert","until":{"kind":"text","text":"{value_1} {text_1} {url_1}"}},
+            ]},
+        ]))
+        .unwrap();
+        let saved = convert(&events, &[], "literal", "w1").unwrap();
+        assert_eq!(saved.variables, ["text_2", "url_2", "value_1"]);
+        let given = vars(&[("text_2", "a"), ("url_2", "b"), ("value_1", "c")]);
+        let steps = serde_json::to_value(plan(saved, &given, &BTreeMap::new()).unwrap()).unwrap();
+        assert_eq!(steps[0]["text"], "a");
+        assert_eq!(steps[1]["url"], "b");
+        assert_eq!(steps[2]["text"], "c {text_1} {url_1}");
     }
 
     #[test]
