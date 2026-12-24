@@ -224,14 +224,15 @@ fn content_width(window: &Window) -> Pixels {
 }
 
 /// Whether a left press at `at` resizes the window: the root's band for that
-/// reaches a little over the content, which gets the press first.
-fn on_resize_band(frame: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels>) -> bool {
+/// reaches a little over the content, which gets the press first. The band
+/// starts at the root's `padding`, outside its border.
+fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels>) -> bool {
     const BAND: Pixels = px(4.);
     [
-        (frame.left, at.x),
-        (frame.right, window.width - at.x),
-        (frame.top, at.y),
-        (frame.bottom, window.height - at.y),
+        (padding.left, at.x),
+        (padding.right, window.width - at.x),
+        (padding.top, at.y),
+        (padding.bottom, window.height - at.y),
     ]
     .into_iter()
     .any(|(side, distance)| side > px(0.) && distance <= side + BAND)
@@ -1808,7 +1809,7 @@ impl Render for WatchWindow {
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                             let size = window.viewport_size();
                             if view.can_reach_page()
-                                && !on_resize_band(frame(window), size, event.position)
+                                && !on_resize_band(window_paddings(window), size, event.position)
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
                                 view.stop_editing_address(cx);
@@ -2044,11 +2045,11 @@ mod tests {
     #[test]
     fn a_press_on_the_frames_resize_band_is_not_the_pages() {
         let window = size(px(420.), px(260.));
-        let floating = Edges::all(px(21.));
-        assert!(on_resize_band(floating, window, point(px(23.), px(130.))));
-        assert!(on_resize_band(floating, window, point(px(397.), px(130.))));
-        assert!(on_resize_band(floating, window, point(px(200.), px(237.))));
-        assert!(!on_resize_band(floating, window, point(px(30.), px(130.))));
+        let floating = Edges::all(px(20.));
+        assert!(on_resize_band(floating, window, point(px(24.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(396.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(200.), px(236.))));
+        assert!(!on_resize_band(floating, window, point(px(25.), px(130.))));
         // Maximized, or framed by the desktop: the page goes to the edge.
         let none = Edges::all(px(0.));
         assert!(!on_resize_band(none, window, point(px(0.), px(259.))));
