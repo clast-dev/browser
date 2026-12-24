@@ -1044,11 +1044,34 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     loads(&context, &tab, false, false).await;
 }
 
+/// The bar Firefox tells of a refused popup in would resize the page.
+#[tokio::test]
+async fn a_refused_popup_leaves_the_page_its_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<title>same size</title><script>\
+                onresize = () => document.title = 'resized';\
+                const refused = window.open('about:blank') === null;\
+                document.write(refused ? 'refused' : 'opened')</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    until(&context, &tab, "refused").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.title, "same size");
+}
+
 #[tokio::test]
 async fn popups_in_frames_are_the_windows_to_show() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     frame_popups::popups_in_frames_are_the_windows_to_show(&context).await;
+}
+
+#[tokio::test]
+async fn a_menu_pressed_in_a_busy_frame_opens_later() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    frame_popups::a_menu_pressed_in_a_busy_frame_opens_later(&context).await;
 }
 
 /// What a dialog interrupts leaves a frame's menus as they were: an agent
