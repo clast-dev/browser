@@ -309,10 +309,10 @@ impl FirefoxContext {
             }
             DriveInput::Click { at, count } => {
                 self.front(context).await?;
-                let armed = self.arm(context, popups, true, Some(*at)).await?;
                 if *count == 2 {
                     self.each_document(context, NOTE_CLICK).await;
                 }
+                let armed = self.arm(context, popups, true, Some(*at)).await?;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
                 if *count == 2 {
@@ -640,7 +640,11 @@ impl FirefoxContext {
         }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
-        let mouse_by = Instant::now() + MOUSE_ARMED_WITHIN;
+        let mouse_by = at.map(|_| Instant::now() + MOUSE_ARMED_WITHIN);
+        let refused = || {
+            let why = format!("the page took no press within {MOUSE_ARMED_WITHIN:?}");
+            EngineError::Timeout(why)
+        };
         let mut next = Some((context.to_owned(), popup::Place::TAB));
         while let Some((document, place)) = next.take() {
             let point = json!(at.map(|at| place.point(at)));
@@ -650,17 +654,11 @@ impl FirefoxContext {
             documents.push(document.clone());
             self.set_armed(context, documents);
             let arm = self.read::<Option<[f64; 4]>>(&document, &call);
-            let by = match at {
-                Some(_) => mouse_by,
-                None if armed.is_empty() => Instant::now() + CALL,
-                None => Instant::now() + ARMED_WITHIN,
-            };
+            let within = if armed.is_empty() { CALL } else { ARMED_WITHIN };
+            let by = mouse_by.unwrap_or_else(|| Instant::now() + within);
             let frame = match tokio::time::timeout_at(by, arm).await {
                 Ok(Ok(frame)) => frame,
-                Err(_) if fresh => {
-                    let why = format!("the page took no press within {MOUSE_ARMED_WITHIN:?}");
-                    return Err(EngineError::Timeout(why));
-                }
+                Err(_) if fresh => return Err(refused()),
                 // A page that cannot be read opens what it opens, and a frame
                 // that does not answer holds up no input for good.
                 _ => {
@@ -672,7 +670,11 @@ impl FirefoxContext {
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
-                let frame = self.armed_frame(&document).await;
+                let by = mouse_by.unwrap_or_else(|| Instant::now() + CALL);
+                let frame = match tokio::time::timeout_at(by, self.armed_frame(&document)).await {
+                    Err(_) if fresh => return Err(refused()),
+                    frame => frame.ok().flatten(),
+                };
                 next = frame.map(|frame| (frame, place.inner(at)));
             }
         }
