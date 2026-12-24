@@ -196,6 +196,10 @@ macro_rules! context_methods {
     fn navigate(tab: &$a TabId, url: &$a str) -> Result<()>;
     fn set_viewport(tab: &$a TabId, viewport: Option<Viewport>) -> Result<()>;
     fn emulate_media(tab: &$a TabId, features: MediaFeatures) -> Result<()>;
+    fn change_setup(
+        tab: &$a TabId,
+        change: crate::test_setup::SetupChange
+    ) -> Result<std::result::Result<TestSetup, String>>;
     fn back(tab: &$a TabId) -> Result<()>;
     fn forward(tab: &$a TabId) -> Result<()>;
     fn reload(tab: &$a TabId) -> Result<()>;
