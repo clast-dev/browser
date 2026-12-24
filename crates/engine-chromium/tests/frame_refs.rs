@@ -118,8 +118,8 @@ async fn serve() -> (u16, Sent) {
                          const end = Date.now() + 8000; while (Date.now() < end); }}, 300)</script>\
                          <iframe src='{there}/choice' style='border:0'></iframe>"
                     ),
-                    "/choice" => "<body style='margin:0'><select style='width:200px;height:40px'>\
-                         <option>Small<option>Large<option>Huge</select>"
+                    "/choice" => "<body style='margin:0'><select style='width:200px;height:40px' \
+                         onmousemove=\"ariaLabel = 'Reached'\"><option>Small<option>Large<option>Huge</select>"
                         .to_owned(),
                     "/asks" => frame("Cross", &format!("{there}/alert")),
                     "/alert" => {
@@ -695,10 +695,16 @@ async fn a_frame_takes_input_after_a_stop_while_its_page_is_busy() {
     let text = snapshot(&context, &tab).await;
     let (_, choice) = text.split_once("[ref=").expect(&text);
     let choice = choice.split_once(']').unwrap().0;
-    let press = DriveInput::Down {
-        at: [50.0, 20.0],
-        count: 1,
-    };
+    let at = [50.0, 20.0];
+    // Chromium picks the renderer that gets a press by the last frame it drew,
+    // so a snapshot can show a frame before a press reaches it (#727).
+    let over = DriveInput::Move { at, pressed: false };
+    until("the pointer reaches the frame", async || {
+        context.drive_popups(&tab, &over).await.unwrap();
+        snapshot(&context, &tab).await.contains("\"Reached\"")
+    })
+    .await;
+    let press = DriveInput::Down { at, count: 1 };
     let menu = context.drive_popups(&tab, &press).await.unwrap();
     let Driven::Popup(menu) = menu else {
         panic!("no menu but {menu:?}");

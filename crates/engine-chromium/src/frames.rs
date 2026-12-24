@@ -793,26 +793,41 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = &chromium.create_context().await.unwrap();
         let root = async |name: &str, what: &'static str| {
-            let port = serve(page, what).await;
-            let url = format!("http://127.0.0.1:{port}/");
-            let tab = context.open_tab(Some(&url)).await.unwrap();
             let named = |text: &str, name: &str| {
                 let (_, rest) = text.split_once(&format!("- button \"{name}\" [ref="))?;
                 Some(rest.split_once(']')?.0.to_owned())
             };
+            let missing = |text: &str| {
+                let mut all = vec!["Moves", "In", "Hangs", "Trap", "Deep"];
+                all.retain(|name| named(text, name).is_none());
+                all
+            };
+            let mut text = String::new();
             let ready = async {
                 loop {
-                    let text = context.snapshot(&tab).await.unwrap().text;
-                    let all =
-                        ["Moves", "In", "Hangs", "Trap", "Deep"].map(|name| named(&text, name));
-                    if all.iter().all(Option::is_some) {
-                        return named(&text, name).zip(named(&text, "Trap")).unwrap();
+                    let port = serve(page, what).await;
+                    let url = format!("http://127.0.0.1:{port}/");
+                    // A request fails when the machine's network changes. Its
+                    // frame then keeps Chromium's error page, so the page is
+                    // opened again (#718).
+                    let tab = match context.open_tab(Some(&url)).await {
+                        Err(EngineError::NavigationFailed(_)) => continue,
+                        opened => opened.unwrap(),
+                    };
+                    text.clear();
+                    while !text.contains("[frame=null]") {
+                        text = context.snapshot(&tab).await.unwrap().text;
+                        if missing(&text).is_empty() {
+                            return tab;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    context.close_tab(&tab).await.unwrap();
                 }
             };
             let ready = tokio::time::timeout(Duration::from_secs(20), ready).await;
-            let (root, trap) = ready.expect("every frame shows");
+            let tab = ready.unwrap_or_else(|_| panic!("no {:?} in\n{text}", missing(&text)));
+            let (root, trap) = named(&text, name).zip(named(&text, "Trap")).unwrap();
             let page = context.tab(&tab).await.unwrap();
             if what == "hide" {
                 let hide = "document.querySelector('iframe').contentDocument\
@@ -835,7 +850,10 @@ mod tests {
             }
             let started = Instant::now();
             let read = context.snapshot_root(&tab, &root).await;
-            (read.map(|part| part.text), started.elapsed())
+            let took = started.elapsed();
+            // `Trap` may still wait, and the next tab would share its renderer.
+            context.close_tab(&tab).await.unwrap();
+            (read.map(|part| part.text), took)
         };
         // One after the other: the tabs share their renderers. A snapshot this
         // slow gave up on `Trap` before the others acted.
