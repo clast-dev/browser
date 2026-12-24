@@ -2234,6 +2234,8 @@ impl Shared {
         // Marked first: a freeze whose reply times out may still reach the
         // page, and waking a page that is awake does no harm.
         *frozen = true;
+        // Before the page is hidden: a document on its way would show it.
+        tab.revision.show_later(false);
         // The emulation of an earlier wake keeps the page shown, and
         // Chromium freezes only a hidden page, without an error.
         let hidden = json!({ "enabled": false });
@@ -2257,17 +2259,15 @@ impl Shared {
         let active = json!({ "state": "active" });
         self.call_any(tab, "Page.setWebLifecycleState", active)
             .await?;
-        let shown = json!({ "enabled": true });
-        match self
-            .call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
-            .await
-        {
-            Ok(_) => *frozen = false,
+        let (method, params) = cdp::show();
+        match self.call_any(tab, method, params).await {
+            Ok(_) => {}
             // No page to show. The call that loads one must get through, and
-            // shows that page, which comes up hidden, once it is there.
-            Err(EngineError::PageCrashed) => {}
+            // that page comes up hidden.
+            Err(EngineError::PageCrashed) => tab.revision.show_later(true),
             Err(e) => return Err(e),
         }
+        *frozen = false;
         Ok(())
     }
 
@@ -5153,6 +5153,11 @@ impl ChromiumContext {
                     // is sent once the dialog closes, never dropped.
                     Err(EngineError::DialogOpen(_)) if text.is_empty() => {
                         self.after_dialog(&tab, method, compose);
+                    }
+                    // Nor does a page that crashed hold it.
+                    Err(EngineError::PageCrashed) if text.is_empty() => {
+                        tab.composing.store(false, Ordering::Relaxed);
+                        return Err(EngineError::PageCrashed);
                     }
                     // The page's dialog opened once the composition was
                     // in: it is open, and a hand back must cancel it.

@@ -207,6 +207,9 @@ struct Tracked {
     /// Whether to pass service workers by changed while the page had crashed:
     /// each renderer that comes back is told.
     bypass_late: bool,
+    /// Whether the page crashed while it was hidden: each document from then
+    /// on is shown, until a freeze hides the page again.
+    show_late: bool,
     /// Requests under way whose body a rule replaced.
     replaced: request_rules::Replaced,
 }
@@ -461,6 +464,7 @@ impl Cdp {
             holding: false,
             adding: false,
             bypass_late: false,
+            show_late: false,
             replaced: HashMap::new(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
@@ -626,6 +630,14 @@ impl Revision {
     pub fn bypass_later(&self) {
         if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
             tracked.bypass_late = true;
+        }
+    }
+
+    /// Whether the reader sends [`show`] once a document is there: the page
+    /// crashed before it took that.
+    pub fn show_later(&self, late: bool) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.show_late = late;
         }
     }
 
@@ -1154,6 +1166,14 @@ fn read_loop(
                 });
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
+                // Each time, as the renderer may die before it hears it, and
+                // not when it starts: its first document would take that away.
+                if tracked.show_late
+                    && let Some(commands) = commands.upgrade()
+                {
+                    let (method, params) = show();
+                    commands.send_and_forget(Some(session), method, params);
+                }
             }
             // The session whose page is gone has no dialog either.
             let ended = match (method.as_str(), &session) {
@@ -1228,6 +1248,14 @@ fn read_loop(
         }
     }
     fail_pending(&pending, "browser exited");
+}
+
+/// Shows a page that a freeze hid, as headless pages are shown before any.
+pub(crate) fn show() -> (&'static str, Value) {
+    (
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
 }
 
 /// Has the browser attach to every frame of a session's page that has a
