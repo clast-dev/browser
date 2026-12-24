@@ -33,6 +33,8 @@ pub(super) enum Reply {
     Failed(String),
     Exited,
     Share(Tab, ShareReply),
+    /// The dialog this message told of is answered, or out of sight.
+    DialogOver(String),
 }
 
 pub(super) fn start(
@@ -537,6 +539,9 @@ impl Shell {
                 self.error = Some(format!("Chromium: {error}"));
             }
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
+            Reply::DialogOver(message) => {
+                self.error.take_if(|shown| *shown == message);
+            }
             Reply::Exited => {
                 self.personal.tabs.retain(|p| p.webkit.is_some());
                 if self

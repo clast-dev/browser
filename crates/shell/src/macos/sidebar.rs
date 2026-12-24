@@ -241,7 +241,7 @@ impl Shell {
                         let access = self.personal.access(&tab);
                         let chip = access
                             .and_then(|access| access.agent.as_ref())
-                            .map(|agent| agent_chip(&agent.mark).mr(theme::ui(4.)));
+                            .map(|agent| agent_chip(&agent.mark));
                         let held = access.is_some_and(|access| access.held);
                         let title = page
                             .info
@@ -252,6 +252,7 @@ impl Shell {
                         div()
                             .flex()
                             .items_center()
+                            .gap(theme::ui(4.))
                             .h(theme::ui(ROW_HEIGHT))
                             .flex_shrink_0()
                             .rounded(theme::RADIUS_SM)

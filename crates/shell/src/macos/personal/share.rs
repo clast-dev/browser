@@ -642,6 +642,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tab_shown_during_an_agents_dialog_waits_for_the_answer() {
+        use crate::macos::watch::{Stream, WatchUpdate, Watching};
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let (mut agent, tab) = f.claim(&shared).await;
+        let ask = find(&mut agent, &tab, "Ask").await;
+        let asked = agent.click(&tab, &ask).await;
+        assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
+
+        let page = TabId(shared.0.clone());
+        let context = f.personal.context_for(&page).unwrap().clone();
+        let (_watch, start) = Watching::personal(shared.clone());
+        let (sender, mut shown) = mpsc::channel(64);
+        let _stream = Stream::personal(context, start, sender);
+        // Longer than the window tries to start a stream for.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        agent.answer_dialog(&tab, true, None).await.unwrap();
+        let (mut notices, mut over, mut frame) = (0, false, false);
+        let streams = async {
+            while !(over && frame) {
+                match shown.recv().await.unwrap() {
+                    Update::Watch(_, WatchUpdate::Dialog(..)) => notices += 1,
+                    Update::Personal(Reply::DialogOver(_)) => over = true,
+                    Update::Watch(_, WatchUpdate::Frame) => frame = true,
+                    Update::Watch(_, WatchUpdate::Ended(why)) => panic!("{why}"),
+                    _ => {}
+                }
+            }
+        };
+        let streams = tokio::time::timeout(Duration::from_secs(10), streams).await;
+        streams.expect("the page streams once the agent answered");
+        assert_eq!(notices, 1);
+        assert_eq!(f.title(&shared).await, "yes");
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn an_agents_pointer_keys_and_files_reach_the_shared_page() {
         let mut f = Fixture::start().await;
         let shared = f.open().await;
