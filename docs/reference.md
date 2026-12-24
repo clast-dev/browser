@@ -2287,9 +2287,25 @@ navigations and while it is unloaded. A browser or app that restarts begins a
 new list.
 
 In Chromium the script a dedicated worker starts with has the status the server
-sent, so one the cache still has can read 304. Chromium does not tell the page
-about one that came without the network, from the cache, a service worker, a
-`blob:` or a `data:` URL: it stays `pending` although the worker runs.
+sent, so one the cache still has can read 304. Chromium does not report the
+answer to one that came without the network, from the cache, a service worker, a
+`blob:` or a `data:` URL. Its entry follows the worker instead:
+
+- One from a `blob:` or a `data:` URL reads `200` as soon as the worker has it.
+- One from the cache or a service worker reads `200` once its first run ended,
+  with or without an error in it, and is `pending` until then. A service worker's
+  answer with another status from 201 to 299 reads 200 too.
+- One from the cache or a service worker reads `failed` when the worker ended
+  without a report that the script ran. That is what a script that did not load
+  looks like, such as a 404 from the cache. A worker that ends in its first
+  moments can look the same.
+
+When the page ends a worker, or leaves, before the script arrived, Chromium may
+report no answer at all. The script then stays `pending`.
+
+While a tab has request rules, a script that the cache checked with the server
+reads 200, not 304. When a rule or the cache answers with a redirect, the entry
+has the last status and the redirect's target is not listed.
 
 Hosted WebKit lists them too. The page cannot see or change that record. WebKit
 does not report WebSockets, `data:` URLs, what a page takes from its memory
