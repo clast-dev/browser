@@ -45,6 +45,7 @@ pub use ui::ShellAssets;
 pub mod update;
 #[cfg(any(target_os = "linux", windows))]
 pub mod watch_window;
+pub mod watched_notes;
 #[cfg(any(target_os = "macos", test))]
 mod window_frame;
 

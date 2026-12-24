@@ -11,8 +11,9 @@ use clast_browser_engine_fake::{
 };
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, OverlayItem, Role, Step,
-    Subscription, Tab, Target, Watch, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, NoteImage, OverlayItem,
+    Role, Step, Subscription, Tab, Target, Watch, WorkspaceEngine, WorkspaceGrant,
+    WorkspaceOptions,
 };
 use clast_browser_service::Service;
 
@@ -1443,6 +1444,80 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
             .is_empty()
     );
     assert_eq!(profile.host.browser().grants(None).await.unwrap().len(), 1);
+}
+
+/// #352: the person writes notes through the app's grant.
+#[tokio::test]
+async fn an_apps_drafts_stay_private_from_the_agent_until_sent() {
+    let env = start_default().await;
+    let workspace = env.workspace().await;
+    let mut agent = env.client(&workspace.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let revision = agent.snapshot(&tab).await.unwrap().revision;
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut app = env.client(&grant.token).await;
+    let draft = app
+        .notes()
+        .create_note(&tab, "e1", revision, "make it blue", false)
+        .await
+        .unwrap();
+    let feature = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut feature = env.client(&feature.token).await;
+    for other in [&mut agent, &mut feature] {
+        assert_eq!(other.notes().list_notes(true).await.unwrap(), []);
+        assert_eq!(other.notes().send_notes().await.unwrap(), []);
+        assert_eq!(other.notes().send_tab_notes(&tab).await.unwrap(), []);
+        // The draft's id answers like one that never was.
+        let mut refusals = Vec::new();
+        for id in [draft.note.as_str(), "n999"] {
+            let refused = [
+                code(other.notes().edit_note(id, 1, "mine").await),
+                code(other.notes().reply_note(id, 1, "mine").await),
+                code(other.notes().follow_up_note(id, "mine").await),
+                code(other.notes().acknowledge_note(id).await),
+                code(other.notes().acknowledge_note_at(id, 1).await),
+                code(other.notes().answer_note(id, "mine").await),
+                code(other.notes().answer_note_at(id, 1, "mine").await),
+                code(other.notes().resolve_note(id).await),
+                code(other.notes().reopen_note(id).await),
+                code(other.notes().note_image(id, NoteImage::Pinned).await),
+                code(other.notes().note_round_image(id, 1).await),
+            ];
+            refusals.push(refused);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+        // This engine has no captures to answer with, for any note.
+        let known = refusals[0].iter().filter(|c| **c != ErrorCode::Unsupported);
+        assert!(known.clone().count() == 9 && known.clone().all(|c| *c == ErrorCode::UnknownNote));
+    }
+    let edited = app.notes().edit_note(&draft.note, 1, "make it red").await;
+    assert_eq!(edited.unwrap().text, "make it red");
+    // It outlives the grant: the person's next app connection has it.
+    owner
+        .browser()
+        .revoke_grant(Some(&workspace.workspace), &grant.grant)
+        .await
+        .unwrap();
+    let grant = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut app = env.client(&grant.token).await;
+    assert_eq!(app.notes().list_notes(true).await.unwrap().len(), 1);
+    app.notes().send_tab_notes(&tab).await.unwrap();
+    let sent = agent.notes().list_notes(false).await.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "make it red");
 }
 
 /// #528: where no window would answer a request, such as on a server, the

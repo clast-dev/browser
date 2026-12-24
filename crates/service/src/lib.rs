@@ -434,6 +434,12 @@ impl Access {
         }
     }
 
+    /// The person writes notes through it: its drafts stay private from the
+    /// agents until they are sent.
+    fn writes_for_person(&self) -> bool {
+        matches!(self, Self::Host | Self::App(_))
+    }
+
     fn overlay_grant(&self) -> Option<&str> {
         match self {
             Self::Feature(grant) | Self::App(grant) => Some(grant),
@@ -4632,6 +4638,12 @@ impl Service {
             } => Some(*request_revision),
             _ => None,
         };
+        // To an agent a draft of the person's is like no note at all.
+        if !access.writes_for_person()
+            && let Some(note) = named_note(&op)
+        {
+            lock(&entry.notes).check_sent(epoch, note)?;
+        }
         match op {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
@@ -5687,7 +5699,7 @@ impl Service {
                     tab,
                     place,
                     pinned.map(Arc::new),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 Ok(Reply::Note(Box::new(note)))
             }
@@ -5697,7 +5709,7 @@ impl Service {
                 let notes = store.send(
                     epoch,
                     tab.map(|t| canonical_tab(&t)).as_deref(),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 );
                 for n in &notes {
                     entry.events.send(note_changed(n));
@@ -5721,7 +5733,7 @@ impl Service {
                     }
                 }
                 Ok(Reply::Notes {
-                    notes: store.list(epoch, drafts, *access == Access::Host, reaches),
+                    notes: store.list(epoch, drafts, access.writes_for_person(), reaches),
                 })
             }
             Op::NoteEdit {
@@ -5736,7 +5748,7 @@ impl Service {
                     &note,
                     request_revision,
                     text,
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 if publish {
                     entry.events.send(note_changed(&saved));
@@ -5757,7 +5769,7 @@ impl Service {
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
                 let draft =
-                    lock(&entry.notes).follow_up(epoch, &note, text, *access == Access::Host)?;
+                    lock(&entry.notes).follow_up(epoch, &note, text, access.writes_for_person())?;
                 Ok(Reply::Note(Box::new(draft)))
             }
             Op::SetNoteMarkers {
@@ -5771,6 +5783,7 @@ impl Service {
                 TabId(tab),
                 note_ids,
                 outline,
+                access.writes_for_person(),
             )
             .await
             .map_err(Failure::from),
@@ -9857,6 +9870,24 @@ fn note_changed(note: &Note) -> Event {
     }
 }
 
+/// The note a request names.
+fn named_note(op: &Op) -> Option<&str> {
+    match op {
+        Op::NoteEdit { note, .. }
+        | Op::NoteReply { note, .. }
+        | Op::NoteFollowUp { note, .. }
+        | Op::NoteAck { note }
+        | Op::NoteAckAt { note, .. }
+        | Op::NoteAnswer { note, .. }
+        | Op::NoteAnswerAt { note, .. }
+        | Op::NoteResolve { note }
+        | Op::NoteReopen { note }
+        | Op::NoteImage { note, .. }
+        | Op::NoteRoundImage { note, .. } => Some(note),
+        _ => None,
+    }
+}
+
 async fn set_note_markers<C: Context>(
     ws: &C,
     notes: &std::sync::Mutex<notes::Notes>,
@@ -9864,6 +9895,7 @@ async fn set_note_markers<C: Context>(
     tab: TabId,
     mut ids: Vec<String>,
     outline: Option<MarkerOutline>,
+    person: bool,
 ) -> Result<Reply, ErrorBody> {
     if let Some(MarkerOutline::Note { note, .. }) = &outline
         && !ids.contains(note)
@@ -9881,7 +9913,7 @@ async fn set_note_markers<C: Context>(
     let targets: Vec<_> = {
         let mut notes = lock(notes);
         ids.iter()
-            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0)?)))
+            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0, person)?)))
             .collect()
     };
     let picked = match &outline {

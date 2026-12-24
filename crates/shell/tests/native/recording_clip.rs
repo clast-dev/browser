@@ -24,9 +24,18 @@ pub(super) const PAGE: &str = r#"<!doctype html>
   #target { position: fixed; left: calc(50% - 48px); top: calc(50% - 24px);
             width: 96px; height: 48px; border: 0; background: #376654; color: white; }
   #target.clicked { background: #2549a4; }
+  #second { position: fixed; left: 10%; top: 10%; width: 20%; height: 10%; }
 </style>
 <button id="target">Clip target</button>
+<button id="second">Second target</button>
+<output id="clicks">Clicks: 0</output>
 <script>
+  let clicks = 0;
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      document.querySelector('#clicks').textContent = `Clicks: ${++clicks}`;
+    });
+  }
   document.querySelector('#target').addEventListener('click', event => {
     if (!event.isTrusted) return;
     event.target.classList.add('clicked');
@@ -102,7 +111,7 @@ fn click_center(view: &NSView) {
     click(view, size.width / 2., size.height / 2.);
 }
 
-fn watched_view(view: &NSView) -> Option<Retained<NSImageView>> {
+pub(super) fn watched_view(view: &NSView) -> Option<Retained<NSImageView>> {
     for child in view.subviews().to_vec() {
         if child.isHiddenOrHasHiddenAncestor() {
             continue;
@@ -295,6 +304,7 @@ pub(super) async fn check(
         token: None,
         host_token: None,
     };
+    let owner = endpoint.clone();
     let (session, tab, mut agent) = runtime
         .spawn(async move {
             let mut owner = endpoint.driver().await.unwrap();
@@ -310,10 +320,10 @@ pub(super) async fn check(
         })
         .await
         .unwrap();
-    let target = tab.clone();
+    let (watched_session, target) = (session.clone(), tab.clone());
     cx.update_entity(shell, |shell, cx| {
         shell.watch_tab(
-            session,
+            watched_session,
             target,
             "Watching clip fixture · Chromium".into(),
             cx,
@@ -354,7 +364,7 @@ pub(super) async fn check(
     );
     click_center(&watched);
     let target = tab.clone();
-    runtime
+    let agent = runtime
         .spawn(async move {
             tokio::time::timeout(Duration::from_secs(8), async {
                 while agent.tab_info(&target).await.unwrap().title.text != "Clip clicked" {
@@ -363,10 +373,18 @@ pub(super) async fn check(
             })
             .await
             .expect("the recording accepts native input into the watched page");
+            agent
         })
         .await
         .unwrap();
     finish_review(cx, window, shell, &view, state, "chromium").await;
+    let watched = super::watched_notes::Watched {
+        session: &session,
+        tab: &tab,
+        agent,
+        endpoint: owner,
+    };
+    super::watched_notes::check(cx, window, shell, &view, watched, runtime).await;
     cx.update_entity(shell, |shell, cx| shell.stop_watching(cx));
     wait_for(cx, "the local page to remount", |cx| mounted(cx, window)).await;
     wait_for_next_frame(cx, window).await;
