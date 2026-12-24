@@ -12,8 +12,8 @@ use clast_browser_protocol::{
     WorkflowReport,
 };
 
-pub(crate) use clast_browser_engine::hidden::occurrences;
-use clast_browser_engine::hidden::{self, Hidden, host_forms};
+use clast_browser_engine::hidden::{self, Hidden};
+pub(crate) use clast_browser_engine::hidden::{host_forms, occurrences};
 
 use crate::decoded::View;
 use crate::lock;

@@ -365,13 +365,13 @@ impl Values {
             })
     }
 
-    /// Whether an origin holds a typed value. Its host is lowercase, however
-    /// the value was typed.
+    /// Whether an origin holds a typed value, however it was typed.
     fn origin_contains_value(&self, origin: &str) -> bool {
         self.lost()
             || self.indices.keys().any(|value| {
-                let value = secrets::norm(value).to_ascii_lowercase();
-                !value.is_empty() && value_matches(origin, &value).next().is_some()
+                secrets::host_forms(&secrets::norm(value))
+                    .filter(|value| !value.is_empty())
+                    .any(|value| value_matches(origin, &value).next().is_some())
             })
     }
 
@@ -1032,9 +1032,11 @@ fn scrub(
     secrets: Option<&secrets::Redactor>,
     passwords: &[String],
 ) {
-    // One typed as an address has it, in lowercase and without spaces around
-    // it, has a variable that is found there.
-    let as_typed = |p: &String| values.typed(&p.to_ascii_lowercase()) && secrets::norm(p) == *p;
+    // One typed as an address has it, in lowercase, in ASCII and without spaces
+    // around it, has a variable that is found there.
+    let as_typed = |p: &String| {
+        secrets::host_forms(p).all(|form| values.typed(&form)) && secrets::norm(p) == *p
+    };
     let untyped = passwords.iter().filter(|p| !as_typed(p));
     let untyped = secrets::Redactor::held(untyped).and_then(|r| r.for_host());
     let secrets_there = secrets.and_then(|s| s.for_address());
@@ -1680,6 +1682,24 @@ mod tests {
             );
             assert_eq!(e.target.unwrap().css.as_deref(), expected, "{css}");
         }
+    }
+
+    #[test]
+    fn a_typed_password_is_hidden_in_a_host_that_encodes_it() {
+        let password = "bücher22".to_owned();
+        let mut values = Values::default();
+        values.variable(&password);
+        let mut event: JournalEvent = serde_json::from_str(
+            r#"{"id":"e","at":0,"session":"w1","op":"click","outcome":"done","duration_ms":0,
+                "url":"http://xn--bcher22-n2a.test/",
+                "target":{"role":"button","frame":"http://xn--bcher22-n2a.test"}}"#,
+        )
+        .unwrap();
+        scrub(&mut event, &values, None, &[password]);
+        assert_eq!(event.url.as_deref(), Some(SECRET_MARK));
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(!line.contains("bcher22"), "{line}");
+        assert!(event.target.unwrap().frame.is_some());
     }
 
     #[test]

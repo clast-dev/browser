@@ -17,6 +17,10 @@ const MARK: &str = "[secret]";
 /// a few hundred values on a page of hundreds of kilobytes to get there.
 const MAX_SEARCHED: usize = 64 << 20;
 
+/// The most characters a host has. Encoding a longer value takes long, and a
+/// page can fill in thousands.
+const MAX_HOST: usize = 253;
+
 /// What a byte of [`Hidden::leftovers`] counts as, as its caller keeps it and
 /// looks for it in turn.
 const LEFTOVER_COST: usize = 32;
@@ -84,11 +88,13 @@ impl Hidden {
         let mut starts = BTreeSet::from([0]);
         let mut ends = BTreeSet::from([0]);
         for value in &self.anywhere {
-            if !self.search(value.len()) {
+            // The rest of a longer value is outside the secret.
+            let near = value.len().min(secret.len());
+            if !self.search(near) {
                 return None;
             }
-            starts.extend(start.with_end_of(value.bytes()));
-            ends.extend(end.with_end_of(value.bytes().rev()));
+            starts.extend(start.with_end_of(value.bytes().skip(value.len() - near)));
+            ends.extend(end.with_end_of(value.bytes().take(near).rev()));
         }
         let mut left = BTreeSet::new();
         for from_start in starts {
@@ -213,8 +219,9 @@ impl Overlaps {
 /// `value` as the host of an address can have it: in lowercase, and with
 /// letters outside ASCII encoded, which works for whole labels only.
 pub fn host_forms(value: &str) -> impl Iterator<Item = String> + use<> {
-    let encoded = match url::Host::parse(value) {
-        Ok(url::Host::Domain(host)) if !value.is_ascii() => Some(host),
+    let encodes = !value.is_ascii() && value.chars().nth(MAX_HOST).is_none();
+    let encoded = match encodes.then(|| url::Host::parse(value)) {
+        Some(Ok(url::Host::Domain(host))) => Some(host),
         _ => None,
     };
     std::iter::once(value.to_lowercase()).chain(encoded)
@@ -274,6 +281,7 @@ mod tests {
             &["aüü", "üaa"],
             &["üaü", "aaüa"],
             &["aaaa"],
+            &["üaüaüaüüa"],
         ] {
             let mut hidden = Hidden::default();
             passwords.iter().for_each(|p| hidden.add(p, 1));
@@ -316,5 +324,6 @@ mod tests {
         ] {
             assert_eq!(host_forms(value).collect::<Vec<_>>(), forms);
         }
+        assert_eq!(host_forms(&"ü.".repeat(200)).count(), 1);
     }
 }
