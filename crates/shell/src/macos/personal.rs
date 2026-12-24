@@ -281,6 +281,8 @@ pub(super) struct Page {
     pub(super) info: Option<TabInfo>,
     pub(super) webkit: Option<open_in::NativePage>,
     pub(super) isolated: bool,
+    /// The tab on show when a page opened this one.
+    from: Option<Tab>,
 }
 
 impl Page {
@@ -290,6 +292,7 @@ impl Page {
             info: None,
             webkit: None,
             isolated: false,
+            from: None,
         }
     }
 }
@@ -604,6 +607,7 @@ impl Shell {
             Reply::Popup(tab, isolated) => {
                 let mut page = Page::new(tab.clone());
                 page.isolated = isolated;
+                page.from = self.personal_tab().cloned();
                 self.personal.tabs.push(page);
                 if self.personal_tab().is_some() {
                     self.select_personal(tab, window, cx);
@@ -615,10 +619,14 @@ impl Shell {
                 self.select_personal(tab, window, cx);
             }
             Reply::Closed(tab) => {
-                self.personal.tabs.retain(|p| p.tab != tab);
+                let tabs = &mut self.personal.tabs;
+                let gone = tabs.iter().position(|p| p.tab == tab);
+                let from = gone.and_then(|at| tabs.remove(at).from);
                 if self.personal_tab() == Some(&tab) {
                     self.stop_watching(cx);
-                    if let Some(page) = self.personal.tabs.last() {
+                    let tabs = &self.personal.tabs;
+                    let back = tabs.iter().find(|p| Some(&p.tab) == from.as_ref());
+                    if let Some(page) = back.or(tabs.last()) {
                         self.select_personal(page.tab.clone(), window, cx);
                     } else if self.frame.active().is_none() {
                         self.show_home(window, cx);
@@ -1321,6 +1329,33 @@ mod tests {
             shell.personal_reply(noted("old"), window, cx);
             shell.select_personal(tab, window, cx);
             assert_eq!(annotated(), []);
+        });
+        shown.unwrap();
+    }
+
+    #[gpui::test]
+    fn a_tab_a_page_opened_closes_back_to_where_it_came_from(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(16);
+            shell.personal.requests = Some(requests);
+            let [opener, other, popup] = ["t1", "t2", "t3"].map(|id| Tab(id.into()));
+            for id in [&opener, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(opener.clone(), window, cx);
+            shell.personal_reply(Reply::Popup(popup.clone(), false), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&popup));
+            shell.personal_reply(Reply::Closed(popup), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&opener));
+            shell.personal_reply(Reply::Closed(opener), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&other));
         });
         shown.unwrap();
     }

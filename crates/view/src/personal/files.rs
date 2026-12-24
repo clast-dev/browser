@@ -274,7 +274,8 @@ mod tests {
         onchange=\"document.title=[...this.files].map(f=>f.name).join()\" \
         oncancel=\"document.title='cancelled'\">";
 
-    /// `/report` sends its second half once told to.
+    /// `/report` sends its second half once told to. At `/new` the link opens
+    /// a new tab for `/late`, which has to be told to go on after a few bytes.
     async fn site() -> (String, Arc<Notify>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -287,11 +288,20 @@ mod tests {
                     let mut request = [0; 4096];
                     let read = stream.read(&mut request).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&request[..read]).into_owned();
-                    if !request.starts_with("GET /report ") {
+                    let late = request.starts_with("GET /late ");
+                    if !late && !request.starts_with("GET /report ") {
                         let head =
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                        let mut body = PAGE.to_owned();
+                        if request.starts_with("GET /new ") {
+                            body = body.replacen(
+                                "<a href='/report'",
+                                "<a target=_blank href='/late'",
+                                1,
+                            );
+                        }
                         let page =
-                            format!("{head}\r\nContent-Length: {}\r\n\r\n{PAGE}", PAGE.len());
+                            format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                         let _ = stream.write_all(page.as_bytes()).await;
                         return;
                     }
@@ -304,7 +314,11 @@ mod tests {
                         REPORT.len()
                     );
                     let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(start).await;
+                    let _ = stream.write_all(&start[..4]).await;
+                    if late {
+                        finish.notified().await;
+                    }
+                    let _ = stream.write_all(&start[4..]).await;
                     finish.notified().await;
                     let _ = stream.write_all(end).await;
                 });
@@ -558,6 +572,53 @@ mod tests {
             .unwrap();
         assert_eq!(next(&mut events).await, FileEvent::Ended(request.id));
         assert!(!answers.answer(request.id, AppAnswer::Refuse));
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_only_downloads_asks_for_its_opener_and_closes() {
+        let (state, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (origin, rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (answers, mut events) = browser.answer_files();
+        let tab = browser.open().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        let page = format!("{origin}/new");
+        context.navigate(&tab, &page).await.unwrap();
+        click(&browser, &tab, 40.).await;
+        // The window meets the new tab before Chromium knows it for a
+        // download, and Chromium answers for the tab only after that.
+        let begin = rest.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            begin.notify_one();
+        });
+        let request = loop {
+            tokio::select! {
+                event = next(&mut events) => match event {
+                    FileEvent::Asked(request) => break request,
+                    other => panic!("expected a question, got {other:?}"),
+                },
+                () = browser.pages_changed() => drop(browser.sync_pages().await.unwrap()),
+            }
+        };
+        assert_eq!((&request.tab, &request.origin), (&tab, &origin));
+        let alone = async {
+            loop {
+                browser.sync_pages().await.unwrap();
+                if browser.running.as_ref().unwrap().tabs == HashSet::from([tab.clone()]) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let alone = tokio::time::timeout(Duration::from_secs(5), alone);
+        alone.await.expect("the empty tab closes");
+        let file = folder.path().join("report.bin");
+        assert!(answers.answer(request.id, save(&file)));
+        rest.notify_one();
+        assert_eq!(next(&mut events).await, FileEvent::Saved(request.id, true));
+        assert_eq!(std::fs::read(&file).unwrap(), REPORT);
         browser.shutdown().await;
     }
 }

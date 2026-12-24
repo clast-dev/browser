@@ -48,6 +48,7 @@ impl PersonalContext {
         let asking = desk.map(|desk| {
             let (sink, number) = desk.sink();
             context.set_app_requests(sink);
+            context.close_download_tabs();
             Asking(desk.clone(), number)
         });
         Self(context, Mutex::default(), asking)

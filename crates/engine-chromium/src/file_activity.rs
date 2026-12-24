@@ -30,6 +30,7 @@ pub(super) struct Files {
     ready: watch::Receiver<bool>,
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    closes: Arc<AtomicBool>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
@@ -85,6 +86,7 @@ impl Files {
         let roots = Arc::default();
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
+        let closes = Arc::default();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
         let events = cdp.subscribe_files();
@@ -103,6 +105,7 @@ impl Files {
             staging: None,
             open: open.clone(),
             active: Arc::clone(&active),
+            closes: Arc::clone(&closes),
             work: JoinSet::new(),
         };
         tokio::spawn(actor.run(events, ending, ready));
@@ -112,6 +115,7 @@ impl Files {
             ready: setup,
             open,
             active,
+            closes,
             _lifetime: lifetime,
         }
     }
@@ -141,6 +145,16 @@ impl Files {
         if let Some(root) = lock(&self.roots).get_mut(session) {
             root.opening = opening;
         }
+    }
+
+    pub(super) fn shown(&self, session: &str) {
+        if let Some(root) = lock(&self.roots).get_mut(session) {
+            root.shown = true;
+        }
+    }
+
+    pub(super) fn close_download_tabs(&self) {
+        self.closes.store(true, Ordering::Release);
     }
 
     pub(super) fn close_tab(&self, tab: &TabId) {
@@ -176,6 +190,8 @@ struct Actor {
     staging: Option<Arc<Staging>>,
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    /// Whether a tab that only downloads closes.
+    closes: Arc<AtomicBool>,
     work: JoinSet<Job>,
 }
 
@@ -546,6 +562,10 @@ impl Actor {
             .filter(|_| root.as_ref().is_none_or(|root| !root.shown))
             .and_then(|frame| self.popups.get(frame));
         let from = if let Some(from) = opener {
+            if self.closes.load(Ordering::Acquire) {
+                let blank = json!({ "targetId": frame });
+                (self.cdp).send_and_forget(None, "Target.closeTarget", blank);
+            }
             Some(from.clone())
         } else if let Some(root) = &root {
             Some(

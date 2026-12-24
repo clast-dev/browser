@@ -17,8 +17,10 @@ use super::*;
 
 /// How long the window says that a file was saved.
 const SAVED_FOR: Duration = Duration::from_secs(10);
-/// How much of a name or a site the line shows.
-const MAX_NAME: usize = 40;
+/// How much of a name and of a site the line shows, so that both fit above
+/// a narrow page.
+const MAX_NAME: usize = 24;
+const MAX_SITE: usize = 30;
 
 /// Downloads and file pickers, oldest first.
 #[derive(Default)]
@@ -114,7 +116,7 @@ impl Files {
 /// The site of `origin` as a person knows it.
 fn site(origin: &str) -> String {
     match origin.split_once("://") {
-        Some((_, host)) if !host.is_empty() => middle(host, MAX_NAME),
+        Some((_, host)) if !host.is_empty() => middle(host, MAX_SITE),
         _ => "this page".into(),
     }
 }
@@ -185,15 +187,15 @@ impl Shell {
                     State::Saving(path) if saved => State::Saved(path),
                     _ => State::Failed,
                 };
+                // The last word of a kind is enough to read and to dismiss.
+                let kind = std::mem::discriminant(&item.state);
+                let tab = item.request.tab.clone();
+                self.personal.files.0.retain(|item| {
+                    let same = std::mem::discriminant(&item.state) == kind;
+                    !same || item.request.id == id || item.request.tab != tab
+                });
                 if saved {
                     self.drop_saved_later(id, cx);
-                } else {
-                    // One failure a tab is enough to read and to dismiss.
-                    let tab = item.request.tab.clone();
-                    self.personal.files.0.retain(|item| {
-                        let failed = matches!(item.state, State::Failed);
-                        !failed || item.request.id == id || item.request.tab != tab
-                    });
                 }
             }
         }
@@ -400,18 +402,21 @@ impl Shell {
             _ => theme.foreground,
         };
         let full = says.clone();
+        // Another line is another element, or the old one's hint would stay.
+        let line = gpui::SharedString::from(format!("file-line-{id}-{says}"));
         let strip = div()
             .id("file-strip")
             .flex()
             .flex_shrink_0()
-            .max_w(gpui::relative(0.7))
+            .max_w(gpui::relative(0.8))
             .items_center()
             .gap_1()
             .text_color(color)
             .child(
                 div()
-                    .id("file-strip-text")
+                    .id(line)
                     .min_w_0()
+                    .mr_1()
                     .truncate()
                     .tooltip(move |window, cx| {
                         sidebar_hint::build(&full, None, sidebar_hint::Place::Toolbar, window, cx)
@@ -559,6 +564,13 @@ mod tests {
             assert_eq!(says(shell), "Downloading “b.pdf”…");
             event!(FileEvent::Saved(2, true));
             assert_eq!(says(shell), "“b (2).pdf” was saved.");
+            // Only the last of several is told.
+            event!(download(5, "t1", "e.pdf"));
+            shell.save_file(5, "/tmp/elsewhere/e.pdf".into(), false, cx);
+            event!(FileEvent::Saved(5, true));
+            assert_eq!(says(shell), "“e.pdf” was saved.");
+            shell.personal.files.remove(5);
+            assert_eq!(shell.file_line(), None);
             // A question comes before what is done.
             event!(download(4, "t1", "d.pdf"));
             assert_eq!(says(shell), "Save “d.pdf” from shop.example?");

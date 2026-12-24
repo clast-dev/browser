@@ -2837,6 +2837,15 @@ impl Shared {
             .ok_or_else(|| EngineError::Engine("frame tree without a main frame".into()))
     }
 
+    /// Whether the page of `session` is more than the blank one a new tab
+    /// begins with. A target's own address already names one that loads.
+    async fn shows_a_page(&self, session: &str) -> bool {
+        let tree = self.cdp.call(Some(session), "Page.getFrameTree", json!({}));
+        let tree = tree.await.unwrap_or_default();
+        let url = tree.pointer("/frameTree/frame/url").and_then(Value::as_str);
+        !matches!(url, Some("" | ":" | "about:blank"))
+    }
+
     /// Attaches to a new target for tab `id` and enables the events tabs
     /// rely on. Its events wait for `gate`, if given ([`events::watch`]).
     async fn attach(
@@ -2871,7 +2880,7 @@ impl Shared {
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
         if let Some(files) = self.files.get() {
             // A page the browser did not hold may already have shown itself.
-            let shown = paused.is_none();
+            let shown = paused.is_none() && self.shows_a_page(&session).await;
             files
                 .register(&session, target, id, held(&log), shown)
                 .await;
@@ -3020,6 +3029,12 @@ impl Shared {
         } else {
             for (method, params) in setup {
                 self.call(&tab, method, params).await?;
+            }
+            // One that came before its events did.
+            if let Some(files) = self.files.get()
+                && self.shows_a_page(&tab.session).await
+            {
+                files.shown(&tab.session);
             }
         }
         if ask {
@@ -5073,6 +5088,15 @@ impl ChromiumContext {
             events,
             seen: HashSet::new(),
         })
+    }
+
+    /// From now on a new tab closes once it turns out to be a download only.
+    /// For a window, where it would stay as an empty tab. To be called after
+    /// [`Context::set_app_requests`].
+    pub fn close_download_tabs(&self) {
+        if let Some(files) = self.files.get() {
+            files.close_download_tabs();
+        }
     }
 
     /// Makes a tab of each popup this context's pages open, until the

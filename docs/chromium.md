@@ -65,6 +65,8 @@ while the question waits, in a private folder that is emptied afterwards.
 - A tab can have four open questions. More are refused.
 - An agent that has the tab cannot answer for you and is not told how you
   answered. It can upload files itself, which takes the question away.
+- A new tab that turns out to be a download only closes, and the tab whose
+  page opened it asks.
 - Choosing a folder is not supported yet. The page gets a cancel.
 
 ### When the service reaches a personal tab

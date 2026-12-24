@@ -138,24 +138,33 @@ pub trait AppRequests: Send + Sync + 'static {
     );
 }
 
+/// The longest name [`download_name`] gives, in bytes, and the longest end
+/// of it that counts as an extension.
+const MAX_NAME: usize = 200;
+const MAX_EXTENSION: usize = 20;
+
 /// How [`Context::navigate`] fails for an address that is a download.
 pub const DOWNLOAD_STARTED: &str = "the address started a download";
 
 /// The name a page gives a download, fit for a file and for showing it: no
 /// path, and no characters that turn its extension around.
 pub fn download_name(raw: &str) -> String {
-    let mut name = String::new();
-    for c in raw.chars().filter(|c| {
+    let kept = |c: &char| {
         !c.is_control()
             && !matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
             | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
-    }) {
-        if name.len() + c.len_utf8() > 200 {
-            break;
-        }
-        name.push(c);
+    };
+    let name: String = raw.chars().filter(kept).collect();
+    let mut name = name.trim().trim_end_matches(['.', ' ']).to_owned();
+    if name.len() > MAX_NAME {
+        // Its end says what the file is.
+        let extension = name.rfind('.').map(|dot| name.split_off(dot));
+        let extension = extension.filter(|e| e.len() <= MAX_EXTENSION);
+        let extension = extension.unwrap_or_default();
+        name.truncate(name.floor_char_boundary(MAX_NAME - extension.len()));
+        name.push_str(&extension);
     }
-    let name = name.trim().trim_end_matches(['.', ' ']);
+    let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
         "download".into()
     } else {
@@ -2567,6 +2576,16 @@ mod tests {
 
     /// Two operations in flight at once: each gets only its own reload,
     /// whichever finishes first (OCR finding on #633).
+    #[test]
+    fn a_long_download_name_keeps_its_extension() {
+        use super::{MAX_NAME, download_name};
+        let name = download_name(&format!("{}.tar.gz", "ä".repeat(150)));
+        assert!(name.len() <= MAX_NAME && name.ends_with("ä.gz"), "{name}");
+        assert_eq!(download_name("../\u{202e}a.txt. "), "..a.txt");
+        assert_eq!(download_name(&"a".repeat(300)), "a".repeat(MAX_NAME));
+        assert_eq!(download_name(" . "), "download");
+    }
+
     #[tokio::test]
     async fn a_reload_is_reported_to_the_operation_that_did_it() {
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
