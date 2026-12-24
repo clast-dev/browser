@@ -115,9 +115,14 @@ async fn protocol_3_ends_a_workspace_whose_reply_was_never_written() {
                 .unwrap();
         }
     });
+    // The service shares this test's one thread, so 100 answers without a new
+    // workspace mean that it is stuck, not slow.
     let mut made = Vec::new();
     let mut same = 0;
+    let started = Instant::now();
     while same < 100 {
+        assert!(started.elapsed() < Duration::from_secs(60), "{same} same");
+        assert!(!stalled.is_finished(), "the client's connection ended");
         let now = env.sessions().await;
         same = if now.is_empty() || now != made {
             0
@@ -179,6 +184,25 @@ async fn protocol_4_keeps_a_keyed_workspace_whose_reply_was_never_written() {
     let mut env = start().await;
     let wire = stall_v4(&mut env, create(Some("k"))).await;
     let made = env.sessions().await;
+    drop(wire);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.sessions().await, made);
+}
+
+/// Another client of the key may use a workspace whose key a newer one took.
+#[tokio::test]
+async fn protocol_4_keeps_an_unwritten_workspace_that_lost_its_key() {
+    let mut env = start().await;
+    let wire = stall_v4(&mut env, create(Some("k"))).await;
+    let first = env.sessions().await.pop().unwrap();
+    env.service.set_end_grace(Duration::from_secs(60));
+    env.owner.browser().end_session(&first).await.unwrap();
+    let options = private();
+    let newer = env.owner.create_keyed_workspace("k", options).await;
+    assert_ne!(newer.unwrap().workspace, first);
+    env.owner.browser().cancel_end(&first).await.unwrap();
+    let made = env.sessions().await;
+    env.service.set_end_grace(Duration::ZERO);
     drop(wire);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(env.sessions().await, made);

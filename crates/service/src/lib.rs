@@ -2942,6 +2942,16 @@ impl Service {
             };
             return Ok(Some((refused, None)));
         }
+        let keyed = matches!(
+            &op,
+            Op::CreateWorkspace {
+                session_key: Some(_),
+                ..
+            } | Op::CreatePrivateWorkspace {
+                session_key: Some(_),
+                ..
+            }
+        );
         let sent_as = action.clone();
         // The receipt starts before the call and, should the client hang
         // up, records it as unknown wherever it stood.
@@ -3078,7 +3088,9 @@ impl Service {
             (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
             _ => None,
         };
-        let unheard = self.unheard(&result);
+        // One made for a session key stays: its key resumes it, and may have
+        // already.
+        let unheard = if keyed { None } else { self.unheard(&result) };
         let (identity, close_reason) = match grant {
             Grant::Workspace(w, _) => {
                 let (identity, reason) = self.reply_identity(w, tab, &mut result);
@@ -3126,8 +3138,7 @@ impl Service {
 
     /// The guard of a new workspace until its reply is written. Dropped
     /// before that, the workspace would keep running, and keep its place,
-    /// with nobody who knows its tokens. One made for a session key stays:
-    /// its key resumes it, and may have already.
+    /// with nobody who knows its tokens.
     fn unheard(&self, result: &Result<Reply, ErrorBody>) -> Option<Unstarted> {
         let Ok(Reply::Workspace { token, .. }) = result else {
             return None;
@@ -3140,7 +3151,6 @@ impl Service {
             runtime.spawn(async move {
                 if let Some(service) = service.upgrade()
                     && let Some(Grant::Workspace(w, _)) = service.grants.read().await.get(&token)
-                    && w.session.key().is_none()
                 {
                     service.begin_end(w);
                 }
