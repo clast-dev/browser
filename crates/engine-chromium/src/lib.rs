@@ -1250,13 +1250,20 @@ struct Tab {
     restoring_storage: std::sync::Mutex<Option<String>>,
 }
 
+/// What a tab showed before [`Shared::leave_held`].
+struct Left {
+    url: String,
+    /// The revision of the blank page. `None` if the page did not leave.
+    blank: Option<u64>,
+}
+
 /// A page on its way back to a tab that was left for `about:blank`.
 struct Returning {
     /// Tells this load from the one of a later close.
     load: Arc<()>,
     url: String,
-    /// The revision of the blank page.
-    blank: u64,
+    /// The revision of the blank page, if it came to that.
+    blank: Option<u64>,
     /// The load is over, with or without a page: a server can answer that
     /// there is none.
     ended: bool,
@@ -1411,8 +1418,9 @@ impl Tab {
         loop {
             self.shows_page().await?;
             let guard = lock.clone().lock_owned().await;
+            // Nothing is awaited from here on, or a close could start.
             if !self.is_closing() && !self.is_returning() {
-                self.still_open().await?;
+                self.not_closed()?;
                 return Ok(guard);
             }
         }
@@ -1440,6 +1448,10 @@ impl Tab {
     async fn still_open(&self) -> Result<()> {
         // Fails only without its sender, which the tab holds.
         let _ = self.closing.subscribe().wait_for(|n| *n == 0).await;
+        self.not_closed()
+    }
+
+    fn not_closed(&self) -> Result<()> {
         if *self.open.lock().unwrap_or_else(|e| e.into_inner()) {
             Ok(())
         } else {
@@ -1469,7 +1481,14 @@ impl Tab {
     /// the one that replaces it has not loaded yet.
     fn is_returning(&self) -> bool {
         let returning = self.returning.borrow();
-        (returning.as_ref()).is_some_and(|now| !now.ended || now.blank == self.revision.get())
+        (returning.as_ref()).is_some_and(|now| !now.ended || now.blank == Some(self.revision.get()))
+    }
+
+    /// The address of the page it lost, while the tab is [`Self::is_returning`].
+    fn lost_url(&self) -> Option<String> {
+        let lost = self.is_returning();
+        let returning = self.returning.borrow();
+        lost.then(|| returning.as_ref().map(|now| now.url.clone()))?
     }
 
     fn is_closing(&self) -> bool {
@@ -2013,12 +2032,15 @@ impl Shared {
         let left_stuck = left_stuck.unwrap_or_else(|e| e.into_inner()).clone();
         let left_stuck = left_stuck.filter(|page| page.revision == tab.revision.get());
         let last = match self.last_info(target, left_stuck.as_ref()).await {
-            Ok((url, title)) => Some(LastShown {
-                session_storage: self.session_storage(&tab, &url).await,
-                url,
-                title,
-                revision: tab.revision.get(),
-            }),
+            Ok((url, title)) => {
+                let url = tab.lost_url().unwrap_or(url);
+                Some(LastShown {
+                    session_storage: self.session_storage(&tab, &url).await,
+                    url,
+                    title,
+                    revision: tab.revision.get(),
+                })
+            }
             Err(_) => None,
         };
         let left = match &last {
@@ -2037,8 +2059,8 @@ impl Shared {
                 .is_ok_and(|l| !l.contains_key(target));
         // Before the registry is locked, for no other tab waits on this one's
         // page; its own calls wait for the restore lock.
-        if !gone && let Some(url) = left {
-            self.come_back(&tab, &url).await;
+        if !gone && let Some(left) = left {
+            self.come_back(&tab, left).await;
         }
         Some(self.settle_unload(id, tab, &restoring, last, gone).await)
     }
@@ -2096,6 +2118,7 @@ impl Shared {
                 return None;
             }
         };
+        let url = tab.lost_url().unwrap_or(url);
         let mut refs = std::mem::take(tab.refs.get_mut());
         if std::mem::take(tab.forget.get_mut()) {
             refs.forget();
@@ -2453,8 +2476,8 @@ impl Shared {
             // It can take effect although its reply failed.
             let gone = |live: &HashMap<_, _>| !live.contains_key(&entry.target);
             if !live.as_ref().is_ok_and(gone) {
-                if let Some(url) = left {
-                    self.come_back(entry, &url).await;
+                if let Some(left) = left {
+                    self.come_back(entry, left).await;
                     entry.revision.setup().restored();
                 }
                 live?;
@@ -2481,19 +2504,18 @@ impl Shared {
     /// returns its address if it had to. Chromium holds no request of a page once that
     /// happens, so what the page sends as it goes (`sendBeacon`) would miss the
     /// rules. A page that will not leave closes as it is.
-    async fn leave_held(&self, tab: &Tab) -> Option<String> {
+    async fn leave_held(&self, tab: &Tab) -> Option<Left> {
         // A page that crashed sends nothing more.
         if tab.revision.rules().is_empty() || self.cdp.crashed(&tab.session) {
             return None;
         }
-        let url = match tab.is_returning() {
+        let (url, shown) = match tab.lost_url() {
             // It shows the blank page of the close before.
-            true => tab.returning.borrow().as_ref().map(|now| now.url.clone()),
-            false => None,
-        };
-        let url = match url {
-            Some(url) => url,
-            None => self.target_info(&tab.target).await.ok()?.0,
+            Some(url) => (url, None),
+            None => {
+                let shown = Some(tab.revision.get());
+                (self.target_info(&tab.target).await.ok()?.0, shown)
+            }
         };
         // Nobody hears of the blank page.
         tab.leaving.store(true, Ordering::Relaxed);
@@ -2534,15 +2556,17 @@ impl Shared {
             Ok::<_, EngineError>(())
         };
         let _ = tokio::time::timeout(LEAVE_TIMEOUT, gone).await;
-        Some(url)
+        let now = Some(tab.revision.get());
+        let blank = now.filter(|_| now != shown);
+        Some(Left { url, blank })
     }
 
-    /// Brings the page at `url` back to a tab that was left and did not close.
+    /// Brings the page of `left` back to a tab that was left and did not close.
     /// Waits only a while, for an unload that fails holds up others; calls on
     /// the tab wait on ([`Tab::shows_page`]).
     /// What setup it takes is the tab's for good once the caller, who keeps
     /// the page, says [`test_setup::Active::restored`].
-    async fn come_back(&self, tab: &Tab, url: &str) {
+    async fn come_back(&self, tab: &Tab, Left { url, blank }: Left) {
         let waiting = tab.revision.setup().restore();
         for waiting in waiting {
             let _ = self.register_setup(tab, &waiting.id, &waiting.item).await;
@@ -2551,8 +2575,8 @@ impl Shared {
         let ours = Arc::new(());
         tab.returning.send_replace(Some(Returning {
             load: ours.clone(),
-            url: url.to_owned(),
-            blank: tab.revision.get(),
+            url: url.clone(),
+            blank,
             ended: false,
         }));
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
@@ -5422,10 +5446,68 @@ impl ChromiumContext {
         Ok(unanswered())
     }
 
+    /// [`Context::paste`], with the tab's turn held.
+    async fn paste_in(&self, tab: &Tab, r: Option<&str>, text: &str) -> Result<()> {
+        let revision = tab.revision.get();
+        let (element, answer) = match r {
+            Some(r) => {
+                let element = self.input_element(tab, r).await?;
+                self.focus_for_input(tab, r, &element).await?;
+                tab.mark_input();
+                let group = "clast-paste";
+                // On the element, so that only its document gets the payload.
+                let answer = async {
+                    let object = self.isolated_element(tab, r, &element, group).await?;
+                    let send = format!("function (text) {{ return ({PASTE_EVENT})(text); }}");
+                    self.on_isolated(tab, &object, &send, json!([{ "value": text }]))
+                        .await
+                }
+                .await;
+                self.release(tab, &element, group).await;
+                (element, answer?)
+            }
+            // Any node of the page: the focus says where.
+            None => {
+                self.hear_stops(tab, &tab.session).await?;
+                tab.mark_input();
+                let answer = self
+                    .in_world(tab, &format!("({PASTE_EVENT})({})", json!(text)))
+                    .await?;
+                let answer = answer.as_str().unwrap_or_default().to_owned();
+                (Element::from(0), answer)
+            }
+        };
+        if answer.is_empty() {
+            return Err(EngineError::Engine("could not send the paste event".into()));
+        }
+        // A handler that replaced the document gets no text: it would land
+        // in a page the caller never saw.
+        if self.moved(tab, revision, &element).await? {
+            return Err(match r {
+                Some(r) => EngineError::StaleRef(r.to_owned()),
+                None => EngineError::Engine("the page changed during the paste".into()),
+            });
+        }
+        // A paste the page handled itself inserts nothing more, as in a
+        // browser; neither does one with nothing in it.
+        if answer == "insert" && !text.is_empty() {
+            self.insert_text(tab, r, &element, text).await?;
+            // Inserted text commits a composition; a cancelled paste
+            // leaves it open.
+            tab.composing.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     async fn send_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
-            // It takes the tab's turn itself.
-            return self.paste(tab, None, text).await.map(|()| Driven::Done);
+            let tab = self.tab(tab).await?;
+            let _busy = tab.turn_on_any_page().await?;
+            if tab.is_returning() {
+                return Err(loads_again());
+            }
+            let pasted = self.paste_in(&tab, None, text).await;
+            return pasted.map(|()| Driven::Done);
         }
         if let DriveInput::Scale(scale) = input {
             let tab = self.tab(tab).await?;
@@ -6832,9 +6914,7 @@ impl Context for ChromiumContext {
             }
             busy = live.busy.lock() => busy,
         };
-        if !*live.open.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Err(EngineError::UnknownTab(tab.0.clone()));
-        }
+        live.not_closed()?;
         live.refs.lock().await.forget();
         Ok(())
     }
@@ -7221,55 +7301,7 @@ impl Context for ChromiumContext {
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.turn().await?;
-        let revision = tab.revision.get();
-        let (element, answer) = match r {
-            Some(r) => {
-                let element = self.input_element(&tab, r).await?;
-                self.focus_for_input(&tab, r, &element).await?;
-                tab.mark_input();
-                let group = "clast-paste";
-                // On the element, so that only its document gets the payload.
-                let answer = async {
-                    let object = self.isolated_element(&tab, r, &element, group).await?;
-                    let send = format!("function (text) {{ return ({PASTE_EVENT})(text); }}");
-                    self.on_isolated(&tab, &object, &send, json!([{ "value": text }]))
-                        .await
-                }
-                .await;
-                self.release(&tab, &element, group).await;
-                (element, answer?)
-            }
-            // Any node of the page: the focus says where.
-            None => {
-                self.hear_stops(&tab, &tab.session).await?;
-                tab.mark_input();
-                let answer = self
-                    .in_world(&tab, &format!("({PASTE_EVENT})({})", json!(text)))
-                    .await?;
-                let answer = answer.as_str().unwrap_or_default().to_owned();
-                (Element::from(0), answer)
-            }
-        };
-        if answer.is_empty() {
-            return Err(EngineError::Engine("could not send the paste event".into()));
-        }
-        // A handler that replaced the document gets no text: it would land
-        // in a page the caller never saw.
-        if self.moved(&tab, revision, &element).await? {
-            return Err(match r {
-                Some(r) => EngineError::StaleRef(r.to_owned()),
-                None => EngineError::Engine("the page changed during the paste".into()),
-            });
-        }
-        // A paste the page handled itself inserts nothing more, as in a
-        // browser; neither does one with nothing in it.
-        if answer == "insert" && !text.is_empty() {
-            self.insert_text(&tab, r, &element, text).await?;
-            // Inserted text commits a composition; a cancelled paste
-            // leaves it open.
-            tab.composing.store(false, Ordering::Relaxed);
-        }
-        Ok(())
+        self.paste_in(&tab, r, text).await
     }
 
     /// Builds the files in an isolated world from chunks sent there, so
@@ -8340,7 +8372,8 @@ fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
         && !tab.tracing.load(Ordering::Relaxed)
         && !tab.streaming.load(Ordering::Relaxed)
         && tab.recording.try_lock().is_ok_and(|r| r.is_none())
-        && !tab.is_returning()
+        // One whose page did not come back unloads: a call then tries again.
+        && (tab.returning.borrow().as_ref()).is_none_or(|now| now.ended)
         && tab.revision.dialog().borrow().is_none()
 }
 
@@ -11405,7 +11438,11 @@ mod tests {
 
         // The browser said that the page is there, so it comes back.
         let deadline = Instant::now() + Duration::from_secs(10);
-        context.come_back(&tab, &url).await;
+        let left = Left {
+            url: url.clone(),
+            blank: Some(tab.revision.get()),
+        };
+        context.come_back(&tab, left).await;
         while context.target_info(&target).await.unwrap().1 != "seen=v" {
             assert!(Instant::now() < deadline, "the page never came back");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -11624,7 +11661,7 @@ mod tests {
             if unloads {
                 drop(tab);
                 let unloaded = context.unload(&a.0, &target, Duration::ZERO, false, None);
-                assert!(!unloaded.await);
+                assert_eq!(unloaded.await, Some(false));
             } else {
                 // A call that waits for its turn as the close starts.
                 let turn = tab.capture.clone().lock_owned().await;
@@ -11650,10 +11687,16 @@ mod tests {
             // does not unload there.
             assert!(context.tab(&a).await.unwrap().is_returning());
             assert_eq!(context.tab_info(&a).await.unwrap().url, url);
-            let reload = context.drive(&a, &DriveInput::Reload).await;
-            assert!(matches!(reload, Err(EngineError::Timeout(_))), "{reload:?}");
+            // Input to other tabs would wait for these.
+            for input in [DriveInput::Reload, DriveInput::Paste("x".into())] {
+                let given = context.drive(&a, &input).await;
+                let refused = matches!(given, Err(EngineError::Timeout(_)));
+                // Dropped while the page is on its way, as other input is.
+                let dropped = matches!((&input, &given), (DriveInput::Paste(_), Ok(_)));
+                assert!(refused || dropped, "{given:?}");
+            }
             let again = context.unload(&a.0, &target, Duration::ZERO, false, None);
-            assert!(!again.await, "unloaded at the blank page");
+            assert_eq!(again.await, None, "unloaded at the blank page");
 
             let shot = match waiting {
                 Some(call) => call.await.unwrap(),
@@ -11709,9 +11752,31 @@ mod tests {
             let left = tab.returning.borrow().as_ref().map(|now| now.url.clone());
             assert_eq!(left.as_ref(), Some(&url));
         }
+        // It makes room for another tab, and a later call tries its page.
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        context.closes_fail.store(false, Ordering::Relaxed);
+        let b = context.open_tab(None).await.unwrap();
+        assert_eq!(context.tab_info(&a).await.unwrap().url, url);
+        context.close_tab(&b).await.unwrap();
         let other = "data:text/html,<title>other</title>";
         context.navigate(&a, other).await.unwrap();
         assert_eq!(context.snapshot(&a).await.unwrap().url, other);
+    }
+
+    /// #735: a page that never left for the blank one is still the tab's when
+    /// it does not load again.
+    #[tokio::test]
+    async fn a_page_that_did_not_leave_before_a_failed_close_stays() {
+        let (_chromium, context) = capped_context(1).await;
+        let url = slow_to_return(None).await;
+        let a = context.open_tab(Some(&url)).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let left = Left {
+            url: url.clone(),
+            blank: None,
+        };
+        context.come_back(&tab, left).await;
+        assert_eq!(context.snapshot(&a).await.unwrap().url, url);
     }
 
     /// #735: the second of two closes must not take the blank page of the
