@@ -41,16 +41,27 @@ impl Daemon {
         if !program.exists() {
             std::fs::copy(name, &program).unwrap();
         }
-        let child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--socket")
             .arg(dir.path().join("b.sock"))
             .arg("--state-dir")
             .arg(dir.path().join("state"))
             .arg("--cache-dir")
             .arg(dir.path().join("cache"))
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stdin(Stdio::null());
+        // #796: a process that another test forks meanwhile can hold the copy
+        // open for writing until it runs its own program.
+        let mut tries = 0;
+        let child = loop {
+            match command.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         Self { child, dir }
     }
 
