@@ -1234,8 +1234,8 @@ struct Tab {
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
-    /// Held until the browser has answered a scaled stream's screenshot, so
-    /// no press or density change starts while one is still being taken.
+    /// Held until the browser has answered a screenshot, so no other one, no
+    /// press and no density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
     /// Where overlay layers were last drawn.
     drawn: Mutex<Option<overlay::Drawn>>,
@@ -5814,7 +5814,7 @@ impl ChromiumContext {
         };
         // A clipped screenshot temporarily changes the compositor's origin.
         // Never sample the viewport during that override or a live drag.
-        let _viewport = if matches!(area, Area::Viewport) {
+        let viewport = if matches!(area, Area::Viewport) {
             let guard = tab.with_page(&tab.capture).await?;
             if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                 return Err(EngineError::CannotCapture("pointer button held".into()));
@@ -5873,17 +5873,26 @@ impl ChromiumContext {
             params["captureBeyondViewport"] = json!(true);
         }
         let left = || tab.revision.get() != revision;
-        // Chromium sizes the page for a clip and then puts back the size it
-        // had, over one set meanwhile. Taken before the note markers: a resize
-        // waits for a viewport's capture, and that one for the markers.
-        let sizing = match clip {
-            Some(_) => Some(tab.sizing.lock().await),
-            None => None,
+        // Chromium changes the page's view for a clip and then puts back what
+        // it found: a size set meanwhile, or the view of another capture. So
+        // the lock stays until it answers, also when the caller has gone.
+        let capturing = match viewport {
+            Some(guard) => guard,
+            None => tab.capture.clone().lock_owned().await,
         };
         let settled = self.settle_notes(&tab, notes).await?;
-        let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
+        let shot = tokio::spawn(async move {
+            let left = || captured.revision.get() != revision;
+            let shot = engine.call(&captured, "Page.captureScreenshot", params);
+            let shot = unless_left(left, shot).await;
+            drop(capturing);
+            shot
+        });
+        let shot = shot
+            .await
+            .map_err(|error| EngineError::Engine(error.to_string()))?;
         drop(settled);
-        drop(sizing);
         if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),
