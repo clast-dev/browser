@@ -119,8 +119,13 @@ jobs:
             echo "CLAST_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           fi
 
-      # A project outside the workspace with the SDK's default features (#535),
-      # against the service the step above built.
+      # As for crates.io (#530). The examples below build these packages, not
+      # the workspace's crates.
+      - name: Package the SDK crates
+        run: scripts/package-sdk.sh
+
+      # A project outside the workspace with the SDK's default features (#535)
+      # and a newer tokio, against the service built above.
       - name: SDK from an outside project
         timeout-minutes: 10
         env:

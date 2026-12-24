@@ -3,6 +3,7 @@
 //! Mac app's window.
 //!
 //! ```sh
+//! scripts/package-sdk.sh
 //! CLAST_BROWSER_STATE_DIR=$(mktemp -d) \
 //!   CLAST_BROWSERD=$PWD/target/debug/clast-browser \
 //!   cargo test --manifest-path examples/bug-reporter/Cargo.toml

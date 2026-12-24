@@ -34,8 +34,9 @@ The first test run downloads the pinned Chromium ([docs/chromium.md](docs/chromi
 Run the suite as one `cargo test` from the root. The [Test](docs/reference.md#test)
 section explains why. For faster local iteration without breaking workspace
 feature unification, filter with `cargo test --locked --test <name>` rather
-than `cargo test -p`. New dependencies are pinned exactly (`=x.y.z`) and use a
-licence `deny.toml` allows.
+than `cargo test -p`. New dependencies are pinned exactly (`=x.y.z`), or
+take a range (`x.y.z`) in the published crates (`protocol`, `os`, `sdk`), and
+use a licence `deny.toml` allows.
 
 Linux CI never compiles the macOS code, and some changes also need the native
 window tests on a Mac; the command says so. If you cannot run a check it

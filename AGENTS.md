@@ -59,7 +59,9 @@ and runs what this host can. A changed file with Linux-only code also lists
   when the `manual` line says Linux is fine.
 
 New dependencies: latest stable, pinned exactly (`=x.y.z`), permissive licence
-(`deny.toml`).
+(`deny.toml`). A dependency of the published crates (`protocol`, `os`, `sdk`)
+takes a range from that version (`x.y.z`) instead, so that other projects can
+use them; `Cargo.lock` fixes what our binaries ship.
 
 Window tests open real windows on a Mac. Run all of them with `-- window`, one
 with `-- window page_view`. `test = false` in the crate's `Cargo.toml` keeps
