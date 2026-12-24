@@ -653,10 +653,8 @@ impl FirefoxContext {
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
-                // Not until `deadline`: the press goes to that frame, so it is
-                // sent an arming even when no time is left to wait for one.
-                let frame = tokio::time::timeout(ARMED_WITHIN, self.armed_frame(&document)).await;
-                next = frame.ok().flatten().map(|frame| (frame, place.inner(at)));
+                let frame = self.armed_frame(&document).await;
+                next = frame.map(|frame| (frame, place.inner(at)));
             }
         }
         Armed { armed, late }
