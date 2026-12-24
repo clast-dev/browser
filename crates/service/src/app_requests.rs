@@ -1,0 +1,721 @@
+//! A workspace's pending downloads and file pickers, independent of its engine.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clast_browser_engine::{AppDecision, AppRequests, AppState, TabId};
+use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{broadcast, oneshot, watch};
+use tokio::time::Instant;
+
+use super::{
+    Access, BufReader, Capability, ErrorBody, ErrorCode, Event, Grant, Granted, Notice, Op,
+    Outcome, ReadHalf, Reply, ServerMessage, Service, Stream, WriteHalf, client_tab, err,
+    forbidden, lock, read_message, redact,
+};
+
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+const MAX_PENDING: usize = 16;
+const EVENT_BUFFER: usize = 64;
+
+pub(super) struct Broker {
+    attached: watch::Sender<AppState>,
+    state: Mutex<State>,
+}
+
+struct State {
+    stream: Option<broadcast::Sender<Event>>,
+    apps: HashMap<u64, Option<String>>,
+    context: Option<Arc<()>>,
+    pending: HashMap<u64, Pending>,
+    notices: VecDeque<(String, FileActivity, FileOutcome)>,
+}
+
+// Unique across workspaces, including when two apps answer on the same host.
+static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct Pending {
+    tab: String,
+    origin: String,
+    want: AppWant,
+    deadline: Instant,
+    answer: oneshot::Sender<AppAnswer>,
+    timer: tokio::task::AbortHandle,
+}
+
+impl Pending {
+    fn event(&self, request: u64) -> Event {
+        Event::AppRequested {
+            request,
+            tab: self.tab.clone(),
+            origin: self.origin.clone(),
+            want: self.want.clone(),
+            expires_in_ms: self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        }
+    }
+}
+
+impl Default for Broker {
+    fn default() -> Self {
+        Self {
+            attached: watch::channel(AppState::Detached).0,
+            state: Mutex::new(State {
+                stream: Some(broadcast::channel(EVENT_BUFFER).0),
+                apps: HashMap::new(),
+                context: None,
+                pending: HashMap::new(),
+                notices: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+impl State {
+    fn send(&self, event: Event) {
+        if let Some(stream) = &self.stream {
+            let _ = stream.send(event);
+        }
+    }
+
+    fn cancel(&mut self, tab: Option<&str>) -> Vec<Pending> {
+        let cancelled: Vec<_> = self
+            .pending
+            .extract_if(|_, pending| tab.is_none_or(|tab| tab == pending.tab))
+            .collect();
+        for (request, pending) in &cancelled {
+            pending.timer.abort();
+            self.send(Event::AppRequestEnded {
+                request: *request,
+                reason: AppRequestEnd::Cancelled,
+            });
+        }
+        cancelled.into_iter().map(|(_, p)| p).collect()
+    }
+}
+
+impl Broker {
+    pub(super) fn bind(events: &Arc<Stream>, epoch: u32) -> Arc<dyn AppRequests> {
+        let mut state = lock(&events.apps.state);
+        state.cancel(None);
+        let context = Arc::new(());
+        state.context = Some(context.clone());
+        Arc::new(Sink {
+            events: events.clone(),
+            epoch,
+            context,
+        })
+    }
+
+    pub(super) fn context_ended(&self) {
+        let mut state = lock(&self.state);
+        state.context = None;
+        state.cancel(None);
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = lock(&self.state);
+        state.cancel(None);
+        state.context = None;
+        state.apps.clear();
+        state.stream = None;
+        self.attached.send_replace(AppState::Closed);
+    }
+
+    pub(super) fn revoke(&self, grant: &str) {
+        let mut state = lock(&self.state);
+        let before = state.apps.len();
+        state.apps.retain(|_, id| id.as_deref() != Some(grant));
+        if state.apps.len() != before {
+            state.cancel(None);
+            if state.apps.is_empty() {
+                self.attached.send_replace(AppState::Detached);
+            }
+        }
+    }
+
+    pub(super) fn notice(&self, tab: &str) -> Option<Notice> {
+        let mut state = lock(&self.state);
+        let at = state.notices.iter().position(|(id, _, _)| id == tab)?;
+        let (tab, activity, outcome) = state.notices.remove(at)?;
+        Some(Notice::FileActivity {
+            tab,
+            activity,
+            outcome,
+        })
+    }
+
+    fn publish(events: &Stream, tab: String, activity: FileActivity, outcome: FileOutcome) {
+        let mut state = lock(&events.apps.state);
+        if state.stream.is_none() {
+            return;
+        }
+        if state.notices.len() == EVENT_BUFFER {
+            state.notices.pop_front();
+        }
+        state.notices.push_back((tab.clone(), activity, outcome));
+        drop(state);
+        events.send(Event::FileActivity {
+            tab,
+            activity,
+            outcome,
+        });
+    }
+
+    fn attach(
+        events: &Arc<Stream>,
+        conn: u64,
+        grant: Option<String>,
+    ) -> Result<Attached, ErrorBody> {
+        let broker = &events.apps;
+        let mut state = lock(&broker.state);
+        let stream = state
+            .stream
+            .as_ref()
+            .ok_or_else(|| err(ErrorCode::UnknownSession, "unknown session"))?;
+        let receiver = stream.subscribe();
+        let replay = state
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.deadline > Instant::now())
+            .map(|(id, pending)| pending.event(*id))
+            .collect();
+        state.apps.insert(conn, grant);
+        if state.apps.len() == 1 {
+            broker.attached.send_replace(AppState::Attached);
+        }
+        let registration = Arc::new(Registration {
+            events: events.clone(),
+            conn,
+        });
+        Ok(Attached {
+            registration,
+            replay,
+            events: receiver,
+        })
+    }
+}
+
+struct Sink {
+    events: Arc<Stream>,
+    epoch: u32,
+    context: Arc<()>,
+}
+
+impl Sink {
+    fn current(&self, state: &State) -> bool {
+        state
+            .context
+            .as_ref()
+            .is_some_and(|context| Arc::ptr_eq(context, &self.context))
+    }
+}
+
+impl AppRequests for Sink {
+    fn attached(&self) -> watch::Receiver<AppState> {
+        self.events.apps.attached.subscribe()
+    }
+
+    fn request(&self, tab: &TabId, mut origin: String, mut want: AppWant) -> Option<AppDecision> {
+        let tab = client_tab(tab.0.clone(), self.epoch);
+        let activity = want.activity();
+        let broker = &self.events.apps;
+        let mut state = lock(&broker.state);
+        if !self.current(&state) {
+            return None;
+        }
+        let refused = if state.apps.is_empty() {
+            Some(FileOutcome::NoApp)
+        } else if state.pending.len() >= MAX_PENDING {
+            Some(FileOutcome::Refused)
+        } else {
+            None
+        };
+        if let Some(outcome) = refused {
+            drop(state);
+            Broker::publish(&self.events, tab, activity, outcome);
+            return None;
+        }
+        if let AppWant::Download { url, filename, .. } = &mut want {
+            let retained = self.events.tab_secrets.typed(&tab);
+            *url = download_url(url);
+            if let Some(redactor) = retained {
+                redactor.str(url);
+                redactor.str(filename);
+                redactor.str(&mut origin);
+            }
+            redact::text(url);
+            limit(url, 2048);
+            *filename = file_name(filename);
+        }
+        limit(&mut origin, 1024);
+        let request = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let deadline = Instant::now() + ANSWER_WITHIN;
+        let (answer, receiver) = oneshot::channel();
+        let events = Arc::downgrade(&self.events);
+        let expired = events.clone();
+        // The timer is aborted on every other terminal path.
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(events) = expired.upgrade() {
+                expire(&events, request);
+            }
+        })
+        .abort_handle();
+        let pending = Pending {
+            tab,
+            origin,
+            want,
+            deadline,
+            answer,
+            timer,
+        };
+        state.send(pending.event(request));
+        state.pending.insert(request, pending);
+        Some(AppDecision::new(receiver, move || {
+            if let Some(events) = events.upgrade() {
+                let mut state = lock(&events.apps.state);
+                if let Some(pending) = state.pending.remove(&request) {
+                    pending.timer.abort();
+                    state.send(Event::AppRequestEnded {
+                        request,
+                        reason: AppRequestEnd::Cancelled,
+                    });
+                }
+            }
+        }))
+    }
+
+    fn cancel(&self, tab: Option<&TabId>) {
+        let mut state = lock(&self.events.apps.state);
+        if self.current(&state) {
+            let tab = tab.map(|tab| client_tab(tab.0.clone(), self.epoch));
+            state.cancel(tab.as_deref());
+        }
+    }
+
+    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome) {
+        if self.current(&lock(&self.events.apps.state)) {
+            Broker::publish(
+                &self.events,
+                client_tab(tab.0.clone(), self.epoch),
+                activity,
+                outcome,
+            );
+        }
+    }
+}
+
+fn expire(events: &Stream, request: u64) {
+    let mut state = lock(&events.apps.state);
+    let Some(pending) = state.pending.remove(&request) else {
+        return;
+    };
+    state.send(Event::AppRequestEnded {
+        request,
+        reason: AppRequestEnd::Timeout,
+    });
+    drop(state);
+    let activity = pending.want.activity();
+    drop(pending.answer);
+    Broker::publish(events, pending.tab, activity, FileOutcome::Timeout);
+}
+
+pub(super) struct Registration {
+    events: Arc<Stream>,
+    conn: u64,
+}
+
+pub(super) struct Attached {
+    pub(super) registration: Arc<Registration>,
+    replay: VecDeque<Event>,
+    events: broadcast::Receiver<Event>,
+}
+
+impl Attached {
+    pub(super) async fn next(&mut self) -> io::Result<Option<Event>> {
+        if let Some(event) = self.replay.pop_front() {
+            return Ok(Some(event));
+        }
+        match self.events.recv().await {
+            Ok(event) => Ok(Some(event)),
+            Err(broadcast::error::RecvError::Closed) => Ok(None),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                Err(io::Error::other("app fell behind its requests"))
+            }
+        }
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.registration.detach();
+    }
+}
+
+impl Registration {
+    fn detach(&self) {
+        let broker = &self.events.apps;
+        let mut state = lock(&broker.state);
+        if state.apps.remove(&self.conn).is_none() || !state.apps.is_empty() {
+            return;
+        }
+        broker.attached.send_replace(AppState::Detached);
+        let cancelled = state.cancel(None);
+        drop(state);
+        for pending in cancelled {
+            let activity = pending.want.activity();
+            drop(pending.answer);
+            Broker::publish(&self.events, pending.tab, activity, FileOutcome::Refused);
+        }
+    }
+
+    pub(super) async fn answer(&self, op: Op) -> Outcome {
+        let Op::AnswerAppRequest { request, answer } = op else {
+            return Outcome::Err(forbidden(
+                "an attached app connection only answers app requests",
+            ));
+        };
+        self.resolve(request, answer)
+            .await
+            .map_or_else(Outcome::Err, |()| Outcome::Ok(Reply::Done))
+    }
+
+    async fn resolve(&self, request: u64, answer: AppAnswer) -> Result<(), ErrorBody> {
+        let broker = &self.events.apps;
+        let unknown = || {
+            err(
+                ErrorCode::UnknownRequest,
+                "no open app request with that id",
+            )
+        };
+        let (want, deadline) = {
+            let state = lock(&broker.state);
+            if !state.apps.contains_key(&self.conn) {
+                return Err(unknown());
+            }
+            state
+                .pending
+                .get(&request)
+                .filter(|p| p.deadline > Instant::now() && !p.answer.is_closed())
+                .map(|p| (p.want.clone(), p.deadline))
+                .ok_or_else(unknown)?
+        };
+        let valid = tokio::time::timeout_at(deadline, validate(&want, &answer))
+            .await
+            .map_err(|_| unknown())?;
+        let mut state = lock(&broker.state);
+        if !state.apps.contains_key(&self.conn)
+            || !state
+                .pending
+                .get(&request)
+                .is_some_and(|p| p.deadline > Instant::now() && !p.answer.is_closed())
+        {
+            return Err(unknown());
+        }
+        valid?;
+        let pending = state
+            .pending
+            .remove(&request)
+            .expect("still open under the lock");
+        pending.timer.abort();
+        let refused = answer == AppAnswer::Refuse;
+        let delivered = pending.answer.send(answer).is_ok();
+        let reason = match (delivered, refused) {
+            (false, _) => AppRequestEnd::Cancelled,
+            (true, true) => AppRequestEnd::Refused,
+            (true, false) => AppRequestEnd::Answered,
+        };
+        state.send(Event::AppRequestEnded { request, reason });
+        drop(state);
+        if !delivered {
+            return Err(unknown());
+        }
+        if refused {
+            Broker::publish(
+                &self.events,
+                pending.tab,
+                want.activity(),
+                FileOutcome::Refused,
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn validate(want: &AppWant, answer: &AppAnswer) -> Result<(), ErrorBody> {
+    let bad = |message| err(ErrorCode::BadRequest, message);
+    let absolute = |raw: &str| Path::new(raw).is_absolute() && !raw.contains('\0');
+    match (want, answer) {
+        (_, AppAnswer::Refuse) => Ok(()),
+        (AppWant::Download { .. }, AppAnswer::Save { path, .. }) if absolute(&path.0) => Ok(()),
+        (AppWant::Download { .. }, AppAnswer::Save { .. }) => {
+            Err(bad("the save path must be absolute"))
+        }
+        (AppWant::Files { multiple }, AppAnswer::Files { paths }) => {
+            if paths.is_empty() || (!multiple && paths.len() != 1) {
+                return Err(bad("the answer must select files allowed by the input"));
+            }
+            for path in paths {
+                if !absolute(&path.0)
+                    || !tokio::fs::metadata(&path.0)
+                        .await
+                        .is_ok_and(|info| info.is_file())
+                {
+                    return Err(bad(
+                        "each selected path must be an absolute path to a regular file",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(bad("the answer does not match the app request")),
+    }
+}
+
+fn limit(s: &mut String, length: usize) {
+    let mut end = length.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn file_name(raw: &str) -> String {
+    let mut name = String::new();
+    for c in raw.chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+    }) {
+        if name.len() + c.len_utf8() > 200 {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        "download".into()
+    } else {
+        name.into()
+    }
+}
+
+fn download_url(raw: &str) -> String {
+    // Omit inline data and local paths, even when the browser supplied them.
+    let Some((scheme, _)) = raw.split_once(':') else {
+        return String::new();
+    };
+    match (scheme, raw.len()) {
+        ("http" | "https", 0..=8192) => {}
+        ("http" | "https" | "data" | "blob" | "file", _) => return format!("{scheme}:"),
+        _ => return String::new(),
+    }
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
+}
+
+impl Service {
+    pub(super) async fn attach_app(
+        &self,
+        grant: &Granted,
+        session: Option<&str>,
+        conn: u64,
+    ) -> Result<Attached, ErrorBody> {
+        let (workspace, grant_id) = match (grant, session) {
+            (Grant::Owner, Some(session)) => (self.find_session(session).await?, None),
+            (Grant::Workspace(w, access @ (Access::Host | Access::App(_))), session)
+                if session.is_none_or(|session| session == w.id) =>
+            {
+                let id = match access {
+                    Access::App(id) => Some(id.clone()),
+                    _ => None,
+                };
+                (w.clone(), id)
+            }
+            _ => {
+                return Err(forbidden(
+                    "only an owner naming a session or its host or app grant can attach",
+                ));
+            }
+        };
+        let caps = self.caps(&workspace);
+        if !caps.contains(&Capability::Downloads) && !caps.contains(&Capability::FilePicker) {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "this engine does not support downloads or file pickers",
+            ));
+        }
+        Broker::attach(&workspace.events, conn, grant_id)
+    }
+}
+
+pub(super) async fn serve_v3(
+    mut attached: Attached,
+    reader: &mut BufReader<ReadHalf>,
+    ahead: &mut Vec<u8>,
+    write: &mut WriteHalf,
+) -> io::Result<()> {
+    use clast_browser_protocol::ClientMessage;
+    loop {
+        while ahead.contains(&b'\n') {
+            let Some(message) = read_message(reader, ahead, super::MAX_LINE).await? else {
+                return Ok(());
+            };
+            let (id, result) = match message {
+                Ok(ClientMessage::Request {
+                    id,
+                    op,
+                    action: None,
+                }) => {
+                    let answer = attached.registration.answer(op);
+                    tokio::pin!(answer);
+                    let result = loop {
+                        tokio::select! {
+                            result = &mut answer => break result,
+                            read = reader.read_buf(ahead) => {
+                                if read? == 0 || ahead.len() as u64 >= super::MAX_LINE {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    };
+                    (id, result)
+                }
+                Ok(ClientMessage::Request { id, .. }) => (
+                    id,
+                    Outcome::Err(forbidden("an app answer takes no action id")),
+                ),
+                Err(e) => {
+                    if super::reply_malformed_request(write, e).await? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            };
+            if !super::send_watching(
+                write,
+                reader,
+                ahead,
+                &ServerMessage::Response {
+                    id,
+                    result,
+                    notice: None,
+                    identity: None,
+                    close_reason: None,
+                },
+            )
+            .await?
+            {
+                return Ok(());
+            }
+        }
+        if ahead.len() as u64 >= super::MAX_LINE {
+            return super::reject(write, ErrorCode::BadRequest, "app request is too long").await;
+        }
+        tokio::select! {
+            event = attached.next() => {
+                let Some(event) = event? else { return Ok(()) };
+                if !super::send_watching(write, reader, ahead, &ServerMessage::Event { event }).await? {
+                    return Ok(());
+                }
+            }
+            read = reader.read_buf(ahead) => {
+                if read? == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_and_deadline_refuse_without_blocking_the_engine() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, 0);
+        let mut attached = Broker::attach(&events, 1, None).unwrap();
+        let tab = TabId("t1".into());
+        let mut decisions = Vec::new();
+        for _ in 0..MAX_PENDING {
+            decisions.push(
+                sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+                    .unwrap(),
+            );
+        }
+        assert!(
+            sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+                .is_none()
+        );
+        assert!(matches!(
+            events.apps.notice("t1"),
+            Some(Notice::FileActivity {
+                outcome: FileOutcome::Refused,
+                ..
+            })
+        ));
+        let Event::AppRequested {
+            request,
+            expires_in_ms,
+            ..
+        } = attached.next().await.unwrap().unwrap()
+        else {
+            panic!("missing app request");
+        };
+        assert_eq!(expires_in_ms, 120_000);
+        tokio::time::advance(ANSWER_WITHIN).await;
+        assert!(decisions.remove(0).wait().await.is_none());
+        let late = attached
+            .registration
+            .resolve(request, AppAnswer::Refuse)
+            .await
+            .unwrap_err();
+        assert_eq!(late.code, ErrorCode::UnknownRequest);
+        assert!(matches!(
+            events.apps.notice("t1"),
+            Some(Notice::FileActivity {
+                outcome: FileOutcome::Timeout,
+                ..
+            })
+        ));
+        assert!(
+            sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_context_cannot_cancel_its_successors_requests() {
+        let events = Stream::new();
+        let old = Broker::bind(&events, 0);
+        let sink = Broker::bind(&events, 0);
+        let mut app = Broker::attach(&events, 1, None).unwrap();
+        let tab = TabId("t1".into());
+        let answer = sink
+            .request(&tab, "null".into(), AppWant::Files { multiple: false })
+            .unwrap();
+        old.cancel(None);
+        let Event::AppRequested { request, .. } = app.next().await.unwrap().unwrap() else {
+            panic!("missing app request");
+        };
+        app.registration
+            .resolve(request, AppAnswer::Refuse)
+            .await
+            .unwrap();
+        assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));
+    }
+}

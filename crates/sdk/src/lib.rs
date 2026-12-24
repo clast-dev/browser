@@ -78,10 +78,13 @@ pub use anchors::Anchors;
 #[cfg(feature = "automation")]
 pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
+pub use browser::AppHost;
+#[cfg(feature = "browser")]
 pub use browser::Browser;
 #[cfg(feature = "compare")]
 pub use capture_store::{CaptureStore, SavedDifference, SavedScreenshot};
 pub use clast_browser_protocol::settings;
+pub use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
@@ -1685,6 +1688,35 @@ impl StreamTransport {
             Self::V3(_) => Ok(()),
         }
     }
+
+    async fn exchange(
+        &mut self,
+        op: Op,
+        events: &mut std::collections::VecDeque<Event>,
+    ) -> Result<()> {
+        let wire = match self {
+            Self::V4(stream) => return stream.request(op).await?.result.map(|_| ()),
+            Self::V3(wire) => wire,
+        };
+        let id = wire.send_request(op, None).await?;
+        loop {
+            match wire.read().await? {
+                None => return Err(Error::Protocol("service closed the connection".into())),
+                Some(ServerMessage::Event { event }) => events.push_back(event),
+                Some(ServerMessage::Response {
+                    id: got, result, ..
+                }) if got == id => {
+                    return match result {
+                        Outcome::Ok(_) => Ok(()),
+                        Outcome::Err(body) => Err(Error::Service(body)),
+                    };
+                }
+                Some(other) => {
+                    return Err(Error::Protocol(format!("unexpected message {other:?}")));
+                }
+            }
+        }
+    }
 }
 
 /// A workspace's event stream. Dropping it ends the subscription.
@@ -1823,28 +1855,7 @@ impl ProfileHost {
     }
 
     async fn exchange(&mut self, op: Op) -> Result<()> {
-        let wire = match &mut self.transport {
-            StreamTransport::V4(stream) => return stream.request(op).await?.result.map(|_| ()),
-            StreamTransport::V3(wire) => wire,
-        };
-        let id = wire.send_request(op, None).await?;
-        loop {
-            match wire.read().await? {
-                None => return Err(Error::Protocol("service closed the connection".into())),
-                Some(ServerMessage::Event { event }) => self.events.push_back(event),
-                Some(ServerMessage::Response {
-                    id: got, result, ..
-                }) if got == id => {
-                    return match result {
-                        Outcome::Ok(_) => Ok(()),
-                        Outcome::Err(body) => Err(Error::Service(body)),
-                    };
-                }
-                Some(other) => {
-                    return Err(Error::Protocol(format!("unexpected message {other:?}")));
-                }
-            }
-        }
+        self.transport.exchange(op, &mut self.events).await
     }
 }
 
@@ -2073,6 +2084,22 @@ pub fn describe_notice(notice: &Notice) -> String {
             "notice: tab {tab} had been unloaded and was loaded again at {url}. Its form input, scroll position, script state and history are gone, and refs from earlier snapshots are stale."
         ),
         Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone.".to_owned(),
+        Notice::FileActivity { tab, activity, outcome } => {
+            let activity = match activity {
+                FileActivity::Download => "download",
+                FileActivity::FilePicker => "file picker",
+                _ => "file request",
+            };
+            let outcome = match outcome {
+                FileOutcome::NoApp => "was refused because no app was attached",
+                FileOutcome::Refused => "was refused",
+                FileOutcome::Timeout => "timed out",
+                FileOutcome::Finished => "finished",
+                FileOutcome::Failed => "failed",
+                _ => "ended",
+            };
+            format!("notice: tab {tab}'s {activity} {outcome}.")
+        }
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
     }
 }

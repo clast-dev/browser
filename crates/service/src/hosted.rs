@@ -56,6 +56,16 @@ impl<C: Context> Context for Ctx<C> {
         }
     }
 
+    fn set_app_requests(&self, requests: Arc<dyn clast_browser_engine::AppRequests>) {
+        if let Ctx::Local(c) = self {
+            c.set_app_requests(requests);
+        }
+    }
+
+    fn downloads_pending(&self) -> bool {
+        matches!(self, Ctx::Local(c) if c.downloads_pending())
+    }
+
     fn input_path(&self) -> &'static str {
         match self {
             Ctx::Local(c) => c.input_path(),

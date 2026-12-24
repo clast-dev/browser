@@ -26,10 +26,11 @@ pub mod test_setup;
 
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
-    AccessibilitySkipReason, AnchorMatch, Capability, CertificateHosts, ColorScheme,
-    CookieSameSite, MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
-    OverlayItem, OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules,
-    SecretValue, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
+    AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
+    ColorScheme, CookieSameSite, FileActivity, FileOutcome, MAX_ACCESSIBILITY_ITEMS,
+    MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem, OverlayPlacement,
+    ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem,
+    SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -62,6 +63,54 @@ pub enum TabLifecycleEvent {
 }
 
 pub type TabObserver = Box<dyn Fn(&TabId, TabLifecycleEvent) + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppState {
+    Detached,
+    Attached,
+    Closed,
+}
+
+/// A pending answer. Dropping it tells the broker that this request's
+/// document or download went away before the app answered.
+pub struct AppDecision {
+    answer: tokio::sync::oneshot::Receiver<AppAnswer>,
+    gone: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AppDecision {
+    pub fn new(
+        answer: tokio::sync::oneshot::Receiver<AppAnswer>,
+        gone: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            answer,
+            gone: Some(Box::new(gone)),
+        }
+    }
+
+    pub async fn wait(mut self) -> Option<AppAnswer> {
+        (&mut self.answer).await.ok()
+    }
+}
+
+impl Drop for AppDecision {
+    fn drop(&mut self) {
+        if let Some(gone) = self.gone.take() {
+            gone();
+        }
+    }
+}
+
+/// The service's decision maker for this engine context. Calls never wait
+/// for an app or for I/O. Engines must refuse requests without a decision.
+pub trait AppRequests: Send + Sync + 'static {
+    fn attached(&self) -> tokio::sync::watch::Receiver<AppState>;
+    fn request(&self, tab: &TabId, origin: String, want: AppWant) -> Option<AppDecision>;
+    /// A tab left its document or closed. `None` ends the whole context.
+    fn cancel(&self, tab: Option<&TabId>);
+    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome);
+}
 
 /// Reports lifecycle changes synchronously with the registry update. The
 /// subscriber stream can lag without losing the service's close reasons.
@@ -1510,6 +1559,13 @@ pub trait Engine: Send + Sync + 'static {
 /// changes keep the revision. Revisions are never reused within a tab.
 pub trait Context: Send + Sync + 'static {
     fn observe_tabs(&self, _observer: TabObserver) {}
+
+    fn set_app_requests(&self, _requests: Arc<dyn AppRequests>) {}
+
+    /// Downloads that would be lost if the context slept.
+    fn downloads_pending(&self) -> bool {
+        false
+    }
 
     /// Opens a tab, navigated to `url` when given (`about:blank` otherwise).
     fn open_tab(&self, url: Option<&str>) -> impl Future<Output = Result<TabId>> + Send;

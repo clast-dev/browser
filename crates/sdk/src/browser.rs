@@ -4,11 +4,65 @@
 
 use crate::host::BrowserApp;
 use crate::{
-    Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, GrantEntry, HistoryEntry,
-    JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply, Result, Screenshot, SessionInfo,
-    Stats, StreamTransport, Tab, TabSummary, WaitingSession, Watch, WatchedDialogState,
-    WorkspaceGrant, settings, unexpected,
+    AppAnswer, Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, Event,
+    GrantEntry, HistoryEntry, JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply,
+    Result, Screenshot, SessionInfo, Stats, StreamTransport, Tab, TabSummary, WaitingSession,
+    Watch, WatchedDialogState, WorkspaceGrant, settings, unexpected,
 };
+
+/// A connection that answers a workspace's downloads and file pickers.
+/// Dropping it unregisters the app.
+pub struct AppHost {
+    transport: StreamTransport,
+    events: std::collections::VecDeque<Event>,
+}
+
+impl AppHost {
+    /// Register the owner for a named session, or a host or app grant for
+    /// its own workspace. Use a dedicated connection.
+    pub async fn attach(mut client: Client, session: Option<&str>) -> Result<Self> {
+        if let Some(mux) = client.stream_client()? {
+            return mux.attach_app(session).await;
+        }
+        client
+            .done(Op::AttachApp {
+                session: session.map(str::to_owned),
+            })
+            .await?;
+        Ok(Self {
+            transport: StreamTransport::V3(client.into_sequential()),
+            events: Default::default(),
+        })
+    }
+
+    pub(super) fn multiplexed(stream: crate::MuxStream) -> Self {
+        Self {
+            transport: StreamTransport::V4(stream),
+            events: Default::default(),
+        }
+    }
+
+    /// The next [`Event::AppRequested`] or [`Event::AppRequestEnded`].
+    /// Cancellation safe.
+    pub async fn next(&mut self) -> Result<Option<Event>> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
+        }
+        self.transport.next_event().await
+    }
+
+    /// Answer an open request. The first valid answer counts.
+    pub async fn answer(&mut self, request: u64, answer: AppAnswer) -> Result<()> {
+        self.transport
+            .exchange(Op::AnswerAppRequest { request, answer }, &mut self.events)
+            .await
+    }
+
+    /// Unregister. On v4, wait for the service to end the stream.
+    pub async fn close(self) -> Result<()> {
+        self.transport.close().await
+    }
+}
 
 /// A code to hand to an agent, with its expiry in Unix milliseconds.
 pub struct TabShare {

@@ -10,9 +10,9 @@ use clast_browser_engine::DynEngine;
 use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FAKE_SNAPSHOT, FAKE_TITLE, FakeEngine};
 use clast_browser_protocol::PROTOCOL_VERSION;
 use clast_browser_sdk::{
-    AnchorLookup, Bounds, BrowserMode, Client, CloseReason, ErrorCode, Event, Evidence,
-    EvidenceKind, LoadState, NoteStatus, Notice, ReceiptState, Role, Subscription, Tab, Target,
-    Untrusted, WorkflowStep,
+    AnchorLookup, AppAnswer, AppHost, AppRequestEnd, AppWant, Bounds, BrowserMode, Client,
+    CloseReason, ErrorCode, Event, Evidence, EvidenceKind, JoinRole, LoadState, NoteStatus, Notice,
+    Op, ReceiptState, Role, SecretValue, Subscription, Tab, Target, Untrusted, WorkflowStep,
 };
 use clast_browser_service::Service;
 use serde_json::json;
@@ -50,6 +50,259 @@ impl Running {
     }
 }
 
+#[tokio::test]
+async fn file_picker_without_an_app_tells_the_caller_and_leaves_the_tab_usable() {
+    let service = start().await;
+    let mut ws = service.workspace().await;
+    let tab = ws.open_tab(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        ws.navigate(&tab, "http://fixture.test/file-picker")
+            .await
+            .unwrap();
+        let notice = match ws.take_notice() {
+            Some(notice) => notice,
+            None => {
+                ws.snapshot(&tab).await.unwrap();
+                ws.take_notice().expect("file-picker refusal notice")
+            }
+        };
+        assert!(clast_browser_sdk::describe_notice(&notice).contains("no app"));
+        ws.snapshot(&tab).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn app_requests_are_scoped_and_only_the_first_valid_answer_wins() {
+    let service = start().await;
+    let socket = &service.socket;
+    let mut owner = Client::connect(socket, &service.owner).await.unwrap();
+    let ws = owner.create_workspace().await.unwrap();
+    let other = owner.create_workspace().await.unwrap();
+    let feature = owner
+        .browser()
+        .issue_grant(&ws.workspace, "Feature", JoinRole::Feature)
+        .await
+        .unwrap();
+    let grant = owner
+        .browser()
+        .issue_grant(&ws.workspace, "App", JoinRole::App)
+        .await
+        .unwrap();
+    let make = |token| Client::connect_negotiated(socket, token);
+    for (token, session) in [
+        (ws.token.as_str(), None),
+        (feature.token.as_str(), None),
+        (grant.token.as_str(), Some(other.workspace.as_str())),
+        (service.owner.as_str(), None),
+    ] {
+        let error = AppHost::attach(make(token).await.unwrap(), session)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), Some(ErrorCode::Forbidden), "{error}");
+    }
+
+    let mut agent = Client::connect(socket, &ws.token).await.unwrap();
+    let primary = Client::connect(socket, &ws.host_token).await.unwrap();
+    let mux = make(&grant.token).await.unwrap();
+    let raw = mux.multiplex().expect("v4").clone();
+    let mut primary = AppHost::attach(primary, None).await.unwrap();
+    let mut competing = AppHost::attach(mux, Some(&ws.workspace)).await.unwrap();
+    let mut stranger = AppHost::attach(make(&service.owner).await.unwrap(), Some(&other.workspace))
+        .await
+        .unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    let picker = "http://fixture.test/file-picker";
+    agent.navigate(&tab, picker).await.unwrap();
+    let read = |event| match event {
+        Some(Event::AppRequested {
+            request,
+            tab: id,
+            origin,
+            want: AppWant::Files { multiple: false },
+            ..
+        }) => {
+            assert_eq!(id, tab.0);
+            assert_eq!(origin, "http://fixture.test");
+            request
+        }
+        other => panic!("expected a file request, got {other:?}"),
+    };
+    let request = read(primary.next().await.unwrap());
+    assert_eq!(read(competing.next().await.unwrap()), request);
+    assert_eq!(
+        stranger
+            .answer(request, AppAnswer::Refuse)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+    let refused = raw.request(Op::ListTabs).await.unwrap().result.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+    let raw_agent = make(&ws.token).await.unwrap();
+    let refused = raw_agent
+        .multiplex()
+        .unwrap()
+        .request(Op::AnswerAppRequest {
+            request,
+            answer: AppAnswer::Refuse,
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("chosen.txt");
+    std::fs::write(&file, "chosen").unwrap();
+    let chosen = SecretValue(file.to_str().unwrap().to_owned());
+    for invalid in [
+        AppAnswer::Save {
+            path: chosen.clone(),
+            replace: false,
+        },
+        AppAnswer::Files {
+            paths: vec![SecretValue("relative.txt".into())],
+        },
+        AppAnswer::Files {
+            paths: vec![SecretValue(dir.path().display().to_string())],
+        },
+        AppAnswer::Files {
+            paths: vec![SecretValue(
+                dir.path().join("missing.txt").display().to_string(),
+            )],
+        },
+        AppAnswer::Files {
+            paths: vec![chosen.clone(), chosen.clone()],
+        },
+    ] {
+        let rejected = primary.answer(request, invalid).await.unwrap_err();
+        assert_eq!(rejected.code(), Some(ErrorCode::BadRequest));
+        assert!(!rejected.to_string().contains(dir.path().to_str().unwrap()));
+    }
+    // Nothing waits for the person, even while the answer is outstanding.
+    agent.snapshot(&tab).await.unwrap();
+    competing
+        .answer(
+            request,
+            AppAnswer::Files {
+                paths: vec![chosen],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        primary
+            .answer(request, AppAnswer::Refuse)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+    assert_eq!(
+        primary.next().await.unwrap(),
+        Some(Event::AppRequestEnded {
+            request,
+            reason: AppRequestEnd::Answered
+        })
+    );
+    assert_eq!(
+        competing.next().await.unwrap(),
+        Some(Event::AppRequestEnded {
+            request,
+            reason: AppRequestEnd::Answered
+        })
+    );
+
+    agent.navigate(&tab, picker).await.unwrap();
+    let late = read(primary.next().await.unwrap());
+    agent
+        .navigate(&tab, "http://fixture.test/other")
+        .await
+        .unwrap();
+    assert_eq!(
+        primary.next().await.unwrap(),
+        Some(Event::AppRequestEnded {
+            request: late,
+            reason: AppRequestEnd::Cancelled
+        })
+    );
+    assert_eq!(
+        primary
+            .answer(late, AppAnswer::Refuse)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+
+    agent.navigate(&tab, picker).await.unwrap();
+    let revoked = read(primary.next().await.unwrap());
+    owner
+        .browser()
+        .revoke_grant(Some(&ws.workspace), &grant.grant)
+        .await
+        .unwrap();
+    assert_eq!(
+        primary.next().await.unwrap(),
+        Some(Event::AppRequestEnded {
+            request: revoked,
+            reason: AppRequestEnd::Cancelled
+        })
+    );
+    assert_eq!(
+        primary
+            .answer(revoked, AppAnswer::Refuse)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+}
+
+#[tokio::test]
+async fn app_download_metadata_is_safe_to_show() {
+    let service = start().await;
+    let mut owner = Client::connect(&service.socket, &service.owner)
+        .await
+        .unwrap();
+    let ws = owner.create_workspace().await.unwrap();
+    let mut app = AppHost::attach(owner, Some(&ws.workspace)).await.unwrap();
+    let mut agent = Client::connect(&service.socket, &ws.token).await.unwrap();
+    let tab = agent.open_tab(None).await.unwrap();
+    agent
+        .navigate(&tab, "http://fixture.test/download")
+        .await
+        .unwrap();
+    let Some(Event::AppRequested {
+        request,
+        want: AppWant::Download {
+            url,
+            filename,
+            size,
+        },
+        ..
+    }) = app.next().await.unwrap()
+    else {
+        panic!("expected a download request");
+    };
+    assert!(!url.contains("example-secret"), "{url}");
+    assert_eq!(filename, "..example.txt");
+    assert_eq!(size, Some(5));
+    app.answer(request, AppAnswer::Refuse).await.unwrap();
+    agent.snapshot(&tab).await.unwrap();
+    assert!(matches!(
+        agent.take_notice(),
+        Some(Notice::FileActivity {
+            outcome: clast_browser_sdk::FileOutcome::Refused,
+            ..
+        })
+    ));
+}
 #[tokio::test]
 async fn a_valid_token_opens_a_tab_and_reads_its_snapshot() {
     let service = start().await;

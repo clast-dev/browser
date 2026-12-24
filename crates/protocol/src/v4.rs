@@ -74,7 +74,7 @@ pub enum ServerMessage {
         protocol: u32,
         role: Role,
     },
-    /// Successful Subscribe, Watch, NoteClaims and AttachProfile replies open
+    /// Successful Subscribe, Watch, NoteClaims, AttachProfile and AttachApp replies open
     /// a stream with the same id. The reply precedes that stream's output.
     /// One NoteClaims stream per connection owns its NoteClaim and NoteRelease
     /// calls and releases their claims when it ends.

@@ -65,6 +65,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
 mod admission;
+mod app_requests;
 mod baselines;
 mod browser_app;
 mod claims;
@@ -843,6 +844,7 @@ impl<C> WorkspaceEntry<C> {
 /// A workspace's event stream: each subscriber holds a receiver.
 struct Stream {
     sender: broadcast::Sender<Recorded>,
+    apps: app_requests::Broker,
     /// A host's open and its opener are visible together to subscribers and shares.
     host_opening: std::sync::Mutex<()>,
     /// The browser generation whose engine events may still reach the
@@ -885,6 +887,7 @@ impl Stream {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sender: broadcast::channel(clast_browser_engine::EVENT_BUFFER).0,
+            apps: app_requests::Broker::default(),
             host_opening: std::sync::Mutex::new(()),
             feeding: std::sync::Mutex::new(None),
             asleep: AtomicBool::new(false),
@@ -975,6 +978,7 @@ impl Stream {
         *feeding = None;
         // Only this browser's tabs exist to be claimed: a newer browser
         // would feed the stream already.
+        self.apps.context_ended();
         self.pickers.clear();
         lock(&self.brief).browser_ended();
         self.tab_secrets.clear();
@@ -1576,8 +1580,7 @@ impl Service {
     /// `generation` for its next one, unless a tab is loaded or a call is
     /// making or using a context. Whether the browser may be dropped.
     /// Nothing is announced: the tabs, their ids and what clients hold on
-    /// them stay as they are. Downloads need no check: the engines keep
-    /// none beyond a call. `empty_since` is the browser's own.
+    /// them stay as they are. `empty_since` is the browser's own.
     async fn sleep(
         &self,
         served: &[Arc<WorkspaceEntry<Ctx<DynContext>>>],
@@ -1609,7 +1612,7 @@ impl Service {
                 continue;
             };
             match context.usage().await {
-                Ok(usage) if usage.loaded_tabs == 0 => {}
+                Ok(usage) if usage.loaded_tabs == 0 && !context.downloads_pending() => {}
                 _ => {
                     *empty_since = None;
                     return false;
@@ -1712,6 +1715,11 @@ impl Service {
             b.asleep = None;
         }
         let feed = (browser.generation, b.epoch);
+        if self.capabilities.contains(&Capability::Downloads)
+            || self.capabilities.contains(&Capability::FilePicker)
+        {
+            context.set_app_requests(app_requests::Broker::bind(&ws.events, b.epoch));
+        }
         tab_lifecycle::Tabs::observe(&ws.tabs, context.as_ref(), browser.generation, b.epoch);
         b.forwarder = self.forward(&context, &ws.events, feed);
         b.context = Some((browser.generation, context.clone()));
@@ -2840,6 +2848,31 @@ impl Service {
             };
             agent_called(grant);
             // With an action id these fall through to its refusal below.
+            if let Op::AttachApp { session } = &op
+                && action.is_none()
+            {
+                let attached = self.attach_app(grant, session.as_deref(), conn).await;
+                let result = match &attached {
+                    Ok(_) => Outcome::Ok(Reply::Done),
+                    Err(e) => Outcome::Err(e.clone()),
+                };
+                send(
+                    &mut write,
+                    &ServerMessage::Response {
+                        id,
+                        result,
+                        notice: None,
+                        identity: None,
+                        close_reason: None,
+                    },
+                )
+                .await?;
+                if let Ok(attached) = attached {
+                    return app_requests::serve_v3(attached, &mut reader, &mut ahead, &mut write)
+                        .await;
+                }
+                continue;
+            }
             if let (Op::Subscribe, Grant::Workspace(w, access)) = (&op, grant)
                 && action.is_none()
                 && self.caps(w).contains(&Capability::Events)
@@ -3217,7 +3250,9 @@ impl Service {
             Ok(reply) => Outcome::Ok(reply),
             Err(body) => Outcome::Err(body),
         };
-        if let (Some(notice), Grant::Workspace(w, _)) = (&notice, grant) {
+        if let (Some(notice), Grant::Workspace(w, _)) = (&notice, grant)
+            && !matches!(notice, Notice::FileActivity { .. })
+        {
             let notice = streamed_notice(notice);
             w.events.send(Event::Notice { notice });
         }
@@ -3328,6 +3363,18 @@ impl Service {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
         // Keep the large operation future out of the connection's async state.
         let (mut result, mut notice) = Box::pin(self.run_op(grant, conn, op, dispatched)).await;
+        if notice.is_none()
+            && let (
+                Grant::Workspace(
+                    w,
+                    Access::Agent | Access::Resumed | Access::Paired(_) | Access::Tab { .. },
+                ),
+                Some(tab),
+            ) = (grant, &tab)
+            && grant.tab_scope().is_none_or(|scope| scope.reaches(tab))
+        {
+            notice = w.events.apps.notice(tab);
+        }
         // The tab's retained values as of the answer, with the workflow's:
         // matched together, so overlapping values leave nothing of either.
         let retained = match (grant, &tab) {
@@ -3348,6 +3395,14 @@ impl Service {
         op: Op,
         dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
+        if matches!(op, Op::AttachApp { .. } | Op::AnswerAppRequest { .. }) {
+            return (
+                Err(forbidden(
+                    "an app answer needs a connection registered with attach_app",
+                )),
+                None,
+            );
+        }
         if matches!(op, Op::SetOverlay { .. } | Op::ClearOverlay { .. })
             && !matches!(
                 grant,
@@ -4781,6 +4836,8 @@ impl Service {
             | Op::Watch { .. }
             | Op::WatchClip { .. }
             | Op::AttachProfile
+            | Op::AttachApp { .. }
+            | Op::AnswerAppRequest { .. }
             | Op::JournalList
             | Op::JournalShow { .. }
             | Op::JournalSave { .. }
@@ -7781,6 +7838,7 @@ impl Service {
         if !ws.session.close() {
             return;
         }
+        ws.events.apps.close();
         drop(grants);
         self.signins.closed(&ws.id);
         // Before its tabs close, which would be kept as a space with none.
@@ -7968,9 +8026,14 @@ impl Service {
                 .iter()
                 .filter_map(|digest| grants.remove(digest))
                 .filter_map(|grant| match grant {
-                    Grant::Workspace(entry, access) => access
-                        .overlay_grant()
-                        .map(|grant| (entry, grant.to_owned())),
+                    Grant::Workspace(entry, access) => {
+                        if let Access::App(id) = &access {
+                            entry.events.apps.revoke(id);
+                        }
+                        access
+                            .overlay_grant()
+                            .map(|grant| (entry, grant.to_owned()))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -9005,6 +9068,7 @@ impl EventView<'_> {
                 | Event::DialogOpened { tab, .. }
                 | Event::DialogClosed { tab }
                 | Event::PopupRefused { tab }
+                | Event::FileActivity { tab, .. }
                 | Event::Notice {
                     notice: Notice::Reloaded { tab, .. },
                 } => tab,
@@ -10859,6 +10923,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
+        | Op::AttachApp { .. }
+        | Op::AnswerAppRequest { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -10985,6 +11051,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
         | Op::AttachProfile
+        | Op::AttachApp { .. }
+        | Op::AnswerAppRequest { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -11101,6 +11169,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Watch { .. }
         | Op::WatchClip { .. }
         | Op::AttachProfile
+        | Op::AttachApp { .. }
+        | Op::AnswerAppRequest { .. }
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
