@@ -16,7 +16,7 @@
 
 use clast_browser_protocol::{
     CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
-    NoteImage, NoteRound, NoteStatus, SECRET_MARK,
+    NoteImage, NoteRound, NoteStatus, Reply,
 };
 use sha2::{Digest, Sha256};
 
@@ -24,8 +24,6 @@ use sha2::{Digest, Sha256};
 pub(crate) const MAX_NOTES: usize = 256;
 const MAX_IMAGE_BYTES: usize = 64 << 20;
 const MAX_ROUNDS: usize = 64;
-/// Texts of the page a note keeps hidden, twice what its rounds need.
-const MAX_HIDDEN: usize = 2 * MAX_ROUNDS;
 /// Longest note or answer text, in bytes.
 pub(crate) const MAX_TEXT: usize = 4 << 10;
 /// Longest element line a note shows; the path itself is kept as a hash.
@@ -362,32 +360,35 @@ impl Notes {
                     e.hidden.push((text, shown));
                 }
             }
-            // A new answer replaces the one before, which a list can still be
-            // about to show: only the older half of many goes.
-            if e.hidden.len() > MAX_HIDDEN {
-                let note = &mut e.note;
-                let older = MAX_HIDDEN / 2;
-                let mut i = 0;
-                e.hidden.retain(|(text, _)| {
-                    i += 1;
-                    i > older || page_texts(note).any(|kept| kept == text)
-                });
-            }
+            // A new answer replaces the one before.
+            let note = &mut e.note;
+            (e.hidden).retain(|(text, _)| page_texts(note).any(|kept| kept == text));
         }
     }
 
-    /// Makes `note`, as the person's app reads it, one for an agent.
-    pub(crate) fn hide(&self, note: &mut Note) {
-        let hidden = self.items.iter().find(|e| e.note.note == note.note);
+    /// The reply with `note`, a copy taken under the same lock, for a reader
+    /// that `hides` keeps a password from.
+    pub(crate) fn answer_with(&self, mut note: Note, hides: bool) -> Reply {
+        if hides {
+            self.hide(&mut note);
+        }
+        Reply::Note(Box::new(note))
+    }
+
+    /// The same with several.
+    pub(crate) fn answer_with_all(&self, mut notes: Vec<Note>, hides: bool) -> Reply {
+        if hides {
+            notes.iter_mut().for_each(|note| self.hide(note));
+        }
+        Reply::Notes { notes }
+    }
+
+    fn hide(&self, note: &mut Note) {
+        let kept = self.items.iter().find(|e| e.note.note == note.note);
+        let hidden = kept.map_or(&[][..], |e| &e.hidden);
         for text in page_texts(note) {
-            match hidden {
-                Some(e) => {
-                    if let Some((_, shown)) = e.hidden.iter().find(|(from, _)| from == text) {
-                        text.clone_from(shown);
-                    }
-                }
-                // It expired since: what to hide in it is not known.
-                None => SECRET_MARK.clone_into(text),
+            if let Some((_, shown)) = hidden.iter().find(|(from, _)| from == text) {
+                text.clone_from(shown);
             }
         }
     }
@@ -1279,11 +1280,9 @@ mod tests {
                 assert_eq!(round.url, "http://[secret]/");
             }
         }
-        // An answer that is replaced takes what hides it along, later.
+        // An answer that is replaced takes what hides it along.
         notes.step(0, &id, ack, NoteStatus::Acknowledged).unwrap();
-        let mut listed = notes.items[0].note.clone();
-        for i in 0..MAX_HIDDEN {
-            notes.hide(&mut listed.clone());
+        for i in 0..3 {
             let asked = notes.items[0].note.request_revision;
             let target = notes.target(0, &id, asked).unwrap();
             let url = format!("http://a/?q={i}");
@@ -1291,19 +1290,13 @@ mod tests {
                 url: url.clone(),
                 ..answer(3)
             };
-            notes.answer(0, &id, &target, next, png([1], 3)).unwrap();
-            notes.shows(&id, [(url, "http://a/?q=[secret]".to_owned())]);
-            // Listed before this answer replaced the one in it.
-            notes.hide(&mut listed);
-            assert!(!format!("{listed:?}").contains("?q=1"), "{listed:?}");
-            listed = notes.items[0].note.clone();
+            let note = notes.answer(0, &id, &target, next, png([1], 3)).unwrap();
+            notes.shows(&id, [(url.clone(), "http://a/?q=[secret]".to_owned())]);
+            let reply = |hides| format!("{:?}", notes.answer_with(note.clone(), hides));
+            assert!(reply(false).contains(&url));
+            assert!(!reply(true).contains(&url));
         }
-        assert!(notes.items[0].hidden.len() <= MAX_HIDDEN);
-
-        let mut expired = notes.list(0, true, true, |_, _| true).remove(0);
-        notes.list(1, true, true, |_, _| true);
-        notes.hide(&mut expired);
-        assert_eq!(expired.url, "[secret]");
+        assert_eq!(notes.items[0].hidden.len(), 3);
     }
 
     #[test]

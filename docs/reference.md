@@ -2576,9 +2576,9 @@ when a page process started during the trace, as after a load of another site
 or of a page that crashed: Chromium waits that long for a process that never
 confirms the end. The stop still returns the captured trace. When Chromium
 took 5 s or more to end it, the summary says how long (`slow_end_ms`); a very
-large trace can take that long too. The summary hides a password that an open tab
-of the workspace copied into an address, but not one of a tab that closed while
-the trace ran. The raw trace has the addresses as they are.
+large trace can take that long too. The summary hides a password that a page
+copied into an address, also in another tab of the workspace. The raw trace has
+the addresses as they are.
 
 ## Recordings
 

@@ -786,6 +786,8 @@ async fn a_trace_hides_a_password_of_another_tab_of_its_site() {
     (agent.recording().chromium_trace_start(&traced).await).unwrap();
     agent.click(&twin, &work).await.unwrap();
     shows(agent, &twin, "Worked").await;
+    // Its work stays in the trace.
+    agent.close_tab(&twin).await.unwrap();
     let summary = agent.recording().chromium_trace_stop(&traced).await;
     let shown = format!("{:?}", summary.unwrap());
     assert!(shown.contains("/working?q=[secret]"), "{shown}");

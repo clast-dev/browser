@@ -4403,7 +4403,7 @@ impl Service {
             Err(failure) => return Err(self.failed(shown.as_ref(), failure).await),
         };
         if hides {
-            hide_held(entry, shown.as_ref(), &mut reply).await;
+            hide_held(shown.as_ref(), &mut reply).await;
         }
         Ok(reply)
     }
@@ -4640,6 +4640,7 @@ impl Service {
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
+        let hides = Self::hides_passwords(entry, access);
         let expected = match &op {
             Op::NoteAckAt {
                 request_revision, ..
@@ -5557,6 +5558,7 @@ impl Service {
                 Ok(Reply::Done)
             }
             Op::ChromiumTraceStop { tab } => {
+                let client = client_tab(tab.clone(), epoch);
                 let dir = self.files_dir.join(Kind::Trace.dir());
                 let file = new_file(&dir, Kind::Trace, workspace).map_err(dir_error(&dir))?;
                 let (ws, workspace, out) = (ws.clone(), workspace.to_owned(), file.clone());
@@ -5566,7 +5568,15 @@ impl Service {
                     Ok(summary)
                 })
                 .await?;
-                Ok(Reply::Trace(self.trace_summary(summary, &file)))
+                let known = Self::hides_passwords(entry, access).then(|| {
+                    let passwords: Vec<_> = summary.passwords.iter().map(|p| p.0.clone()).collect();
+                    entry.events.tab_secrets.known(&client, &passwords)
+                });
+                let mut trace = self.trace_summary(summary, &file);
+                if let Some(known) = known.flatten() {
+                    known.trace(&mut trace);
+                }
+                Ok(Reply::Trace(trace))
             }
             Op::ChromiumRecordStart { tab } => {
                 let dir = self.files_dir.join(Kind::Recording.dir());
@@ -5736,7 +5746,7 @@ impl Service {
                     *access == Access::Host,
                 )?;
                 store.shows(&note.note, hidden);
-                Ok(Reply::Note(Box::new(note)))
+                Ok(store.answer_with(note, hides))
             }
             Op::NoteSend { tab } => {
                 // Announced under the lock, so events keep the store's order.
@@ -5749,7 +5759,7 @@ impl Service {
                 for n in &notes {
                     entry.events.send(note_changed(n));
                 }
-                Ok(Reply::Notes { notes })
+                Ok(store.answer_with_all(notes, hides))
             }
             Op::NoteList { drafts, revisions } => {
                 let share = match access {
@@ -5767,9 +5777,8 @@ impl Service {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
-                Ok(Reply::Notes {
-                    notes: store.list(epoch, drafts, *access == Access::Host, reaches),
-                })
+                let notes = store.list(epoch, drafts, *access == Access::Host, reaches);
+                Ok(store.answer_with_all(notes, hides))
             }
             Op::NoteEdit {
                 note,
@@ -5788,7 +5797,7 @@ impl Service {
                 if publish {
                     entry.events.send(note_changed(&saved));
                 }
-                Ok(Reply::Note(Box::new(saved)))
+                Ok(store.answer_with(saved, hides))
             }
             Op::NoteReply {
                 note,
@@ -5799,13 +5808,13 @@ impl Service {
                 let mut store = lock(&entry.notes);
                 let saved = store.reply(epoch, &note, request_revision, text)?;
                 entry.events.send(note_changed(&saved));
-                Ok(Reply::Note(Box::new(saved)))
+                Ok(store.answer_with(saved, hides))
             }
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
-                let draft =
-                    lock(&entry.notes).follow_up(epoch, &note, text, *access == Access::Host)?;
-                Ok(Reply::Note(Box::new(draft)))
+                let mut store = lock(&entry.notes);
+                let draft = store.follow_up(epoch, &note, text, *access == Access::Host)?;
+                Ok(store.answer_with(draft, hides))
             }
             Op::SetNoteMarkers {
                 tab,
@@ -5828,16 +5837,21 @@ impl Service {
                 if changed {
                     entry.events.send(note_changed(&picked));
                 }
-                Ok(Reply::Note(Box::new(picked)))
+                Ok(store.answer_with(picked, hides))
             }
             Op::NoteResolve { note } => {
                 let from = &[S::Open, S::Acknowledged, S::Answered];
-                note_step(entry, epoch, &note, from, S::Resolved).map_err(Failure::from)
+                note_step(entry, epoch, &note, from, S::Resolved, hides).map_err(Failure::from)
             }
-            Op::NoteReopen { note } => {
-                note_step(entry, epoch, &note, &[S::Answered, S::Resolved], S::Open)
-                    .map_err(Failure::from)
-            }
+            Op::NoteReopen { note } => note_step(
+                entry,
+                epoch,
+                &note,
+                &[S::Answered, S::Resolved],
+                S::Open,
+                hides,
+            )
+            .map_err(Failure::from),
             Op::NoteAnswer { note, text } | Op::NoteAnswerAt { note, text, .. } => {
                 check_text(&text)?;
                 let target = {
@@ -5846,7 +5860,6 @@ impl Service {
                         expected.or_else(|| store.delivered_revision(epoch, &note, conn));
                     store.target(epoch, &note, revision)?
                 };
-                let hides = Self::hides_passwords(entry, access);
                 let mut shown = Shown::new(entry, ws, epoch, &target.tab, hides);
                 let (answer, png) = note_capture(ws.as_ref(), &target, text, &shown).await?;
                 // An agent reads the person's answer later.
@@ -5856,7 +5869,7 @@ impl Service {
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 store.shows(&note.note, [hidden]);
                 entry.events.send(note_changed(&note));
-                Ok(Reply::Note(Box::new(note)))
+                Ok(store.answer_with(note, hides))
             }
             Op::NoteRoundImage { note, round } => {
                 let png = lock(&entry.notes).round_image(epoch, &note, round)?;
@@ -9820,30 +9833,12 @@ impl<'a> Shown<'a> {
     async fn known(&self) -> Option<Arc<secrets::Redactor>> {
         self.hides.then_some(())?;
         match self.ws.typed_passwords(&self.tab).await {
-            Ok(passwords) => self.known_of(&passwords),
-            Err(_) => Some(secrets::Redactor::everything()),
-        }
-    }
-
-    /// The same for a text that can be of any tab of the workspace.
-    async fn known_beside(&self) -> Option<Arc<secrets::Redactor>> {
-        self.hides.then_some(())?;
-        let all = async {
-            let mut all = self.ws.typed_passwords(&self.tab).await?;
-            for (tab, _) in self.ws.list_tabs().await? {
-                all.extend(self.ws.typed_passwords(&tab).await?);
+            Ok(passwords) => {
+                let secrets = &self.entry.events.tab_secrets;
+                secrets.known(&self.client, &passwords)
             }
-            Ok::<_, EngineError>(all)
-        };
-        match all.await {
-            Ok(passwords) => self.known_of(&passwords),
             Err(_) => Some(secrets::Redactor::everything()),
         }
-    }
-
-    fn known_of(&self, passwords: &[String]) -> Option<Arc<secrets::Redactor>> {
-        let secrets = &self.entry.events.tab_secrets;
-        secrets.known(&self.client, passwords)
     }
 
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
@@ -9864,11 +9859,7 @@ impl<'a> Shown<'a> {
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
 /// kind of reply is named, so that a new one decides it here first.
-async fn hide_held(
-    entry: &WorkspaceEntry<Ctx<DynContext>>,
-    shown: Option<&Shown<'_>>,
-    reply: &mut Reply,
-) {
+async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
     match reply {
         Reply::DialogOpen { dialog }
         | Reply::WatchedDialog {
@@ -9881,22 +9872,12 @@ async fn hide_held(
                 known.dialog(dialog);
             }
         }
-        // Tabs of one site can share the process it is of.
-        Reply::Trace(trace) => {
-            if let Some(shown) = shown
-                && let Some(known) = shown.known_beside().await
-            {
-                known.trace(trace);
-            }
-        }
-        Reply::Note(note) => lock(&entry.notes).hide(note),
-        Reply::Notes { notes } => {
-            let store = lock(&entry.notes);
-            notes.iter_mut().for_each(|note| store.hide(note));
-        }
         // Hidden where the reply is made: before it is cut to a size or
-        // compared, or with the values of each tab it lists.
-        Reply::TabInfo { .. }
+        // compared, with the values of each tab in it, or as a note keeps it.
+        Reply::Trace(_)
+        | Reply::Note(_)
+        | Reply::Notes { .. }
+        | Reply::TabInfo { .. }
         | Reply::Tabs { .. }
         | Reply::Snapshot(_)
         | Reply::Filled { .. }
@@ -10064,6 +10045,7 @@ fn note_step<C>(
     note: &str,
     from: &[NoteStatus],
     to: NoteStatus,
+    hides: bool,
 ) -> Result<Reply, ErrorBody> {
     // Announced under the lock, so events keep the store's order.
     let mut store = lock(&entry.notes);
@@ -10071,7 +10053,7 @@ fn note_step<C>(
     if changed {
         entry.events.send(note_changed(&note));
     }
-    Ok(Reply::Note(Box::new(note)))
+    Ok(store.answer_with(note, hides))
 }
 
 fn note_changed(note: &Note) -> Event {
@@ -11246,7 +11228,7 @@ mod tests {
                 },
             };
             let shown = Shown::new(&entry, &context, 0, tab, true);
-            super::hide_held(&entry, Some(&shown), &mut reply).await;
+            super::hide_held(Some(&shown), &mut reply).await;
             let Reply::DialogOpen { dialog } = reply else {
                 unreachable!("the same reply")
             };
