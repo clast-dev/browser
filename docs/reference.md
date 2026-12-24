@@ -2481,7 +2481,11 @@ workspace's newest 16 are kept), and the reply names the file. It keeps only
 the renderer processes of the tab's frames: Chromium also records the browser
 and GPU processes, which can carry other workspaces' URLs. A renderer the tab
 shares with a same-site tab of its own workspace is kept whole. A raw trace
-over 128 MiB fails; trace a shorter action.
+over 128 MiB fails; trace a shorter action. A stop can take about 5 s longer
+when a page process started during the trace, as after a load of another site
+or of a page that crashed: Chromium waits that long for a process that never
+confirms the end. The summary then says so (`slow_end_ms`), and the trace is
+whole.
 
 ## Recordings
 

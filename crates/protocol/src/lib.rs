@@ -5120,6 +5120,11 @@ pub struct TraceSummary {
     pub long_tasks: Vec<LongTask>,
     /// Where main-thread time went, largest first, at most 5.
     pub contributors: Vec<Contributor>,
+    /// How long the browser took to end the trace, when that was 5 s or more:
+    /// it waits that long for a page process that started during the trace and
+    /// never confirms the end. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_end_ms: Option<f64>,
     /// Path of the raw trace (Chrome trace event JSON) on the service's
     /// machine, readable by the service's user only. The service keeps each
     /// workspace's newest traces and deletes older ones.
