@@ -4168,9 +4168,11 @@ impl Service {
         }
         let _active = Active::enter(&self.activity);
         let _call = Counted::enter(&ws.calls);
-        let closed = tab_of(&mut op)
-            .map(|tab| canonical_tab(tab))
-            .filter(|tab| lock(&ws.tabs).reason(tab).is_some());
+        let named = tab_of(&mut op).map(|tab| canonical_tab(tab));
+        // A takeover from here on refuses a change that has not started, also
+        // once the person handed the tab back.
+        let mark = ws.leases.mark(named.as_deref().unwrap_or_default());
+        let closed = named.filter(|tab| lock(&ws.tabs).reason(tab).is_some());
         // A hosted workspace lives outside the browser: no browser starts
         // for it, and tab ids never change epoch.
         let (context, epoch, restarted, generation) = if let Some(h) = &ws.hosted {
@@ -4224,7 +4226,7 @@ impl Service {
                     {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
-                    if mutates && let Err(e) = ws.leases.check(conn, &client) {
+                    if mutates && let Err(e) = ws.leases.check_since(conn, &client, mark) {
                         // A tab that closed by itself, or while it was
                         // being taken, leaves its lease behind.
                         // `list_tabs` drops targets that are gone, as
@@ -4353,7 +4355,8 @@ impl Service {
                     let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
                     let refuses = refused.clone();
                     let check = move || {
-                        let checked = entry.leases.check(conn, &tab).map_err(taken);
+                        let checked = entry.leases.check_since(conn, &tab, mark);
+                        let checked = checked.map_err(taken);
                         refuses.store(checked.is_err(), Ordering::Relaxed);
                         checked
                     };

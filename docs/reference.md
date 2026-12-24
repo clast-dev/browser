@@ -2910,7 +2910,8 @@ connection that took it. While it lasts:
   running when the tab is taken finishes, and the hand-back waits for it;
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
   `stop` or `close_tab` that still waits in the engine, as behind another
-  call in the tab, has not started and gets `under_human_control`.
+  call in the tab, has not started and gets `under_human_control`, also when
+  the person handed the tab back before it could start.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands
