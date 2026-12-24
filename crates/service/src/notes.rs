@@ -16,7 +16,7 @@
 
 use clast_browser_protocol::{
     CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
-    NoteImage, NoteRound, NoteStatus,
+    NoteImage, NoteRound, NoteStatus, Reply,
 };
 use sha2::{Digest, Sha256};
 
@@ -165,6 +165,10 @@ struct Entry {
     version: u64,
     /// Connections that received this revision without a precondition.
     legacy_readers: std::collections::HashSet<u64>,
+    /// What an agent reads for a text of the page that would show it a
+    /// password ([`Notes::hide`]), as it was hidden when the text was read:
+    /// the tab can be closed since.
+    hidden: Vec<(String, String)>,
 }
 
 impl Entry {
@@ -338,8 +342,52 @@ impl Notes {
             captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
+            hidden: Vec::new(),
         });
         Ok(note)
+    }
+
+    /// Has [`Self::hide`] show the second text of a pair for the first in the
+    /// note `id`.
+    pub(crate) fn shows(&mut self, id: &str, pairs: impl IntoIterator<Item = (String, String)>) {
+        if let Some(e) = self.items.iter_mut().find(|e| e.note.note == id) {
+            for (text, shown) in pairs {
+                e.hidden.retain(|(earlier, _)| *earlier != text);
+                if text != shown {
+                    e.hidden.push((text, shown));
+                }
+            }
+            // A new answer replaces the one before.
+            let note = &mut e.note;
+            (e.hidden).retain(|(text, _)| page_texts(note).any(|kept| kept == text));
+        }
+    }
+
+    /// The reply with `note`, a copy taken under the same lock, for a reader
+    /// that `hides` keeps a password from.
+    pub(crate) fn answer_with(&self, mut note: Note, hides: bool) -> Reply {
+        if hides {
+            self.hide(&mut note);
+        }
+        Reply::Note(Box::new(note))
+    }
+
+    /// The same with several.
+    pub(crate) fn answer_with_all(&self, mut notes: Vec<Note>, hides: bool) -> Reply {
+        if hides {
+            notes.iter_mut().for_each(|note| self.hide(note));
+        }
+        Reply::Notes { notes }
+    }
+
+    fn hide(&self, note: &mut Note) {
+        let kept = self.items.iter().find(|e| e.note.note == note.note);
+        let hidden = kept.map_or(&[][..], |e| &e.hidden);
+        for text in page_texts(note) {
+            if let Some((_, shown)) = hidden.iter().find(|(from, _)| from == text) {
+                text.clone_from(shown);
+            }
+        }
     }
 
     /// Opens every draft, or only those on the client tab `tab`; returns
@@ -513,8 +561,10 @@ impl Notes {
         note.linked_to = Some(id.to_owned());
         let tab = e.tab.clone();
         let place = (e.element.clone(), e.dom.clone());
-        let pinned = e.pinned.clone();
-        self.create(epoch, note, tab, place, pinned, host)
+        let (pinned, hidden) = (e.pinned.clone(), e.hidden.clone());
+        let note = self.create(epoch, note, tab, place, pinned, host)?;
+        self.shows(&note.note, hidden);
+        Ok(note)
     }
 
     pub(crate) fn reply(
@@ -697,6 +747,14 @@ impl Notes {
             },
         })
     }
+}
+
+/// What a note has of the page: its addresses and its element.
+fn page_texts(note: &mut Note) -> impl Iterator<Item = &mut String> {
+    let earlier = note.history.iter_mut().filter_map(|r| r.answer.as_mut());
+    let answers = earlier.chain(&mut note.answer).map(|a| &mut a.url);
+    let element = &mut note.element;
+    answers.chain([&mut note.url, &mut element.origin, &mut element.text])
 }
 
 fn unknown(id: &str) -> ErrorBody {
@@ -1204,6 +1262,55 @@ mod tests {
         );
         let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
+    }
+
+    /// The person's app gets the notes as they are kept.
+    #[test]
+    fn an_agent_reads_what_hides_a_password_in_every_round() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        let pair = |text: &str, shown: &str| (text.to_owned(), shown.to_owned());
+        let label = pair("- button \"Save\"", "- button \"[secret]\"");
+        notes.shows(&id, [pair("http://a/", "http://[secret]/"), label]);
+        notes.send(0, None, true);
+        let ack = &[NoteStatus::Open];
+        notes.step(0, &id, ack, NoteStatus::Acknowledged).unwrap();
+        let target = notes.target(0, &id, Some(2)).unwrap();
+        let answered = notes.answer(0, &id, &target, answer(2), png([1], 2));
+        let asked = answered.unwrap().request_revision.unwrap();
+        notes.reply(0, &id, asked, "again".into()).unwrap();
+        let linked = notes.follow_up(0, &id, "other".into(), true).unwrap().note;
+
+        let kept = notes.list(0, true, true, |_, _| true);
+        assert_eq!(kept.len(), 2);
+        for mut note in kept {
+            assert_eq!(note.url, "http://a/");
+            notes.hide(&mut note);
+            assert_eq!(note.url, "http://[secret]/", "{}", note.note);
+            assert_eq!(note.element.text, "- button \"[secret]\"");
+            assert_eq!(note.element.origin, "http://a");
+            if note.note != linked {
+                let round = note.history[0].answer.as_ref().unwrap();
+                assert_eq!(round.url, "http://[secret]/");
+            }
+        }
+        // An answer that is replaced takes what hides it along.
+        notes.step(0, &id, ack, NoteStatus::Acknowledged).unwrap();
+        for i in 0..3 {
+            let asked = notes.items[0].note.request_revision;
+            let target = notes.target(0, &id, asked).unwrap();
+            let url = format!("http://a/?q={i}");
+            let next = NoteAnswer {
+                url: url.clone(),
+                ..answer(3)
+            };
+            let note = notes.answer(0, &id, &target, next, png([1], 3)).unwrap();
+            notes.shows(&id, [(url.clone(), "http://a/?q=[secret]".to_owned())]);
+            let reply = |hides| format!("{:?}", notes.answer_with(note.clone(), hides));
+            assert!(reply(false).contains(&url));
+            assert!(!reply(true).contains(&url));
+        }
+        assert_eq!(notes.items[0].hidden.len(), 3);
     }
 
     #[test]

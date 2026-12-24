@@ -1656,9 +1656,10 @@ and `Error::DialogOpened` from the SDK (the call ran). MCP returns a normal
 KIND dialog` and then `message:` and the marked text; the CLI prints
 `dialog_open: KIND` and the marked message on stdout and exits 0. A
 workflow stops at that step with the later ones unrun, and the failed step
-is `dialog_open` with the same text. The text is shown as the page gave it:
-redacting dialog text waits until workflow secrets exist, and none
-do yet.
+is `dialog_open` with the same text. The text, the default text and the origin
+hide what the tab's password fields held and what workflows typed there, as
+[replies about traffic](#credentials-in-replies) do. The `dialog_opened` event
+still shows what a password field held.
 
 `answer_dialog` (SDK: `Client::answer_dialog`, MCP: `answer_dialog`, CLI:
 `answer-dialog TAB accept|dismiss [TEXT]`) accepts (OK) or dismisses
@@ -2584,7 +2585,9 @@ when a page process started during the trace, as after a load of another site
 or of a page that crashed: Chromium waits that long for a process that never
 confirms the end. The stop still returns the captured trace. When Chromium
 took 5 s or more to end it, the summary says how long (`slow_end_ms`); a very
-large trace can take that long too.
+large trace can take that long too. The summary hides a password that a page
+copied into an address, also in another tab of the workspace. The raw trace has
+the addresses as they are.
 
 ## Recordings
 
@@ -2722,7 +2725,10 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
-opaque when storing or passing it on.
+opaque when storing or passing it on. A password that the page copied reads
+`[secret]` in the URL. The anchor still finds its element until the service
+restarts; after that it answers `other_page`. The page text in an anchor is what finds the element, so it is not
+hidden.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.
@@ -3344,8 +3350,11 @@ A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
-titles; the other events, the watch window and the history show the page as it
-is. For test accounts,
+titles, and so do dialogs, the summary of a performance trace, and the addresses
+in notes and element anchors. The person's app reads its notes with the real
+address, and so does an app that shows and drives tabs for them. A tab that a
+page opened hides what the tab it came from held too. The other events, the
+watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit

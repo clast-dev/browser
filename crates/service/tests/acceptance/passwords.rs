@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Client, Condition, ErrorCode, NetworkFilter, Notice, SecretValue, SnapshotScope, Step, Tab,
-    Target, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Client, Condition, ErrorCode, Event, NetworkFilter, Notice, SecretValue,
+    SnapshotScope, Step, Tab, Target, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Service, journaling, journaling_service, ref_of, save_all};
+use super::{
+    Service, agent_session, events_until, journaling, journaling_service, opened, pick_result,
+    ref_of, save_all,
+};
 
 const PASSWORD: &str = "Hunter22";
 
@@ -23,7 +26,8 @@ const PASSWORD: &str = "Hunter22";
 /// frame, which then navigates away and tells the page the value. `/copied`
 /// puts the value in its address, title and console; `/untitled` leaves the
 /// title to the browser, which shows the address. `/changing` comes with
-/// another value after its first visit.
+/// another value after its first visit. `/telling` says the value in dialogs
+/// and opens it in other tabs, and `/working?q=` is busy when told to.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -52,7 +56,26 @@ async fn serve() -> u16 {
                          <script>a.href = location.href; console.log('at ' + location.href);\
                          fetch('/next')</script>"
                         .to_owned(),
-                    "/next" => {
+                    "/telling" => format!(
+                        "<title>Login</title>\
+                         <label>Code <input id=c type=password></label>\
+                         <button onclick=\"alert('Your code is ' + c.value)\">Tell</button>\
+                         <button onclick=\"prompt('Again: ' + c.value, c.value)\">Ask</button>\
+                         <button onclick=\"window.open('/next?early', 'other')\">Early</button>\
+                         <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?opened', 'other')\">Open</button>\
+                         <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?left'); window.close()\">Leave</button>\
+                         <button onclick=\"window.open('/telling')\">Twin</button>\
+                         <button onclick=\"window.open('http://b.localhost:{port}/telling')\">Stranger</button>\
+                         <button onclick=\"document.title = 'T ' + c.value; this.textContent = 'Named'\">Name</button>\
+                         <button onclick=\"location = '/working?q=' + c.value\">Go</button>"
+                    ),
+                    path if path.starts_with("/working") => "<title>Work</title>\
+                         <button onclick=work()>Work</button><p id=o></p>\
+                         <script>function work() {\
+                         const until = performance.now() + 200; while (performance.now() < until);\
+                         o.textContent = 'Worked'; }</script>"
+                        .to_owned(),
+                    path if path.starts_with("/next") => {
                         "<title>Next</title><button>Go on</button><input value=Hunter22-key>"
                             .to_owned()
                     }
@@ -657,5 +680,363 @@ async fn a_session_that_shows_revealed_passwords_shows_them_about_a_tab() {
             reply.contains(PASSWORD) && !reply.contains("[secret]"),
             "{reply}"
         );
+    }
+}
+
+/// Clicks the button `name` of the page as it is now.
+async fn press(agent: &mut Client, tab: &Tab, name: &str) -> Result<(), clast_browser_sdk::Error> {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let button = ref_of(&text, &format!("\"{name}\""));
+    agent.click(tab, &button).await
+}
+
+/// `/telling` with the password typed.
+async fn telling(agent: &mut Client, port: u16) -> Tab {
+    let page = format!("http://a.localhost:{port}/telling");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    tab
+}
+
+#[tokio::test]
+async fn a_dialog_hides_a_password_in_its_reply_and_in_a_refusal() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let tab = telling(agent, port).await;
+    let alert = opened(press(agent, &tab, "Tell").await);
+    assert_eq!(alert.message.text, "Your code is [secret]");
+    let refused = agent.reload(&tab).await.unwrap_err().to_string();
+    assert!(refused.contains("Your code is [secret]"), "{refused}");
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+
+    let prompt = opened(press(agent, &tab, "Ask").await);
+    assert_eq!(prompt.message.text, "Again: [secret]");
+    assert_eq!(prompt.default_prompt.unwrap().text, "[secret]");
+    let refused = agent.reload(&tab).await.unwrap_err().to_string();
+    assert!(!refused.contains(PASSWORD), "{refused}");
+    agent.answer_dialog(&tab, false, None).await.unwrap();
+
+    let steps = [Step::Click {
+        target: Target::Selector("label + button".into()),
+    }];
+    let report = agent.automation().workflow(&tab, steps).await.unwrap();
+    let failed = report.failed.unwrap();
+    assert_eq!(failed.error.code, ErrorCode::DialogOpen);
+    assert!(
+        failed.error.message.contains("Your code is [secret]"),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_persons_window_shows_a_dialog_as_it_is() {
+    let (service, port) = (Service::start().await, serve().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = telling(&mut agent, port).await;
+    let shown = opened(press(&mut agent, &tab, "Tell").await);
+    assert_eq!(shown.message.text, "Your code is [secret]");
+    let watched = owner.browser().watched_dialog(&session, &tab).await;
+    let dialog = watched.unwrap().dialog.unwrap().dialog;
+    assert_eq!(dialog.message.text, "Your code is Hunter22");
+}
+
+#[tokio::test]
+async fn a_dialogs_origin_hides_a_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://hunter22.localhost:{port}/telling");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    let prompt = opened(press(agent, &tab, "Ask").await);
+    let origin = format!("http://[secret].localhost:{port}");
+    assert_eq!(prompt.message.origin, origin);
+    assert_eq!(prompt.default_prompt.unwrap().origin, origin);
+}
+
+/// Also what is typed after the page opened it: the page can send the tab to
+/// another address then.
+#[tokio::test]
+async fn a_tab_the_page_opened_hides_its_openers_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/telling");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    press(agent, &tab, "Early").await.unwrap();
+    let other = async |agent: &mut Client, ends: &str| {
+        for _ in 0..200 {
+            let tabs = agent.list_tabs().await.unwrap();
+            if let Some(found) = tabs.into_iter().find(|t| t.url.ends_with(ends)) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no tab shows {ends}");
+    };
+    let early = other(agent, "/next?early").await;
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    press(agent, &tab, "Open").await.unwrap();
+    let opened = other(agent, "/next?opened").await;
+    assert_eq!(opened.tab, early.tab);
+    let hidden = format!("http://[secret].localhost:{port}/next?opened");
+    assert_eq!(opened.url, hidden);
+    // The page that opened it is gone, and what it held is not.
+    agent.close_tab(&tab).await.unwrap();
+    shows(agent, &opened.tab, "Go on").await;
+    let snapshot = agent.snapshot(&opened.tab).await.unwrap();
+    assert_eq!(snapshot.url, hidden);
+    assert!(
+        snapshot.content.text.contains("[secret]-key"),
+        "{}",
+        snapshot.content.text
+    );
+}
+
+#[tokio::test]
+async fn a_tab_whose_opener_closed_at_once_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let tab = telling(agent, port).await;
+    // The tab can be gone before the click answers.
+    let _ = press(agent, &tab, "Leave").await;
+    let hidden = format!("http://[secret].localhost:{port}/next?left");
+    for _ in 0..200 {
+        let tabs = agent.list_tabs().await.unwrap();
+        assert!(tabs.iter().all(|t| !t.url.contains("hunter22")), "{tabs:?}");
+        // The opener can still be there for a moment.
+        if tabs.iter().any(|t| t.url == hidden) && tabs.iter().all(|t| t.tab != tab) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the opener never gave way to the tab");
+}
+
+#[tokio::test]
+async fn a_trace_hides_a_password_in_the_addresses_of_its_work() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let tab = telling(agent, port).await;
+    press(agent, &tab, "Go").await.unwrap();
+    let text = shows(agent, &tab, "\"Work\"").await;
+    agent.recording().chromium_trace_start(&tab).await.unwrap();
+    let work = ref_of(&text, "button \"Work\"");
+    agent.click(&tab, &work).await.unwrap();
+    shows(agent, &tab, "Worked").await;
+    let summary = agent.recording().chromium_trace_stop(&tab).await.unwrap();
+    let shown = format!("{summary:?}");
+    let url = format!("http://a.localhost:{port}/working?q=[secret]");
+    assert!(
+        (summary.long_tasks.iter()).any(|t| t.url.as_deref() == Some(&*url)),
+        "{shown}"
+    );
+    assert!(!shown.contains(PASSWORD), "{shown}");
+}
+
+/// A tab of the same site shares its process, and typed the password itself.
+#[tokio::test]
+async fn a_trace_hides_a_password_of_another_tab_of_its_site() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/telling");
+    let traced = agent.open_tab(Some(&page)).await.unwrap();
+    press(agent, &traced, "Twin").await.unwrap();
+    let twin = loop {
+        let tabs = agent.list_tabs().await.unwrap();
+        if let Some(twin) = tabs.into_iter().find(|t| t.tab != traced && t.url == page) {
+            break twin.tab;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let text = shows(agent, &twin, "\"Code\"").await;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&twin, &field, PASSWORD).await.unwrap();
+    press(agent, &twin, "Go").await.unwrap();
+    let text = shows(agent, &twin, "\"Work\"").await;
+    let work = ref_of(&text, "button \"Work\"");
+    (agent.recording().chromium_trace_start(&traced).await).unwrap();
+    agent.click(&twin, &work).await.unwrap();
+    shows(agent, &twin, "Worked").await;
+    // Its work stays in the trace, which a stop on another tab does not end.
+    agent.close_tab(&twin).await.unwrap();
+    let other = agent.open_tab(None).await.unwrap();
+    let start = agent.recording().chromium_trace_start(&other).await;
+    assert_eq!(start.unwrap_err().code(), Some(ErrorCode::Busy));
+    (agent.recording().chromium_trace_stop(&other).await).unwrap_err();
+    let summary = agent.recording().chromium_trace_stop(&traced).await;
+    let shown = format!("{:?}", summary.unwrap());
+    assert!(shown.contains("/working?q=[secret]"), "{shown}");
+    assert!(!shown.contains(PASSWORD), "{shown}");
+}
+
+/// The person's app reads the same note with the page's own address.
+#[tokio::test]
+async fn notes_and_anchors_hide_a_password_in_addresses_and_still_find_their_element() {
+    let (service, port) = (Service::start().await, serve().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let connect = async |token: &str| Client::connect(&service.socket, token).await.unwrap();
+    let agent = &mut connect(&grant.token).await;
+    let person = &mut connect(&grant.host_token).await;
+    let mut events = connect(&grant.token).await.subscribe().await.unwrap();
+    let tab = copied(agent, port).await;
+    let shown = format!("http://a.localhost:{port}/extra/[secret]?q=[secret]");
+    let real = shown.replace("[secret]", PASSWORD);
+
+    agent.pick_start(&tab).await.unwrap();
+    press(agent, &tab, "Show").await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick");
+    };
+    let anchor = agent.anchors().picked(&tab, &r#ref).await.unwrap();
+    let saved = serde_json::to_string(&anchor).unwrap();
+    assert!(
+        !saved.contains(PASSWORD) && saved.contains("[secret]"),
+        "{saved}"
+    );
+    let found = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert!(
+        matches!(&found, AnchorLookup::Found { r#ref: there, .. } if *there == r#ref),
+        "{found:?}"
+    );
+
+    let note = agent
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Check it", false)
+        .await
+        .unwrap();
+    assert_eq!(note.url, shown);
+    let sent = agent.notes().send_notes().await.unwrap();
+    assert_eq!(sent[0].url, shown);
+    let request = sent[0].request_revision.unwrap();
+    let listed = agent.notes().list_notes(false).await.unwrap();
+    assert_eq!(listed[0].url, shown);
+    let listed = person.notes().list_notes(false).await.unwrap();
+    assert_eq!(listed[0].url, real);
+    agent
+        .notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
+    let answered = agent
+        .notes()
+        .answer_note_at(&note.note, request, "Done")
+        .await
+        .unwrap();
+    assert_eq!(answered.answer.unwrap().url, shown);
+    let listed = person.notes().list_notes(false).await.unwrap();
+    assert_eq!(listed[0].answer.as_ref().unwrap().url, real);
+
+    // The same page for another value it held reads the same, and is not it.
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, "Other333").await.unwrap();
+    press(agent, &tab, "Show").await.unwrap();
+    let there = agent.tab_info(&tab).await.unwrap().url;
+    assert_eq!(there, format!("{shown}#[secret]"));
+    let other = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert_eq!(other, AnchorLookup::OtherPage { url: there });
+
+    let leave = agent.snapshot(&tab).await.unwrap().content.text;
+    let leave = ref_of(&leave, "link \"Leave\"");
+    agent.click(&tab, &leave).await.unwrap();
+    shows(agent, &tab, "\"Self\"").await;
+    let host = format!("http://[secret].localhost:{port}/untitled");
+    let gone = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert_eq!(gone, AnchorLookup::OtherPage { url: host.clone() });
+    let refused = agent
+        .notes()
+        .answer_note_at(&note.note, request, "Again")
+        .await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::WrongPage), "{refused}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains(&shown) && refused.contains(&host),
+        "{refused}"
+    );
+
+    // What the tab held goes with it, and the note stays.
+    agent.close_tab(&tab).await.unwrap();
+    let kept = agent.notes().list_notes(false).await.unwrap();
+    let kept = format!("{kept:?}");
+    assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
+}
+
+#[tokio::test]
+async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes() {
+    let (service, port) = (Service::start().await, serve().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium).show_revealed_passwords();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let agent = &mut Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = telling(agent, port).await;
+    let alert = opened(press(agent, &tab, "Tell").await);
+    assert_eq!(alert.message.text, "Your code is Hunter22");
+    let refused = agent.reload(&tab).await.unwrap_err().to_string();
+    assert!(refused.contains("Your code is Hunter22"), "{refused}");
+
+    let tab = copied(agent, port).await;
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    let button = ref_of(&snapshot.content.text, "button \"Show\"");
+    let note = agent
+        .notes()
+        .create_note(&tab, &button, snapshot.revision, "Check it", false)
+        .await
+        .unwrap();
+    assert!(note.url.contains("?q=Hunter22"), "{note:?}");
+}
+
+/// Of the page's site, which takes over the window of the tab's empty first
+/// document, and of another one.
+#[tokio::test]
+async fn the_first_page_of_an_opened_tab_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let (mut agent, mut events) = service.subscribed().await;
+    let agent = &mut agent;
+    let page = format!("http://a.localhost:{port}/telling");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    for (button, host) in [("Twin", "a"), ("Stranger", "b")] {
+        press(agent, &tab, button).await.unwrap();
+        let url = format!("http://{host}.localhost:{port}/telling");
+        let opened = loop {
+            let mut tabs = agent.list_tabs().await.unwrap().into_iter();
+            if let Some(opened) = tabs.find(|t| t.tab != tab && t.url == url) {
+                break opened.tab;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let text = shows(agent, &opened, "\"Code\"").await;
+        let field = ref_of(&text, "textbox \"Code\"");
+        agent.fill(&opened, &field, PASSWORD).await.unwrap();
+        press(agent, &opened, "Name").await.unwrap();
+        // A script in the page tells of the title: events show it as it is.
+        let named = |e: &Event| matches!(e, Event::TitleChanged { tab, title, .. } if *tab == opened.0 && title.text == "T Hunter22");
+        events_until(&mut events, named).await;
+        let info = agent.tab_info(&opened).await.unwrap();
+        assert_eq!(info.title.text, "T [secret]", "{host}");
+        press(agent, &opened, "Go").await.unwrap();
+        shows(agent, &opened, "\"Work\"").await;
+        let info = agent.tab_info(&opened).await.unwrap();
+        assert!(info.url.ends_with("/working?q=[secret]"), "{}", info.url);
+        agent.close_tab(&opened).await.unwrap();
     }
 }
